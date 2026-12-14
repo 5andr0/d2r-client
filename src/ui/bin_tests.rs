@@ -38,7 +38,7 @@ fn device_window_objects_follow_the_window_device() {
     }
     // The shared UI texture caches (d2r_ui perfb) of a device the window gives up are retired before the
     // next device exists: before the world open thread starts, and in the reopen before the window's new device.
-    let spawn = host.find("name(\"world open\"").expect("open thread");
+    let spawn = host.find("worker_stack::builder(\"world open\")").expect("open thread");
     let retire = "d2r_ui::gpu::retire_device(";
     assert!(host[..spawn].rfind(retire).is_some_and(|r| r > host.find("fn attach_world").unwrap()), "retired before the open thread");
     let reopen = host.find("fn reopen_world").unwrap();

@@ -223,7 +223,7 @@ fn check_installed_misreads(width: impl Fn(u16) -> Option<SendWidth>, context: &
 }
 
 #[test]
-fn statecols_mastery_vectors_decode_with_the_1114_widths() {
+fn statecols_mastery_vectors_decode_with_classic_widths() {
     let text = classic_isc();
     let widths = parse_send_widths(&text).unwrap();
     check_server_widths(&widths, || ResistanceFeed::parse(&text).unwrap(), "authored 1.14d rows");
@@ -285,7 +285,7 @@ fn statecols_resolution_never_picks_the_installed_rows() {
 /// join log's errors.
 #[test]
 #[ignore = "requires the installed game files (D2R_GAME_FILES) and a classic Diablo II 1.14d install on the host"]
-fn statecols_from_env_without_env_or_realm_reads_the_1114_widths() {
+fn statecols_from_env_without_env_or_realm_reads_classic_widths() {
     assert!(
         std::env::var_os(CLASSIC_ITEMSTATCOST_ENV).is_none_or(|v| v.is_empty()),
         "run without {CLASSIC_ITEMSTATCOST_ENV}: this test checks the derivation"
