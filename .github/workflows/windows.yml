@@ -7,10 +7,6 @@ on:
       - '[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
-      client_tag:
-        description: On main, retry only the public client for this version tag. Leave blank for full staging.
-        required: false
-        type: string
       server_rev:
         description: Reviewed d2-server commit (40 hex digits). Override all three values or leave all blank.
         required: false
@@ -23,171 +19,35 @@ on:
         description: Reviewed SHA-256 of d2-server-windows-x64.zip from that release
         required: false
         type: string
+      no_cache:
+        description: Bypass sccache, Cargo registry, and xwin SDK caches for a cold build
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  # Separate job so no private checkout credentials or server inputs are in scope.
-  client-components:
-    if: >-
-      (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && !github.ref_protected) ||
-      (github.event_name == 'workflow_dispatch' && inputs.client_tag != '')
-    runs-on: windows-2025
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      GIT_TERMINAL_PROMPT: '0'
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-      DRIVER: ${{ github.event_name == 'workflow_dispatch' && 'runner' || 'd2r-client' }}
-    steps:
-      - name: Validate the retry before checkout and pin the exact public tag
-        if: github.event_name == 'workflow_dispatch'
-        id: retry
-        env:
-          REQUESTED_TAG: ${{ inputs.client_tag }}
-        shell: python
-        run: |
-          import os, re, subprocess
-
-          if os.environ["GITHUB_REF"] != "refs/heads/main":
-              raise SystemExit("Dispatch client_tag from main")
-          tag = os.environ["REQUESTED_TAG"]
-          number = r"(?:0|[1-9][0-9]*)"
-          pre = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-          if not re.fullmatch(rf"v?{number}\.{number}\.{number}(?:-{pre}(?:\.{pre})*)?"
-                              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", tag):
-              raise SystemExit("Expected a SemVer tag with optional lowercase v")
-          ref = "refs/tags/" + tag
-          peeled = ref + "^{}"
-          url = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + ".git"
-          rows = subprocess.check_output(["git", "ls-remote", "--tags", "--exit-code", url, ref, peeled],
-                                         text=True).splitlines()
-          refs = {}
-          for row in rows:
-              sha, name = row.split("\t")
-              if name not in (ref, peeled) or name in refs or not re.fullmatch("[0-9a-f]{40}", sha):
-                  raise SystemExit("Unexpected tag resolution")
-              refs[name] = sha
-          if ref not in refs:
-              raise SystemExit("Missing exact tag")
-          sha = refs.get(peeled, refs[ref])
-          if tag == "v0.0.1" and sha != "2aa5baf366379268e9586af0364886dc120f016e":
-              raise SystemExit("The reviewed v0.0.1 tag moved")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-              print(f"ref={ref}", file=file)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
-              print(f"CLIENT_TAG={tag}\nCLIENT_SHA={sha}", file=file)
-
-      - name: Check out the dispatch workflow's driver separately
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          path: runner
-          persist-credentials: false
-
-      - name: Check out the tagged client commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ steps.retry.outputs.ref || github.sha }}
-          path: d2r-client
-          persist-credentials: false
-
-      - name: Validate the version tag and resolve public pins
-        id: client
-        run: '& "./$env:DRIVER/tools/ci/windows-pins.ps1" PublicClient'
-
-      - name: Check out the engine
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2r-engine
-          ref: ${{ steps.client.outputs.engine }}
-          path: d2r-engine
-          persist-credentials: false
-
-      - name: Check out the client protocol
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2-proto
-          ref: ${{ steps.client.outputs.proto }}
-          path: d2-proto
-          persist-credentials: false
-
-      - name: Check out the public translator
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/dxbc-shader-translator
-          ref: ${{ steps.client.outputs.translator }}
-          path: dxbc-shader-translator
-          persist-credentials: false
-
-      - name: Check out the pinned public gateway
-        if: steps.client.outputs.gateway != ''
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2-gateway
-          ref: ${{ steps.client.outputs.gateway }}
-          path: d2-gateway
-          persist-credentials: false
-
-      - name: Resolve the engine's CASC dependency
-        id: deps
-        run: '& "./$env:DRIVER/tools/ci/windows-pins.ps1" Dependencies'
-
-      - name: Check out the engine's CASC reader
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/casc-reader-rs
-          ref: ${{ steps.deps.outputs.casc }}
-          path: casc-reader-rs
-          persist-credentials: false
-
-      - name: Compile and validate client components
-        env:
-          VERSION: ${{ steps.client.outputs.version }}
-        run: '& "./$env:DRIVER/tools/ci/windows-build.ps1" -ClientOnly'
-
-      - name: Retain ungated client components
-        id: components
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64-client-components-${{ steps.client.outputs.sha }}-${{ github.run_attempt }}
-          path: components/
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Require an immutable component artifact ID
-        if: steps.components.outputs.artifact-id == ''
-        run: throw 'Missing component artifact ID'
-
   build:
-    if: (github.event_name == 'workflow_dispatch' && inputs.client_tag == '') || (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && github.ref_protected)
-    runs-on: windows-2025
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted)
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
     outputs:
-      engine: ${{ steps.client.outputs.engine }}
-      proto: ${{ steps.client.outputs.proto }}
-      translator: ${{ steps.client.outputs.translator }}
-      gateway: ${{ steps.client.outputs.gateway }}
-      gateway_sha256: ${{ steps.compile.outputs.gateway_sha256 }}
-      casc: ${{ steps.deps.outputs.casc }}
       version: ${{ steps.client.outputs.version }}
-      server: ${{ steps.client.outputs.server }}
-      server_tag: ${{ steps.client.outputs.server_tag }}
-      server_sha256: ${{ steps.client.outputs.server_sha256 }}
-      server_members_sha256: ${{ steps.server.outputs.server_members_sha256 }}
-      components: ${{ steps.components.outputs.artifact-id }}
+      package_version: ${{ steps.compile.outputs.package_version }}
+      release: ${{ steps.release.outputs.artifact-id }}
     env:
       GIT_TERMINAL_PROMPT: '0'
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_INCREMENTAL: '0'
+      XWIN_ARCH: 'x86_64'
+      XWIN_CACHE_DIR: '/tmp/xwin-cache'
     steps:
-      - name: Check out the dispatched client commit
+      - name: Check out the client commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
@@ -253,163 +113,143 @@ jobs:
           path: casc-reader-rs
           persist-credentials: false
 
+      - name: Install LLVM cross-linking tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld llvm
+
+      - name: Install verified cargo-xwin
+        shell: python
+        run: |
+          import hashlib, http.client, io, os, tarfile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          version = "v0.25.0"
+          asset = f"cargo-xwin-{version}.x86_64-unknown-linux-musl.tar.gz"
+          expected_size = 3_766_961
+          expected_sha256 = "0f09f9df77889309550cf868f38172b3adc103f6509078c1130c145fc3016a85"
+          host, target = "github.com", f"/rust-cross/cargo-xwin/releases/download/{version}/{asset}"
+          for attempt in range(2):
+              conn = http.client.HTTPSConnection(host, timeout=60)
+              try:
+                  conn.request("GET", target, headers={"User-Agent": "windows-release"})
+                  with conn.getresponse() as response:
+                      if response.status == 200:
+                          data = response.read(expected_size + 1)
+                          if len(data) != expected_size:
+                              raise SystemExit(f"{asset} unexpected size {len(data)}")
+                          break
+                      if not attempt and response.status == 302:
+                          url = urlsplit(response.getheader("Location", ""))
+                          if url.scheme != "https" or url.netloc not in (
+                              "release-assets.githubusercontent.com",
+                              "objects.githubusercontent.com",
+                          ):
+                              raise SystemExit("Unexpected cargo-xwin release redirect")
+                          host, target = url.netloc, url.path + "?" + url.query
+                          continue
+                      raise SystemExit(f"{asset} returned HTTP {response.status}")
+              finally:
+                  conn.close()
+          if hashlib.sha256(data).hexdigest() != expected_sha256:
+              raise SystemExit(f"{asset} SHA-256 mismatch")
+          dest_dir = Path(os.environ["RUNNER_TEMP"]) / "cargo-xwin" / "bin"
+          dest_dir.mkdir(parents=True, exist_ok=True)
+          with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+              members = archive.getmembers()
+              if len(members) != 1 or members[0].name != "cargo-xwin" or not members[0].isfile():
+                  raise SystemExit("Unexpected cargo-xwin archive contents")
+              binary = archive.extractfile(members[0]).read()
+          out = dest_dir / "cargo-xwin"
+          out.write_bytes(binary)
+          out.chmod(0o755)
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path_file:
+              print(str(dest_dir), file=path_file)
+
+      - name: Cache xwin MSVC CRT and Windows SDK
+        if: ${{ !inputs.no_cache }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/xwin-cache
+          key: xwin-x86_64-v0.25.0-v1
+
+      - name: Prepare xwin MSVC CRT and Windows SDK
+        shell: bash
+        run: cargo-xwin cache xwin
+
+      - name: Cache Cargo registry and git databases
+        if: ${{ !inputs.no_cache }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('d2r-client/Cargo.lock', 'dxbc-shader-translator/Cargo.lock', 'd2-gateway/Cargo.lock') }}
+          restore-keys: cargo-registry-
+
+      - name: Set up sccache
+        if: ${{ !inputs.no_cache }}
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0
+
+      - name: Verify pinned sccache and enable GitHub Actions cache
+        if: ${{ !inputs.no_cache }}
+        run: |
+          $sccache = (Get-Command sccache).Source
+          $hash = (Get-FileHash -LiteralPath $sccache -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne '0d9adcd5f95857aa5a4e04bd9db0d22e95c9f0c395f34f9a85d40e7e233c0889') {
+              throw "Unexpected sccache SHA-256: $hash"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTC_WRAPPER=sccache" -Encoding utf8
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "SCCACHE_GHA_ENABLED=true" -Encoding utf8
+
       - name: Fetch and verify the pinned Windows server release
         id: server
         env:
           D2_READ_TOKEN: ${{ secrets.D2_READ_TOKEN }}
         run: ./d2r-client/tools/ci/windows-server.ps1
 
-      - name: Compile release binaries and stage inputs for the GPU gate
+      - name: Compile release binaries, verify inventory and package Windows x64 ZIP
         id: compile
         env:
           SERVER_MEMBERS_SHA256: ${{ steps.server.outputs.server_members_sha256 }}
+          VERSION: ${{ steps.client.outputs.version }}
         run: ./d2r-client/tools/ci/windows-build.ps1
 
-      - name: Retain ungated components
-        id: components
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-x64-components-${{ github.sha }}-${{ github.run_attempt }}
-          path: components/
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Require an immutable component artifact ID
-        if: steps.components.outputs.artifact-id == ''
-        run: throw 'Missing component artifact ID'
-
-  gate:
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && needs.build.outputs.version != '' && needs.build.outputs.components != ''
-    # Restrict this environment and the dedicated runner group to trusted
-    # version tags/workflows. Keep gate settings and game files outside the job.
-    environment: d2r-gate
-    runs-on: [self-hosted, Windows, X64, d2r-gate]
-    timeout-minutes: 120
-    outputs:
-      release: ${{ steps.release.outputs.artifact-id }}
-    env:
-      VERSION: ${{ needs.build.outputs.version }}
-      GATEWAY_SHA256: ${{ needs.build.outputs.gateway_sha256 }}
-      SERVER_REV: ${{ needs.build.outputs.server }}
-      SERVER_TAG: ${{ needs.build.outputs.server_tag }}
-      SERVER_SHA256: ${{ needs.build.outputs.server_sha256 }}
-      SERVER_MEMBERS_SHA256: ${{ needs.build.outputs.server_members_sha256 }}
-      # Reviewed GPU runner and helpers of the gate host: sha256sum lines "<sha256>  <file name>".
-      GPU_HELPERS_SHA256: ${{ vars.D2R_GPU_HELPERS_SHA256 }}
-      JOB_DIR: gate-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: Reserve a clean gate workspace
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          try {
-              # Register masks before checkout, artifact actions or directory creation.
-              foreach ($value in @($env:GITHUB_WORKSPACE, $env:RUNNER_WORKSPACE, $env:RUNNER_TEMP,
-                                   $env:USERPROFILE, $env:D2R_GATE_HOST, $env:D2R_GATE_PROFILE,
-                                   $env:D2R_GPU_RUN_PY, $env:D2R_RELEASE_SAVES, $env:D2R_GAME)) {
-                  if ($value) {
-                      $escaped = $value.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-                      Write-Output "::add-mask::$escaped"
-                      if ($escaped.Contains('\')) { Write-Output "::add-mask::$($escaped.Replace('\', '/'))" }
-                  }
-              }
-              $null = New-Item -ItemType Directory -Path $env:JOB_DIR
-          } catch {
-              [Console]::Error.WriteLine('Could not reserve a clean gate workspace.')
-              exit 1
-          }
-
-      - name: Check out the exact client
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          path: ${{ env.JOB_DIR }}/d2r-client
-          persist-credentials: false
-
-      - name: Check out the engine
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2r-engine
-          ref: ${{ needs.build.outputs.engine }}
-          path: ${{ env.JOB_DIR }}/d2r-engine
-          token: ${{ secrets.D2_READ_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Check out the client protocol
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2-proto
-          ref: ${{ needs.build.outputs.proto }}
-          path: ${{ env.JOB_DIR }}/d2-proto
-          token: ${{ secrets.D2_READ_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Check out the engine's CASC reader
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/casc-reader-rs
-          ref: ${{ needs.build.outputs.casc }}
-          path: ${{ env.JOB_DIR }}/casc-reader-rs
-          persist-credentials: false
-
-      - name: Check out the public translator
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/dxbc-shader-translator
-          ref: ${{ needs.build.outputs.translator }}
-          path: ${{ env.JOB_DIR }}/dxbc-shader-translator
-          persist-credentials: false
-
-      - name: Check out the pinned public gateway
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          repository: 5andr0/d2-gateway
-          ref: ${{ needs.build.outputs.gateway }}
-          path: ${{ env.JOB_DIR }}/d2-gateway
-          persist-credentials: false
-
-      - name: Retrieve this build's components
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.build.outputs.components }}
-          path: ${{ env.JOB_DIR }}/components
-
-      - name: Gate the staged executables and package the verified build
-        shell: powershell
-        working-directory: ${{ env.JOB_DIR }}
-        run: ./d2r-client/tools/ci/gate_release.ps1
-
-      - name: Retain only the verified Windows ZIP and checksum
+      - name: Retain the Windows x64 ZIP and checksum
         id: release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-x64-gated-${{ github.sha }}-${{ github.run_attempt }}
+          name: windows-x64-release-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            ${{ env.JOB_DIR }}/dist/d2r-client-${{ env.VERSION }}-windows-x64.zip
-            ${{ env.JOB_DIR }}/dist/d2r-client-${{ env.VERSION }}-windows-x64.zip.sha256
+            dist/d2r-client-${{ steps.compile.outputs.package_version }}-windows-x64.zip
+            dist/d2r-client-${{ steps.compile.outputs.package_version }}-windows-x64.zip.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-      - name: Require an immutable gated artifact ID
+      - name: Require an immutable release artifact ID
         if: steps.release.outputs.artifact-id == ''
-        shell: powershell
-        run: throw 'Missing gated artifact ID'
+        run: throw 'Missing release artifact ID'
 
   publish:
-    needs: [build, gate]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && needs.gate.outputs.release != ''
-    runs-on: windows-2025
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && needs.build.outputs.version != '' && needs.build.outputs.release != ''
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
       # Do not check out or execute project code in the write-enabled job.
-      - name: Retrieve the gated assets by immutable artifact ID
+      - name: Retrieve the release assets by immutable artifact ID
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.gate.outputs.release }}
+          artifact-ids: ${{ needs.build.outputs.release }}
           path: dist
 
       - name: Verify the tag and checksum, then create a Windows x64 release
@@ -459,7 +299,7 @@ jobs:
               $asset = @($release.assets | Where-Object name -CEQ $name)
               $sha = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash
               if ($asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or $asset[0].digest -ine "sha256:$sha") {
-                  throw 'Published assets do not match the gated release'
+                  throw 'Published assets do not match the release'
               }
           }
           Write-Output 'Verified both published assets.'

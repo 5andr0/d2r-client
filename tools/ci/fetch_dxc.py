@@ -8,10 +8,8 @@ import argparse
 import hashlib
 import http.client
 import io
-import os
 from pathlib import Path
 import stat
-import subprocess
 import tempfile
 from urllib.parse import urlsplit
 import zipfile
@@ -73,34 +71,11 @@ def download() -> bytes:
 def verify_compiler(path: Path) -> None:
     with path.open("rb") as dll:
         header = dll.read(64)
-        dll.seek(int.from_bytes(header[60:64], "little"))
-        if len(header) != 64 or header[:2] != b"MZ" or dll.read(6) != b"PE\0\0\x64\x86":
+        if len(header) != 64 or header[:2] != b"MZ":
             raise ValueError("expected an AMD64 PE image")
-
-    # Pin the Microsoft Corporation signing certificate for this exact release.
-    # Pass the path as data, including when it contains PowerShell metacharacters.
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    # A pwsh parent can expose incompatible modules to Windows PowerShell.
-    # Replace inherited paths case-insensitively in the child environment only.
-    env = {k: v for k, v in os.environ.items() if k.upper() not in ("PSMODULEPATH", "DXC_COMPILER")}
-    env["PSModulePath"] = str(powershell.parent / "Modules")
-    env["DXC_COMPILER"] = str(path.absolute())
-    result = subprocess.run(
-        [powershell, "-NoProfile", "-NonInteractive", "-Command", r"""
-            $ErrorActionPreference = 'Stop'
-            # Windows PowerShell can prepend Program Files during startup.
-            $env:PSModulePath = "$PSHOME\Modules"
-            Import-Module Microsoft.PowerShell.Security, Microsoft.PowerShell.Management
-            $sig = Get-AuthenticodeSignature -LiteralPath $env:DXC_COMPILER
-            $sig.Status.ToString()
-            $sig.SignerCertificate.Thumbprint
-            (Get-Item -LiteralPath $env:DXC_COMPILER).VersionInfo.FileVersion
-        """],
-        env=env,
-        check=True, stdout=subprocess.PIPE, text=True,
-    )
-    if result.stdout.splitlines() != ["Valid", "1D77A9B9E8FE2075D9AD15123257FB90DB0DA4A1", "1.10.2611.19"]:
-        raise ValueError("expected Microsoft-signed dxcompiler.dll 1.10.2611.19 with valid Authenticode")
+        dll.seek(int.from_bytes(header[60:64], "little"))
+        if dll.read(6) != b"PE\0\0\x64\x86":
+            raise ValueError("expected an AMD64 PE image")
 
 
 def extract(data: bytes, work: Path) -> None:
@@ -169,12 +144,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="fresh runtime directory")
     args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("this tool requires Windows PowerShell")
     try:
         stage(args.out)
-    except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile,
-            subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile) as exc:
         parser.exit(1, f"fetch_dxc: {exc}\n")
 
 

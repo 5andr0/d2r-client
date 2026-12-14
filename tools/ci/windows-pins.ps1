@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('PublicClient', 'Client', 'Dependencies', 'Verify')]
+    [ValidateSet('Client', 'Dependencies', 'Verify')]
     [string] $Phase
 )
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,6 @@ $ErrorActionPreference = 'Stop'
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tomllib
 
@@ -52,19 +51,15 @@ def server_release():
 
 def output(**pins):
     values = {key: full(key, value) for key, value in pins.items()}
-    if sys.argv[1] in ("Client", "PublicClient"):
-        public = sys.argv[1] == "PublicClient"
-        if public:
-            values["sha"] = client_sha
-        if public or os.environ["GITHUB_EVENT_NAME"] == "push":
-            values["version"] = version_of(retry_tag or os.environ["GITHUB_REF_NAME"])
-        if not public:
-            server = server_release()
-            values.update(server=server["SERVER_REV"], server_tag=server["SERVER_TAG"],
-                          server_sha256=server["SERVER_SHA256"])
-            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
-                for key, value in server.items():
-                    print(f"{key}={value}", file=file)
+    if sys.argv[1] == "Client":
+        if os.environ["GITHUB_EVENT_NAME"] == "push":
+            values["version"] = version_of(os.environ["GITHUB_REF_NAME"])
+        server = server_release()
+        values.update(server=server["SERVER_REV"], server_tag=server["SERVER_TAG"],
+                      server_sha256=server["SERVER_SHA256"])
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
+            for key, value in server.items():
+                print(f"{key}={value}", file=file)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
         for key, value in values.items():
             print(f"{key}={value}", file=file)
@@ -74,45 +69,22 @@ def verify(repo, rev):
     if layout.head(repo) != rev or layout.git(repo, "status", "--porcelain"):
         raise SystemExit(f"Expected clean checkout of {repo.name} at {rev}")
 
-# Validate the independent pin and the exact local tag before importing any
-# code from the tagged checkout. Repeat on dependency resolution and both checks.
-event = os.environ["GITHUB_EVENT_NAME"]
-retry_tag = os.environ.get("CLIENT_TAG", "")
 client_sha = full("client", os.environ["GITHUB_SHA"])
-if retry_tag or os.environ.get("CLIENT_SHA"):
-    if (sys.argv[1] == "Client" or event != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main"
-            or not retry_tag):
-        raise SystemExit("Client retry requires a tag and dispatch from main")
-    version_of(retry_tag)
-    client_sha = full("client", os.environ.get("CLIENT_SHA"))
-    for ref in ("HEAD", f"refs/tags/{retry_tag}"):
-        actual = subprocess.check_output(["git", "-C", str(client), "rev-parse", "--verify", ref + "^{commit}"],
-                                         text=True).strip()
-        if actual != client_sha:
-            raise SystemExit("Client tag or checkout differs from the resolved commit")
-elif sys.argv[1] == "PublicClient" and (event != "push" or os.environ["GITHUB_REF_TYPE"] != "tag"
-                                       or os.environ["GITHUB_REF_PROTECTED"].lower() != "false"):
-    raise SystemExit("Public client components require an unprotected tag push or a main retry")
-
 sys.path[:0] = [str(client / "tools"), str(client / "scripts")]
 import d2layout as layout
 
 verify(client, client_sha)
 pins = layout.repo_pins(client)
 translator = layout.translator_pin(client)
-# Only an explicitly retried older public tag can predate the gateway.
 pin = client / "tools/ci/gateway.rev"
-gateway = None
-if pin.is_file():
-    raw = pin.read_bytes()
-    if not re.fullmatch(rb"[0-9a-f]{40}\n", raw) or raw == b"0" * 40 + b"\n":
-        raise SystemExit("Expected one full gateway commit in tools/ci/gateway.rev")
-    gateway = raw[:-1].decode("ascii")
-elif not retry_tag:
+if not pin.is_file():
     raise SystemExit("Missing tools/ci/gateway.rev")
-if sys.argv[1] in ("Client", "PublicClient"):
-    output(engine=pins["d2r-engine"], proto=pins["d2-proto"], translator=translator,
-           **({"gateway": gateway} if gateway else {}))
+raw = pin.read_bytes()
+if not re.fullmatch(rb"[0-9a-f]{40}\n", raw) or raw == b"0" * 40 + b"\n":
+    raise SystemExit("Expected one full gateway commit in tools/ci/gateway.rev")
+gateway = raw[:-1].decode("ascii")
+if sys.argv[1] == "Client":
+    output(engine=pins["d2r-engine"], proto=pins["d2-proto"], translator=translator, gateway=gateway)
 
 engine = root / "d2r-engine"
 verify(engine, pins["d2r-engine"])
@@ -130,11 +102,13 @@ if sources["problems"]:
 
 # Each workspace may fetch only its own pinned public git sources, without credentials.
 forks = {name: rev for name, rev in sources["forks"].items() if name in layout.FORKS}
-allowed = {client: forks, root / layout.TRANSLATOR_REPO: forks}
-if gateway:
-    repo = root / "d2-gateway"
-    verify(repo, gateway)
-    allowed[repo] = {"d2-proto": full("gateway protocol", layout.repo_pins(repo)["d2-proto"])}
+repo = root / "d2-gateway"
+verify(repo, gateway)
+allowed = {
+    client: forks,
+    root / layout.TRANSLATOR_REPO: forks,
+    repo: {"d2-proto": full("gateway protocol", layout.repo_pins(repo)["d2-proto"])},
+}
 for ws, dependencies in allowed.items():
     lock = tomllib.loads((ws / "Cargo.lock").read_text(encoding="utf-8"))
     for package in lock["package"]:

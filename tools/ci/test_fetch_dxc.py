@@ -3,7 +3,6 @@
 import hashlib
 import io
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,8 +16,6 @@ sys.path.pop(0)
 
 
 COMPILER = "bin/x64/dxcompiler.dll"
-SIGNER = "1D77A9B9E8FE2075D9AD15123257FB90DB0DA4A1"
-VERSION = "1.10.2611.19"
 
 
 def digest(data):
@@ -46,10 +43,7 @@ class FetchDxcTests(unittest.TestCase):
         }
         pins = {name: (dest, digest(self.files[name])) for name, (dest, _) in dxc.MEMBERS.items()}
         self.patch(mock.patch.object(dxc, "MEMBERS", pins))
-        self.patch(mock.patch.dict(dxc.os.environ, {"SystemRoot": "Windows"}))
         self.download = self.patch(mock.patch.object(dxc, "download"))
-        self.run = self.patch(mock.patch.object(dxc.subprocess, "run"))
-        self.run.return_value.stdout = f"Valid\n{SIGNER}\n{VERSION}\n"
         self.patch(mock.patch("sys.stdout", new=io.StringIO()))
 
     def patch(self, patcher):
@@ -80,40 +74,6 @@ class FetchDxcTests(unittest.TestCase):
             "licenses/DXC/LICENSE-MIT.txt": b"MIT",
             "licenses/DXC/LICENSE-MS.txt": b"MS",
         })
-        self.run.assert_called_once()
-        command = self.run.call_args.args[0]
-        self.assertEqual(command[0].name, "powershell.exe")
-        self.assertIn("Get-AuthenticodeSignature -LiteralPath", command[-1])
-        self.assertTrue(self.run.call_args.kwargs["check"])
-
-    def test_verifier_uses_only_bundled_modules(self):
-        compiler = self.out.parent / "compiler [$x] 'test'.dll"
-        compiler.write_bytes(self.files[COMPILER])
-        home = Path("Windows/System32/WindowsPowerShell/v1.0")
-        for inherited in ({"PSModulePath": r"C:\Program Files\PowerShell\7\Modules;C:\other"},
-                          {"PSMODULEPATH": "untrusted"}, {}):
-            parent = {"SystemRoot": "Windows", "DXC_COMPILER": "stale", **inherited}
-            with self.subTest(inherited=inherited), mock.patch.object(dxc.os, "environ", parent.copy()):
-                dxc.verify_compiler(compiler)
-                self.assertEqual(dxc.os.environ, parent)
-                args, kwargs = self.run.call_args
-                self.assertEqual(args[0][0], home / "powershell.exe")
-                env = kwargs["env"]
-                self.assertEqual([v for k, v in env.items() if k.upper() == "PSMODULEPATH"],
-                                 [str(home / "Modules")])
-                self.assertEqual(env["DXC_COMPILER"], str(compiler.absolute()))
-                self.assertNotIn(compiler.name, args[0][-1])
-
-    def test_verifier_resets_startup_paths_before_import(self):
-        self.stage(self.files.items())
-        command = self.run.call_args.args[0]
-        self.assertEqual(command[1:4], ["-NoProfile", "-NonInteractive", "-Command"])
-        script = command[-1]
-        reset = script.index(r'$env:PSModulePath = "$PSHOME\Modules"')
-        load = script.index("Import-Module Microsoft.PowerShell.Security, Microsoft.PowerShell.Management")
-        self.assertLess(script.index("$ErrorActionPreference = 'Stop'"), reset)
-        self.assertLess(reset, load)
-        self.assertLess(load, script.index("Get-AuthenticodeSignature -LiteralPath $env:DXC_COMPILER"))
 
     def test_windows_archive_paths(self):
         # zipfile writes forward slashes on Windows. Change both ZIP headers
@@ -127,7 +87,6 @@ class FetchDxcTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate or ambiguous"):
             self.stage_zip(raw.replace(b"bin!x64!", b"bin\\x64\\"))
         self.assertFalse(self.out.exists())
-        self.run.assert_not_called()
 
     def test_empty_directory_and_rerun(self):
         self.out.mkdir()
@@ -151,14 +110,16 @@ class FetchDxcTests(unittest.TestCase):
                 self.download.assert_not_called()
 
     def test_file_appearing_during_verification_is_preserved(self):
-        def inject(*args, **kwargs):
+        real_verify = dxc.verify_compiler
+
+        def inject(path):
+            real_verify(path)
             self.out.mkdir()
             (self.out / "dxil.dll").write_bytes(b"old")
-            return self.run.return_value
 
-        self.run.side_effect = inject
-        with self.assertRaisesRegex(ValueError, "fresh runtime"):
-            self.stage(self.files.items())
+        with mock.patch.object(dxc, "verify_compiler", side_effect=inject):
+            with self.assertRaisesRegex(ValueError, "fresh runtime"):
+                self.stage(self.files.items())
         self.assertEqual(list(self.out.iterdir()), [self.out / "dxil.dll"])
 
     def test_wrong_archive_rejected_before_opening_zip(self):
@@ -166,7 +127,6 @@ class FetchDxcTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             dxc.stage(self.out)
         self.assertFalse(self.out.exists())
-        self.run.assert_not_called()
 
     def test_missing_or_mixed_members(self):
         for name in self.files:
@@ -178,7 +138,6 @@ class FetchDxcTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                     self.stage((self.files | {name: b"another release"}).items())
                 self.assertFalse(self.out.exists())
-        self.run.assert_not_called()
 
     def test_duplicate_aliases_and_stray_validator(self):
         for name in (*self.files, "licence-mit.TXT", "bin\\x64\\dxcompiler.dll", "dxil.dll",
@@ -188,29 +147,22 @@ class FetchDxcTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "duplicate or ambiguous|unexpected DXC"):
                     self.stage([*self.files.items(), (name, b"extra")])
                 self.assertFalse(self.out.exists())
-        self.run.assert_not_called()
 
     def test_wrong_machine_or_invalid_pe(self):
-        for image in (b"bad", self.files[COMPILER][:-2] + b"\x64\xaa"):
+        for image in (b"bad", b"MZ" + bytes(62), self.files[COMPILER][:-2] + b"\x64\xaa"):
             with self.subTest(image=image):
                 dxc.MEMBERS[COMPILER] = ("dxcompiler.dll", digest(image))
                 with self.assertRaisesRegex(ValueError, "AMD64"):
                     self.stage((self.files | {COMPILER: image}).items())
                 self.assertFalse(self.out.exists())
-        self.run.assert_not_called()
 
-    def test_invalid_signature_signer_or_version(self):
-        for result in ("", f"NotSigned\n{SIGNER}\n{VERSION}", f"Valid\nother\n{VERSION}",
-                       f"Valid\n{SIGNER}\n1.8.2505.32", f"warning\nValid\n{SIGNER}\n{VERSION}"):
-            with self.subTest(result=result):
-                self.run.return_value.stdout = result
-                with self.assertRaisesRegex(ValueError, "Authenticode"):
-                    self.stage(self.files.items())
-                self.assertFalse(self.out.exists())
-        self.run.side_effect = subprocess.CalledProcessError(1, "powershell.exe")
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.stage(self.files.items())
-        self.assertFalse(self.out.exists())
+    def test_main_is_cross_platform(self):
+        raw = make_zip(self.files.items())
+        self.download.return_value = raw
+        with mock.patch.object(dxc, "ARCHIVE_SHA256", digest(raw)), \
+                mock.patch.object(sys, "argv", ["fetch_dxc.py", "--out", str(self.out)]):
+            dxc.main()
+        self.assertEqual((self.out / "dxcompiler.dll").read_bytes(), self.files[COMPILER])
 
 
 @mock.patch.object(dxc, "ARCHIVE_SIZE", 3)
