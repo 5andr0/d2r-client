@@ -1352,6 +1352,17 @@ mod tests {
         assert_eq!(label.0, "To The Den of Evil");
         warp_light::lights(&mut sources, focus, &floor, now);
         assert_eq!(at.get(), Some([844., 588.]), "focus plus twice the signed subtile delta");
+
+        // Live hover with a moving predicted hero subtile keeps the warp anchored at the exact same plan HD point
+        // even while the confirmed server integer position lags behind `move_focus`, and `clear_warp_hover` drops it.
+        let predicted = [501.5_f32, 599.25_f32];
+        let moved_focus = [focus[0] + (predicted[0] - 500.0) * 2.0, focus[1], focus[2] + (predicted[1] - 600.0) * 2.0];
+        let label = crate::portal_pick::hover_label_with_hero(&input, Some(&snap), size, Some(predicted), Some(predicted), true, winner).unwrap();
+        assert_eq!(label.0, "To The Den of Evil");
+        at.set(None);
+        let lit = warp_light::lights(&mut sources, moved_focus, &floor, now + 1.0 / 60.0);
+        assert_eq!(lit, 1, "moving predicted hero keeps the warp light active without jitter");
+        crate::portal_pick::clear_warp_hover();
     }
 
     #[test]

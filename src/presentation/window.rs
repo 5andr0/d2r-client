@@ -4987,10 +4987,14 @@ impl App {
             let portal_label_focus = move_focus
                 .or_else(|| world_pointer.as_deref().and_then(|p| p.player).map(|p| [f32::from(p.x), f32::from(p.y)]))
                 .map(|p| [p[0] + label_panel_shift[0], p[1] + label_panel_shift[1]]);
-            let object_title = live_object_hover.or_else(|| object_input.script())
+            let hover_key = live_object_hover.or_else(|| object_input.script());
+            if hover_key.is_none() {
+                crate::portal_pick::clear_warp_hover();
+            }
+            let object_title = hover_key
                 .and_then(|key| {
-                    let (text, at) = crate::portal_pick::hover_label_from(
-                        &object_input, world_pointer.as_deref(), object_extent, portal_label_focus, key,
+                    let (text, at) = crate::portal_pick::hover_label_with_hero(
+                        &object_input, world_pointer.as_deref(), object_extent, portal_label_focus, move_focus, true, key,
                     )?;
                     Some((key, text, at))
                 })

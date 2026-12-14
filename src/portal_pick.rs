@@ -1406,6 +1406,10 @@ impl PortalBinding {
                         .filter(|t| t.has_split_dir(w.class_id))
                         .and_then(|_| meta.map(|(d, _)| d));
                     let dest = if warp_vis_dest_on() { meta.and_then(|(_, dest)| dest) } else { None };
+                    #[cfg(feature = "world")]
+                    if let Some(name) = self.tables.as_deref().and_then(|t| t.warp_name(w.class_id, dir)) {
+                        d2r_render::world_host::warp_light::preload_roomtile(name);
+                    }
                     self.warps.insert(w.unit_id, LiveWarp { key, class: w.class_id, subtile, room, plan_level, dir, dest });
                     true
                 }
@@ -1759,42 +1763,91 @@ pub fn label_in(f: &PortalFrame, pointer: &PointerSnapshot, view: &GameplayView,
     Some((text, [p[0] + offset[0] * s, p[1] + offset[1] * s]))
 }
 
+/// Clears the active warp doorway highlight and room-tile hover light when no warp is hovered.
+pub fn clear_warp_hover() {
+    #[cfg(feature = "world")]
+    {
+        d2r_render::world_host::roof_fade::clear_warp_hover();
+        d2r_render::world_host::warp_light::clear_hover();
+    }
+}
+
 /// [`label_in`] over the published frame with the window's camera (as `frame_picks_at`).
 pub fn hover_label(pointer: Option<&PointerSnapshot>, size: [f32; 2], focus: Option<[f32; 2]>, key: ObjectKey) -> Option<(String, [f32; 2])> {
     hover_label_from(&Default::default(), pointer, size, focus, key)
 }
 pub fn hover_label_from(input: &crate::world_pointer::ObjectInput, pointer: Option<&PointerSnapshot>, size: [f32; 2], focus: Option<[f32; 2]>, key: ObjectKey) -> Option<(String, [f32; 2])> {
+    hover_label_with_hero(input, pointer, size, focus, None, false, key)
+}
+/// [`hover_label_from`] with the unshifted predicted hero subtile (`hero_subtile`, matching `unit_at` in the world
+/// host) and `live` per-frame hover reporting (using fixed act HD warp coordinates and immediate clear on leave).
+pub fn hover_label_with_hero(
+    input: &crate::world_pointer::ObjectInput,
+    pointer: Option<&PointerSnapshot>,
+    size: [f32; 2],
+    focus: Option<[f32; 2]>,
+    hero_subtile: Option<[f32; 2]>,
+    live: bool,
+    key: ObjectKey,
+) -> Option<(String, [f32; 2])> {
     if !enabled() {
+        if live {
+            clear_warp_hover();
+        }
         return None;
     }
-    let pointer = pointer?;
+    let Some(pointer) = pointer else {
+        if live {
+            clear_warp_hover();
+        }
+        return None;
+    };
     let f = input.frame();
     note_lit_hover(&f, key);
     // the hovered object for the host's hover highlight (D2R_DOOR_HIGHLIGHT=1, default OFF).
     #[cfg(feature = "world")]
     if let Some(k) = key.supplier_key() {
+        if live {
+            clear_warp_hover();
+        }
         use d2r_render::object_pick::actors::door_anim;
         if let Some(source) = &input.0 { source.hover(k, door_anim::now()); }
         else { door_anim::hover(k); }
     } else if let Some(r) = f.regions.iter().find(|r| r.key == key && r.warp)
         && let Some(p) = pointer.player
     {
-        // Pass the player-relative HD offset `(warp - player) * 2.0` so the host resolves
-        // the exact plan-local world HD coordinates in every act and dungeon.
+        // Compute player-relative HD offset from the unshifted predicted hero subtile (matching `unit_at`
+        // in the world host) and also pass the warp's fixed act HD position when reporting live hover.
         use d2r_render::object_pick::actors::door_anim;
-        let rel_hd = [(r.subtile[0] - f32::from(p.x)) * 2.0, (r.subtile[1] - f32::from(p.y)) * 2.0];
+        let hero = hero_subtile.unwrap_or([f32::from(p.x), f32::from(p.y)]);
+        let rel_hd = [(r.subtile[0] - hero[0]) * 2.0, (r.subtile[1] - hero[1]) * 2.0];
+        let act_hd = [r.subtile[0] * 2.0, r.subtile[1] * 2.0];
         let now = door_anim::now();
         // The hovered `LitVersion == 1` warp doorway highlight (`D2R_WARP_HIGHLIGHT=0` off).
         if r.lit.is_some() {
-            d2r_render::world_host::roof_fade::hover_warp_rel(rel_hd, now);
+            if live {
+                d2r_render::world_host::roof_fade::hover_warp_live(rel_hd, Some(act_hd), now);
+            } else {
+                d2r_render::world_host::roof_fade::hover_warp_rel(rel_hd, now);
+            }
+        } else if live {
+            d2r_render::world_host::roof_fade::clear_warp_hover();
         }
         // Every hovered warp drives its HD room-tile light.
         if let Some(name) = &r.roomtile {
-            d2r_render::world_host::warp_light::hover(rel_hd, name, now);
+            if live {
+                d2r_render::world_host::warp_light::hover_live(rel_hd, Some(act_hd), name, now);
+            } else {
+                d2r_render::world_host::warp_light::hover(rel_hd, name, now);
+            }
+        } else if live {
+            d2r_render::world_host::warp_light::clear_hover();
         }
+    } else if live {
+        clear_warp_hover();
     }
     #[cfg(not(feature = "world"))]
-    let _ = input;
+    let _ = (input, hero_subtile, live);
     label_in(&f, pointer, &view_of(pointer, size, focus)?, key)
 }
 
