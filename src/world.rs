@@ -1212,17 +1212,21 @@ impl ClientWorld {
                 skill,
                 source,
             } if self.player_id == Some(*id) => {
-                let owner = (*source != u32::MAX).then_some(*source);
+                // Classic 1.14d D2GS uses 0xFFFFFFFF (`u32::MAX`) for player-owned skills, and
+                // zero-initialized owner flags (`0`) on freshly created characters; valid item
+                // GUIDs are never 0. `u16::MAX` represents an unassigned hand.
+                let selected = (*skill != u16::MAX).then_some(*skill);
+                let owner = selected.and_then(|_| (!matches!(*source, 0 | u32::MAX)).then_some(*source));
                 match hand {
                     0 => {
-                        self.hud.right_skill = Some(*skill);
+                        self.hud.right_skill = selected;
                         self.hud.right_skill_source = owner;
-                        self.sheet_hammer_hands[1] = owner.is_none() && *skill == crate::character_damage::BLESSED_HAMMER;
+                        self.sheet_hammer_hands[1] = owner.is_none() && selected == Some(crate::character_damage::BLESSED_HAMMER);
                     }
                     1 => {
-                        self.hud.left_skill = Some(*skill);
+                        self.hud.left_skill = selected;
                         self.hud.left_skill_source = owner;
-                        self.sheet_hammer_hands[0] = owner.is_none() && *skill == crate::character_damage::BLESSED_HAMMER;
+                        self.sheet_hammer_hands[0] = owner.is_none() && selected == Some(crate::character_damage::BLESSED_HAMMER);
                     }
                     _ => {}
                 }

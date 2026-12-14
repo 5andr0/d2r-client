@@ -42,13 +42,51 @@ fn skills(world: &mut ClientWorld, id: u32, rank: u8) {
     }.encode());
 }
 
-fn hand(world: &mut ClientWorld, id: u32, left: bool, skill: u16) {
+fn hand_with_source(world: &mut ClientWorld, id: u32, left: bool, skill: u16, source: u32) {
     let mut packet = vec![0x23, 0];
     packet.extend(id.to_le_bytes());
     packet.push(u8::from(left));
     packet.extend(skill.to_le_bytes());
-    packet.extend(u32::MAX.to_le_bytes());
+    packet.extend(source.to_le_bytes());
     receive(world, &packet);
+}
+
+fn hand(world: &mut ClientWorld, id: u32, left: bool, skill: u16) {
+    hand_with_source(world, id, left, skill, u32::MAX);
+}
+
+#[test]
+fn new_classic_realm_character_keeps_zero_source_starter_hands() {
+    let casts = CastGuard::new(None);
+    let mut world = join("NewSorc", 1);
+    // Classic 1.14d D2GS sends 0x23 with source=0 (zero-initialized owner flags) on first join
+    // of a freshly created character, without a 0x94 skill list before 0x04 LoadComplete.
+    hand_with_source(&mut world, HERO, true, 0, 0);
+    hand_with_source(&mut world, HERO, false, SKILL, 0);
+    assert!(load(&mut world, &casts).is_empty());
+    assert!(world.skills.new_character());
+
+    let (hud, _) = starter_snapshot(&world);
+    assert_eq!((hud.left_skill, hud.left_skill_source), (Some(0), None));
+    assert_eq!((hud.right_skill, hud.right_skill_source), (Some(SKILL), None));
+
+    // Switching right hand via a normal 0x23 (source=u32::MAX) keeps left Attack intact.
+    hand(&mut world, HERO, false, 0);
+    let (hud, _) = starter_snapshot(&world);
+    assert_eq!((hud.left_skill, hud.left_skill_source), (Some(0), None));
+    assert_eq!((hud.right_skill, hud.right_skill_source), (Some(0), None));
+
+    // A non-zero item owner that is not an active charged item is still filtered out by joined_hud.
+    hand_with_source(&mut world, HERO, false, SKILL, 0x1234);
+    assert_eq!(world.hud.right_skill_source, Some(0x1234));
+    assert_eq!(starter_snapshot(&world).0.right_skill, None);
+
+    // An unassigned hand sentinel (u16::MAX) leaves the hand empty so LoadComplete requests a default.
+    let mut empty_hands = join("EmptyHands", 1);
+    hand_with_source(&mut empty_hands, HERO, true, u16::MAX, 0);
+    hand_with_source(&mut empty_hands, HERO, false, u16::MAX, 0);
+    assert_eq!(load(&mut empty_hands, &casts), [LEFT_ATTACK, right(0)]);
+    assert_eq!(starter_snapshot(&empty_hands).0.own_hand_ids(), [None, None]);
 }
 
 fn hotkey(world: &mut ClientWorld, slot: u8, left: bool, skill: u16) {
