@@ -96,6 +96,7 @@ DEFAULT_TARGET = LAYOUT.path("target_dir")
 DEFAULT_COMPANIONS = LAYOUT.path("companions")
 PLAY_CMD = "Play.cmd"
 gateway = _load("release_gateway", CLIENT / "scripts/release_gateway.py")
+REALM_ACCOUNTS = _load("realm_accounts", CLIENT / "scripts/realm_accounts.py")
 
 
 def companion_play_cmd(comp: Path) -> Path:
@@ -106,7 +107,9 @@ def companion_play_cmd(comp: Path) -> Path:
 
 
 def realm_host(host: str) -> str:
-    """Only plain ASCII host names or IPv4 can pass through cmd.exe CALL."""
+    """Only plain ASCII host names or IPv4 can pass through cmd.exe CALL. Dropped Asgard hosts are refused."""
+    if REALM_ACCOUNTS.is_dropped_realm_host(host):
+        raise argparse.ArgumentTypeError("Asgard realm is dropped; use MadWars or a local realm")
     if re.fullmatch(r"[0-9.]+", host):
         try:
             return str(ipaddress.IPv4Address(host))
@@ -119,8 +122,30 @@ def realm_host(host: str) -> str:
     return host
 
 
+def positive_index(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
 def realm_args(a: argparse.Namespace) -> list[str]:
     return ["--server", a.realm_host] if a.realm_host else []
+
+
+def resolve_profile_path(explicit: str | None) -> Path:
+    """Profile file: explicit --profile, else configured gate_profile if present, else local accounts file."""
+    if explicit:
+        return Path(explicit)
+    if DEFAULT_PROFILE.is_file():
+        return DEFAULT_PROFILE
+    accounts = REALM_ACCOUNTS.default_accounts_path(CLIENT)
+    if accounts.is_file():
+        return accounts
+    return DEFAULT_PROFILE
 
 
 # The realm test account (account / password / character lines); the password goes only into the child's env.
@@ -914,16 +939,15 @@ def load_registry() -> dict:
         return {}
 
 
-def read_profile(path: Path) -> tuple[str, str]:
-    acct = pwd = ""
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        m = re.match(r"\s*(account|password)\s*[:=]\s*(.*?)\s*$", raw)
-        if m:
-            if m[1] == "account" and not acct:
-                acct = m[2]
-            if m[1] == "password" and not pwd:
-                pwd = m[2]
-    return acct, pwd
+def read_profile(path: Path, index: int = 0) -> tuple[str, str]:
+    """Read (account, password) from a key-value profile or markdown accounts file (0-based entry index)."""
+    if index < 0:
+        return "", ""
+    accounts = REALM_ACCOUNTS.read_accounts(path)
+    if index < len(accounts):
+        entry = accounts[index]
+        return entry.account, entry.password
+    return "", ""
 
 
 def clean_env() -> dict:
@@ -963,7 +987,11 @@ def build(wt: Path, target: Path, log: Path, jobs: int) -> int:
     return 0
 
 
-def profile_character(path: Path) -> str:
+def profile_character(path: Path, index: int = 0) -> str:
+    if index >= 0:
+        accounts = REALM_ACCOUNTS.read_accounts(path)
+        if index < len(accounts) and accounts[index].character:
+            return accounts[index].character
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = re.match(r"\s*character\s*[:=]\s*(.*?)\s*$", raw)
         if m:
@@ -971,18 +999,59 @@ def profile_character(path: Path) -> str:
     return ""
 
 
+def _strip_credential_env(env: dict[str, str]) -> dict[str, str]:
+    prefixes = (REALM_ACCOUNTS.ACCOUNT_ENV, REALM_ACCOUNTS.PASSWORD_ENV, REALM_ACCOUNTS.CHARACTER_ENV)
+    return {k: v for k, v in env.items() if not any(k == p or k.startswith(p + "_") for p in prefixes)}
+
+
 def feed(argv: list[str]) -> int:
-    """`release_gate.py feed <profile> -- <client> args...` (internal, the gpu_run child of leg f): starts the client
-    and writes the profile's account and password lines to its stdin (`realm --credentials-stdin`), so the password
-    stays off the command line, the environment and the disk."""
-    if len(argv) < 3 or argv[1] != "--":
-        print("release_gate feed: usage feed <profile> -- <client> args...")
+    """`release_gate.py feed (<profile>|--env) [--account-index N] -- <client> args...` (internal, the gpu_run child
+    of leg f): starts the client and writes the account and password lines to its stdin (`realm --credentials-stdin`),
+    so the password stays off the command line, the child environment and the disk."""
+    usage = "release_gate feed: usage feed (<profile>|--env) [--account-index N] -- <client> args..."
+    if "--" not in argv:
+        print(usage)
         return 2
-    acct, pwd = read_profile(Path(argv[0]))
-    if not acct or not pwd:
-        print(f"release_gate feed: profile {argv[0]} has no account/password", flush=True)
+    sep = argv.index("--")
+    head, cmd = argv[:sep], argv[sep + 1:]
+    if not head or not cmd:
+        print(usage)
         return 2
-    p = subprocess.Popen(argv[2:], stdin=subprocess.PIPE)
+    source, rest = head[0], head[1:]
+    account_index = 1
+    if rest:
+        if len(rest) == 2 and rest[0] == "--account-index":
+            try:
+                account_index = positive_index(rest[1])
+            except argparse.ArgumentTypeError:
+                print(usage)
+                return 2
+        else:
+            print(usage)
+            return 2
+    idx = account_index - 1
+    child_env = None
+    if source == "--env":
+        try:
+            entry = REALM_ACCOUNTS.env_account(idx)
+        except ValueError:
+            print("release_gate feed: incomplete realm credentials in environment", flush=True)
+            return 2
+        if entry is None:
+            print("release_gate feed: no realm credentials in environment", flush=True)
+            return 2
+        acct, pwd = entry.account, entry.password
+        child_env = _strip_credential_env(dict(os.environ))
+    else:
+        try:
+            acct, pwd = read_profile(Path(source), index=idx)
+        except OSError:
+            print(f"release_gate feed: profile {source} is unreadable", flush=True)
+            return 2
+        if not acct or not pwd:
+            print(f"release_gate feed: profile {source} has no account/password", flush=True)
+            return 2
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, env=child_env)
     try:
         p.stdin.write(f"{acct}\n{pwd}\n".encode())
         p.stdin.close()
@@ -991,7 +1060,9 @@ def feed(argv: list[str]) -> int:
     return p.wait()
 
 
-def frontend_leg(a: argparse.Namespace, stage: Path, run: Path, frames: Path, log: Path, commit: str, client_sha: str) -> int:
+def frontend_leg(a: argparse.Namespace, stage: Path, run: Path, frames: Path, log: Path, commit: str, client_sha: str,
+                 *, profile_path: Path | None = None, env_creds: tuple[str, str] | None = None,
+                 character: str = "") -> int:
     """Leg f (frontend, see FRONTEND_MILESTONES): the staged client through the realm front end, its own cold
     caches (a player's first start), one gpu_run launch."""
     exe = stage / "d2r-client.exe"
@@ -1003,6 +1074,8 @@ def frontend_leg(a: argparse.Namespace, stage: Path, run: Path, frames: Path, lo
         "D2R_PREPARED_DIR": str(caches["prepared-cache"]),
         "D2R_TRANSLATED": str(caches["translated-cache"]),
     }
+    account_index = getattr(a, "account_index", 1)
+    resolved_profile = resolve_profile_path(a.profile) if profile_path is None else profile_path
     try:
         with open(log, "w", encoding="utf-8", errors="replace") as f:
             f.write(f"release_gate leg {FRONTEND_LEG} {commit} client_sha256 {client_sha} shadow {FRONTEND_SHADOW} start {utc()}\n")
@@ -1011,21 +1084,32 @@ def frontend_leg(a: argparse.Namespace, stage: Path, run: Path, frames: Path, lo
             f.write(f"release_gate leg {FRONTEND_LEG}: prepare-casts exit {prc}\n")
             if prc:
                 return prc
+            loop_char = character
+            if not loop_char and env_creds is None and resolved_profile.is_file():
+                loop_char = profile_character(resolved_profile, index=account_index - 1)
             env |= {
                 "MSYS_NO_PATHCONV": "1",
                 # As Play.cmd: the realm window is the checked window (leased app device).
                 "D2R_CLIENT_CHECKED_WINDOW": "1",
                 "D2R_REALM_LOOP": str(frames),
                 "D2R_REALM_LOOP_SINGLE": "1",
-                "D2R_REALM_LOOP_CHAR": profile_character(Path(a.profile)),
+                "D2R_REALM_LOOP_CHAR": loop_char,
                 "D2R_SHADOW_QUALITY": str(FRONTEND_SHADOW),
                 "D2R_WINDOW_SIZE": "1920x1080",
                 # As the launcher's in-window start (d2r-realm launch.rs `in_window`).
                 "D2R_PACKET_HEADERS": "1",
                 "RUST_BACKTRACE": "1",
             }
+            if env_creds is not None:
+                env[REALM_ACCOUNTS.ACCOUNT_ENV] = env_creds[0]
+                env[REALM_ACCOUNTS.PASSWORD_ENV] = env_creds[1]
+                feed_args = ["--env"]
+            else:
+                feed_args = [str(resolved_profile)]
+                if account_index != 1:
+                    feed_args += ["--account-index", str(account_index)]
             cmd = [sys.executable, "-I", str(GPU_RUN), a.gpu_job, "--cap", str(a.cap), "--stop-env", "--",
-                   sys.executable, "-I", str(Path(__file__).resolve()), "feed", str(Path(a.profile)), "--",
+                   sys.executable, "-I", str(Path(__file__).resolve()), "feed", *feed_args, "--",
                    str(exe), "realm", *realm_args(a), "--credentials-stdin", "--test-drivers"]
             f.flush()
             return subprocess.call(cmd, cwd=stage, env=env, stdout=f, stderr=subprocess.STDOUT)
@@ -1599,17 +1683,42 @@ def cmd_run(a: argparse.Namespace) -> int:
     }
     legs = a.legs or SERVER_LEG + FRONTEND_LEG + "".join(LEGS)
     gpu_legs = [lg for lg in legs if lg != SERVER_LEG]
-    acct = pwd = ""
+    acct = pwd = character = ""
+    profile_path = resolve_profile_path(a.profile)
+    env_creds: tuple[str, str] | None = None
     if gpu_legs:  # leg s alone (`--legs s`) needs neither the cast cache nor the realm profile
+        if getattr(a, "madwars", False):
+            try:
+                a.realm_host = REALM_ACCOUNTS.resolve_madwars_ipv4()
+            except (RuntimeError, ValueError) as e:
+                print(f"release_gate: {e}")
+                return 2
         with open(run / "prepare.log", "w", encoding="utf-8") as f:
             prc = subprocess.call([str(stage / "d2r-client.exe"), "prepare-casts"], cwd=stage, env=env, stdout=f, stderr=subprocess.STDOUT)
         print(f"release_gate: prepare-casts exit {prc}")
         if prc:
             return 2
-        acct, pwd = read_profile(Path(a.profile))
-        if not acct or not pwd:
-            print(f"release_gate: profile {a.profile} has no account/password")
-            return 2
+        idx = getattr(a, "account_index", 1) - 1
+        override = None
+        if not a.profile:
+            try:
+                override = REALM_ACCOUNTS.env_account(idx)
+            except ValueError as e:
+                print(f"release_gate: {e}")
+                return 2
+        if override is not None:
+            acct, pwd, character = override.account, override.password, override.character
+            env_creds = (acct, pwd)
+        else:
+            try:
+                acct, pwd = read_profile(profile_path, index=idx)
+            except OSError:
+                print(f"release_gate: profile {profile_path} is unreadable")
+                return 2
+            if not acct or not pwd:
+                print(f"release_gate: profile {profile_path} has no account/password")
+                return 2
+            character = profile_character(profile_path, index=idx)
     env |= {
         "MSYS_NO_PATHCONV": "1",
         "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(a.cap - 10),
@@ -1642,7 +1751,8 @@ def cmd_run(a: argparse.Namespace) -> int:
             frames = run / f"frames-{lg}"
             frames.mkdir()
             leg_frames[lg], leg_logs[lg] = frames, run / f"client-{lg}.log"
-            exits[lg] = frontend_leg(a, stage, run, frames, leg_logs[lg], commit, client_sha)
+            exits[lg] = frontend_leg(a, stage, run, frames, leg_logs[lg], commit, client_sha,
+                                     profile_path=profile_path, env_creds=env_creds, character=character)
             print(f"release_gate: leg {lg} (front end) gpu launch exit {exits[lg]}")
             continue
         leg_route = run / f"route-{lg}.txt"
@@ -1871,9 +1981,15 @@ def main() -> int:
     r.add_argument("--companions", help="runtime directory (default: <target-dir>/../runtime)")
     r.add_argument("--gateway-rev", required=True, help="full pinned d2-gateway revision")
     r.add_argument("--gateway-sha256", required=True, help="expected d2-gateway.exe SHA-256")
-    r.add_argument("--profile", default=str(DEFAULT_PROFILE))
-    r.add_argument("--realm-host", type=realm_host, metavar="DNS-OR-IPV4",
-                   help="override the realm server for legs f, a and b (default: client and launcher defaults)")
+    r.add_argument("--profile", default=None,
+                   help="account profile or local accounts file (default: gate_profile, else .workspace/realm-test-accounts.md)")
+    r.add_argument("--account-index", type=positive_index, default=1,
+                   help="1-based entry to select from a multi-account file or indexed env override (default: 1)")
+    realm_target = r.add_mutually_exclusive_group()
+    realm_target.add_argument("--realm-host", type=realm_host, metavar="DNS-OR-IPV4",
+                              help="override the realm server for legs f, a and b (default: client and launcher defaults)")
+    realm_target.add_argument("--madwars", action="store_true",
+                              help="resolve the live MadWars Classic IPv4 address for legs f, a and b")
     r.add_argument("--charslot", type=int, default=1)
     r.add_argument("--gpu-job", default="release-gate", help="job name the GPU runner records for its lock and log")
     r.add_argument("--cap", type=int, default=GPU_CAP_S)

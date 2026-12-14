@@ -458,12 +458,25 @@ def realm_host_tests():
             args = run.call_args.args[0]
         check(f"realm arguments for {host}", rg.realm_args(args), ["--server", host] if host else [])
     for bad in ("", "a..b", "-x", "x-", "a" * 64, "999.1.1.1", "host:80", "a b", "a&b", "a|b",
-                "a^b", "%PATH%", "!var!", 'a"b', "a\nb", "a>file", "::1", "é"):
+                "a^b", "%PATH%", "!var!", 'a"b', "a\nb", "a>file", "::1", "é",
+                "bnet.minimoo.eu", "asgardpvp.com", "play.asgardpvp.com", "asgard.example.test"):
         try:
             rg.realm_host(bad)
         except argparse.ArgumentTypeError:
             continue
         check(f"invalid realm host {bad!r} rejected", False, True)
+
+    argv = ["release_gate.py", "run", *GATEWAY_ARGS, "--madwars", "--account-index", "2"]
+    with patch.object(sys, "argv", argv), patch.object(rg, "cmd_run") as run:
+        rg.main()
+        args = run.call_args.args[0]
+    check("madwars flag and account index parsed", (args.madwars, args.realm_host, args.account_index), (True, None, 2))
+    try:
+        with patch.object(sys, "argv", ["release_gate.py", "run", *GATEWAY_ARGS, "--madwars", "--realm-host", "localhost"]):
+            rg.main()
+        check("madwars and realm-host mutually exclusive", False, True)
+    except SystemExit as exc:
+        check("madwars and realm-host mutually exclusive", exc.code, 2)
 
     with tempfile.TemporaryDirectory() as d:
         comp = rg.Path(d)
@@ -607,6 +620,32 @@ def frontend_tests():
         r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "release_gate.py"), "feed"],
                            capture_output=True, text=True)
         check("feed via main(): usage exit 2", r.returncode, 2)
+
+        # Markdown accounts file (.workspace/realm-test-accounts.md format) with multi-account selection and --env override.
+        md = os.path.join(d, "realm-test-accounts.md")
+        with open(md, "w", encoding="utf-8") as f:
+            f.write("# Realm test accounts\nMadWars only.\n- alpha_acc / alpha_pwd\n- beta_acc / beta_pwd\n")
+        check("read_profile: markdown entry 0", rg.read_profile(rg.Path(md), index=0), ("alpha_acc", "alpha_pwd"))
+        check("read_profile: markdown entry 1", rg.read_profile(rg.Path(md), index=1), ("beta_acc", "beta_pwd"))
+        check("read_profile: out-of-range entry", rg.read_profile(rg.Path(md), index=2), ("", ""))
+        check_md_2 = [sys.executable, "-I", "-c", "import sys; a, p = sys.stdin.readline().strip(), sys.stdin.readline().strip(); "
+                      "sys.exit(0 if (a, p) == ('beta_acc', 'beta_pwd') and 'beta_pwd' not in ' '.join(sys.argv) else 3)"]
+        check("feed: markdown --account-index 2 on stdin", rg.feed([md, "--account-index", "2", "--", *check_md_2]), 0)
+        check_env_child = [sys.executable, "-I", "-c",
+                           "import os, sys; a, p = sys.stdin.readline().strip(), sys.stdin.readline().strip(); "
+                           "leaked = any(k.startswith('D2R_REALM_ACCOUNT') or k.startswith('D2R_REALM_PASSWORD') for k in os.environ); "
+                           "sys.exit(0 if (a, p) == ('env_acc', 'env_pwd') and not leaked else 3)"]
+        with patch.dict(os.environ, {"D2R_REALM_ACCOUNT": "env_acc", "D2R_REALM_PASSWORD": "env_pwd"}):
+            check("feed: --env passes stdin and strips credential env from child", rg.feed(["--env", "--", *check_env_child]), 0)
+        for key, marker in (("D2R_REALM_ACCOUNT", "SyntheticEnvAcct901"), ("D2R_REALM_PASSWORD", "SyntheticEnvPwd902")):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, {key: marker}, clear=True), patch.object(rg.subprocess, "Popen") as start, \
+                    redirect_stdout(out), redirect_stderr(err):
+                rc = rg.feed(["--env", "--", "unused-client"])
+            diagnostic = out.getvalue() + err.getvalue()
+            check(f"feed: partial --env keeps {key} private",
+                  (rc, start.called, "release_gate feed:" in diagnostic, marker in diagnostic),
+                  (2, False, True, False))
 
     # 34. deps native hook: `run` refuses a tree whose lockfile brings back a native crate
     with tempfile.TemporaryDirectory() as d:
