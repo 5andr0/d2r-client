@@ -108,7 +108,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(steps.index(download), steps.index(compile_step))
         self.assertIn("        id: server", download.splitlines())
         self.assertNotIn("if:", download)
-        self.assertIn("          D2_READ_TOKEN: ${{ secrets.D2_READ_TOKEN }}", download.splitlines())
+        self.assertIn("          D2_READ_TOKEN: ${{ secrets.D2_READ_TOKEN || github.token }}", download.splitlines())
         self.assertNotIn("D2_READ_TOKEN", compile_step)
         self.assertIn("          SERVER_MEMBERS_SHA256: ${{ steps.server.outputs.server_members_sha256 }}",
                       compile_step.splitlines())

@@ -220,7 +220,7 @@ jobs:
       - name: Fetch and verify the pinned Windows server release
         id: server
         env:
-          D2_READ_TOKEN: ${{ secrets.D2_READ_TOKEN }}
+          D2_READ_TOKEN: ${{ secrets.D2_READ_TOKEN || github.token }}
         run: ./d2r-client/tools/ci/windows-server.ps1
 
       - name: Compile release binaries, verify inventory and package Windows x64 ZIP
