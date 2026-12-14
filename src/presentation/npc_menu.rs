@@ -32,8 +32,9 @@
 //!   ([`super::Action::NpcTalkDone`], once per line). With audio only or missing text, the voice owns completion.
 //!   Esc and Clear Screen still cancel the interaction.
 //! - Quest speech (type-0 lines before the menu, [`NpcMenuPresenter::draw_quest`]): a click puts the shown line away
-//!   and closes the interaction after the last one; Esc and Clear Screen put it away too but bring the menu back
-//!   after the last one ([`NpcMenuPresenter::skip_quest_by_key`], classic `TEXT_HandleEscapeKey` dismiss flag).
+//!   and closes the interaction after the last one; Esc, Clear Screen ([`NpcMenuPresenter::skip_quest_by_key`]) and
+//!   the natural end of the scroll ([`NpcMenuPresenter::complete_quest_scroll`]) put it away too but bring the menu
+//!   back after the last one (classic `NPCMENU_OnScrollComplete` dismiss/reason rule).
 //! - Layout (`d2r_ui::npc_dialog_panel`)
 //!   - The menu and the Talk rows use the installed `npcdialogpanelhd.json` `NpcDialogPanel` (SOURCE): tooltip
 //!     nine-tile border on black 0.70, padding 32 / 24, rows white (`$FontColorWhite`) at `$StyleNPCDialogueSize`,
@@ -46,8 +47,9 @@
 //!     bottom centre falls back to the middle of the output.
 //!   - A said line uses the installed `ScrollSpeechPanel` (SOURCE): 800 x 345 at the top centre, Formal text 700
 //!     wide, with the scroll bar.
-//!   - The text starts 80 units in (`scrollStartOffset`, HYPOTHESIS) and moves only with the wheel or arrows: the
-//!     automatic scroll (`$ScrollSpeechSpeed`, the classic per-line rate) is UNRESOLVED.
+//!   - The text starts 80 units in (`scrollStartOffset`, HYPOTHESIS) and auto-scrolls at `$ScrollSpeechSpeed` until
+//!     the last line leaves the view top (`DialogMessage:ScrollingTextEnd`), returning to the NPC menu (or Talk
+//!     submenu) unless the user scrolls manually with the wheel or scroll bar.
 //!   - Without an installed layout nothing is drawn (logged once), and a said line ends at once.
 //! - A press inside the box belongs to the menu (`Ui::consumed`); the drop gold dialog blocks it (shared dialog
 //!   HYPOTHESIS, as for the shop). A click outside the box leaves the menu open (classic walk-away cancel UNRESOLVED).
@@ -396,6 +398,7 @@ impl NpcMenuPresenter {
             self.quest_lines.clear();
         }
         if self.shown.is_none() {
+            self.quest_voice_stop();
             self.drawn = None;
             self.hover = DialogState::default();
         }
@@ -438,6 +441,8 @@ impl NpcMenuPresenter {
             if !drawn.over_bar && !self.advance_quest(view) {
                 return None;
             }
+        } else if drawn.finished && !self.complete_quest_scroll(view) {
+            return None;
         }
         Some(frame)
     }
@@ -497,7 +502,7 @@ impl NpcMenuPresenter {
     /// `NPCMENU_OnScrollComplete(reason 1, dismissed 1)`): with no unhandled line left, the interaction closes. A key
     /// press dismisses with the flag clear and reopens the menu instead ([`Self::skip_quest_by_key`]).
     pub fn advance_quest(&mut self, view: Option<&NpcMenuView>) -> bool {
-        match self.put_away_quest() {
+        match self.put_away_quest(true) {
             Some(true) => true,
             Some(false) => {
                 self.cancel(view);
@@ -516,24 +521,55 @@ impl NpcMenuPresenter {
     /// `NPCMENU_OnScrollComplete(reason 1, dismissed 0)`; the dismiss flag is set only by `INPUT_TextClickHandler`.
     /// The callback shows the next unhandled line whatever the reason; after the last one, `!nReason ||
     /// !nScrollState` reopens the menu (`NPCMENU_HandleMenuSelection(1, npc)`) for an NPC with an enabled menu, and
-    /// otherwise closes the interaction. A natural scroll end (reason 0) also reopens it (not ported here: the
-    /// presenter's speech box has no scroll-end event yet). Only Esc and Clear Screen route here; other keys keep
+    /// otherwise closes the interaction. A natural scroll end (reason 0) also reopens it
+    /// ([`Self::complete_quest_scroll`]). Only Esc and Clear Screen route here; other keys keep
     /// their own commands (KNOWN DIFFERENCE). An NPC whose menu draws no row is closed as before.
     pub fn skip_quest_by_key(&mut self, view: Option<&NpcMenuView>) -> bool {
         if !self.quest_shown() {
             return false;
         }
-        if self.put_away_quest() == Some(false) && view.is_none_or(|v| v.rows.is_empty() && v.respec_at.is_none()) {
+        if self.put_away_quest(true) == Some(false) && view.is_none_or(|v| v.rows.is_empty() && v.respec_at.is_none()) {
             self.cancel(view);
         }
         true
     }
 
-    /// Puts the held quest line away (its voice stops). Some(true): another line follows; Some(false): it was the
-    /// last; None: no line was held.
-    fn put_away_quest(&mut self) -> Option<bool> {
+    /// Natural end of the automatic scroll (`DialogMessage:ScrollingTextEnd`, classic `TEXT_UpdateScrollingText`
+    /// calling `NPCMENU_OnScrollComplete(reason 0, dismissed 0)`): advances to the next unhandled type-0 line, or
+    /// returns control to the NPC menu after the last line (cancelling only when the NPC has no menu rows).
+    ///
+    /// Returns true while the interaction remains open (so the caller waits one redraw before drawing the clean NPC
+    /// menu instead of overlapping it with this frame's speech border); returns false when the interaction closed.
+    pub fn complete_quest_scroll(&mut self, view: Option<&NpcMenuView>) -> bool {
+        if !self.quest_shown() {
+            return false;
+        }
+        match self.put_away_quest(false) {
+            Some(true) => {
+                // Another unhandled quest line follows on the next frame; stop the finished line's voice first.
+                self.quest_voice_stop();
+                true
+            }
+            Some(false) => {
+                if view.is_none_or(|v| v.rows.is_empty() && v.respec_at.is_none()) {
+                    self.cancel(view);
+                    false
+                } else {
+                    self.drawn = None;
+                    true
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Puts the held quest line away (optionally stopping its voice). Some(true): another line follows;
+    /// Some(false): it was the last; None: no line was held.
+    fn put_away_quest(&mut self, stop_voice: bool) -> Option<bool> {
         let line = self.quest_current.take()?;
-        self.quest_voice_stop();
+        if stop_voice {
+            self.quest_voice_stop();
+        }
         if !self.quest_finished.contains(&line) {
             self.quest_finished.push(line);
         }
@@ -792,6 +828,7 @@ impl NpcMenuPresenter {
     /// A clicked available row: one choice request per server open (module note).
     pub fn choose(&mut self, entry: MenuEntry, view: Option<&NpcMenuView>) {
         let Some(v) = view.filter(|v| self.shown == Some(v.opened) && self.chosen != Some(v.opened)) else { return };
+        self.quest_voice_stop();
         if entry == MenuEntry::ResurrectMerc {
             if !self.blocked && v.talk.is_none()
                 && let Some(ticket) = v.revive_ticket.filter(|_| !v.revive_waiting)
@@ -872,6 +909,8 @@ impl NpcMenuPresenter {
                 if !self.blocked && !drawn.over_bar {
                     self.end_line(v);
                 }
+            } else if drawn.finished && !self.blocked {
+                self.end_line(v);
             }
             return;
         }
@@ -1733,5 +1772,147 @@ mod tests {
         assert_eq!(text(IDENTIFY_COST_TEXT_ID), Some("Identify Items: %d"));
         assert_eq!(text(MenuEntry::IdentifyItems.string_id()), Some("Identify Items"));
         assert_eq!(text(MENU_CANCEL_STRING), Some("cancel"));
+    }
+
+    /// Classic `TEXT_UpdateScrollingText` -> `NPCMENU_OnScrollComplete(reason 0, dismissed 0)`:
+    /// natural scroll end advances through multi-line type-0 intro speech and returns control to the
+    /// NPC menu after the last line, closing only when the NPC has no menu rows.
+    #[test]
+    fn natural_quest_scroll_end_returns_to_npc_menu_and_advances_multi_line() {
+        use crate::monster_view::ActorKey;
+        let view = akara(11);
+        let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+        let line = |offer, text| QuestLine { actor, opened: view.opened, offer, text };
+        let mut p = NpcMenuPresenter::default();
+        p.follow(Some(&view));
+        assert!(!p.complete_quest_scroll(Some(&view)), "no speech held: nothing to complete");
+
+        // Two unhandled intro lines: natural end of line 1 advances to line 2 without closing.
+        assert_eq!(p.current_quest_for_test(&[(line(1, 64), false), (line(1, 12), false)]), Some(line(1, 64)));
+        assert!(p.complete_quest_scroll(Some(&view)));
+        assert!(p.is_open() && !p.quest_shown());
+        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty());
+
+        // Next frame picks up line 2; its natural end returns to the NPC menu with no 0x30 cancel.
+        assert_eq!(p.current_quest_for_test(&[(line(2, 64), false), (line(2, 12), false)]), Some(line(2, 12)));
+        assert!(p.complete_quest_scroll(Some(&view)));
+        p.follow(Some(&view));
+        assert!(p.is_open() && !p.quest_shown(), "NPC menu must remain open after natural scroll end");
+        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty(), "natural scroll end must not send 0x30");
+        assert_eq!(p.current_quest_for_test(&[(line(3, 64), true), (line(3, 12), true)]), None);
+
+        // An NPC with no menu rows still closes cleanly at the natural end of its last line.
+        let bare = NpcMenuView { rows: Vec::new(), respec_at: None, ..akara(12) };
+        let mut p = NpcMenuPresenter::default();
+        p.follow(Some(&bare));
+        let only = QuestLine { actor, opened: bare.opened, offer: 1, text: 64 };
+        assert_eq!(p.current_quest_for_test(&[(only, false)]), Some(only));
+        assert!(!p.complete_quest_scroll(Some(&bare)));
+        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
+        p.follow(Some(&bare));
+        assert!(!p.is_open());
+    }
+
+    #[test]
+    fn installed_intro_scroll_natural_end_returns_to_menu_and_talk_submenu() {
+        use crate::npc_menu_view::talk::{SpeechView, TalkView};
+        use d2_gs::npc_menu::talk::{SpeechKind, TalkRow};
+        use d2r_ui::assets::{Assets, Files, GameReader};
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, Ui, UiState};
+
+        d2r_assets::gamefiles::require();
+        let reader = GameReader::new().expect("the installed game files");
+        let mut p = NpcMenuPresenter::load(|rel| reader.read(rel));
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+
+        // 1. Type-0 intro quest speech (`A1Q1InitAkara`, id 64): scrolls to natural end -> NPC menu returns.
+        let view = akara(20);
+        let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+        let line = QuestLine { actor, opened: view.opened, offer: 1, text: 64 };
+        let offered = [(line, false)];
+        p.follow(Some(&view));
+
+        let input0 = Input::default();
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        let first = p.draw_quest(&mut ui, &offered, Some(&view));
+        drop(ui);
+        assert!(first.is_some() && p.quest_shown(), "intro scroll starts open on frame 0");
+
+        let mid_input = Input { dt: 0.5, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &mid_input, &mut state, 1920, 1080);
+        let mid = p.draw_quest(&mut ui, &offered, Some(&view));
+        drop(ui);
+        assert!(mid.is_some() && p.quest_shown(), "intro scroll stays active mid-scroll");
+
+        // Advance past the full text run-out so the scroll finishes naturally.
+        let end_input = Input { dt: 60.0, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &end_input, &mut state, 1920, 1080);
+        let finishing = p.draw_quest(&mut ui, &offered, Some(&view));
+        drop(ui);
+        assert!(finishing.is_some(), "finish frame requests one clean redraw before showing the menu");
+        assert!(p.is_open() && !p.quest_shown(), "natural end clears the held intro scroll and keeps menu open");
+        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty(), "natural end sends no 0x30");
+
+        // Next frame: draw_quest yields None and the NPC menu draws cleanly with its rows.
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &offered, Some(&view)).is_none());
+        let _ = p.draw(&mut ui, Some(&view));
+        let centres = p.row_centres(&ui, Some(&view));
+        drop(ui);
+        assert!(!centres.is_empty(), "NPC menu rows must be drawn once the intro scroll finishes");
+
+        // 2. Manual click dismiss on a fresh open still closes the interaction (classic click rule).
+        let view2 = akara(21);
+        let line2 = QuestLine { actor, opened: view2.opened, offer: 1, text: 64 };
+        let offered2 = [(line2, false)];
+        p.follow(Some(&view2));
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &offered2, Some(&view2)).is_some());
+        let panel_rect = p.drawn.expect("drawn speech panel rect");
+        drop(ui);
+        let click_input = Input { cursor: [panel_rect.x + 100., panel_rect.y + 100.], pressed: true, down: true, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &click_input, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &offered2, Some(&view2)).is_none());
+        assert!(ui.consumed);
+        drop(ui);
+        assert!(!p.is_open());
+        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view2.npc, opened: view2.opened }]);
+
+        // 3. Talk submenu speech (Introduction / Gossip): natural scroll end sends NpcTalkDone once.
+        let talk_view = NpcMenuView {
+            talk: Some(TalkView {
+                rows: vec![
+                    TalkRowView { row: TalkRow::Introduction, string_id: TalkRow::Introduction.string_id(), available: true },
+                    TalkRowView { row: TalkRow::Back, string_id: TalkRow::Back.string_id(), available: true },
+                ],
+                speech: Some(SpeechView {
+                    mode: crate::item_sounds::npc_talk::NpcSpeech::AudioAndText,
+                    kind: SpeechKind::Introduction,
+                    string: 11,
+                    key: "AkaraIntroGossip1",
+                    text: Some("Greetings, stranger. Welcome to our camp.".into()),
+                    voice: None,
+                }),
+                changes: 2,
+            }),
+            talk_changes: 2,
+            ..akara(22)
+        };
+        p.follow(Some(&talk_view));
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        let _ = p.draw(&mut ui, Some(&talk_view));
+        drop(ui);
+        assert!(p.take_requests().is_empty(), "fresh talk scroll must not end on frame 0");
+        let mut ui = Ui::new(&assets, &mut fonts, &end_input, &mut state, 1920, 1080);
+        let _ = p.draw(&mut ui, Some(&talk_view));
+        drop(ui);
+        assert_eq!(
+            p.take_requests(),
+            [Action::NpcTalkDone { npc: talk_view.npc, opened: talk_view.opened, talk_changes: 2 }],
+            "natural scroll end of a Talk speech must return to the Talk submenu via NpcTalkDone"
+        );
     }
 }

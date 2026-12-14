@@ -436,7 +436,7 @@ fn tooltip_gpu_dump() {
         Case { name: "ethereal_socketed_monarch", item: 4, class: PALADIN, hints: DROP_ONLY, order: &["Monarch", "Defense: 210", "Chance to Block", "Smite Damage", "Durability: 44 of 44", "Required Strength", "Required Level"], last: "Ethereal (Cannot be Repaired), Socketed (4)" },
         Case { name: "tal_rune", item: 5, class: PALADIN, hints: DROP_ONLY, order: &["Tal Rune", "Can be Inserted into Socketed Items", "Weapons:", "Armor:", "Helms:", "Shields:"], last: "Required Level" },
         Case { name: "ral_rune", item: 6, class: PALADIN, hints: DROP_ONLY, order: &["Ral Rune", "Can be Inserted into Socketed Items", "Weapons: Adds 5-30 fire damage", "Shields:"], last: "Required Level" },
-        Case { name: "el_rune", item: 7, class: PALADIN, hints: DROP_ONLY, order: &["El Rune", "Can be Inserted into Socketed Items", "Weapons: +50 to Attack Rating, +1 to Light Radius", "Shields:"], last: "Required Level" },
+        Case { name: "el_rune", item: 7, class: PALADIN, hints: DROP_ONLY, order: &["El Rune", "Can be Inserted into Socketed Items", "Weapons: +50 to Attack Rating,", "+1 to Light Radius", "Armor: +15 Defense,", "+1 to Light Radius", "Helms: +15 Defense,", "+1 to Light Radius", "Shields: +15 Defense,", "+1 to Light Radius"], last: "Required Level" },
         Case { name: "perfect_ruby", item: 8, class: PALADIN, hints: DROP_ONLY, order: &["Perfect Ruby", "Can be Inserted into Socketed Items", "Weapons: Adds 15-20 fire damage", "Armor: +38 to Life", "Shields:"], last: "Required Level" },
         Case { name: "small_charm", item: 9, class: PALADIN, hints: DROP_ONLY, order: &["Small Charm", "Keep in Inventory to Gain Bonus"], last: "+10 to Attack Rating" },
     ];

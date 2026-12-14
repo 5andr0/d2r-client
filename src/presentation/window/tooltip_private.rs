@@ -330,6 +330,42 @@ fn loose_gems_runes_jewels_and_charms_describe_their_use() {
     for code in ["r01", "r07", "r08", "r15", "r24", "r30", "r33", "gcv", "gpr", "skz", "jew", "cm1", "cm3", "hp1"] {
         println!("{code}: {:?}", rows(code));
     }
+    // El Rune: two stats per block, each stat on its own line with a trailing comma on the labelled line.
+    let el = rows("r01");
+    assert_eq!(
+        el,
+        [
+            word(FILLER_LINE),
+            String::new(),
+            format!("{} +50 to Attack Rating,", label(0)),
+            "+1 to Light Radius".into(),
+            format!("{} +15 Defense,", label(1)),
+            "+1 to Light Radius".into(),
+            format!("{} +15 Defense,", label(2)),
+            "+1 to Light Radius".into(),
+            format!("{} +15 Defense,", label(3)),
+            "+1 to Light Radius".into(),
+            String::new(),
+        ],
+        "El Rune splits every multi-stat block across lines: {el:?}"
+    );
+    // Eld and Pul Runes: two weapon stats split across lines; single-stat armor/helm/shield blocks stay on one line.
+    for code in ["r02", "r21"] {
+        let r = rows(code);
+        assert_eq!(r.len(), 8, "{code}: {r:?}");
+        assert!(r[2].starts_with(&format!("{} ", label(0))) && r[2].ends_with(','), "{code}: {r:?}");
+        assert!(!r[3].ends_with(','), "{code}: {r:?}");
+        assert!(r[4].starts_with(&format!("{} ", label(1))) && !r[4].ends_with(','), "{code}: {r:?}");
+        assert!(r[5].starts_with(&format!("{} ", label(2))) && !r[5].ends_with(','), "{code}: {r:?}");
+        assert!(r[6].starts_with(&format!("{} ", label(3))) && !r[6].ends_with(','), "{code}: {r:?}");
+    }
+    // Perfect Skull (a multi-stat gem): keeps `, ` inline on one line for Weapons, Armor, and Helms.
+    let skull = rows("skz");
+    assert_eq!(skull.len(), 7, "Perfect Skull keeps one line per block: {skull:?}");
+    assert!(skull[2].starts_with(&format!("{} ", label(0))) && skull[2].contains(", "), "{skull:?}");
+    assert!(skull[3].starts_with(&format!("{} ", label(1))) && skull[3].contains(", "), "{skull:?}");
+    assert!(skull[4].starts_with(&format!("{} ", label(2))) && skull[4].contains(", "), "{skull:?}");
+    assert!(skull[5].starts_with(&format!("{} ", label(3))) && !skull[5].contains(", "), "{skull:?}");
     // Tal: one poison line on weapons, the resist on the others.
     let tal = rows("r07");
     assert_eq!(tal.len(), 7, "{tal:?}");

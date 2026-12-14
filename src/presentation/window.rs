@@ -13122,8 +13122,40 @@ mod ear_owner_tests {
     }
 }
 
-/// The charm line, or a socket filler's closing line under a gem or rune's effect blocks (one line per block, the
-/// block's property lines joined by a comma). A block with an unknown or unreadable property leaves the effects out.
+/// Formats one socket-filler effect block (Weapons / Armor / Helms / Shields).
+///
+/// Runes terminate each stat with a newline while keeping the trailing comma on every stat before
+/// the last (e.g. `Weapons: +50 to Attack Rating,` followed by `+1 to Light Radius`). Gems
+/// (including skulls) join their stats inline with `, `.
+/// Source: D2ItemToolkit `RecordSections.ts` / `SocketFillerTests.cs`, matching 1.14d
+/// `SKILLDESC_BuildMagicAffixDesc` and D2R base tables.
+fn push_filler_block(
+    out: &mut Vec<String>,
+    kind: crate::presentation::tables::weapon_speed::FillerKind,
+    heading: &str,
+    texts: &[String],
+) {
+    use crate::presentation::tables::weapon_speed::FillerKind;
+    if texts.is_empty() {
+        return;
+    }
+    if kind == FillerKind::Rune {
+        for (i, stat) in texts.iter().enumerate() {
+            let suffix = if i + 1 < texts.len() { "," } else { "" };
+            if i == 0 {
+                out.push(format!("{heading} {stat}{suffix}"));
+            } else {
+                out.push(format!("{stat}{suffix}"));
+            }
+        }
+    } else {
+        out.push(format!("{heading} {}", texts.join(", ")));
+    }
+}
+
+/// The charm line, or a socket filler's closing line under a gem or rune's effect blocks (runes put
+/// each stat on its own line with a trailing comma before the next stat; gems join their stats on
+/// one line with `, `). A block with an unknown or unreadable property leaves the effects out.
 fn filler_desc_lines(h: &super::ItemHover, tables: &Tables, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<item_tooltip::Line<'static>> {
     use crate::presentation::tables::weapon_speed::{CHARM_LINE, FILLER_BLOCKS, FILLER_LINE, FillerKind};
     let line = |text: String| item_tooltip::Line::new(text, Tint::Default);
@@ -13150,7 +13182,7 @@ fn filler_desc_lines(h: &super::ItemHover, tables: &Tables, lookup: &dyn Fn(&str
             }
             let texts: Vec<_> = item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines).into_iter().map(|l| l.text.into_owned()).collect();
             if !texts.is_empty() {
-                out.push(format!("{} {}", lookup(label)?, texts.join(", ")));
+                push_filler_block(&mut out, kind, &lookup(label)?, &texts);
             }
         }
         Some(out)
@@ -13162,6 +13194,72 @@ fn filler_desc_lines(h: &super::ItemHover, tables: &Tables, lookup: &dyn Fn(&str
         out.push(line(String::new()));
     }
     out
+}
+
+#[cfg(test)]
+mod filler_block_tests {
+    use super::push_filler_block;
+    use crate::presentation::tables::weapon_speed::FillerKind;
+
+    #[test]
+    fn runes_put_a_newline_after_each_stat_and_gems_keep_comma_space_inline() {
+        let mut rune = Vec::new();
+        push_filler_block(
+            &mut rune,
+            FillerKind::Rune,
+            "Weapons:",
+            &["+50 to Attack Rating".into(), "+1 to Light Radius".into()],
+        );
+        push_filler_block(
+            &mut rune,
+            FillerKind::Rune,
+            "Armor:",
+            &["+15 Defense".into(), "+1 to Light Radius".into()],
+        );
+        push_filler_block(&mut rune, FillerKind::Rune, "Shields:", &["+35% Poison Resist".into()]);
+        assert_eq!(
+            rune,
+            [
+                "Weapons: +50 to Attack Rating,",
+                "+1 to Light Radius",
+                "Armor: +15 Defense,",
+                "+1 to Light Radius",
+                "Shields: +35% Poison Resist",
+            ]
+        );
+
+        let mut three_stat_rune = Vec::new();
+        push_filler_block(
+            &mut three_stat_rune,
+            FillerKind::Rune,
+            "Weapons:",
+            &["Stat A".into(), "Stat B".into(), "Stat C".into()],
+        );
+        assert_eq!(three_stat_rune, ["Weapons: Stat A,", "Stat B,", "Stat C"]);
+
+        let mut gem = Vec::new();
+        push_filler_block(
+            &mut gem,
+            FillerKind::Gem,
+            "Weapons:",
+            &["3% Mana stolen per hit".into(), "4% Life stolen per hit".into()],
+        );
+        push_filler_block(
+            &mut gem,
+            FillerKind::Gem,
+            "Armor:",
+            &["Replenish Life +5".into(), "Regenerate Mana 19%".into()],
+        );
+        push_filler_block(&mut gem, FillerKind::Gem, "Shields:", &["Attacker Takes Damage of 20".into()]);
+        assert_eq!(
+            gem,
+            [
+                "Weapons: 3% Mana stolen per hit, 4% Life stolen per hit",
+                "Armor: Replenish Life +5, Regenerate Mana 19%",
+                "Shields: Attacker Takes Damage of 20",
+            ]
+        );
+    }
 }
 
 /// classes: the hovered item's property lines (`hover_facts` note). `HoverStat::value` is in save units, the

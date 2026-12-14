@@ -96,8 +96,14 @@ fn ordinary_cards(check_toggle: bool) {
                 assert_eq!(last, ("Ethereal (Cannot be Repaired), Socketed (4)", Tint::Magic));
             }
             7 => {
-                assert_eq!(rows[3], ("Weapons: +50 to Attack Rating, +1 to Light Radius", Tint::Default));
-                assert!(rows[4].0.starts_with("Armor:"));
+                assert_eq!(rows[3], ("Weapons: +50 to Attack Rating,", Tint::Default));
+                assert_eq!(rows[4], ("+1 to Light Radius", Tint::Default));
+                assert_eq!(rows[5], ("Armor: +15 Defense,", Tint::Default));
+                assert_eq!(rows[6], ("+1 to Light Radius", Tint::Default));
+                assert_eq!(rows[7], ("Helms: +15 Defense,", Tint::Default));
+                assert_eq!(rows[8], ("+1 to Light Radius", Tint::Default));
+                assert_eq!(rows[9], ("Shields: +15 Defense,", Tint::Default));
+                assert_eq!(rows[10], ("+1 to Light Radius", Tint::Default));
             }
             11 => assert_eq!(last, ("Staff Class - Fast Attack Speed", Tint::Default)),
             _ => unreachable!(),
