@@ -88,12 +88,61 @@ fn hero_death_frame_shows_gold_only_with_the_dying_hero_and_one_voice() {
         assert!(gold, "{name}: the dropped gold is on the ground");
         assert_eq!(life, movement::LifeState::Dying, "{name}: the snapshot that shows the gold shows the hero Dying (banner)");
         assert_eq!(death_voices, 1, "{name}: one death voice starts in the death frame and still plays");
+        // Verify audible 48 kHz stereo PCM for the death voice while still Dying.
+        let mut peak = 0.0_f32;
+        for _ in 0..5 {
+            let pcm = mixer.lock().unwrap().pull(1920).unwrap();
+            assert!(pcm.iter().all(|v| v.is_finite()));
+            peak = pcm.iter().fold(peak, |m, &x| m.max(x.abs()));
+        }
+        assert!(peak > 1e-4, "{name}: death voice rendered silent PCM ({peak})");
         // The death animation's end: the corpse link and Dead mode. Still dead, no second voice.
         let (gold, life, death_voices) = batch(&mut s, &mixer, &[corpse_link(corpse), player_mode(9)], pile);
         assert!(gold, "{name}: the gold stays");
         assert_eq!(life, movement::LifeState::Dead, "{name}: Dead after the corpse link");
         assert_eq!(death_voices, 0, "{name}: no second voice for the corpse link or Dead mode");
         assert!(s.net.movement.corpses.get(&corpse) == Some(&HERO));
+        // Drain the finished death voice before the next independent wire-order scenario
+        // so sounds.txt Defer Inst does not suppress the next death scenario.
+        for _ in 0..100 {
+            let mut m = mixer.lock().unwrap();
+            let _ = m.pull(1920).unwrap();
+            if m.active() == 0 {
+                break;
+            }
+        }
+        assert_eq!(mixer.lock().unwrap().active(), 0, "{name}: death voice drained before next scenario");
         alive(&mut s, u64::from(pile));
     }
+}
+
+#[test]
+#[ignore = "installed game files, saturated UI and 3D monster voice caps"]
+fn hero_death_voice_beats_saturated_ui_and_monster_voice_caps() {
+    d2r_assets::gamefiles::require();
+    let mut s = StarterNetwork::pickup_fixture();
+    let (sounds, mixer) = memory_audio();
+    mixer.lock().unwrap().steal = true;
+    s.net.sounds = sounds;
+    alive(&mut s, 0);
+    // Saturate the 4-slot 2D UI cap with distinct priority-255 cursor cues and the 3D cap with monster swings.
+    for ui in ["cursor_button_click", "cursor_pass", "cursor_select", "cursor_identify_item"] {
+        s.net.sounds.play_resolved(ui);
+    }
+    assert_eq!(mixer.lock().unwrap().active(), 4, "all 4 2D UI slots filled");
+    for i in 0..40u32 {
+        s.net.sounds.play_at("weapon_1hs_large_1", [180.0 + (i % 8) as f32, 200.0], [180.0, 200.0]);
+    }
+    let goldlost = vec![0x1d, 0xaf, 1];
+    let (gold, life, death_voices) = batch(
+        &mut s,
+        &mixer,
+        &[gold_drop(0x702, 182, 203), player_mode(8), goldlost],
+        0x702,
+    );
+    assert!(gold, "death gold is visible");
+    assert_eq!(life, movement::LifeState::Dying, "hero is Dying on the gold frame");
+    assert_eq!(death_voices, 1, "local hero death voice must beat saturated 2D UI and 3D monster caps");
+    let pcm = mixer.lock().unwrap().pull(4800).unwrap();
+    assert!(pcm.iter().any(|v| v.abs() > 1e-4), "death frame produced non-zero PCM");
 }

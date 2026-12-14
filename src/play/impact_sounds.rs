@@ -812,7 +812,7 @@ impl HeroCombatSounds {
         }
         let d = self.decide(SoundNames::installed(), player_id, class, was_alive, now_ms, event);
         for row in &d.sounds {
-            sounds.play_resolved(row);
+            sounds.play_hero(row);
         }
         d.levelup_vfx
     }

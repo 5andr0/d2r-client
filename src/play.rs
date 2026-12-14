@@ -8355,7 +8355,7 @@ impl Network {
         {
             self.hero_combat.mark_death_played();
             if let Some(row) = self.world.hud.class.and_then(|c| impact_sounds::hero_voice_row(c, impact_sounds::HeroVoice::Death)) {
-                let _ = self.sounds.play_resolved_voice(&row);
+                let _ = self.sounds.play_hero_voice(&row);
             }
         }
         let remote_levelup = self.hero_combat.observe_remote(

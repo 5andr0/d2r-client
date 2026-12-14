@@ -1408,6 +1408,29 @@ impl ItemSounds {
         self.report(vec![played]);
     }
 
+    /// Start a sounds.txt row now for the local player's own unit: centred (no 3D matrix), counted
+    /// against the row's own `Is2D` voice-cap class, at `Priority + LOCAL_PLAYER_PRIORITY_BONUS`.
+    pub fn play_hero(&mut self, sound: &str) {
+        #[cfg(test)]
+        self.resolved.push(sound.to_owned());
+        let Some(p) = &mut self.player else { return };
+        let played = p.play(sound, d2r_audio::items::CueAt::Hero);
+        self.report(vec![played]);
+    }
+
+    /// [`Self::play_hero`] returning the mixer voice ID when admitted.
+    pub fn play_hero_voice(&mut self, sound: &str) -> Option<u64> {
+        #[cfg(test)]
+        self.resolved.push(sound.to_owned());
+        let played = self.player.as_mut()?.play(sound, d2r_audio::items::CueAt::Hero);
+        let voice = match &played {
+            Played::Started { voice, .. } => Some(*voice),
+            _ => None,
+        };
+        self.report_inner(vec![played], true);
+        voice.filter(|v| self.mixer.as_ref().and_then(|m| m.lock().ok()).is_some_and(|m| m.playing(*v)))
+    }
+
     #[cfg(test)]
     pub(crate) fn take_resolved(&mut self) -> Vec<String> {
         std::mem::take(&mut self.resolved)

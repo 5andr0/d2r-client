@@ -2415,6 +2415,7 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
     #[test]
     fn hero_weapon_events_of_every_class() {
         use d2r_assets::casc::CascSource;
+        let _ = d2r_assets::gamefiles::require();
         let mut game = CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
         let hitclass = d2r_audio::tables::Tsv::parse(&game.read_raw(HITCLASS_TXT).expect("hitclass.txt"));
         let codes: Vec<String> = hitclass.rows.iter().map(|r| hitclass.get(r, "Code").trim().to_ascii_lowercase()).collect();
@@ -2539,7 +2540,47 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         );
         // Remote Throw (2); the unarmed Attack (0) swing plays from the drawn clip's weapon event, not here.
         assert_eq!(other_cast_sounds_from_rows(&rows, &items, Some(0), 9, 2), vec!["weapon_throw_1"]);
-        assert!(other_cast_sounds_from_rows(&rows, &items, Some(0), 9, 0).is_empty());
+        assert_eq!(
+            other_cast_sounds_from_rows(&rows, &items, Some(0), 9, 0),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    #[ignore = "installed GameFiles: Barbarian melee hit classes across 1H, dual-wield, 2H, and weapon swap"]
+    fn barbarian_melee_weapons_resolve_hit_classes_and_swap_cleanly() {
+        use crate::live_items::{Holder, LiveItems};
+        use d2_items::items::{ItemAction, ItemFlags};
+        use d2r_assets::item_catalog::ItemCatalog;
+        use std::sync::Arc;
+        let files = d2r_assets::gamefiles::require();
+        let catalog = Arc::new(ItemCatalog::load(files, "enUS"));
+        let me = Holder::Unit { unit_type: 0, unit_id: 42 };
+        let cases: &[(&str, &[(u8, &str)], &str)] = &[
+            ("unarmed", &[], "weapon_punch_1"),
+            ("1H short sword", &[(4, "ssd")], "weapon_1hs_large_1"),
+            ("1H phase blade", &[(4, "7cr")], "weapon_1hs_large_1"),
+            ("1H hand axe", &[(4, "hax")], "weapon_1hs_large_1"),
+            ("1H club", &[(4, "clb")], "weapon_1hs_large_1"),
+            ("1H mace", &[(4, "mac")], "weapon_1hs_large_1"),
+            ("1H dagger", &[(4, "dgr")], "weapon_1ht_1"),
+            ("dual-wield axe + dagger (primary axe)", &[(4, "hax"), (5, "dgr")], "weapon_1hs_large_1"),
+            ("dual-wield dagger + axe (primary dagger)", &[(5, "dgr"), (4, "hax")], "weapon_1ht_1"),
+            ("2H sword", &[(4, "2hs")], "weapon_2hs_small_1"),
+            ("2H broad axe", &[(4, "bax")], "weapon_2hs_large_1"),
+            ("2H spear", &[(4, "spr")], "weapon_2ht_1"),
+            ("inactive weapon-swap slots ignored", &[(11, "bax"), (12, "2hs")], "weapon_punch_1"),
+            ("active 1H axe with inactive 2H axe on swap", &[(4, "hax"), (11, "bax")], "weapon_1hs_large_1"),
+        ];
+        for &(label, equipped, want_sound) in cases {
+            let mut items = LiveItems::new(Some(catalog.clone()));
+            items.set_player(42);
+            for (idx, &(slot, code)) in equipped.iter().enumerate() {
+                items.test_insert_equipped(100 + idx as u32, me, slot, code, ItemFlags(0), ItemAction::Equip, None);
+            }
+            let hc = player_hit_class(&items, None).expect("installed hit class table");
+            assert_eq!(weapon_event_sound(hc), Some(want_sound), "{label}: hit class {hc}");
+        }
     }
 
     #[test]

@@ -50,3 +50,43 @@ fn equipped_bow_attack_draws_once_and_releases_on_the_action_tick() {
         host.started.clear();
     }
 }
+
+#[test]
+#[ignore = "installed GameFiles, Amazon bow and saturated 2D UI cap"]
+fn amazon_bow_and_saturated_ui_cap_still_play_bow_draw_and_release() {
+    let files = d2r_assets::gamefiles::require();
+    let catalog = Arc::new(ItemCatalog::load(files, "enUS"));
+    let ad = AnimData::installed().expect("installed animdata");
+    CastSounds::installed().unwrap().row(0).expect("Attack");
+    let me = Holder::Unit { unit_type: 0, unit_id: 1 };
+    for code in ["sbw", "am1", "amc"] {
+        let mut items = LiveItems::new(Some(catalog.clone()));
+        items.set_player(1);
+        items.test_insert_equipped(10, me, 4, code, ItemFlags(0), ItemAction::Equip, None);
+        items.test_insert_equipped(11, me, 5, "aqv", ItemFlags(0), ItemAction::Equip, Some(120));
+        let (mut host, mixer) = memory_audio();
+        mixer.lock().unwrap().steal = true;
+        // Saturate the 4-slot 2D UI cap with distinct priority-255 UI cues.
+        for ui in ["cursor_button_click", "cursor_pass", "cursor_select", "cursor_identify_item"] {
+            host.play_resolved(ui);
+        }
+        assert_eq!(mixer.lock().unwrap().active(), 4, "{code}: all 4 2D UI slots filled");
+        host.started.clear();
+        let release = ad.player_action_ticks(0, "A1", "BOW", 100).unwrap();
+        let ctx = HeroAnimContext { weapon_class: *b"BOW", attack_rate_pct: 100, ..Default::default() };
+        play_ranged_attack(&mut host, &items, Some(0), 0, None, Some(ctx));
+        assert_eq!(host.started, ["weapon_bow_draw_1", "weapon_bow_1+delay"], "{code}: draw + delayed release");
+        for tick in 1..=release {
+            let due = host.player.as_mut().unwrap().advance(0.04);
+            if tick == release {
+                assert!(
+                    matches!(due.as_slice(), [Played::Started { at: CueAt::Hero, sound, .. }] if sound == "weapon_bow_1"),
+                    "{code}: expected weapon_bow_1 release at tick {tick}, got {due:?}"
+                );
+            }
+            host.report(due);
+            let _ = mixer.lock().unwrap().pull(1920).unwrap();
+        }
+        assert_eq!(host.started, ["weapon_bow_draw_1", "weapon_bow_1+delay", "weapon_bow_1"], "{code}: both cues admitted under saturated 2D UI cap");
+    }
+}
