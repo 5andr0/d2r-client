@@ -1,16 +1,16 @@
 //! Optional GitHub invitation after an interactive game has finished.
 //! The realm window and direct graphical play own game completion and exclude unattended sessions.
 
-#[cfg(any(windows, test))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+mod linux;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 mod state;
 
-#[cfg(any(windows, test))]
 const REPOSITORY: &str = "https://github.com/5andr0/d2r-client";
 
-#[cfg(any(windows, test))]
 const PROMPT_TITLE: &str = "d2r-client";
 
-#[cfg(any(windows, test))]
 const PROMPT_TEXT: &str =
     "If you enjoyed the game, would you like to open GitHub to give d2r-client a star?\n\n\
      You can add a star on the project page.";
@@ -39,14 +39,35 @@ pub(crate) fn after_game() {
 pub(crate) fn after_game_on(owner: isize) {
     #[cfg(all(windows, not(test)))]
     invite(state::claim, || win::ask(owner), win::open);
-    #[cfg(not(all(windows, not(test))))]
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let _ = owner;
+        invite(state::claim, macos::ask, macos::open);
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(test)))]
+    {
+        let _ = owner;
+        invite_if(linux::can_ask, state::claim, linux::ask, linux::open);
+    }
+    #[cfg(any(test, not(any(windows, unix))))]
     let _ = owner;
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn invite(claim: impl FnOnce() -> bool, ask: impl FnOnce() -> bool, open: impl FnOnce(&'static str)) {
-    // Record the invitation before showing it. Declining or a failed launch is final.
-    if claim() && ask() {
+    invite_if(|| true, claim, ask, open);
+}
+
+#[cfg(any(windows, unix, test))]
+fn invite_if(
+    ready: impl FnOnce() -> bool,
+    claim: impl FnOnce() -> bool,
+    ask: impl FnOnce() -> bool,
+    open: impl FnOnce(&'static str),
+) {
+    // Only claim the marker when this session can actually present a dialog.
+    // Once claimed before showing it, declining or a failed launch is final.
+    if ready() && claim() && ask() {
         open(REPOSITORY);
     }
 }
@@ -117,6 +138,196 @@ mod tests {
     #[test]
     fn unavailable_claim_suppresses_the_dialog() {
         invite(|| false, || panic!("unexpected dialog"), |_| panic!("unexpected browser"));
+    }
+
+    #[test]
+    fn unavailable_ready_check_skips_claim_and_dialog() {
+        invite_if(
+            || false,
+            || panic!("unexpected claim"),
+            || panic!("unexpected dialog"),
+            |_| panic!("unexpected browser"),
+        );
+    }
+
+    #[test]
+    fn macos_dialog_uses_argv_defaults_to_no_and_only_yes_opens_repository() {
+        assert_eq!(macos::PROGRAM, "osascript");
+        assert_eq!(macos::open_command(REPOSITORY), ("open", [REPOSITORY]));
+
+        let args = macos::dialog_args(PROMPT_TITLE, PROMPT_TEXT);
+        let sep = args.iter().position(|&arg| arg == "--").expect("missing argv separator");
+        assert_eq!(&args[sep + 1..], &[PROMPT_TITLE, PROMPT_TEXT]);
+
+        let script: Vec<&str> = args[..sep]
+            .chunks_exact(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "-e");
+                pair[1]
+            })
+            .collect();
+        let joined = script.join("\n");
+        assert!(joined.contains("on run argv"));
+        assert!(joined.contains("item 1 of argv"));
+        assert!(joined.contains("item 2 of argv"));
+        assert!(joined.contains(r#"buttons {"No", "Yes"}"#));
+        assert!(joined.contains(r#"default button "No""#));
+        assert!(joined.contains(r#"cancel button "No""#));
+        assert!(!joined.contains(PROMPT_TITLE));
+        assert!(!joined.contains(PROMPT_TEXT));
+
+        // Verify adversarial strings stay strictly in argv, never interpolated into AppleScript.
+        let evil_title = r#"-e "do shell script \"id\"""#;
+        let evil_text = "line1\n\"quote\"\\backslash";
+        let evil_args = macos::dialog_args(evil_title, evil_text);
+        assert_eq!(&evil_args[sep + 1..], &[evil_title, evil_text]);
+        assert_eq!(&evil_args[..sep], &args[..sep]);
+
+        assert!(macos::answered_yes(true, b"button returned:Yes\n"));
+        assert!(macos::answered_yes(true, b"button returned:Yes"));
+        assert!(macos::answered_yes(true, b"Yes\n"));
+        assert!(!macos::answered_yes(false, b"button returned:Yes\n"));
+        assert!(!macos::answered_yes(false, b"Yes\n"));
+        assert!(!macos::answered_yes(true, b"button returned:No\n"));
+        assert!(!macos::answered_yes(true, b"No\n"));
+        assert!(!macos::answered_yes(true, b""));
+        assert!(!macos::answered_yes(true, b"button returned:Yes, gave up:true\n"));
+        assert!(!macos::answered_yes(true, &[0xFF, 0xFE]));
+    }
+
+    #[test]
+    fn linux_dialog_builders_default_to_no_and_open_uses_xdg_open() {
+        assert_eq!(linux::open_command(REPOSITORY), ("xdg-open", [REPOSITORY]));
+
+        assert_eq!(linux::DialogTool::Zenity.program(), "zenity");
+        assert_eq!(
+            linux::DialogTool::Zenity.args(PROMPT_TITLE, PROMPT_TEXT),
+            vec![
+                "--question",
+                "--title=d2r-client",
+                &format!("--text={PROMPT_TEXT}"),
+                "--ok-label=Yes",
+                "--cancel-label=No",
+                "--default-cancel",
+            ],
+        );
+
+        assert_eq!(linux::DialogTool::Kdialog.program(), "kdialog");
+        assert_eq!(
+            linux::DialogTool::Kdialog.args(PROMPT_TITLE, PROMPT_TEXT),
+            vec!["--title", PROMPT_TITLE, "--defaultno", "--yesno", PROMPT_TEXT],
+        );
+
+        assert!(linux::answered_yes(Some(0)));
+        for refused in [Some(1), Some(5), Some(255), Some(-1), None] {
+            assert!(!linux::answered_yes(refused), "unexpected yes for {refused:?}");
+        }
+    }
+
+    #[test]
+    fn linux_fallback_probes_zenity_then_kdialog_and_handles_missing_helpers() {
+        use std::io::{self, ErrorKind};
+
+        // zenity answers Yes -> kdialog never invoked.
+        let mut seen = Vec::new();
+        assert!(linux::ask_with(PROMPT_TITLE, PROMPT_TEXT, |prog, _| {
+            seen.push(prog.to_string());
+            Ok(Some(0))
+        }));
+        assert_eq!(seen, ["zenity"]);
+
+        // zenity answers No/Cancel -> stops immediately without probing kdialog.
+        for code in [Some(1), Some(5), None] {
+            let mut seen = Vec::new();
+            assert!(!linux::ask_with(PROMPT_TITLE, PROMPT_TEXT, |prog, _| {
+                seen.push(prog.to_string());
+                Ok(code)
+            }));
+            assert_eq!(seen, ["zenity"]);
+        }
+
+        // zenity missing -> falls back to kdialog (Yes and No).
+        for (kdialog_code, expected) in [(Some(0), true), (Some(1), false)] {
+            let mut seen = Vec::new();
+            let result = linux::ask_with(PROMPT_TITLE, PROMPT_TEXT, |prog, _| {
+                seen.push(prog.to_string());
+                if prog == "zenity" {
+                    Err(io::Error::from(ErrorKind::NotFound))
+                } else {
+                    Ok(kdialog_code)
+                }
+            });
+            assert_eq!(result, expected);
+            assert_eq!(seen, ["zenity", "kdialog"]);
+        }
+
+        // Both missing -> returns false safely.
+        let mut seen = Vec::new();
+        assert!(!linux::ask_with(PROMPT_TITLE, PROMPT_TEXT, |prog, _| {
+            seen.push(prog.to_string());
+            Err(io::Error::from(ErrorKind::NotFound))
+        }));
+        assert_eq!(seen, ["zenity", "kdialog"]);
+
+        // Non-NotFound spawn failure does not probe further.
+        let mut seen = Vec::new();
+        assert!(!linux::ask_with(PROMPT_TITLE, PROMPT_TEXT, |prog, _| {
+            seen.push(prog.to_string());
+            Err(io::Error::from(ErrorKind::PermissionDenied))
+        }));
+        assert_eq!(seen, ["zenity"]);
+    }
+
+    #[test]
+    fn linux_display_and_helper_readiness_gates_claiming() {
+        use std::ffi::{OsStr, OsString};
+        use std::path::Path;
+
+        let env_of = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| OsString::from(v))
+        };
+
+        assert!(!linux::has_display(env_of(&[])));
+        assert!(!linux::has_display(env_of(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")])));
+        assert!(linux::has_display(env_of(&[("DISPLAY", ":0")])));
+        assert!(linux::has_display(env_of(&[("WAYLAND_DISPLAY", "wayland-0")])));
+
+        let zenity_bin = Path::new("/usr/bin").join("zenity");
+        let kdialog_bin = Path::new("/usr/local/bin").join("kdialog");
+
+        assert_eq!(
+            linux::find_dialog_tool(Some(OsStr::new("/usr/local/bin:/usr/bin")), |p| {
+                p == zenity_bin || p == kdialog_bin
+            }),
+            Some(linux::DialogTool::Zenity),
+        );
+        assert_eq!(
+            linux::find_dialog_tool(Some(OsStr::new("/usr/local/bin:/usr/bin")), |p| p == kdialog_bin),
+            Some(linux::DialogTool::Kdialog),
+        );
+        assert_eq!(
+            linux::find_dialog_tool(Some(OsStr::new("/usr/local/bin:/usr/bin")), |_| false),
+            None,
+        );
+        assert_eq!(linux::find_dialog_tool(Some(OsStr::new("")), |_| true), None);
+        assert_eq!(
+            linux::find_dialog_tool(None, |p| p == Path::new("/usr/bin").join("kdialog")),
+            Some(linux::DialogTool::Kdialog),
+        );
+
+        // Headless or missing helpers suppress claiming so the marker is never burned unseen.
+        let headless = env_of(&[("PATH", "/usr/bin")]);
+        assert!(!linux::can_ask_with(headless, |p| p == zenity_bin));
+        let desktop = env_of(&[("DISPLAY", ":0"), ("PATH", "/usr/local/bin:/usr/bin")]);
+        assert!(!linux::can_ask_with(desktop, |_| false));
+        assert!(linux::can_ask_with(desktop, |p| p == kdialog_bin));
+
+        invite_if(
+            || linux::can_ask_with(desktop, |_| false),
+            || panic!("must not claim when no dialog helper is installed"),
+            || panic!("must not ask when no dialog helper is installed"),
+            |_| panic!("must not open browser"),
+        );
     }
 
     #[test]

@@ -1,18 +1,25 @@
 //! The empty marker records the question, regardless of the answer.
+use d2r_ui::options::store::file::{self, Platform, SettingsPlace};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MARKER: &str = "github-star-asked";
 
 #[cfg(all(windows, test))]
 mod actual;
 
-#[cfg(windows)]
-pub(super) fn claim() -> bool {
-    use d2r_ui::options::store::file::DIR_ENV;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoragePlan {
+    global: Option<PathBuf>,
+    portable: PathBuf,
+    legacy: Option<PathBuf>,
+}
 
-    let dir = std::env::var_os(DIR_ENV).filter(|s| !s.is_empty());
+#[cfg_attr(all(not(windows), test), allow(dead_code))]
+pub(super) fn claim() -> bool {
+    let dir = std::env::var_os(file::DIR_ENV).filter(|s| !s.is_empty());
     claim_with(dir.as_deref().map(Path::new), claim_default)
 }
 
@@ -25,32 +32,70 @@ fn claim_with(override_dir: Option<&Path>, default: impl FnOnce() -> bool) -> bo
 }
 
 #[cfg(windows)]
-fn claim_default() -> bool {
-    use d2r_ui::options::store::file::{self, SettingsPlace};
+fn physical_exe(exe: PathBuf) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
 
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let Some(parent) = exe.parent() else { return false };
-    let Ok(meta) = fs::symlink_metadata(parent) else { return false };
+    let parent = exe.parent()?;
+    let meta = fs::symlink_metadata(parent).ok()?;
     // Stable-path launches use a retargetable junction. Only trust the
     // verified original distribution, never the current working directory.
-    let physical = if meta.file_attributes() & 0x400 != 0 {
-        let Some(path) = d2r_client_core::stablepath::original_program(&exe) else { return false };
-        path
+    if meta.file_attributes() & 0x400 != 0 {
+        d2r_client_core::stablepath::original_program(&exe)
     } else {
-        exe
-    };
-    let Some(root) = physical.parent() else { return false };
-    let portable = root.join(".d2r-client");
-    let global = file::place_dir(SettingsPlace::HomeDot(".d2r-client"));
-    // A failed settings migration can temporarily select another product's directory.
-    if file::settings_dir() != global {
-        return false;
+        Some(exe)
     }
-    let legacy = std::env::var_os("LOCALAPPDATA")
-        .filter(|s| !s.is_empty())
-        .map(|base| std::path::PathBuf::from(base).join("d2r-client"));
-    claim_after_boot(global.as_deref(), &portable, legacy.as_deref()).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn physical_exe(exe: PathBuf) -> Option<PathBuf> {
+    // Resolve OS-level symlinks (such as `/var` -> `/private/var` on macOS or `/bin` -> `/usr/bin`)
+    // so portable-directory checks see the real installation path.
+    fs::canonicalize(&exe).ok()
+}
+
+fn resolve_storage_plan(
+    platform: Platform,
+    active_settings_dir: Option<&Path>,
+    physical_exe: &Path,
+    get_env: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<StoragePlan> {
+    let root = physical_exe.parent()?;
+    let portable = root.join(".d2r-client");
+    let configured_home = file::resolve_place_dir(platform, SettingsPlace::HomeDot(".d2r-client"), get_env);
+    // A failed settings migration can temporarily select another product's directory.
+    if active_settings_dir != configured_home.as_deref() {
+        return None;
+    }
+    let global = configured_home.or_else(|| match platform {
+        Platform::Linux => get_env("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(|base| PathBuf::from(base).join("d2r-client")),
+        Platform::Windows | Platform::MacOs => None,
+    });
+    let legacy = match platform {
+        Platform::Windows => get_env("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(|base| PathBuf::from(base).join("d2r-client")),
+        Platform::MacOs | Platform::Linux => None,
+    };
+    Some(StoragePlan { global, portable, legacy })
+}
+
+#[cfg_attr(all(not(windows), test), allow(dead_code))]
+fn claim_default() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(physical) = physical_exe(exe) else { return false };
+    let active_settings = file::settings_dir();
+    let Some(plan) = resolve_storage_plan(
+        Platform::current(),
+        active_settings.as_deref(),
+        &physical,
+        &|key| std::env::var_os(key),
+    ) else {
+        return false;
+    };
+    claim_after_boot(plan.global.as_deref(), &plan.portable, plan.legacy.as_deref()).unwrap_or(false)
 }
 
 fn claim_after_boot(global: Option<&Path>, local: &Path, legacy: Option<&Path>) -> io::Result<bool> {
@@ -197,7 +242,11 @@ mod tests {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let name = format!("star-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-            let root = std::env::temp_dir().join(name);
+            #[cfg(windows)]
+            let base = std::env::temp_dir();
+            #[cfg(not(windows))]
+            let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let root = base.join(name);
             fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -368,5 +417,116 @@ mod tests {
                 assert_eq!(jobs.into_iter().map(|j| j.join().unwrap()).filter(|&won| won).count(), 1);
             });
         }
+    }
+
+    fn env_map(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| OsString::from(v))
+    }
+
+    #[test]
+    fn resolves_windows_storage_plan() {
+        let exe = Path::new(r"C:\games\d2r-client\d2r-client.exe");
+        let win_env = env_map(&[
+            ("USERPROFILE", r"C:\Users\alice"),
+            ("HOME", r"C:\decoy"),
+            ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+        ]);
+        let home_dot = PathBuf::from(r"C:\Users\alice").join(".d2r-client");
+        assert_eq!(
+            resolve_storage_plan(Platform::Windows, Some(&home_dot), exe, &win_env),
+            Some(StoragePlan {
+                global: Some(home_dot.clone()),
+                portable: PathBuf::from(r"C:\games\d2r-client").join(".d2r-client"),
+                legacy: Some(PathBuf::from(r"C:\Users\alice\AppData\Local").join("d2r-client")),
+            }),
+        );
+        // Failed settings migration falls back to D2RES; defer claiming until migration succeeds.
+        let fallback = PathBuf::from(r"C:\Users\alice\AppData\Local").join("D2RES");
+        assert_eq!(resolve_storage_plan(Platform::Windows, Some(&fallback), exe, &win_env), None);
+
+        // Without USERPROFILE, portable fallback next to the executable is used.
+        let no_profile = env_map(&[("HOME", r"C:\decoy")]);
+        assert_eq!(
+            resolve_storage_plan(Platform::Windows, None, exe, &no_profile),
+            Some(StoragePlan {
+                global: None,
+                portable: PathBuf::from(r"C:\games\d2r-client").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn resolves_macos_storage_plan() {
+        let exe = Path::new("/Applications/d2r-client.app/Contents/MacOS/d2r-client");
+        let mac_env = env_map(&[
+            ("HOME", "/Users/alice"),
+            ("USERPROFILE", "/Users/decoy"),
+            ("LOCALAPPDATA", "/Users/alice/ignored"),
+        ]);
+        let home_dot = PathBuf::from("/Users/alice").join(".d2r-client");
+        assert_eq!(
+            resolve_storage_plan(Platform::MacOs, Some(&home_dot), exe, &mac_env),
+            Some(StoragePlan {
+                global: Some(home_dot),
+                portable: PathBuf::from("/Applications/d2r-client.app/Contents/MacOS").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
+        let fallback = PathBuf::from("/Users/alice").join("Library").join("Application Support").join("D2RES");
+        assert_eq!(resolve_storage_plan(Platform::MacOs, Some(&fallback), exe, &mac_env), None);
+
+        let no_home = env_map(&[]);
+        assert_eq!(
+            resolve_storage_plan(Platform::MacOs, None, exe, &no_home),
+            Some(StoragePlan {
+                global: None,
+                portable: PathBuf::from("/Applications/d2r-client.app/Contents/MacOS").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn resolves_linux_storage_plan() {
+        let exe = Path::new("/opt/d2r-client/d2r-client");
+        let linux_env = env_map(&[
+            ("HOME", "/home/alice"),
+            ("XDG_CONFIG_HOME", "/srv/config"),
+            ("LOCALAPPDATA", "/ignored"),
+        ]);
+        let home_dot = PathBuf::from("/home/alice").join(".d2r-client");
+        assert_eq!(
+            resolve_storage_plan(Platform::Linux, Some(&home_dot), exe, &linux_env),
+            Some(StoragePlan {
+                global: Some(home_dot),
+                portable: PathBuf::from("/opt/d2r-client").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
+        let fallback = PathBuf::from("/srv/config").join("d2res");
+        assert_eq!(resolve_storage_plan(Platform::Linux, Some(&fallback), exe, &linux_env), None);
+
+        // When HOME is unset on Linux, XDG_CONFIG_HOME/d2r-client persists across releases.
+        let xdg_only = env_map(&[("XDG_CONFIG_HOME", "/srv/config")]);
+        assert_eq!(
+            resolve_storage_plan(Platform::Linux, None, exe, &xdg_only),
+            Some(StoragePlan {
+                global: Some(PathBuf::from("/srv/config").join("d2r-client")),
+                portable: PathBuf::from("/opt/d2r-client").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
+
+        // Without HOME or XDG_CONFIG_HOME, portable fallback next to the executable is used.
+        let bare = env_map(&[("XDG_CONFIG_HOME", "")]);
+        assert_eq!(
+            resolve_storage_plan(Platform::Linux, None, exe, &bare),
+            Some(StoragePlan {
+                global: None,
+                portable: PathBuf::from("/opt/d2r-client").join(".d2r-client"),
+                legacy: None,
+            }),
+        );
     }
 }

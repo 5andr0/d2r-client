@@ -307,7 +307,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Only the graphical ticket entry owns this invitation. The offline stage
         // also runs a presenter, but never comes through this branch.
         let played = play::run(session, world, test_drivers)?;
-        if cfg!(all(windows, feature = "world", not(test))) && played
+        if cfg!(all(feature = "world", not(test))) && played
             && direct_prompt_allowed(test_drivers, |name| env::var_os(name).is_some())
         {
             star_prompt::after_game();
