@@ -467,8 +467,7 @@ impl Automap {
         let root = legacy.clone();
         let ahead = std::env::var("D2R_AUTOMAP_AHEAD").map_or(true, |v| v != "0");
         let (device, queue) = (device.clone(), queue.clone());
-        let pending = std::thread::Builder::new()
-            .name("automap".into())
+        let pending = crate::worker_stack::builder("automap")
             .spawn(move || {
                 let mut read = reader(&root);
                 let terror = Terror::load(&mut read);

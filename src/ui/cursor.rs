@@ -43,7 +43,7 @@ static START: Once = Once::new();
 
 fn art() -> Option<&'static [Art]> {
     START.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("HD cursor art".into()).spawn(|| {
+        if let Err(e) = crate::worker_stack::builder("HD cursor art").spawn(|| {
             let _ = ART.set(load().map_err(|e| eprintln!("d2r-client: HD cursor art: {e}; the system arrow stays")).ok());
         }) {
             eprintln!("d2r-client: HD cursor loader: {e}");

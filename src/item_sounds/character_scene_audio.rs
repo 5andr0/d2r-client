@@ -502,8 +502,7 @@ impl CharacterSceneAudio {
         if self.active_act.is_none() {
             self.active_act = Some(act);
             let (send, receive) = mpsc::channel();
-            if std::thread::Builder::new()
-                .name(format!("character stage audio act {act}"))
+            if crate::worker_stack::builder(format!("character stage audio act {act}"))
                 .spawn(move || {
                     let _ = send.send(PreparedStage::load(act));
                 })

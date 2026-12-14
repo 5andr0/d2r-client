@@ -63,8 +63,7 @@ impl PresenterWindow for Presenter {
     /// Run the window on its own thread (Windows, X11 and Wayland allow an event loop off the main thread).
     #[cfg(not(target_os = "macos"))]
     fn spawn(self, config: Config) -> std::io::Result<std::thread::JoinHandle<Result<(), PresentationError>>> {
-        std::thread::Builder::new()
-            .name("d2r-client presentation".into())
+        crate::worker_stack::builder("d2r-client presentation")
             .spawn(move || window::run(self.shared, self.actions, config, true))
     }
 }

@@ -105,7 +105,7 @@ impl<G: Copy + Ord, Start: Send + 'static, End: Send + 'static> Slot<G, Start, E
         let (tx, startup) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let builder = thread::Builder::new().name("d2r-client attached network".into());
+        let builder = crate::worker_stack::builder("d2r-client attached network");
         #[cfg(test)]
         let builder = match self.spawn_stack.take() {
             Some(size) => builder.stack_size(size),

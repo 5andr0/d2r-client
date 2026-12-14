@@ -3332,8 +3332,7 @@ impl App {
             // then run adapter + device + swapchain configure + UI renderer off-thread
             // in parallel with CPU/CASC create_ui (~450 ms) on [main].
             let (instance, surface, size, t_gfx) = Gfx::open_surface_on_main(&window)?;
-            let gfx_job = std::thread::Builder::new()
-                .name("gfx-init".into())
+            let gfx_job = crate::worker_stack::builder("gfx-init")
                 .spawn(move || Gfx::finish_new_from_surface(window, instance, surface, size, t_gfx))
                 .ok();
             let t_ui = Instant::now();

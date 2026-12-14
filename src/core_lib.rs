@@ -7,6 +7,7 @@
 //! window.rs re-export them under their old paths.
 
 pub mod ruleset;
+pub mod worker_stack;
 pub mod native_profile;
 pub mod hireling_feed; // The presenter's hireling from the pet session
 pub mod party_feed; // The Party screen roster from the session's player roster

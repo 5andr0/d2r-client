@@ -24,8 +24,7 @@ pub fn open_assets() -> Result<(), Box<dyn std::error::Error>> {
     // (`D2R_CASC_PREOPEN=0`: open lazily on first read).
     if std::env::var("D2R_CASC_PREOPEN").map_or(true, |v| v.trim() != "0") {
         if let Some(files) = gamefiles::active() {
-            let _ = std::thread::Builder::new()
-                .name("casc-preopen".into())
+            let _ = crate::worker_stack::builder("casc-preopen")
                 .spawn(move || {
                     let _ = files.open_storage();
                 });

@@ -44,8 +44,7 @@ pub fn prewarm_ui_instance() {
     if slot.is_some() {
         return;
     }
-    if let Ok(h) = std::thread::Builder::new()
-        .name("ui-instance".into())
+    if let Ok(h) = crate::worker_stack::builder("ui-instance")
         .spawn(move || new_ui_instance(chosen))
     {
         *slot = Some((chosen, h));

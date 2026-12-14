@@ -533,8 +533,7 @@ fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Posit
             if job.as_ref().is_none_or(|j| !same(j)) {
                 let (r, seed) = (root.clone(), identity.seed);
                 let started = std::time::Instant::now();
-                let handle = std::thread::Builder::new()
-                    .name("act1 rooms".into())
+                let handle = crate::worker_stack::builder("act1 rooms")
                     .spawn(move || {
                         let rooms = resolve(&r, seed, difficulty);
                         eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
@@ -1189,8 +1188,7 @@ impl App {
                 owner: ui.snapshot.hud.skill_owner.map(crate::world::SkillOwner::assignment),
                 worn: ui.snapshot.local_worn.clone(),
             });
-            let job = std::thread::Builder::new()
-                .name("world open".into())
+            let job = crate::worker_stack::builder("world open")
                 .spawn(move || {
                     join_close_for_open()?; // the closed world's device and process plan go first
                     let open = || request.check().and_then(|()| open_host(request, prime, thread_input, #[cfg(windows)] ticket));
@@ -1354,7 +1352,7 @@ impl WorldClose {
         let take = |slot: &std::sync::Mutex<Option<_>>| {
             slot.lock().unwrap_or_else(|p| p.into_inner()).take().expect("world close owns its work")
         };
-        match std::thread::Builder::new().name(name.into()).spawn(move || {
+        match crate::worker_stack::builder(name).spawn(move || {
             let work = take(&on_thread);
             work()
         }) {

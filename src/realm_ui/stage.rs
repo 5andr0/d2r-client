@@ -454,13 +454,13 @@ impl StageState {
         let roster = roster(looks);
         let classes: Vec<(String, u8)> = looks.iter().map(|l| (l.name.clone(), l.class)).collect();
         let first = self.first.take();
-        let job = std::thread::Builder::new().name("realm stage open".into()).spawn(move || {
+        let job = crate::worker_stack::builder("realm stage open").spawn(move || {
             let root = root();
             // The prepared installation starts beside the stage specifications and is
             // joined before the open (D2R_FE_PREPARED_AHEAD=0: started by the open after them, as before).
             let ahead = (!std::env::var("D2R_FE_PREPARED_AHEAD").is_ok_and(|v| v.trim() == "0")).then(|| {
                 let root = root.clone();
-                std::thread::Builder::new().name("realm prepared ahead".into()).spawn(move || d2r_render::world_host::frontend::prepared_ahead(&root)).ok()
+                crate::worker_stack::builder("realm prepared ahead").spawn(move || d2r_render::world_host::frontend::prepared_ahead(&root)).ok()
             }).flatten();
             let t_specs = std::time::Instant::now();
             let stage_result = roster_specs(&root, &live, &worn).and_then(|(mut specs, shots)| {
@@ -831,7 +831,7 @@ impl StageState {
             _ => {}
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = std::thread::Builder::new().name("realm stage retire".into()).spawn(move || {
+        let job = crate::worker_stack::builder("realm stage retire").spawn(move || {
             let slot = rx.recv().map_err(|_| "stage closer received no slot")?;
             retire(slot)
         }).map_err(|e| StageRetireError::CloserUnavailable(e.to_string()))?;

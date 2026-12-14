@@ -464,7 +464,7 @@ impl WalkPlan {
     pub fn rooms(&mut self, seed: u32, difficulty: usize, resolve: fn(u32, usize) -> Vec<PlanRoom>, who: &str) -> &[PlanRoom] {
         let key = Some((seed, difficulty));
         if self.key != key {
-            let job = std::thread::Builder::new().name("walk-out plan".into()).spawn(move || resolve(seed, difficulty)).ok();
+            let job = crate::worker_stack::builder("walk-out plan").spawn(move || resolve(seed, difficulty)).ok();
             *self = Self { key, job, rooms: Vec::new() };
         }
         if self.job.as_ref().is_some_and(|j| j.is_finished()) {
