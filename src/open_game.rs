@@ -194,7 +194,24 @@ impl Staged {
     }
 
     fn install(&mut self, path: &Path) -> io::Result<()> {
-        std::fs::rename(self.0.as_ref().unwrap(), path)?;
+        let source = self.0.as_ref().unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+            }
+            let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+            let to: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8).
+            // SAFETY: both NUL-terminated buffers live for the duration of this call.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(source, path)?;
         self.0 = None;
         Ok(())
     }
@@ -939,6 +956,7 @@ impl NativeAdmission {
         }
 
         let slot = reserve_native_slot(path)?;
+        check_write_back_ready(path).map_err(invalid)?;
         let guards = shared_save::Writeback::reserve(game, directories, slot, shared)?;
         let upload = OpenOptions::new()
             .read(true)
@@ -1124,6 +1142,13 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
             Ok(false) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                #[cfg(all(windows, feature = "world"))]
+                if sink.is_shared()
+                    && let Err(error) = crate::play::shared_session::check_timeout()
+                {
+                    sink.shared_failure(&error);
+                    break;
+                }
                 if nonblocking {
                     std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
                 }
@@ -1137,6 +1162,13 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
     let r = sink.report();
     eprintln!("tcpip-ui: leave drain done: {} save(s) after the leave, {} in all", r.after_leave, r.written);
     sink.end();
+    #[cfg(all(windows, feature = "world"))]
+    if sink.is_shared() {
+        let final_report = sink.report();
+        if let Some(first) = final_report.errors.first() {
+            crate::play::shared_session::retire_failed(&invalid(first.clone()));
+        }
+    }
 }
 
 // The binary test harness cannot opt the process-wide ruleset into a native game.
@@ -1161,6 +1193,8 @@ mod tests {
     mod same_slot;
     #[cfg(all(windows, feature = "world"))]
     mod supersede;
+    #[cfg(all(windows, feature = "world"))]
+    mod power_loss;
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tcpip-{name}-{}", std::process::id()));

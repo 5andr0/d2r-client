@@ -19,6 +19,9 @@
 
 #[cfg(all(windows, feature = "world"))]
 mod stage;
+#[cfg(test)]
+pub(crate) mod offline_roster;
+#[cfg(not(test))]
 mod offline_roster;
 mod terror_choice;
 mod realm_zones;
@@ -30,6 +33,9 @@ mod warlock_dialog;
 mod new_character_scene;
 mod cinema;
 pub(crate) mod preview_act;
+#[cfg(test)]
+pub(crate) mod worker;
+#[cfg(not(test))]
 mod worker;
 mod return_fence;
 #[cfg(all(windows, feature = "world"))]

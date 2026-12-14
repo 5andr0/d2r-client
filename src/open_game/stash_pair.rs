@@ -384,6 +384,29 @@ pub(super) fn recover(character: &Path, stash: &Path, tables: &TxtSaveTables) ->
 }
 
 #[cfg(test)]
+pub(super) fn encode_journal(
+    character: &Path,
+    stash: &Path,
+    old_character: &[u8],
+    new_character: &[u8],
+    backup: Option<&[u8]>,
+    before_stash: Option<&[u8]>,
+    after_stash: &[u8],
+    tables: &TxtSaveTables,
+) -> io::Result<Vec<u8>> {
+    let paths = Paths::new(character, stash)?;
+    let intent = Intent {
+        old: old_character,
+        new: new_character,
+        backup,
+        before: before_stash,
+        after: after_stash,
+    };
+    intent.validate(tables)?;
+    Ok(intent.encode(&paths))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

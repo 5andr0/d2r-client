@@ -13,7 +13,7 @@ use d2r_ui::frontend::CharacterRow;
 
 /// tcpip-ui: a local character with its save file and its progression (the title byte after the status).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct LocalCharacter {
+pub(crate) struct LocalCharacter {
     pub row: CharacterRow,
     pub path: PathBuf,
     pub progression: u8,

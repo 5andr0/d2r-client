@@ -14,9 +14,9 @@ thread_local! {
 }
 
 // The guard must be dropped on the thread that installed it.
-pub(super) struct Guard(PhantomData<Rc<()>>);
+pub(crate) struct Guard(PhantomData<Rc<()>>);
 
-pub(super) fn install(sink: Option<Arc<SaveSink>>) -> Guard {
+pub(crate) fn install(sink: Option<Arc<SaveSink>>) -> Guard {
     ACTIVE.with_borrow_mut(|slot| {
         assert!(slot.is_none(), "nested shared stash session");
         *slot = Some(State {
@@ -70,6 +70,7 @@ impl State {
     fn fail(&mut self, error: &io::Error) {
         self.closed = true;
         self.published = None;
+        self.pending = None;
         self.retiring.clear();
         self.chronicle = Default::default();
         if let Some(sink) = &self.sink {
@@ -195,8 +196,18 @@ fn active<T>(inactive: T, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Re
 
 // Poll from the play loop even on an idle socket. As with receive errors,
 // active() invalidates publication and records the failure in the local sink.
-pub(super) fn check_timeout() -> io::Result<()> {
+pub(crate) fn check_timeout() -> io::Result<()> {
     active((), |state| state.check_timeout(Instant::now()))
+}
+
+// Called when a shared leave drain ends without a confirmed final save and exit.
+// Retires confirmed rewards and published views immediately, before the guard drops.
+pub(crate) fn retire_failed(error: &io::Error) {
+    ACTIVE.with_borrow_mut(|slot| {
+        if let Some(state) = slot {
+            state.fail(error);
+        }
+    });
 }
 
 pub(crate) fn receive(raw: &[u8], drops: usize) -> io::Result<()> {

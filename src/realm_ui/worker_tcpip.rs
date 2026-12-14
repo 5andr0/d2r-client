@@ -245,7 +245,17 @@ fn recheck_native(saves: &[LocalCharacter], c: &LocalCharacter, bytes: &[u8], di
 }
 
 /// Recheck the file against the selected mode after reading it from the roster path.
+#[cfg(test)]
+pub(crate) fn choose(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+    choose_inner(listed, saves, name, difficulty)
+}
+
+#[cfg(not(test))]
 fn choose(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+    choose_inner(listed, saves, name, difficulty)
+}
+
+fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
     let c = saves.iter().find(|c| c.row.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("{name} has no save file here any more."))?;
     check_roster_admission(listed, c)?;
     check_playable(c, name, difficulty)?;

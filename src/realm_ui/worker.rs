@@ -33,6 +33,10 @@ use roster_acts::RosterActs;
 use super::refusals::Subject;
 
 #[path = "worker_tcpip.rs"]
+#[cfg(test)]
+pub(crate) mod tcpip; // The TCP/IP game's worker (no realm)
+#[path = "worker_tcpip.rs"]
+#[cfg(not(test))]
 mod tcpip; // The TCP/IP game's worker (no realm)
 pub(super) use tcpip::local_looks;
 pub(super) use tcpip::Saves as TcpipSaves;

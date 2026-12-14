@@ -54,6 +54,30 @@ impl Writeback {
             slot.check_unchanged()?;
             Some(Mutex::new(slot))
         } else {
+            let path = &game.sink.path;
+            let pending_pair = {
+                let state = game.sink.lock();
+                if let Target::Native(target) = &state.target {
+                    super::stash_slot::pending_journal_path(path, &target.image.identity)
+                } else {
+                    None
+                }
+            };
+            if let Some(journal) = pending_pair {
+                // Never overwrite a character save while a paired shared-stash
+                // journal is still pending recovery in this directory.
+                match std::fs::symlink_metadata(&journal) {
+                    Ok(_) => {
+                        return Err(invalid(format!(
+                            "An interrupted shared save journal ({}) is pending in this directory. \
+                             Reopen with shared stash enabled to recover it before playing.",
+                            journal.display()
+                        )));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
             None
         };
         Ok(Arc::new(Self {

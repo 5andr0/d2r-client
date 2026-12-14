@@ -62,7 +62,7 @@ pub(super) fn update(index: usize, enabled: bool) -> io::Result<[bool; 3]> {
 
 // Serialize the entire read/modify/rename across clients. Lock a stable
 // sibling because the settings file itself is atomically replaced.
-fn writer(dir: &Path) -> io::Result<File> {
+pub(crate) fn writer(dir: &Path) -> io::Result<File> {
     let path = dir.join("chronicle-preferences.lock");
     for attempt in 0..=10 {
         match OpenOptions::new()
@@ -91,7 +91,7 @@ fn writer(dir: &Path) -> io::Result<File> {
     unreachable!()
 }
 
-fn update_in(dir: &Path, index: usize, enabled: bool) -> io::Result<[bool; 3]> {
+pub(crate) fn update_in(dir: &Path, index: usize, enabled: bool) -> io::Result<[bool; 3]> {
     let _guards = pin(dir, true)?;
     let _writer = writer(dir)?;
     let path = dir.join(NAME);
@@ -164,7 +164,7 @@ fn load(path: &Path) -> io::Result<Map<String, Value>> {
     }
 }
 
-fn read_in(dir: &Path) -> io::Result<[bool; 3]> {
+pub(crate) fn read_in(dir: &Path) -> io::Result<[bool; 3]> {
     let _guards = pin(dir, false)?;
     let fields = load(&dir.join(NAME))?;
     Ok(switches(&fields))
@@ -194,12 +194,32 @@ fn save(dir: &Path, path: &Path, fields: &Map<String, Value>) -> io::Result<()> 
         file.write_all(&serde_json::to_vec_pretty(fields)?)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        move_through(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+fn move_through(source: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain([0]).collect()
+    }
+    let from = wide(source);
+    let to = wide(path);
+    // MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8) flushes the
+    // atomic directory swap before returning so power loss cannot revert it.
+    // SAFETY: both NUL-terminated buffers stay live across the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1 | 8) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

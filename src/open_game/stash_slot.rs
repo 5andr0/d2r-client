@@ -12,6 +12,15 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLast
 const SOFT: &str = "ModernSharedStashSoftCoreV2.d2i";
 const HARD: &str = "ModernSharedStashHardCoreV2.d2i";
 
+pub(super) fn pending_journal_path(character: &Path, identity: &Identity) -> Option<PathBuf> {
+    if identity.edition != 3 || identity.mode & !0x44 != 0 || !character.is_absolute() {
+        return None;
+    }
+    let hardcore = identity.mode & 4 != 0;
+    let stash = character.with_file_name(if hardcore { HARD } else { SOFT });
+    Some(super::sibling(&stash, "pair"))
+}
+
 #[repr(C)]
 #[derive(Default, PartialEq, Eq)]
 struct FileId {

@@ -1,6 +1,9 @@
 //! Session-scoped Chronicle projection. Only the server's player masks drive cosmetics.
 #[cfg(test)]
 mod bytes_regression;
+#[cfg(test)]
+pub(crate) mod preferences;
+#[cfg(not(test))]
 mod preferences;
 #[cfg(test)]
 pub(crate) use preferences::with_synthetic_preferences;
@@ -268,6 +271,22 @@ impl RewardSender for Session {
 #[cfg(test)]
 pub(crate) fn seed_restore_inputs(desired: [bool; 3], unlocked: [bool; 3]) {
     seed_restore(desired, unlocked, Vec::new());
+}
+
+#[cfg(test)]
+pub(crate) fn seed_synthetic_view_for_test(unlocked: [bool; 3]) {
+    let (generation, bytes, pending) = shared_session::current().unwrap();
+    let tables = d2_tables::TxtSaveTables::default();
+    shared_session::chronicle(|cache| {
+        cache
+            .refresh(generation, bytes, pending, |raw| {
+                let rows = d2_save::stash::Stash::parse_native(raw, &tables)?.chronicle_entries()?;
+                Ok(project(rows, |_| None))
+            })
+            .unwrap();
+        cache.unlocked = Some(unlocked);
+    })
+    .unwrap();
 }
 
 #[cfg(d2r_private_overlay)]
