@@ -9304,6 +9304,8 @@ impl PlayNetwork {
             let _end_first = publisher.end_first();
             let mut warlock_starts = crate::cast_sounds::WarlockStartSounds::default();
             let mut remote_wards = crate::cast_sounds::RemoteWardSounds::default();
+            #[cfg(all(windows, feature = "world"))]
+            let mut custom_loot_sounds = crate::loot::sounds::CustomSoundPlayer::new();
             let mut published = None;
             #[cfg(feature = "world")]
             let mut receipts = crate::wire::chat_view::overhead_receipts::OverheadReceipts::default();
@@ -9326,6 +9328,12 @@ impl PlayNetwork {
                 }
                 for name in ui_sound_rx.drain() {
                     net.sounds.play_resolved(&name);
+                }
+                #[cfg(all(windows, feature = "world"))]
+                for filename in ui_sound_rx.take_custom_loot() {
+                    if net.sounds.audible() {
+                        custom_loot_sounds.play(&filename);
+                    }
                 }
                 for (item, back) in ui_sound_rx.take_carries() {
                     net.sounds.panel_carry(item, back, &net.world.items); // items: the panel's local pick / put-back

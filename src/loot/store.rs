@@ -92,7 +92,7 @@ struct Flags {
     extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
-fn directory() -> Result<PathBuf, String> {
+pub(super) fn directory() -> Result<PathBuf, String> {
     d2r_ui::options::store::file::settings_dir()
         .ok_or_else(|| "No client settings directory".to_owned())
 }
@@ -107,7 +107,7 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 
 // Pin every directory against replacement, starting at a local drive root.
 // In particular, never follow a junction when creating a missing descendant.
-fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+pub(super) fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
     let mut parts = dir.components();
     if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
         || parts.next() != Some(Component::RootDir)

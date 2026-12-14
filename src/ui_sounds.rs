@@ -149,13 +149,95 @@ pub(crate) fn loot_alert_row(key: &str) -> Option<&'static str> {
     LOOT_ALERT_ROWS.iter().copied().find(|row| row.eq_ignore_ascii_case(key))
 }
 
+/// Validated sound target in a loot filter rule (`advanced.json`, PlugY or BH `item.filter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LootSoundSpec<'a> {
+    /// Installed `sounds.txt` row identifier (1..=128 ASCII letters, digits or underscores).
+    Installed(&'a str),
+    /// Plain audio filename (`.wav` or `.flac`) resolved directly in the loot config folder.
+    CustomFile(&'a str),
+}
+
+/// Validate a loot filter sound identifier: either an installed `sounds.txt` key or a plain
+/// `.wav`/`.flac` filename without directory components, traversal or reserved Windows names.
+pub(crate) fn validate_loot_sound_spec(value: &str) -> Result<LootSoundSpec<'_>, String> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(
+            "expected an installed sound key or a .wav/.flac filename (1-128 ASCII characters)"
+                .into(),
+        );
+    }
+    if value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Ok(LootSoundSpec::Installed(value));
+    }
+    if is_custom_loot_sound(value) {
+        return Ok(LootSoundSpec::CustomFile(value));
+    }
+    Err(
+        "expected an installed sound key or a plain .wav/.flac filename in the loot config folder"
+            .into(),
+    )
+}
+
+/// Whether `value` is a safe plain custom audio filename (`.wav` or `.flac`, no paths or traversal).
+pub(crate) fn is_custom_loot_sound(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 128
+        || value.starts_with('.')
+        || value.contains("..")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let Some((stem, ext)) = value.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || !(ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("flac")) {
+        return false;
+    }
+    let base = stem.split('.').next().unwrap_or_default();
+    !is_windows_reserved_name(base)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// One queued UI sound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCue {
     /// A clicked button's installed layout `sound` (ui `FrameOut::sounds`).
     Layout(String),
-    /// A fresh drop matched an explicit loot filter sound.
+    /// A fresh drop matched an explicit loot filter installed sound key.
     LootAlert(&'static str),
+    /// A fresh drop matched an explicit loot filter custom audio filename in the settings folder.
+    LootCustom(String),
     /// The gold dialog's confirm of a stash withdraw or deposit (amount above 0, clamped to the published maximum).
     StashGoldAccepted,
     /// items: the inventory panel's local carry of this item began (`back` false) or ended with a click on its
@@ -181,15 +263,23 @@ impl UiSoundSender {
         }
     }
 
-    /// Queue distinct alert rows in first-drop order. No layout aliases or file paths.
+    /// Queue distinct alert rows or custom audio filenames in first-drop order. No layout aliases or paths.
     /// The caller supplies only fresh drops, so a later batch may play the same cue again.
     pub fn loot_alerts(&self, keys: Vec<String>) {
-        let mut sent = Vec::new();
+        let mut sent_rows = Vec::new();
+        let mut sent_custom = Vec::new();
         for key in keys {
-            let Some(row) = loot_alert_row(&key) else { continue };
-            if !sent.contains(&row) {
-                sent.push(row);
-                let _ = self.0.send(UiCue::LootAlert(row));
+            if let Some(row) = loot_alert_row(&key) {
+                if !sent_rows.contains(&row) {
+                    sent_rows.push(row);
+                    let _ = self.0.send(UiCue::LootAlert(row));
+                }
+            } else if is_custom_loot_sound(&key) {
+                let lower = key.to_ascii_lowercase();
+                if !sent_custom.contains(&lower) {
+                    sent_custom.push(lower);
+                    let _ = self.0.send(UiCue::LootCustom(key));
+                }
             }
         }
     }
@@ -218,6 +308,8 @@ pub struct UiSoundReceiver {
     said: HashSet<String>,
     /// items: the carry changes of the last drains (item, back), until the item route takes them
     carries: Vec<(u32, bool)>,
+    /// Custom loot filter sound filenames queued during the last drains.
+    custom_loot: Vec<String>,
 }
 
 /// A connected sender / receiver pair; the receiver honours [`OFF_ENV`].
@@ -227,7 +319,7 @@ pub fn channel() -> (UiSoundSender, UiSoundReceiver) {
 
 fn channel_with(off: bool) -> (UiSoundSender, UiSoundReceiver) {
     let (tx, rx) = mpsc::channel();
-    (UiSoundSender(tx), UiSoundReceiver { rx, off, said: HashSet::new(), carries: Vec::new() })
+    (UiSoundSender(tx), UiSoundReceiver { rx, off, said: HashSet::new(), carries: Vec::new(), custom_loot: Vec::new() })
 }
 
 impl UiSoundReceiver {
@@ -241,6 +333,10 @@ impl UiSoundReceiver {
             }
             if let UiCue::ItemCarry { item, back } = cue {
                 self.carries.push((item, back));
+                continue;
+            }
+            if let UiCue::LootCustom(filename) = cue {
+                self.custom_loot.push(filename);
                 continue;
             }
             match sound_of(&cue) {
@@ -260,6 +356,11 @@ impl UiSoundReceiver {
     pub fn take_carries(&mut self) -> Vec<(u32, bool)> {
         std::mem::take(&mut self.carries)
     }
+
+    /// Custom loot filter audio filenames [`Self::drain`] met, in queue order. Off: none.
+    pub fn take_custom_loot(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.custom_loot)
+    }
 }
 
 /// The sounds.txt row of one cue, or why it does not play from the UI route. A short layout name plays its
@@ -272,6 +373,7 @@ pub fn sound_of(cue: &UiCue) -> Result<&str, String> {
         UiCue::Layout(name) => Ok(LAYOUT_ALIASES.iter().find(|(short, _)| *short == name.as_str()).map_or(name.as_str(), |&(_, row)| row)),
         UiCue::LootAlert(row) if LOOT_ALERT_ROWS.contains(row) => Ok(*row),
         UiCue::LootAlert(_) => Err("ui sounds: unsupported loot alert".to_owned()),
+        UiCue::LootCustom(_) => Err("ui sounds: custom loot sound plays through the loot sound player".to_owned()),
         UiCue::StashGoldAccepted => Ok(STASH_GOLD_SOUND),
         UiCue::ItemCarry { .. } => Err("ui sounds: an item carry plays through the item route".to_owned()),
         UiCue::AutoGoldPickup(tier) => Ok(AUTO_GOLD_PICKUP_SOUNDS[(*tier).min(3)]),
@@ -318,10 +420,30 @@ mod tests {
         let (tx, mut rx) = channel_with(true);
         tx.stash_gold_accepted();
         tx.item_carry(7, false);
+        tx.loot_alerts(vec!["item_rune".into(), "ding.wav".into()]);
         assert!(rx.drain().is_empty(), "off");
         assert!(rx.take_carries().is_empty(), "off");
+        assert!(rx.take_custom_loot().is_empty(), "off");
         drop(rx);
         tx.frame(&["cursor_close_window_hd".to_owned()]);
+    }
+
+    #[test]
+    fn loot_alerts_route_installed_rows_and_custom_files_separately() {
+        let (tx, mut rx) = channel_with(false);
+        tx.loot_alerts(vec![
+            "item_rune".into(),
+            "ITEM_RUNE".into(),
+            "ding.wav".into(),
+            "DING.WAV".into(),
+            "../evil.wav".into(),
+            "drop.mp3".into(),
+            "high-rune.flac".into(),
+            "unlisted_row".into(),
+        ]);
+        assert_eq!(rx.drain(), vec!["item_rune".to_owned()]);
+        assert_eq!(rx.take_custom_loot(), vec!["ding.wav".to_owned(), "high-rune.flac".to_owned()]);
+        assert!(rx.take_custom_loot().is_empty());
     }
 
     /// Mixer fixture (authored WAVE and rows, not game data): the drained names start one 2D voice each on the item

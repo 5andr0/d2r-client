@@ -688,9 +688,7 @@ impl Filter {
                 Action::Unrendered
             }
             "sound" => {
-                if s.len() > 128 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err("expected installed sound key".into());
-                }
+                super::sounds::validate_spec(s)?;
                 Action::Sound(s.into())
             }
             "glow" => Action::Glow(boolean(s)?),
@@ -1030,6 +1028,12 @@ mod tests {
             "SetName {Red}",
             "SetName {Name",
             "Sound ../file",
+            "Sound ../ding.wav",
+            "Sound sub/ding.wav",
+            "Sound C:\\ding.wav",
+            "Sound .hidden.wav",
+            "Sound ding.ogg",
+            "Sound CON.wav",
             "Glow maybe",
             "Rarity Elite",
             "Quality Magic",

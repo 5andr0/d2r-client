@@ -608,14 +608,7 @@ impl Action {
                 }
                 key if key.starts_with("SOUND-") => {
                     let sound = &raw[6..];
-                    if sound.is_empty()
-                        || sound.len() > 128
-                        || !sound
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    {
-                        return Err("expected an installed sound key".into());
-                    }
+                    super::sounds::validate_spec(sound)?;
                     a.sound = Some(sound.into());
                 }
                 key => {
@@ -959,6 +952,12 @@ mod tests {
             "[]: %NAME",
             "[]: {hint}",
             "[]: %SOUND-../x%",
+            "[]: %SOUND-../ding.wav%",
+            "[]: %SOUND-sub/ding.wav%",
+            "[]: %SOUND-C:\\ding.wav%",
+            "[]: %SOUND-.hidden.wav%",
+            "[]: %SOUND-ding.mp3%",
+            "[]: %SOUND-NUL.flac%",
             "[]: %notify-7%",
         ] {
             let cfg = format!("ItemDisplay[]:\nItemDisplay{bad}");

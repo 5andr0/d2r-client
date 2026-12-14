@@ -10,6 +10,7 @@ pub mod bh;
 pub mod facts;
 pub mod native;
 pub mod plugy;
+pub mod sounds;
 pub mod store;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,11 +220,12 @@ impl Runtime {
     }
 }
 
-// Up to four requests per update. A key without an installed alert row never
-// plays, so it takes no slot. At the limit, drop a request the sender would
-// deduplicate anyway before evicting a distinct cue.
+// Up to four requests per update. An unlisted row key never plays, so it takes
+// no slot; installed alert rows and valid custom filenames both queue here. At
+// the limit, drop a request the sender would deduplicate anyway before evicting
+// a distinct cue.
 fn queue_sound(queue: &mut VecDeque<String>, sound: &str) {
-    if crate::ui_sounds::loot_alert_row(sound).is_none() {
+    if !sounds::is_playable(sound) {
         return;
     }
     if queue.len() == ALERT_LIMIT {

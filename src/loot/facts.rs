@@ -221,11 +221,44 @@ impl Tables {
             };
             out.categories.insert(t.get(row, "Name").into(), category);
         }
-        let by_type: HashMap<_, _> = types
+        let type_meta: HashMap<&str, (&str, &str, &str)> = types
             .rows
             .iter()
-            .map(|r| (types.get(r, "Code"), types.get(r, "UICategory")))
+            .map(|r| {
+                (
+                    types.get(r, "Code"),
+                    (
+                        types.get(r, "UICategory"),
+                        types.get(r, "Equiv1"),
+                        types.get(r, "Equiv2"),
+                    ),
+                )
+            })
             .collect();
+        // Subtypes such as Crafted Sunder Charm (`csch`, Equiv1 `char`) can leave their own
+        // `UICategory` blank and inherit it from their ancestor type row.
+        let resolve_type_cat = |start: &str| -> &str {
+            let mut stack = vec![start];
+            let mut seen = HashSet::new();
+            while let Some(code) = stack.pop() {
+                if code.is_empty() || !seen.insert(code) {
+                    continue;
+                }
+                let Some(&(cat, eq1, eq2)) = type_meta.get(code) else {
+                    continue;
+                };
+                if !matches!(cat, "" | "Null") {
+                    return cat;
+                }
+                if !eq2.is_empty() {
+                    stack.push(eq2);
+                }
+                if !eq1.is_empty() {
+                    stack.push(eq1);
+                }
+            }
+            ""
+        };
         for kind in [ItemTable::Armor, ItemTable::Weapons, ItemTable::Misc] {
             let Some(t) = read(kind.path()).filter(|t| t.has("UICatOverride")) else {
                 continue;
@@ -233,7 +266,7 @@ impl Tables {
             let bases = out.bases.entry(kind).or_default();
             for row in &t.rows {
                 let key = match t.get(row, "UICatOverride") {
-                    "" => by_type.get(t.get(row, "type")).copied().unwrap_or_default(),
+                    "" => resolve_type_cat(t.get(row, "type")),
                     value => value,
                 };
                 let code = t.get(row, "code");
@@ -419,12 +452,12 @@ mod tests {
     fn installed_columns_control_category_ancestry_overrides_and_tier() {
         let tables = Tables::read(|path| {
             let bytes: &[u8] = match path {
-                ITEMTYPES => b"Code\tUICategory\nring\trings\ntpot\tthrow\n",
+                ITEMTYPES => b"Code\tUICategory\tEquiv1\tEquiv2\nring\trings\t\t\ntpot\tthrow\t\t\nchar\tcharm\tmisc\t\ncsch\t\tchar\t\n",
                 ITEMSTATCOST => b"*ID\tdescfunc\tSave Param Bits\n0\t1\t\n1\t0\t\n2\t1\t3\n",
                 "data/global/excel/itemuicategories.txt" =>
-                    b"Name\tisEquipment\tParentCategory\tQualityFilter\nrings\t1\tacce\t0\nacce\t1\tNull\t0\nthrow\t1\tweap\t1\nweap\t1\tNull\t1\nrunes\t0\tmisc\t0\nmisc\t0\tNull\t0\n",
+                    b"Name\tisEquipment\tParentCategory\tQualityFilter\nrings\t1\tacce\t0\nacce\t1\tNull\t0\nthrow\t1\tweap\t1\nweap\t1\tNull\t1\nrunes\t0\tmisc\t0\ncharm\t0\tmisc\t0\nmisc\t0\tNull\t0\n",
                 p if p == ItemTable::Misc.path() =>
-                    b"code\ttype\tUICatOverride\nrin\tring\t\nr01\tring\trunes\nxxx\tring\tNull\n",
+                    b"code\ttype\tUICatOverride\nrin\tring\t\nr01\tring\trunes\ncs2\tcsch\t\nxxx\tring\tNull\n",
                 p if p == ItemTable::Weapons.path() => b"code\ttype\tUICatOverride\ngps\ttpot\t\n",
                 _ => return None,
             };
@@ -450,6 +483,9 @@ mod tests {
         let rune = classify(ItemTable::Misc, "r01");
         assert_eq!(rune.categories, ["runes", "misc"]);
         assert_eq!(rune.equipment, Some(false));
+        let sunder = classify(ItemTable::Misc, "cs2");
+        assert_eq!(sunder.categories, ["charm", "misc"]);
+        assert_eq!(sunder.equipment, Some(false));
         assert!(!tables.bases[&ItemTable::Misc].contains_key("xxx"));
         let thrown = classify(ItemTable::Weapons, "gps");
         assert_eq!(thrown.categories, ["throw", "weap"]);
@@ -457,5 +493,70 @@ mod tests {
         assert_eq!(rarity(HoverQuality::Inferior), Some("lowQuality"));
         assert_eq!(rarity(HoverQuality::Superior), Some("hiQuality"));
         assert_eq!(rarity(HoverQuality::Crafted), None);
+    }
+
+    #[test]
+    fn installed_tables_expose_all_classic_and_d2r_item_codes_as_three_char_ascii() {
+        let c = d2r_assets::casc::CascSource::locate()
+            .unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let c = std::cell::RefCell::new(c);
+        let read = |rel: &str| c.borrow_mut().read_raw(rel).ok().map(|b| Tsv::parse(&b));
+        let tables = Tables::read(&read);
+
+        let codes_of = |path: &str| -> Vec<(String, String, String)> {
+            let t = read(path).unwrap_or_else(|| panic!("missing {path}"));
+            t.rows
+                .iter()
+                .filter_map(|r| {
+                    let code = t.get(r, "code").trim();
+                    if code.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        code.to_owned(),
+                        t.get(r, "name").trim().to_owned(),
+                        t.get(r, "type").trim().to_owned(),
+                    ))
+                })
+                .collect()
+        };
+
+        let weapons = codes_of(ItemTable::Weapons.path());
+        let armor = codes_of(ItemTable::Armor.path());
+        let misc = codes_of(ItemTable::Misc.path());
+
+        assert_eq!(weapons.len(), 306, "weapons.txt code count");
+        assert!(armor.len() >= 217, "armor.txt code count: {}", armor.len());
+        assert!(misc.len() >= 168, "misc.txt code count: {}", misc.len());
+
+        // Every code across weapons/armor/misc must be 3 lowercase ASCII alphanumerics so BH/PlugY/JSON match uniformly.
+        for (table, list) in [("weapons", &weapons), ("armor", &armor), ("misc", &misc)] {
+            for (code, name, _) in list {
+                assert!(
+                    code.len() == 3
+                        && code
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                    "{table} unexpected code {code:?} ({name})"
+                );
+            }
+        }
+
+        // Verify key classic 1.14d and D2R 3.4 additions exist in the installed tables.
+        let has = |list: &[(String, String, String)], want: &str| list.iter().any(|(c, _, _)| c == want);
+        assert!(has(&weapons, "7cr") && has(&weapons, "amf"));
+        assert!(has(&armor, "uit") && has(&armor, "wa1") && has(&armor, "waf"));
+        assert!(has(&misc, "gld") && has(&misc, "r33") && has(&misc, "cm3") && has(&misc, "cjw") && has(&misc, "xa1") && has(&misc, "ua1") && has(&misc, "um1"));
+
+        // Verify D2R 3.4 category classification through Tables::read (including Equiv1 fallback for cs2).
+        assert!(
+            tables.bases[&ItemTable::Armor].contains_key("wa1"),
+            "wa1 should resolve a UI category"
+        );
+        assert_eq!(
+            tables.bases[&ItemTable::Misc].get("cs2").map(String::as_str),
+            Some("charm"),
+            "cs2 should inherit charm UI category via csch -> char"
+        );
     }
 }

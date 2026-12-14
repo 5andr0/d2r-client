@@ -768,3 +768,120 @@ fn tint_only_and_missing_json_actions_keep_independent_plugin_actions() {
         }
     }
 }
+
+#[test]
+fn custom_sound_filenames_flow_from_all_three_filter_formats_to_mixer() {
+    use d2r_audio::mix::Mixer;
+    use std::sync::{Arc, Mutex};
+
+    let dir = std::env::temp_dir().join(format!("d2r-loot-int-sounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Minimal valid stereo 16-bit PCM WAV (44.1 kHz, 1024 frames).
+    let wav = |amp: i16| {
+        let frames = 1024u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0002_0001, 44_100, 176_400, 0x0010_0004] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(frames * 4).to_le_bytes());
+        for i in 0..frames {
+            let s = if (i / 16) % 2 == 0 { amp } else { -amp };
+            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    };
+    std::fs::write(dir.join("high_rune.wav"), wav(10_000)).unwrap();
+    std::fs::write(dir.join("drop-alert.wav"), wav(8_000)).unwrap();
+
+    let (tx, mut rx) = crate::ui_sounds::channel();
+    let mixer = Arc::new(Mutex::new(Mixer::new(48_000, [8, 8])));
+    let mut player = sounds::CustomSoundPlayer::new();
+
+    for (json, plugin_src, expected) in [
+        (
+            br#"{"rules":[{"when":{"code":"r30"},"sound":"high_rune.wav"}]}"#.as_slice(),
+            "Show\n Code r30\n Sound item_rune",
+            "high_rune.wav",
+        ),
+        (
+            br#"{"rules":[]}"#.as_slice(),
+            "Show\n Code r30\n Sound drop-alert.wav",
+            "drop-alert.wav",
+        ),
+        (
+            br#"{"rules":[]}"#.as_slice(),
+            "ItemDisplay[r30]: %RED%%NAME%%SOUND-high_rune.wav%",
+            "high_rune.wav",
+        ),
+    ] {
+        let mut rt = filtered(json, store::Plugin::parse(plugin_src.as_bytes()).unwrap());
+        let items = [drop_at(701, 1, "r30", "Ber Rune")];
+        rt.update(&items, Some(&snapshot(&items)), Instant::now());
+        let queued = rt.take_sounds();
+        assert_eq!(queued, [expected], "{plugin_src}");
+        tx.loot_alerts(queued);
+        assert!(rx.drain().is_empty());
+        let custom = rx.take_custom_loot();
+        assert_eq!(custom, [expected]);
+        for file in custom {
+            assert!(player.play_in(&dir, &mixer, &file), "{file}");
+        }
+    }
+    assert_eq!(mixer.lock().unwrap().active(), 3);
+    let pcm = mixer.lock().unwrap().pull(256).unwrap();
+    assert!(pcm.iter().any(|x| x.abs() > 1e-3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn classic_114d_and_d2r_34_item_codes_match_across_all_filter_formats() {
+    let cases = [
+        // Classic 1.14d codes preserved identically in D2R 3.4
+        ("uit", "Monarch", true, vec!["shld", "armo"], vec!["shlds", "armo"]),
+        ("r30", "Ber Rune", false, vec!["rune", "sock"], vec!["runes", "misc"]),
+        ("cm3", "Grand Charm", false, vec!["lcha", "char", "misc"], vec!["charm", "misc"]),
+        // D2R 3.4 additions: Warlock grimoire, Colossal Jewel, Worldstone Shard, Uber/Material, Crafted Sunder
+        ("wa1", "Old Book", true, vec!["grim", "shld", "warl", "armo"], vec!["warlo", "armo"]),
+        ("waf", "Blasphemous Grimoire", true, vec!["grim", "shld", "warl", "armo"], vec!["warlo", "armo"]),
+        ("cjw", "Colossal Jewel", false, vec!["cjwl", "jewl", "sock"], vec!["jewel", "misc"]),
+        ("cs2", "Latent Sunder Charm", false, vec!["csch", "char", "misc"], vec!["charm", "misc"]),
+        ("xa1", "Western Worldstone Shard", false, vec!["misc"], vec!["misc"]),
+        ("ua1", "Ancient Statue", false, vec!["misc"], vec!["misc"]),
+        ("um1", "Latent Material", false, vec!["misc"], vec!["misc"]),
+    ];
+
+    for (code, name, equipment, types, categories) in cases {
+        let facts = Facts {
+            code: code.into(),
+            name: name.into(),
+            equipment: Some(equipment),
+            types: types.into_iter().map(str::to_owned).collect(),
+            categories: categories.into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        let native = native::Profile {
+            name: "Audit".into(),
+            rules: vec![native::Rule::for_code("Hide", code, equipment, false).unwrap()],
+        };
+        assert!(!native.visible(&facts), "native code {code}");
+
+        let json = format!(r#"{{"rules":[{{"when":{{"code":"{code}"}},"show":true,"glow":true}}]}}"#);
+        let adv = advanced::Script::parse(json.as_bytes()).unwrap();
+        assert!(adv.evaluate(&facts).glow, "advanced.json code {code}");
+
+        let plugy = format!("Show\n Code {code}\n Glow True");
+        let pf = plugy::Filter::parse(plugy.as_bytes()).unwrap();
+        assert!(pf.evaluate(&facts).is_some_and(|o| o.glow), "PlugY code {code}");
+
+        let bh = format!("ItemDisplay[{code}]: %NAME%%GLOW%");
+        let bf = bh::Filter::parse(bh.as_bytes()).unwrap();
+        assert!(bf.evaluate(&facts).is_some_and(|o| o.glow), "BH code {code}");
+    }
+}

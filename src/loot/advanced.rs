@@ -315,17 +315,10 @@ impl Rule {
         {
             return Err("expected show, name, alert, sound, glow or color".into());
         }
-        // Only a row identifier reaches the installed sound lookup. Never accept a file name.
+        // Accept either an installed sounds.txt key or a plain .wav/.flac filename
+        // resolved directly inside the loot filter config directory.
         if let Some(key) = &self.sound {
-            if key.is_empty()
-                || key.len() > 128
-                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(
-                    "expected an installed sound key (1-128 ASCII letters, digits or underscores)"
-                        .into(),
-                );
-            }
+            super::sounds::validate_spec(key)?;
         }
         if self
             .color
@@ -784,6 +777,8 @@ mod tests {
             r#""name":"%dark_green%name""#,
             r#""name":"%color:dark_green%name""#,
             r#""sound":"item_gold""#,
+            r#""sound":"ding.wav""#,
+            r#""sound":"high-rune_1.flac""#,
         ] {
             let json = format!(r#"{{"rules":[{{"when":{{}},{action}}}]}}"#);
             assert_ne!(
@@ -797,8 +792,13 @@ mod tests {
     fn malformed_or_oversize_scripts_are_rejected() {
         for rule in [
             r#"{"when":{},"sound":"../item_gold"}"#,
+            r#"{"when":{},"sound":"../ding.wav"}"#,
+            r#"{"when":{},"sound":"sub/ding.wav"}"#,
             r#"{"when":{},"sound":"C:\\alert.wav"}"#,
-            r#"{"when":{},"sound":"ding.wav"}"#,
+            r#"{"when":{},"sound":".hidden.wav"}"#,
+            r#"{"when":{},"sound":"foo..bar.wav"}"#,
+            r#"{"when":{},"sound":"CON.wav"}"#,
+            r#"{"when":{},"sound":"ding.mp3"}"#,
             r#"{"when":{},"sound":"%name"}"#,
             r#"{"when":{},"sound":""}"#,
             r#"{"when":{},"glow":1}"#,

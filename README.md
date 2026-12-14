@@ -37,7 +37,9 @@ See [3.4 save setup](docs/native-play.md#play-a-34-character-locally) before pla
 
 For custom options use `Play.cmd --help`. `Play.cmd --tcpip --d2r --shared-stash` selects 3.4
 TCP/IP with shared stash and `Play.cmd --server HOST` selects a 1.14d realm. See the [play guide](docs/native-play.md)
-for package checks, private realm setup and direct client commands.
+for package checks, private realm setup and direct client commands, and the
+[Loot filter guide](docs/loot-filter.md) for in-game filter profiles, PlugY and BH external filter
+files, glow highlights and custom drop sounds.
 
 **Upgrading from loose 1.14d saves?** Extract the ZIP into a fresh folder. With the client
 closed, copy your own loose `.d2s` files into `1.14d-saves` beside `d2r-client.exe`.

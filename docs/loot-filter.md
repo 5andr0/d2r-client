@@ -1,5 +1,7 @@
 # Loot filters
 
+> **Note:** The in-game **Loot Filter** panel edits native `.fltr` show/hide profiles and does not yet expose all advanced loot-filter settings. All advanced features — label colors, renames, local chat alerts, glow pillars and drop bursts, weighted rules, stat predicates and custom drop sounds — work right now when supplied externally through `item.filter` (compatible with the **PlugY LootFilter** plugin config format and **BH** `ItemDisplay` syntax) and/or `advanced.json` in your settings folder.
+
 Press **Esc** in game and choose **Loot Filter**, or press **L** while the pause menu is open. Release the mouse buttons first and use L without modifiers. On first use, both filter switches are off.
 
 In **Options > Controls**, assign **Loot Filter Screen** to open the panel during play and **Show Items (Unfiltered)** to reveal hidden drops for picking. Click a Key 1 or Key 2 cell, then press the desired key or mouse button. Esc cancels a pending assignment. Click **Apply** to keep changes or **Discard** to revert them. Backslash works as a fallback only when both unfiltered slots are empty and the key is free.
@@ -46,8 +48,9 @@ In Windows Explorer, paste `%USERPROFILE%\.d2r-client` into the address bar. A n
 | --- | --- | --- |
 | `loot.fltr` | Active native profile | Yes |
 | `loot-settings.json` | Alternate profiles and both enable switches | Yes |
-| `item.filter` | One PlugY-style or BH-style text filter | No |
+| `item.filter` | One PlugY LootFilter or BH `ItemDisplay` text filter | No |
 | `advanced.json` | Optional JSON rules | No |
+| `*.wav`, `*.flac` | Optional custom drop sound files referenced by filter rules | No |
 
 To try an example, check **advanced.json** in the footer and **Save** first. This switch applies **both** external files independently of the native checkbox. The external files are shared across profiles. Write the example as UTF-8 without a BOM under the exact filename shown. Check that your editor did not append `.txt`. Choose **Reload** and confirm. Look for **Reloaded**, then check a new drop. You can use either file alone.
 
@@ -71,9 +74,9 @@ Preserve your edits, close all clients and back up the entire settings folder. I
 
 ## Two alternatives for item.filter
 
-Use one syntax per file. A line beginning with `ItemDisplay` followed by `[` selects the BH reader for the entire file. Indentation and whitespace before the bracket are allowed. With no such line, the client uses the PlugY-style reader. A BH parse error does not trigger a retry as PlugY. Both readers support a subset of their respective formats. The examples below show items with at least four confirmed sockets, color the name gold and the count blue, and request a glow and a rune cue on a fresh drop.
+The client supports existing **PlugY LootFilter** (`d2lootfilter`) configuration files as well as **BH** `.cfg` `ItemDisplay` filters. Use one syntax per file. A line beginning with `ItemDisplay` followed by `[` selects the BH reader for the entire file. Indentation and whitespace before the bracket are allowed. With no such line, the client uses the PlugY LootFilter reader. A BH parse error does not trigger a retry as PlugY. Both readers support a subset of their respective formats. The examples below show items with at least four confirmed sockets, color the name gold and the count blue, and request a glow and a rune cue on a fresh drop.
 
-### PlugY-style Show (dschu012)
+### PlugY LootFilter format (`d2lootfilter` by dschu012)
 
 ```text
 Show
@@ -150,7 +153,7 @@ Only confirmed item data participates. Crafted and tempered items have no resolv
 
 Supply at least one action. `show` overrides visibility with a boolean. `name` replaces the ground label and `alert` supplies notification text. Omitted actions have no effect. A rule can also specify a sound, glow or color on its own.
 
-- `sound` selects an installed `sounds.txt` row such as `item_gold`. Use 1-128 ASCII letters, digits or underscores. Only the keys listed below can play. File paths, extensions and template substitutions are rejected.
+- `sound` selects either an installed `sounds.txt` row such as `item_gold` (1–128 ASCII letters, digits or underscores; only the keys listed below play) or a custom `.wav` / `.flac` filename placed directly in the loot filter config folder (such as `"high_rune.wav"`). Directory paths, traversal (`..`), drive letters, symlinks/junctions and template substitutions are rejected.
 - `glow` requests a highlight when true. It defaults to false.
 - `color` sets the starting label color. Choose `white`, `red`, `green`, `blue`, `gold`, `gray` (or `grey`), `orange`, `yellow`, `black`, `tan`, `darkgreen` (or `dark_green`) or `purple`. Names are case-insensitive.
 
@@ -202,9 +205,9 @@ The total starts at zero. Missing values or arithmetic overflow make the total u
 
 Only fresh drops trigger notifications and sounds. The client keeps up to four alerts for five seconds and queues up to four sound requests per update. Repeated keys in the same batch play once. A hidden drop can still request an alert or sound.
 
-**Glow** marks a visible item with a pillar of light while it stays on the ground and matches the filter. If the item matches when it first drops, Glow also requests a single burst when it lands. This happens automatically with `"glow": true`, PlugY `Glow True` or BH `%GLOW%`. Both effects require a ground item the client can render.
+**Glow** marks a visible item with a pillar of light while it stays on the ground and matches the filter. When a matching item first drops, the arrival flash/burst and the persistent light pillar start together immediately on drop flight and continue seamlessly through landing until the item is picked up. This happens automatically with `"glow": true`, PlugY `Glow True` or BH `%GLOW%`. Both effects require a ground item the client can render.
 
-Joining a game, reloading filters or switching profiles can reveal a pillar on an existing item. The same applies if its quality or other details arrive late. None of these events triggers a landing burst, filter alert or filter sound. Dropping a held item or retrying a refused pickup also skips these cues.
+Joining a game, reloading filters or switching profiles can reveal a pillar on an existing item. The same applies if its quality or other details arrive late. None of these events triggers an arrival burst, filter alert or filter sound. Dropping a held item or retrying a refused pickup also skips these cues.
 
 To highlight unique items, use this complete example in `advanced.json`. It keeps matching items visible even if a native rule hides them.
 
@@ -216,14 +219,65 @@ To highlight unique items, use this complete example in `advanced.json`. It keep
 }
 ```
 
-If you already have JSON rules, insert the rule before any broader match in the existing `rules` array. Check **advanced.json** in the footer and **Save** any panel edits before choosing **Reload**. Confirm and look for **Reloaded**. To see the burst, look for a fresh drop that the client can immediately identify as unique.
+If you already have JSON rules, insert the rule before any broader match in the existing `rules` array. Check **advanced.json** in the footer and **Save** any panel edits before choosing **Reload**. Confirm and look for **Reloaded**. To see the arrival burst, look for a fresh drop that the client can immediately identify as unique.
 
-Use one of these installed one-shot sound keys in any of the three example formats. Playback ignores case.
+### Built-in sound keys
+
+Use any of these installed one-shot `sounds.txt` keys in `advanced.json`, PlugY `item.filter` or BH `item.filter`. Playback ignores case.
 
 - `item_gold`, `item_rune`, `item_gem`, `item_ring`, `item_amulet`, `item_charm`, `item_potion`, `item_scroll`
 - `cursor_select`, `cursor_identify_item`, `cursor_questdone`
 
-An unlisted identifier can pass syntax checks but produces no cue. If a listed sound is silent, check that UI sounds are enabled and test with a new matching drop. Custom audio files and paths are unsupported.
+An unlisted bare identifier can pass syntax checks but produces no cue. If a listed sound is silent, check that UI sounds and game audio are enabled and test with a new matching drop.
+
+### Custom sound files
+
+You can also play your own `.wav` (PCM RIFF/WAVE) or `.flac` audio files on matching drops. Place the audio files directly inside the **same folder as your loot filter config files** (`%USERPROFILE%\.d2r-client`, or your `D2R_SETTINGS_DIR` override) — next to `loot.fltr`, `item.filter` and `advanced.json`.
+
+Filename rules:
+
+- Plain filename only, 1–128 ASCII characters using letters, digits, `.`, `_` and `-` (for example `high_rune.wav` or `drop-alert.flac`).
+- Allowed extensions: `.wav` and `.flac` (case-insensitive).
+- Subdirectories, path separators (`/` or `\`), `..`, drive letters (`:`), leading dots, Windows reserved device names, symlinks/junctions and files over 16 MiB are rejected.
+- Decoded clips are cached in memory and refreshed automatically if the file changes on disk. Missing or corrupt files log once and are skipped safely without crashing or hitching the renderer.
+
+Examples across all three external formats:
+
+- `advanced.json`:
+
+```json
+{
+  "rules": [
+    {"when": {"code": "r30"}, "show": true, "glow": true, "sound": "high_rune.wav"}
+  ]
+}
+```
+
+- PlugY `item.filter`:
+
+```text
+Show
+    Code r30
+    Glow True
+    Sound high_rune.wav
+```
+
+- BH `item.filter`:
+
+```text
+ItemDisplay[r30]: %RED%%NAME%%GLOW%%SOUND-high_rune.wav%
+```
+
+## 1.14d vs D2R 3.4 item codes
+
+All classic Diablo II 1.14d three-letter item codes are preserved unchanged in Diablo II: Resurrected 3.4 (build `95032`): zero codes were renamed or removed across `weapons.txt` (306 codes), `armor.txt` (202 classic codes) and `misc.txt` (151 classic codes). Existing 1.14d PlugY and BH filters therefore match classic bases identically in both 1.14d and 3.4 sessions.
+
+D2R 3.4 adds new three-letter codes (no new weapons):
+
+- **`armor.txt` (+15):** Warlock grimoires `wa1`–`waf` (item type `grim`, Normal/Exceptional/Elite tiers).
+- **`misc.txt` (+18):** Worldstone Shards `xa1`–`xa5`, Uber Ancient Summon Materials `ua1`–`ua5`, Uber Ancient Upgrade Materials `um1`–`um6`, Colossal Jewel `cjw` (item type `cjwl`), and Crafted Sunder Charm `cs2` (item type `csch`; the six original Sunder Charms reuse the classic Grand Charm code `cm3`).
+
+The client resolves item codes, item types and UI categories dynamically from the active session's tables, so both 1.14d and D2R 3.4 codes work in native `.fltr`, `advanced.json`, PlugY `item.filter` and BH `item.filter`.
 
 ## File limits
 
@@ -234,5 +288,12 @@ An unlisted identifier can pass syntax checks but produces no cue. If a listed s
 | PlugY-style | 256 KiB | 1,024 blocks, 8,192 directives, 2,048 bytes per directive, 64 conditions and 16 actions per rule, 1,024 Weight actions after style expansion |
 | BH | 512 KiB | 4,096 rules, 4,096 bytes per rule line |
 | JSON extensions | 128 KiB | 256 rules, 32 stat conditions per rule |
+| Custom sound files | 16 MiB | Plain `.wav` / `.flac` filename in the loot config folder (up to 60 s decoded at 48 kHz) |
 
 These readers interpret data only. They do not run plugin code. Unsupported directives can reject the entire file. When adapting a larger filter, start with one matching rule and reload after each addition.
+
+## Credits & Thanks
+
+A huge thank you to **dschu012**, author of the PlugY LootFilter plugin ([d2lootfilter](https://github.com/dschu012/d2lootfilter), MIT), whose clear, expressive filter syntax and documentation inspired our PlugY `item.filter` support and made decades of community loot filters usable here.
+
+Thank you as well to the **BH / slashdiablo-maphack** contributors for documenting the `ItemDisplay` format, and to the wider **Diablo II modding community** (including The Phrozen Keep) for keeping item tables, filter conventions and game knowledge open and well documented.
