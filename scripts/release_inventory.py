@@ -74,8 +74,8 @@ READER = "casc-reader-rs"
 CLIENT_DEPENDENCIES = {
     "crates/d2r-client.exe.txt": "08f9d29a61cbc93f51f9af9f940f3fcb0d3dbf4fc8fdd0551eb285447c250756",
     "crates/d2r-realm.exe.txt": "f4fd3b3369469483be877ad11aed944758afc8fef3b057b76a7cbfa6825b47a9",
-    "crates/dxbc-shader-translator.exe.txt": "bf0488ff818fe68ebd457c3af8f38b24e9c51a751aca190c6eb791f68bd3f2f5",
-    "crate-licences.txt": "8c2ba79086cfa680f57ebf00b74313955e712fe4a4b508a4c303ebff494b0733",
+    "crates/dxbc-shader-translator.exe.txt": "c5d3082bae467f22c9c74f70f5e9bd00545980a11c251c947f5711414541044e",
+    "crate-licences.txt": "a5caa1aba276498f4c2b8b1c73a42a519b65f4d1698243ae39dc71e8f6f99b51",
 }
 # The fixed first paragraph identifies d2r-client.exe as the sole MPL user.
 MPL_PREAMBLE_SHA256 = "8585828681d6a8bffd3bef22899c5083ab6c036d362203ae7de82b24c490304a"
@@ -98,8 +98,8 @@ SERVER_NOTICES = {
     "notices/d2-server/NOTICE.md": "3e91f97b4ab299aef142240d8eabcdafad727b42daf22e08dfac09d18e5ea9e4",
     "notices/d2-proto/NOTICE.md": "6cd79cd289b2347b374aebae55046228133ab519cf40cb4d25cd9cd7ac69cd3b",
     "notices/casc-reader-rs/NOTICE.md": "1d71464e2db2f82225aca92cbc32824a596e195564d3c816894d046b56527409",
-    "crates.txt": "81271c7eebf51ad3db8f783cfa4830596706ff644f8332e14e2c3b9c0c7d086f",
-    "crate-licences.txt": "ea478c0999403938c8147d999247d11dd5e9b2513b5967fb8d7181d2aae4e5b2",
+    "crates.txt": "823b18940e8b43b41fd739912aacb0578127609348c4697cad8486935fdd55fc",
+    "crate-licences.txt": "0ca20e2123e1b3773284c9408623e6c6b0c8e12001b3f32eafc9c0cc2fcb1843",
 }
 
 
