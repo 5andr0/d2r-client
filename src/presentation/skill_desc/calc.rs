@@ -210,7 +210,7 @@ impl Parser<'_> {
                     }
                     let lower = name.to_ascii_lowercase();
                     return match (lower.as_str(), codes.as_slice()) {
-                        ("skill", [c]) => Some(Expr::Skill(target, c.clone())),
+                        ("skill" | "sksrc", [c]) => Some(Expr::Skill(target, c.clone())),
                         ("miss", [c]) => Some(Expr::Missile(target, c.clone())),
                         ("sklvl", [a, b]) => Some(Expr::SkillAt(target, a.clone(), b.clone())),
                         ("stat", [c]) => Some(Expr::Stat(target, c.clone())),
@@ -277,6 +277,7 @@ mod tests {
             Box::new(Expr::Code("par8".into())),
         )));
         assert_eq!(parse("sklvl('Holy Fire'.ln56.edmn)"), Some(Expr::SkillAt("Holy Fire".into(), "ln56".into(), "edmn".into())));
+        assert_eq!(parse("sksrc('Enhanced Entropy'.lvl)"), Some(Expr::Skill("Enhanced Entropy".into(), "lvl".into())));
         assert_eq!(parse("min(ln12,24)"), Some(Expr::Call("min".into(), vec![Expr::Code("ln12".into()), Expr::Num(24)])));
         assert_eq!(parse(""), None);
         assert_eq!(parse("1+"), None);

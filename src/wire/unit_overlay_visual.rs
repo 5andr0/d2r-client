@@ -204,7 +204,18 @@ pub fn state_commands(
         r.path.eq_ignore_ascii_case(&legacy_path)
     };
     let held = |r: &super::state_overlays::OverlayRef| {
-        HOLDS.iter().copied().find(|a| matches_asset(a, r))
+        HOLDS.iter().copied().find(|a| matches_asset(a, r)).or_else(|| {
+            let bind_ground = match cue {
+                Cue::Set { unit: (1, _), state: 207, .. } => {
+                    d2r_render::map_particles::castapi::monfx::warlock_demon::confirmed_bind_ground(207)
+                }
+                Cue::Off { unit: (1, _), state: 207, .. } => {
+                    d2r_render::map_particles::castapi::monfx::warlock_demon::ground_asset().copied()
+                }
+                _ => None,
+            };
+            bind_ground.filter(|a| matches_asset(a, r))
+        })
     };
     let once = |r: &super::state_overlays::OverlayRef| {
         OVERLAY_ASSETS.iter().copied().find(|a| matches_asset(a, r))

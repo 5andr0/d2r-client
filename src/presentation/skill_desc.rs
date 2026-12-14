@@ -8,16 +8,15 @@
 //!   `data/local/lng/strings/skills.json` (line templates, skill names) and `ui.json` (`scrollbooktext`).
 //! - Formula IDs 0..=72 correspond to `skillcalc.txt` rows `ln12` through `skpt`. Skill references use the
 //!   referenced skill's total level. Missile references use the current skill level.
-//! - D2R-only codes: public documentation, D2R Data Guide (locbones.github.io/D2R_DataGuide, `#SkillCalc`):
-//!   `ln91` = par9 + (lvl-1)*pa10, `dm91` (par9, pa10), `ln21` = pa11 + (lvl-1)*pa12, `dm21` (pa11, pa12), `par9`
-//!   and `pa10`..`pa20` = Param9..Param20, `clc5`..`clc9` / `clc0` = calc5..calc10, `pst6`..`ps14` =
-//!   passivecalc6..14 (HYPOTHESIS by name past `pst1`/`clc5` which the guide lists), `pnma` / `pxma` "Physical Damage
-//!   Min/Max (Skill Only)", `pnms` / `pxms` the same in 256ths. The exact calculation excluding weapon damage
-//!   remains tentative.
-//! - Line functions: public documentation, D2R Data Guide `#SkillDesc`: 18 (texta alone; installed use: the golem
-//!   synergy names; HYPOTHESIS, the guide does not list 18), 36 (calca / calcb: texta when the result is 1, else
-//!   textb), 40 (colour code calca, textb into texta), 56 (item quantity into texta), 74 (calca), 75 (calca, calcb),
-//!   76 (textb, calca), 77 (textb, calca, calcb).
+//! - D2R-only codes: installed `skillcalc.txt` & `misscalc.txt`, plus public documentation (D2R Data Guide
+//!   `#SkillCalc`): `ln91` = par9 + (lvl-1)*pa10, `dm91`, `ln21`, `dm21`, `ln43`/`ln65`/`ln87`/`ln92`,
+//!   `dm43`/`dm65`/`dm87`/`dm92`, `par9` and `pa10`..`pa20` = Param9..Param20, `clc5`..`clc9`/`clc0` =
+//!   calc5..calc10, `pst6`..`ps14` = passivecalc6..14, `m1nm`..`m3xm` = elemental damage min/max for
+//!   `descmissile1..3` with elemental mastery, `miss.rad` = missile `Radius` formula, `pnma`/`pxma`
+//!   "Physical Damage Min/Max (Skill Only)", `pnms`/`pxms` in 256ths.
+//! - Line functions: public documentation, D2R Data Guide `#SkillDesc`: 18 (texta alone), 36 (calca / calcb:
+//!   texta when the result is 1, else textb), 40 (colour code calca, textb into texta), 56 (item quantity into
+//!   texta), 74 (calca), 75 (calca, calcb), 76 (textb, calca), 77 (textb, calca, calcb), 79 (textb, calca / calcb).
 //! - The tree and bar show desc and dsc2 lines in reverse file order and dsc3 lines in file order. For example,
 //!   Blizzard shows Casting Delay before Duration and Cold Damage before Mana Cost. Fractions display one decimal.
 //!
@@ -28,10 +27,9 @@
 //!   (skilldesc3) at base rank zero. Use red at maximum rank or below `reqlevel`, white otherwise.
 //! - Charged skills show StrSkill117 "(item)" with their charge rank. Truncate fractions to one decimal.
 //!
-//! UNRESOLVED (the line is left out, never guessed): line functions 12, 13, 31, 34, 41, 78, 79 and others not
-//! listed; a formula that reads a character stat (`stat()`), `rand`, a kick skill's physical damage, an unlisted D2R
-//! code (`mair`, `sctk`, `m1nm`..`m3xm`, `ln43`..`dm92`), the missile code `rad`, an unbalanced formula in
-//! the installed data (Inferno Sentry, Summon Defiler), or an unknown rank or mastery input.
+//! UNRESOLVED (the line is left out, never guessed): line functions 12, 13, 31, 34, 41, 78 and others not
+//! listed; a formula that reads a character stat (`stat()`), `rand`, a kick skill's physical damage, `sctk`,
+//! an unbalanced formula in the installed data (Inferno Sentry, Summon Defiler), or an unknown rank or mastery input.
 
 pub(crate) mod calc;
 
@@ -163,6 +161,7 @@ struct SkillRow {
 struct MissileRow {
     params: [i64; 5],
     range: i64,
+    radius: Option<Expr>,
     elem: Elemental,
 }
 
@@ -282,6 +281,7 @@ impl SkillDescTable {
             t.missiles.push(MissileRow {
                 params: nums(missiles, row, ["Param1", "Param2", "Param3", "Param4", "Param5"]),
                 range: num(missiles.get(row, "Range")),
+                radius: expr(missiles, row, "Radius"),
                 elem: Elemental::parse(
                     missiles, row,
                     ["MinELev1", "MinELev2", "MinELev3", "MinELev4", "MinELev5"],
@@ -582,6 +582,11 @@ impl SkillDescTable {
                 ]),
                 tint,
             ),
+            79 => {
+                let a = required(&line.calca)?;
+                let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
+                (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), Arg::Num(ratio(a, b))]), tint)
+            }
             _ => return None,
         };
         Some(TipLine { text, tint })
@@ -839,6 +844,14 @@ impl Eval<'_> {
             "dm91" => dm(8, 9),
             "ln21" => ln(10, 11),
             "dm21" => dm(10, 11),
+            "ln43" => ln(12, 13),
+            "dm43" => dm(12, 13),
+            "ln65" => ln(14, 15),
+            "dm65" => dm(14, 15),
+            "ln87" => ln(16, 17),
+            "dm87" => dm(16, 17),
+            "ln92" => ln(18, 19),
+            "dm92" => dm(18, 19),
             c if c.len() == 4 && c.starts_with("par") && c.as_bytes()[3].is_ascii_digit() && c.as_bytes()[3] != b'0' => {
                 p(usize::from(c.as_bytes()[3] - b'1'))
             }
@@ -882,7 +895,8 @@ impl Eval<'_> {
                 }
             }
             "m1en" | "m2en" | "m3en" | "m1ex" | "m2ex" | "m3ex" | "m1el" | "m2el" | "m3el" | "m1rn" | "m2rn" | "m3rn"
-            | "m1eo" | "m2eo" | "me3o" | "m1ey" | "m2ey" | "me3y" => {
+            | "m1eo" | "m2eo" | "me3o" | "m1ey" | "m2ey" | "me3y"
+            | "m1nm" | "m2nm" | "m3nm" | "m1xm" | "m2xm" | "m3xm" => {
                 if l <= 0 {
                     return Ok(0);
                 }
@@ -898,12 +912,14 @@ impl Eval<'_> {
                     _ => &code[2..],
                 };
                 match kind {
-                    "en" => self.missile_elemental(m, s, l, false)? >> 8,
-                    "ex" => self.missile_elemental(m, s, l, true)? >> 8,
+                    "en" => self.missile_elemental(m, s, l, false, false)? >> 8,
+                    "ex" => self.missile_elemental(m, s, l, true, false)? >> 8,
+                    "nm" => self.missile_elemental(m, s, l, false, true)? >> 8,
+                    "xm" => self.missile_elemental(m, s, l, true, true)? >> 8,
                     "el" => self.missile_length(m, l),
                     "rn" => self.t.missiles[m].range,
-                    "eo" => self.missile_elemental(m, s, l, false)?,
-                    _ => self.missile_elemental(m, s, l, true)?,
+                    "eo" => self.missile_elemental(m, s, l, false, false)?,
+                    _ => self.missile_elemental(m, s, l, true, false)?,
                 }
             }
             "edns" => self.elemental(s, l, false, false)?,
@@ -946,15 +962,19 @@ impl Eval<'_> {
         })
     }
 
-    fn missile_elemental(&self, m: usize, owner: usize, level: i64, max: bool) -> Result<i64, Unresolved> {
+    fn missile_elemental(&self, m: usize, owner: usize, level: i64, max: bool, mastery: bool) -> Result<i64, Unresolved> {
         let e = &self.t.missiles[m].elem;
         let (base, lev) = if max { (e.max, &e.max_lev) } else { (e.min, &e.min_lev) };
-        let mut n = base + bonus_by_level(level, lev);
+        let mut n = (base + bonus_by_level(level, lev)) << e.hit_shift;
         if let Some(sym) = &e.sym {
             let b = self.eval(sym, Target::Missile(m), owner, level)?;
             n += apply_ratio(n, b, 100);
         }
-        Ok(n << e.hit_shift)
+        if mastery && let Some(i) = mastery_index(&e.etype) {
+            let m = self.inputs.mastery[i].ok_or(Unresolved::Mastery(i))?;
+            n += apply_ratio(n, i64::from(m), 100);
+        }
+        Ok(n)
     }
 
     fn missile_length(&self, m: usize, level: i64) -> i64 {
@@ -968,13 +988,17 @@ impl Eval<'_> {
         Ok(match code {
             "par1" | "par2" | "par3" | "par4" | "par5" => row.params[usize::from(code.as_bytes()[3] - b'1')],
             "lvl" => level,
-            "edmn" => self.missile_elemental(m, owner, level, false)? >> 8,
-            "edmx" => self.missile_elemental(m, owner, level, true)? >> 8,
+            "edmn" => self.missile_elemental(m, owner, level, false, false)? >> 8,
+            "edmx" => self.missile_elemental(m, owner, level, true, false)? >> 8,
             "edln" => self.missile_length(m, level),
-            "edns" => self.missile_elemental(m, owner, level, false)?,
-            "edxs" => self.missile_elemental(m, owner, level, true)?,
+            "edns" => self.missile_elemental(m, owner, level, false, false)?,
+            "edxs" => self.missile_elemental(m, owner, level, true, false)?,
             // The installed missiles.txt has no LevRange column, so range is constant.
             "rang" => row.range,
+            "rad" => match &row.radius {
+                Some(e) => self.eval(e, Target::Missile(m), owner, level)?,
+                None => 0,
+            },
             other => return Err(Unresolved::Code(format!("miss.{other}"))),
         })
     }

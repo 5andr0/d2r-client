@@ -278,4 +278,55 @@ mod tests {
         held.apply(&reset[0]);
         assert!(held.commands().is_empty());
     }
+
+    #[test]
+    fn installed_warlock_debuff_and_link_state_holds_emit_and_cut() {
+        d2r_assets::gamefiles::require();
+        let mut world = ClientWorld::new("Owner");
+        // Fallen (class 19, living demon enemy) receiving Warlock target/link states.
+        assign(&mut world, 19, mode::NEUTRAL);
+        let owner = OverlayRecipient::Monster { id: ID, spawn: 1 };
+        for (state, overlay_id, overlay_name) in [
+            (199u8, 299u16, "hexbanedebuff"),
+            (201, 300, "hexsyphondebuff"),
+            (207, 305, "warlockdemontorso"),
+            (210, 311, "healthlink"),
+            (212, 307, "death_mark"),
+            (215, 305, "warlockdemontorso"),
+            (217, 313, "hexpurgedebuff"),
+        ] {
+            let mut cues = StateCues::default();
+            let set = receive(
+                &mut cues,
+                &world,
+                StateMessage::On {
+                    unit_type: 1,
+                    unit_id: ID,
+                    state,
+                },
+            );
+            let cmds = state_commands(&set, &world, |_| None);
+            assert!(
+                cmds.iter().any(|c| matches!(
+                    c,
+                    OverlayCommand::Hold(a) if a.owner == owner && a.asset.id == overlay_id && a.asset.name == overlay_name
+                )),
+                "state {state} missing Hold for {overlay_name} ({overlay_id}): {cmds:?}"
+            );
+            let off = receive(
+                &mut cues,
+                &world,
+                StateMessage::Off {
+                    unit_type: 1,
+                    unit_id: ID,
+                    state,
+                },
+            );
+            let cuts = state_commands(&off, &world, |_| None);
+            assert!(
+                cuts.iter().any(|c| matches!(c, OverlayCommand::Cut(o, id) if *o == owner && *id == overlay_id)),
+                "state {state} missing Cut for {overlay_name} ({overlay_id}): {cuts:?}"
+            );
+        }
+    }
 }

@@ -235,17 +235,69 @@ fn every_installed_description_line_resolves_or_is_listed() {
             }
         }
     }
-    let unexpected: Vec<_> = dropped.iter().filter(|(_, f)| [18, 36, 40, 74, 75, 76, 77].contains(f)).collect();
+    let unexpected: Vec<_> = dropped.iter().filter(|(_, f)| [18, 36, 40, 74, 75, 76, 77, 79].contains(f)).collect();
     let mut by_func = std::collections::BTreeMap::new();
     for (_, f) in &dropped {
         *by_func.entry(*f).or_insert(0) += 1;
     }
     eprintln!("coverage: {shown} shown, {} dropped by function {by_func:?}, unexpected {unexpected:?}", dropped.len());
-    // Supported functions may still drop a line on an UNRESOLVED input (module doc): the missile code `rad`, `mair`,
-    // `m1nm` / `m1xm`, `ln43`, the fractional literal `-6.25`, the two unbalanced installed formulas. 3.3 tables
-    // (2026-11-28): 1484 shown, 12 such lines.
-    assert!(shown >= 1484, "{shown}");
-    assert!(unexpected.len() <= 12, "{} of {shown} supported lines unresolved: {unexpected:?}", unexpected.len());
+    // Supported functions may still drop a line on an UNRESOLVED input: the fractional literal `-6.25`
+    // (Inferno Sentry) and the two unbalanced formulas on Summon Defiler.
+    assert!(shown >= 1497, "{shown}");
+    assert!(unexpected.len() <= 3, "{} of {shown} supported lines unresolved: {unexpected:?}", unexpected.len());
+}
+
+#[test]
+fn installed_warlock_tooltips_resolve_damage_radius_and_synergies() {
+    let (_, table) = installed();
+    let mut skills = LocalSkills::new();
+    skills.set_player(7, 7);
+    let ids: Vec<u16> = (373..=402).collect();
+    skills.on_packet(&SkillPacket::List {
+        unit_id: 7,
+        entries: ids.iter().map(|&skill| SkillEntry { skill, hard: 10 }).collect(),
+    });
+    for &skill in &ids {
+        skills.on_packet(&SkillPacket::Update {
+            unit_type: 0,
+            unit_id: 7,
+            skill,
+            hard: 10,
+            bonus: 0,
+            remove: false,
+        });
+    }
+    let inputs = SkillDescInputs::confirmed(&skills, [Some(0); 4], Some(50)).unwrap();
+    for &id in &ids {
+        let lines = table.lines(&inputs, id, TipKind::Tree).unwrap_or_else(|| panic!("warlock skill {id} missing tooltip"));
+        assert!(!lines.is_empty(), "warlock skill {id} empty tooltip");
+    }
+    // 382 Bind Demon: ln43 damage bonus and func 79 Death Mark synergy.
+    let bind_lines = table.lines(&inputs, 382, TipKind::Tree).unwrap();
+    let bind = texts(&bind_lines);
+    assert!(bind.iter().any(|l| l.contains("275") && l.contains("Damage")), "382 missing ln43 damage: {bind:?}");
+    assert!(bind.iter().any(|l| l.contains("Death Mark") && l.contains("+1%") && l.contains("Chance to Bind")), "382 missing func 79 synergy: {bind:?}");
+
+    // 385/386/389 Hexes: func 79 Eldritch Blast duration synergy (+0.2 seconds per level).
+    for id in [385u16, 386, 389] {
+        let hex_lines = table.lines(&inputs, id, TipKind::Tree).unwrap();
+        let hex = texts(&hex_lines);
+        assert!(hex.iter().any(|l| l.contains("Eldritch Blast") && l.contains("+0.2")), "{id} missing func 79 synergy: {hex:?}");
+    }
+
+    // 395 Miasma Bolt & 399 Miasma Chains: m1nm/m1xm average magic DPS and Enhanced Entropy radius.
+    for id in [395u16, 399] {
+        let tip_lines = table.lines(&inputs, id, TipKind::Tree).unwrap();
+        let tip = texts(&tip_lines);
+        assert!(tip.iter().any(|l| l.starts_with("Average Magic Damage:") && l.ends_with("per second")), "{id} missing m1nm/m1xm DPS: {tip:?}");
+        assert!(tip.iter().any(|l| l.contains("Miasma Radius: 4 Yards")), "{id} missing miss.rad: {tip:?}");
+    }
+
+    // 402 Abyss: (m1nm*25)/par1 DPS and sksrc('Enhanced Entropy'.lvl) radius (7 + 10/5 = 9 yards).
+    let abyss_lines = table.lines(&inputs, 402, TipKind::Tree).unwrap();
+    let abyss = texts(&abyss_lines);
+    assert!(abyss.iter().any(|l| l.starts_with("Average Magic Damage:") && l.ends_with("per second")), "402 missing m1nm/m1xm DPS: {abyss:?}");
+    assert!(abyss.iter().any(|l| l.contains("Radius: 9 yards")), "402 missing sksrc miss.rad: {abyss:?}");
 }
 
 
