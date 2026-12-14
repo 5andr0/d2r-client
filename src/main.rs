@@ -71,15 +71,21 @@ mod switch_env;
 fn main() {
     // SAFETY: this is the first operation, before any worker, option export or relaunch.
     unsafe { switch_env::initialize() };
-    if let Err(error) = run() {
-        eprintln!("d2r-client: {error}");
-        exit::raise_for_exit(); // The process end is not starved (`exit` note)
-        std::process::exit(1);
-    }
+    let prompt_on_exit = match run() {
+        Ok(prompt_on_exit) => prompt_on_exit,
+        Err(error) => {
+            eprintln!("d2r-client: {error}");
+            exit::raise_for_exit(); // The process end is not starved (`exit` note)
+            std::process::exit(1);
+        }
+    };
     if exit::begun() {
         exit::mark("main returns"); // The process end follows
     }
     exit::raise_for_exit(); // The process end is not starved (`exit` note)
+    if prompt_on_exit {
+        star_prompt::after_client_exit();
+    }
 }
 
 /// Classic game tickets carry a byte, but 1.14d only defines classes 0 through 6.
@@ -102,7 +108,7 @@ fn direct_play_and_attach_accept_only_classic_ticket_classes() {
 }
 
 fn direct_prompt_allowed(test_drivers: bool, set: impl Fn(&str) -> bool) -> bool {
-    star_prompt::allowed_by_env(test_drivers, set)
+    !set(realm_link::ENV) && star_prompt::allowed_by_env(test_drivers, set)
 }
 
 #[cfg(test)]
@@ -113,7 +119,9 @@ mod direct_prompt_tests {
     fn automation_never_requests_a_prompt() {
         assert!(direct_prompt_allowed(false, |_| false));
         assert!(!direct_prompt_allowed(true, |_| false));
-        for key in ["D2R_STOP_FILE", "D2R_CLIENT_EXIT_AFTER_WORLD_S", "D2R_CLIENT_FRAME_DUMP_DIR",
+        assert!(!direct_prompt_allowed(false, |name| name == realm_link::ENV));
+        for key in ["D2R_NO_STAR_PROMPT", "D2R_STOP_FILE", "D2R_CLIENT_EXIT_AFTER_WORLD_S",
+                    "D2R_CLIENT_FRAME_DUMP_DIR", "D2R_CLIENT_MOVE_SCRIPT",
                     "D2R_HAND", "D2R_REALM_LOOP", "D2R_TCPIP_AUTO",
                     "D2R_NATIVE_LIFECYCLE", "D2R_CLIENT_PROFILE"] {
             assert!(!direct_prompt_allowed(false, |name| name == key), "{key}");
@@ -121,7 +129,7 @@ mod direct_prompt_tests {
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     hang_report::install_from_env();
     let mut args = ruleset::startup_args()?;
@@ -179,7 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args == ["--version"] {
         println!("{} {}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(false);
     }
     if args.is_empty() || args == ["--help"] {
         println!("Usage: d2r-client <play|attach> ADDRESS GAME_HASH GAME_TOKEN CLASS CHARACTER");
@@ -194,7 +202,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("       d2r-client prepare-casts (feature world: converts this package's skill effects, no window)");
         println!("Enter the decimal game ticket returned by MCP_JOINGAME.");
         println!("Commands: walk X Y, run X Y, skill ID, cast X Y, cast-on TYPE ID, read, hud, items, monsters, quit.");
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some(d2r_bestiary_view::stage::VERB) {
@@ -203,7 +211,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("bestiary3d") {
-        return bestiary_check::run(&args[1..]); // cinema: headless check of the Bestiary render view
+        return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view
     }
     // The player entries ask for the local licence signal first; headless checks and test drivers do not.
     let checked_run = test_drivers || args.iter().any(|arg| arg == "--check");
@@ -212,31 +220,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ownership_check::require()?;
     }
     if args.first().map(String::as_str) == Some("cinema") {
-        return cinema::run(&args[1..]); // cinema
+        return cinema::run(&args[1..]).map(|()| false); // cinema
     }
     #[cfg(all(windows, feature = "world"))]
     if args.first().map(String::as_str) == Some("join-bench") {
-        return joinbench::run(&args[1..]); // Headless join timing
+        return joinbench::run(&args[1..]).map(|()| false); // Headless join timing
     }
     #[cfg(all(windows, feature = "world"))]
     if args.first().map(String::as_str) == Some(offline_stage::VERB) {
-        return offline_stage::run(&args[1..]); // The offline effect stage
+        return offline_stage::run(&args[1..]).map(|()| false); // The offline effect stage
     }
     #[cfg(all(windows, feature = "world"))]
     if args.first().map(String::as_str) == Some("frame-bench") {
-        return frame_bench::run(&args[1..]);
+        return frame_bench::run(&args[1..]).map(|()| false);
     }
     #[cfg(all(windows, feature = "world"))]
     if args.first().map(String::as_str) == Some("realm-replay") {
-        return realm_replay::run(&args[1..]);
+        return realm_replay::run(&args[1..]).map(|()| false);
     }
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("loadscreen-check") {
-        return loadscreen::check(&args[1..]); // Headless frames of the loading panel
+        return loadscreen::check(&args[1..]).map(|()| false); // Headless frames of the loading panel
     }
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some(prepare::VERB) {
-        return prepare::run(&args[1..]); // The skill effect entry, headless, then exit
+        return prepare::run(&args[1..]).map(|()| false); // The skill effect entry, headless, then exit
     }
     if args.first().map(String::as_str) == Some("realm") {
         return match realm_options {
@@ -245,12 +253,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
     }
     if args.first().map(String::as_str) == Some("lobby-shots") {
-        return realm_ui::lobby_shots::run(&args[1..]); // Headless GPU frames of the lobby screens
+        return realm_ui::lobby_shots::run(&args[1..]).map(|()| false); // Headless GPU frames of the lobby screens
     }
     if args == ["--ui-preview"] {
         play::open_assets()?;
         presentation::run_offline(presentation::Config::default())?;
-        return Ok(());
+        return Ok(false);
     }
 
     let [verb, address, hash, token, class, character] = args.as_slice() else {
@@ -307,35 +315,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Only the graphical ticket entry owns this invitation. The offline stage
         // also runs a presenter, but never comes through this branch.
         let played = play::run(session, world, test_drivers)?;
-        if cfg!(all(feature = "world", not(test))) && played
-            && direct_prompt_allowed(test_drivers, |name| env::var_os(name).is_some())
-        {
-            star_prompt::after_game();
+        if played && env::var_os(realm_link::ENV).is_some() {
+            println!("{}", realm_ui::GAME_COMPLETED);
         }
-        return Ok(());
+        let prompt_on_exit = cfg!(all(feature = "world", not(test)))
+            && played
+            && direct_prompt_allowed(test_drivers, |name| env::var_os(name).is_some());
+        return Ok(prompt_on_exit);
     }
     // `D2R_MOVE_SCRIPT=bloodmoor[:IDLE_SECONDS]` (or `watch:S` / `past:S`, the duo) runs the headless movement check
     // (`play::movement::script`) instead of the console.
     if let Ok(plan) = std::env::var("D2R_MOVE_SCRIPT") {
         if play::movement::duo::plan(&plan).is_some() {
-            return play::movement::duo::run(session, world, &plan);
+            return play::movement::duo::run(session, world, &plan).map(|()| false);
         }
         if play::movement::hold::plan(&plan).is_some() {
-            return play::movement::hold::run(session, world, &plan);
+            return play::movement::hold::run(session, world, &plan).map(|()| false);
         }
-        return play::movement::script::run(session, world, &plan);
+        return play::movement::script::run(session, world, &plan).map(|()| false);
     }
     // `D2R_PANELS_SCRIPT=1` runs the headless panels live check (`presentation::panels::live`).
     if std::env::var_os(presentation::panels::live::ENV).is_some() {
-        return presentation::panels::live::run(session, world);
+        return presentation::panels::live::run(session, world).map(|()| false);
     }
     // `D2R_CLIENT_UI_SCRIPT=menu` runs the headless menu check (`ui::script`).
     if let Ok(plan) = std::env::var("D2R_CLIENT_UI_SCRIPT") {
-        return ui::script::run(session, world, &plan);
+        return ui::script::run(session, world, &plan).map(|()| false);
     }
     // `D2R_WIRE_CONSOLE=1` runs the headless wire live check (`wire::console`).
     if std::env::var_os("D2R_WIRE_CONSOLE").is_some() {
-        return wire::console::run(session, world);
+        return wire::console::run(session, world).map(|()| false);
     }
     loop {
         let event = session
@@ -376,7 +385,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             ["read"] => {
                 let Some(event) = session.next_world_event()? else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 world.apply(&event);
                 drain_console_events(&mut world);
@@ -410,7 +419,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         session.send(command)?;
     }
     session.send(Command::Leave)?;
-    Ok(())
+    Ok(false)
 }
 
 fn drain_console_events(world: &mut world::ClientWorld) {

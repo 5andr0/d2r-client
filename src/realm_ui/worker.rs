@@ -412,6 +412,12 @@ impl Worker {
         let _ = self.commands.send(Cmd::Quit);
         self.thread.take().is_some_and(|thread| thread.join().is_ok())
     }
+
+    /// Stop the worker thread (including any local TCP/IP host) and confirm it joined without panicking.
+    pub(super) fn join_cleanly(&mut self) -> bool {
+        let _ = self.commands.send(Cmd::Quit);
+        self.thread.take().map_or(true, |thread| thread.join().is_ok())
+    }
 }
 
 impl Drop for Worker {

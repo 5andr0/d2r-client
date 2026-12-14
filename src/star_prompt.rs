@@ -1,5 +1,6 @@
-//! Optional GitHub invitation after an interactive game has finished.
-//! The realm window and direct graphical play own game completion and exclude unattended sessions.
+//! Optional GitHub invitation after the full client has closed following an interactive game.
+//! Leaving an in-game match back to Character Select or Lobby only marks this client session
+//! eligible; the prompt runs once right before process exit, never while the client window is open.
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod linux;
@@ -16,9 +17,11 @@ const PROMPT_TEXT: &str =
      You can add a star on the project page.";
 
 pub(crate) const UNATTENDED_ENVS: &[&str] = &[
+    "D2R_NO_STAR_PROMPT",
     "D2R_STOP_FILE",
     "D2R_CLIENT_EXIT_AFTER_WORLD_S",
     "D2R_CLIENT_FRAME_DUMP_DIR",
+    "D2R_CLIENT_MOVE_SCRIPT",
     "D2R_HAND",
     "D2R_REALM_LOOP",
     "D2R_TCPIP_AUTO",
@@ -30,27 +33,51 @@ pub(crate) fn allowed_by_env(test_drivers: bool, set: impl Fn(&str) -> bool) -> 
     !test_drivers && !UNATTENDED_ENVS.iter().copied().any(set)
 }
 
-/// Called on the UI thread after the game workers have drained and no owner window remains.
-pub(crate) fn after_game() {
-    after_game_on(0);
+/// Tracks whether this client process completed at least one interactive in-game session.
+/// Returning from a match to Character Select or Lobby only records eligibility without
+/// displaying any dialog; the prompt runs only after the full client has closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientExitPrompt {
+    played_game: bool,
 }
 
-/// Called on the UI thread after the game workers have drained, optionally owned by `owner`.
-pub(crate) fn after_game_on(owner: isize) {
+impl ClientExitPrompt {
+    pub(crate) fn record_game_completed(&mut self) {
+        self.played_game = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn played_game(&self) -> bool {
+        self.played_game
+    }
+
+    pub(crate) fn should_prompt_on_exit(self, allowed: bool) -> bool {
+        self.played_game && allowed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_client_exit(
+        self,
+        allowed: bool,
+        claim: impl FnOnce() -> bool,
+        ask: impl FnOnce() -> bool,
+        open: impl FnOnce(&'static str),
+    ) {
+        if self.should_prompt_on_exit(allowed) {
+            invite(claim, ask, open);
+        }
+    }
+}
+
+/// Called on the main thread right before process exit, after the client window,
+/// event loop, and game workers have completely closed.
+pub(crate) fn after_client_exit() {
     #[cfg(all(windows, not(test)))]
-    invite(state::claim, || win::ask(owner), win::open);
+    invite(state::claim, win::ask, win::open);
     #[cfg(all(target_os = "macos", not(test)))]
-    {
-        let _ = owner;
-        invite(state::claim, macos::ask, macos::open);
-    }
+    invite(state::claim, macos::ask, macos::open);
     #[cfg(all(unix, not(target_os = "macos"), not(test)))]
-    {
-        let _ = owner;
-        invite_if(linux::can_ask, state::claim, linux::ask, linux::open);
-    }
-    #[cfg(any(test, not(any(windows, unix))))]
-    let _ = owner;
+    invite_if(linux::can_ask, state::claim, linux::ask, linux::open);
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -79,9 +106,8 @@ mod win {
         IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TASKMODAL, MB_YESNO, MessageBoxW,
     };
 
-    pub(super) fn dialog_flags(owner: isize) -> u32 {
-        let modality = if owner == 0 { MB_TASKMODAL } else { 0 };
-        MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | modality
+    pub(super) fn dialog_flags() -> u32 {
+        MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TASKMODAL
     }
 
     pub(super) fn answered_yes(answer: i32) -> bool {
@@ -93,12 +119,13 @@ mod win {
     }
 
     #[cfg_attr(all(test, not(feature = "world")), allow(dead_code))]
-    pub(super) fn ask(owner: isize) -> bool {
+    pub(super) fn ask() -> bool {
         let title = wide(PROMPT_TITLE);
         let text = wide(PROMPT_TEXT);
         // SAFETY: Both strings are terminated and live through this synchronous call.
+        // Owner HWND is 0 (no owner) because the client window has already closed.
         let answer = unsafe {
-            MessageBoxW(owner, text.as_ptr(), title.as_ptr(), dialog_flags(owner))
+            MessageBoxW(0, text.as_ptr(), title.as_ptr(), dialog_flags())
         };
         answered_yes(answer)
     }
@@ -362,6 +389,106 @@ mod tests {
     }
 
     #[test]
+    fn returning_from_game_only_marks_eligibility_without_prompting() {
+        let mut session = ClientExitPrompt::default();
+        assert!(!session.played_game());
+
+        // Returning to Character Select or Lobby records eligibility in memory only.
+        session.record_game_completed();
+        assert!(session.played_game());
+
+        // Subsequent matches in the same client run keep eligibility set without prompting.
+        session.record_game_completed();
+        assert!(session.played_game());
+        assert!(session.should_prompt_on_exit(true));
+        assert!(!session.should_prompt_on_exit(false));
+    }
+
+    #[test]
+    fn exiting_client_after_playing_prompts_once_and_persists_across_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        #[cfg(windows)]
+        let base = std::env::temp_dir();
+        #[cfg(not(windows))]
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+
+        for accept in [true, false] {
+            let root = base.join(format!(
+                "star-client-exit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir(&root).unwrap();
+
+            let mut asks = 0usize;
+            let mut opened = Vec::new();
+
+            // Run 1: user plays a match, returns to Character Select, plays another, then exits client.
+            let mut run1 = ClientExitPrompt::default();
+            run1.record_game_completed();
+            run1.record_game_completed();
+            assert!(!state::marker_path(&root).exists());
+
+            run1.on_client_exit(
+                true,
+                || state::claim_in_dir(&root),
+                || {
+                    asks += 1;
+                    accept
+                },
+                |url| opened.push(url),
+            );
+            assert_eq!(asks, 1);
+            assert_eq!(opened.len(), usize::from(accept));
+            if accept {
+                assert_eq!(opened, [REPOSITORY]);
+            }
+            assert!(state::marker_path(&root).is_file());
+
+            // Run 2: new client process plays a match and exits; persisted marker suppresses prompting.
+            let mut run2 = ClientExitPrompt::default();
+            run2.record_game_completed();
+            run2.on_client_exit(
+                true,
+                || state::claim_in_dir(&root),
+                || panic!("must not prompt again once persisted"),
+                |_| panic!("must not open browser again once persisted"),
+            );
+            assert_eq!(asks, 1);
+
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn exiting_client_without_playing_never_prompts() {
+        let session = ClientExitPrompt::default();
+        assert!(!session.played_game());
+        assert!(!session.should_prompt_on_exit(true));
+        session.on_client_exit(
+            true,
+            || panic!("must not claim marker when no game was played"),
+            || panic!("must not show dialog when no game was played"),
+            |_| panic!("must not open browser when no game was played"),
+        );
+    }
+
+    #[test]
+    fn suppressed_client_exit_never_prompts_even_after_playing() {
+        let mut session = ClientExitPrompt::default();
+        session.record_game_completed();
+        assert!(!session.should_prompt_on_exit(false));
+        session.on_client_exit(
+            false,
+            || panic!("must not claim marker when suppressed"),
+            || panic!("must not show dialog when suppressed"),
+            |_| panic!("must not open browser when suppressed"),
+        );
+    }
+
+    #[test]
     fn unattended_environment_suppresses_prompt() {
         assert!(allowed_by_env(false, |_| false));
         assert!(!allowed_by_env(true, |_| false));
@@ -378,17 +505,11 @@ mod tests {
         };
         const MB_DEFMASK: u32 = 0x0F00;
 
-        let unowned = win::dialog_flags(0);
-        assert_ne!(unowned & MB_YESNO, 0);
-        assert_eq!(unowned & MB_DEFMASK, MB_DEFBUTTON2);
-        assert_ne!(unowned & MB_TASKMODAL, 0);
-        assert_ne!(unowned & MB_SETFOREGROUND, 0);
-
-        let owned = win::dialog_flags(0x1234);
-        assert_ne!(owned & MB_YESNO, 0);
-        assert_eq!(owned & MB_DEFMASK, MB_DEFBUTTON2);
-        assert_eq!(owned & MB_TASKMODAL, 0);
-        assert_ne!(owned & MB_SETFOREGROUND, 0);
+        let flags = win::dialog_flags();
+        assert_ne!(flags & MB_YESNO, 0);
+        assert_eq!(flags & MB_DEFMASK, MB_DEFBUTTON2);
+        assert_ne!(flags & MB_TASKMODAL, 0);
+        assert_ne!(flags & MB_SETFOREGROUND, 0);
 
         assert!(win::answered_yes(IDYES));
         for refused in [IDNO, IDCANCEL, 0, -1] {
@@ -589,7 +710,7 @@ mod tests {
                 || true,
                 || {
                     asked = true;
-                    win::ask(0)
+                    win::ask()
                 },
                 |url| panic!("default No selection must never open {url}"),
             );

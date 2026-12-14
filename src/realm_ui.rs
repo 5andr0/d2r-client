@@ -1050,15 +1050,15 @@ fn prepare_classic_itemstatcost() {
     }
 }
 
-pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--help") {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(false);
     }
     open(options(args)?)
 }
 
-pub(super) fn open(o: Options) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     if crate::ruleset::d2r() {
         if crate::ruleset::native_realm() {
             if !o.server_given || o.check.is_some() || o.credentials_stdin || o.tcpip != tcpip::Flags::default() {
@@ -1107,7 +1107,7 @@ pub(super) fn open(o: Options) -> Result<(), Box<dyn std::error::Error>> {
     };
     let server = if tcpip_game { "TCP/IP".to_string() } else { o.server };
     if let Some(dir) = check_dir {
-        return check(&dir, overlay, &layouts, worker, friend_auth, front.login, o.refusals);
+        return check(&dir, overlay, &layouts, worker, friend_auth, front.login, o.refusals).map(|()| false);
     }
     let (ui_tx, ui_rx) = crate::ui_sounds::channel();
     let sounds = Some(crate::item_sounds::ItemSounds::open());
@@ -1133,12 +1133,17 @@ pub(super) fn open(o: Options) -> Result<(), Box<dyn std::error::Error>> {
         // tcpip-mp 1212: only for a `--test-drivers` launch of the TCP/IP game
         tcpip_auto: (tcpip_game && crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed))
             .then(tcpip_auto::TcpipAuto::from_env).flatten(),
+        star_prompt: crate::star_prompt::ClientExitPrompt::default(),
         #[cfg(not(all(windows, feature = "world")))]
         child: None,
     };
     let event_result = event_loop.run_app(&mut app);
     app.cinema.leave_roster();
     app.retire_character_audio();
+    #[cfg(all(windows, feature = "world"))]
+    let embedded_fatal = app.embedded.as_ref().is_some_and(embedded::Embedded::has_fatal);
+    #[cfg(not(all(windows, feature = "world")))]
+    let embedded_fatal = false;
     #[cfg(all(windows, feature = "world"))]
     drop(app.embedded.take());
     #[cfg(all(windows, feature = "world"))]
@@ -1156,17 +1161,26 @@ pub(super) fn open(o: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(all(windows, feature = "world")))]
     if let Some(mut c) = app.child.take() {
-        let _ = c.child.wait();
+        let status = c.child.wait();
+        c.join_reader();
+        if matches!(status, Ok(s) if s.success()) && (c.completed || c.just_completed()) {
+            app.record_game_completed();
+        }
     }
-    match app.error {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
+    if let Some(e) = app.error.take() {
+        return Err(e.into());
     }
+    let allowed = !embedded_fatal && app.star_prompt_allowed();
+    let prompt_on_exit = app.star_prompt.should_prompt_on_exit(allowed) && app.worker.join_cleanly();
+    Ok(prompt_on_exit)
 }
 
 /// The line `d2r-client play` prints once the D2GS logon succeeded (`main.rs`, after `Session::connect`).
 #[cfg(not(all(windows, feature = "world")))]
 const GAME_CONNECTED: &str = "D2GS LoadSuccess";
+
+/// Control line printed by a realm-launched `d2r-client play` child when a presented game ends cleanly.
+pub(crate) const GAME_COMPLETED: &str = "D2R_PLAY_COMPLETED";
 
 /// A joined game's process: the C# launcher's command line, without the launcher's secrets. Its stdout is forwarded
 /// line by line; the D2GS logon line marks the game as connected.
@@ -1176,6 +1190,9 @@ struct GameProcess {
     child: Child,
     connected_rx: std::sync::mpsc::Receiver<()>,
     connected: bool,
+    completed_rx: std::sync::mpsc::Receiver<()>,
+    completed: bool,
+    reader: Option<std::thread::JoinHandle<()>>,
     link: crate::realm_link::RealmLink, // In-game chat and friends
 }
 
@@ -1198,14 +1215,19 @@ impl GameProcess {
             timing.split_spawned();
         }
         let (tx, connected_rx) = std::sync::mpsc::channel();
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
         let stdout = child.stdout.take().expect("piped");
         let (link_tx, link_rx) = std::sync::mpsc::channel();
         let link = crate::realm_link::RealmLink::new(child.stdin.take(), link_rx);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             use std::io::Write as _;
             let mut diagnostic = Some(std::io::stdout());
             for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(m) = crate::realm_link::ToRealm::decode(&line) { let _ = link_tx.send(m); continue; }
+                if line == GAME_COMPLETED {
+                    let _ = completed_tx.send(());
+                    continue;
+                }
                 if line.starts_with(GAME_CONNECTED) {
                     let _ = tx.send(());
                 }
@@ -1223,7 +1245,16 @@ impl GameProcess {
             let _ = writeln!(std::io::stderr(), "d2r-client realm: gameplay process {} started (realm pid {})",
                 child.id(), std::process::id());
         }
-        Ok(Self { generation: game.generation, child, connected_rx, connected: false, link })
+        Ok(Self {
+            generation: game.generation,
+            child,
+            connected_rx,
+            connected: false,
+            completed_rx,
+            completed: false,
+            reader: Some(reader),
+            link,
+        })
     }
 
     /// True once, when the D2GS logon line arrives.
@@ -1233,6 +1264,21 @@ impl GameProcess {
             return true;
         }
         false
+    }
+
+    /// True once, when the child reports a clean interactive game completion.
+    fn just_completed(&mut self) -> bool {
+        if !self.completed && self.completed_rx.try_recv().is_ok() {
+            self.completed = true;
+            return true;
+        }
+        false
+    }
+
+    fn join_reader(&mut self) {
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1463,9 +1509,31 @@ struct App {
     realm_loop: Option<realm_loop::RealmLoop>,
     /// tcpip-mp 1212: the unattended TCP/IP host / join (`D2R_TCPIP_AUTO`, test drivers only).
     tcpip_auto: Option<tcpip_auto::TcpipAuto>,
+    star_prompt: crate::star_prompt::ClientExitPrompt,
 }
 
 impl App {
+    pub(super) fn record_game_completed(&mut self) {
+        self.star_prompt.record_game_completed();
+    }
+
+    fn star_prompt_allowed(&self) -> bool {
+        #[cfg(all(windows, feature = "world"))]
+        let platform_ok = self.witness.is_none()
+            && self.realm_loop.is_none()
+            && !realm_loop::enabled();
+        #[cfg(not(all(windows, feature = "world")))]
+        let platform_ok = true;
+
+        !cfg!(test)
+            && self.error.is_none()
+            && platform_ok
+            && self.tcpip_auto.is_none()
+            && crate::star_prompt::allowed_by_env(
+                crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed),
+                |name| std::env::var_os(name).is_some(),
+            )
+    }
     #[cfg(all(windows, feature = "world"))]
     fn initial_surface(&mut self, window: Arc<Window>, checked_window: bool) -> Result<Gfx, String> {
         if !checked_window {
@@ -1827,14 +1895,25 @@ impl App {
                     g.window.set_minimized(true);
                 }
             }
-            if !matches!(c.child.try_wait(), Ok(None)) {
-                let connected = c.connected || c.just_connected();
-                let generation = c.generation;
-                self.child = None;
-                self.front.game_ended(generation, connected);
-                if let Some(g) = &self.gfx {
-                    g.window.set_minimized(false);
-                    g.window.focus_window();
+            match c.child.try_wait() {
+                Ok(None) => {}
+                status => {
+                    if matches!(status, Ok(Some(_))) {
+                        c.join_reader();
+                    }
+                    let connected = c.connected || c.just_connected();
+                    let completed = matches!(status, Ok(Some(s)) if s.success())
+                        && (c.completed || c.just_completed());
+                    let generation = c.generation;
+                    self.child = None;
+                    if completed {
+                        self.record_game_completed();
+                    }
+                    self.front.game_ended(generation, connected);
+                    if let Some(g) = &self.gfx {
+                        g.window.set_minimized(false);
+                        g.window.focus_window();
+                    }
                 }
             }
         }
@@ -3671,5 +3750,18 @@ mod tests {
         // Escape cleanly closes Difficulty Modal back to Character Select.
         f.resolve_play_difficulty(None);
         assert!(f.private_play.is_none() && f.screen == Screen::Select);
+    }
+
+    #[test]
+    fn star_prompt_never_triggers_inside_realm_window() {
+        let embedded = include_str!("realm_ui/embedded.rs");
+        assert!(
+            !embedded.contains("after_client_exit") && !embedded.contains("after_game"),
+            "embedded gameplay return must only record played_game, never show the star prompt",
+        );
+        assert!(
+            embedded.contains("app.record_game_completed()"),
+            "embedded gameplay completion must mark played_game for client exit",
+        );
     }
 }

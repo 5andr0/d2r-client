@@ -23,6 +23,16 @@ pub(super) fn claim() -> bool {
     claim_with(dir.as_deref().map(Path::new), claim_default)
 }
 
+#[cfg(test)]
+pub(super) fn claim_in_dir(dir: &Path) -> bool {
+    claim_with(Some(dir), || panic!("isolated test dir must not fall back to default paths"))
+}
+
+#[cfg(test)]
+pub(super) fn marker_path(dir: &Path) -> PathBuf {
+    dir.join(MARKER)
+}
+
 // Resolve neither home nor the installation when settings are isolated.
 fn claim_with(override_dir: Option<&Path>, default: impl FnOnce() -> bool) -> bool {
     match override_dir {

@@ -100,34 +100,6 @@ impl GameExit {
     }
 }
 
-fn window_hwnd(window: &Window) -> isize {
-    #[cfg(windows)]
-    {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            return win32.hwnd.get();
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = window;
-    0
-}
-
-fn interactive(app: &App) -> bool {
-    !cfg!(test)
-        && app.error.is_none()
-        && app.witness.is_none()
-        && app.realm_loop.is_none()
-        && app.tcpip_auto.is_none()
-        && !super::realm_loop::enabled()
-        && crate::star_prompt::allowed_by_env(
-            crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed),
-            |name| std::env::var_os(name).is_some(),
-        )
-}
-
 /// A realm-route D2GS 0xB4 refusal before GameFlags as a notice in the classic
 /// game text of its code. An open (TCP/IP) game presents it from its save sink (`worker_tcpip::notices`); any other
 /// logon failure keeps the generic Cannot Connect modal.
@@ -185,6 +157,10 @@ impl Embedded {
 
     pub(super) fn quit_ready(&self) -> bool {
         self.quit
+    }
+
+    pub(super) fn has_fatal(&self) -> bool {
+        self.fatal.is_some()
     }
 
     pub(super) fn relay(&mut self) -> Option<&mut RealmLink> {
@@ -315,8 +291,10 @@ impl Embedded {
                 }
                 self.returning = None;
                 // The worker has committed this exact return, including TCP/IP save retirement.
-                if prompt && self.fatal.is_none() && interactive(app) {
-                    crate::star_prompt::after_game_on(window_hwnd(self.window()));
+                // Never prompt while returning to Character Select or Lobby; only record
+                // eligibility so the prompt can appear after the full client closes.
+                if prompt && self.fatal.is_none() {
+                    app.record_game_completed();
                 }
                 if self.rearm_stage(app) {
                     if let Some(trace) = app.witness.as_mut() {
@@ -804,10 +782,10 @@ impl Embedded {
             Some(Completion::Quit) => {
                 let prompt = self.active.take().is_some_and(|run| run.exit.eligible())
                     || self.returning.take().is_some_and(|(_, _, prompt)| prompt);
-                // Native close bypasses GameEnded. Finish the terminal worker shutdown
-                // (including the TCP/IP host) before entering a modal dialog.
-                if prompt && self.fatal.is_none() && interactive(app) && app.worker.join_for_witness() {
-                    crate::star_prompt::after_game();
+                // Defer the star prompt until after the event loop, window, and worker
+                // (including any local TCP/IP host) have completely closed.
+                if prompt && self.fatal.is_none() {
+                    app.record_game_completed();
                 }
                 self.quit = true;
             }
@@ -910,6 +888,72 @@ mod game_exit_tests {
             failed.finish(&outcome);
             assert!(!failed.eligible());
         }
+    }
+
+    #[test]
+    fn return_to_character_select_records_played_game_without_prompting_until_client_exit() {
+        let mut client_exit = crate::star_prompt::ClientExitPrompt::default();
+        assert!(!client_exit.played_game());
+
+        // Returning to Character Select or Lobby from an in-game match only sets played_game.
+        for origin in [Origin::PrivatePlay, Origin::Lobby] {
+            let mut host = WindowSession::new(());
+            let id = host.accept((), origin).unwrap().id;
+            host.event(id, Event::LogonConfirmed);
+            host.event(id, Event::FirstWorldPresented);
+
+            let mut exit = GameExit::default();
+            exit.request(host.phase());
+            assert!(host.event(id, Event::SaveAndExit).complete.is_none());
+            assert!(host.event(id, Event::PresenterDrained).complete.is_none());
+            exit.finish(&AttachedNetworkOutcome::Ended { sent_leave: true });
+            assert_eq!(
+                host.event(id, Event::NetworkDrained).complete,
+                Some(Completion::Return { id, origin, connected: true }),
+            );
+            assert!(exit.eligible());
+
+            host.event(id, Event::RealmReady);
+            assert_eq!(host.phase(), Phase::Realm);
+            client_exit.record_game_completed();
+            assert!(client_exit.played_game());
+        }
+
+        // Only after the full client exits is the prompt eligible, and only once persisted.
+        let mut claimed = false;
+        let mut asks = 0usize;
+        client_exit.on_client_exit(
+            true,
+            || !std::mem::replace(&mut claimed, true),
+            || {
+                asks += 1;
+                false
+            },
+            |_| panic!("refusal must not open browser"),
+        );
+        assert_eq!(asks, 1);
+
+        let mut next_run = crate::star_prompt::ClientExitPrompt::default();
+        next_run.record_game_completed();
+        next_run.on_client_exit(
+            true,
+            || !std::mem::replace(&mut claimed, true),
+            || panic!("persisted marker must suppress subsequent runs"),
+            |_| panic!("unexpected browser"),
+        );
+    }
+
+    #[test]
+    fn closing_client_from_menus_without_playing_never_prompts() {
+        let client_exit = crate::star_prompt::ClientExitPrompt::default();
+        assert!(!client_exit.played_game());
+        assert!(!client_exit.should_prompt_on_exit(true));
+        client_exit.on_client_exit(
+            true,
+            || panic!("must not claim without a completed game"),
+            || panic!("must not ask without a completed game"),
+            |_| panic!("must not open browser without a completed game"),
+        );
     }
 }
 
