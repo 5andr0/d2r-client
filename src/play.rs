@@ -9113,19 +9113,8 @@ impl PlayNetwork {
         Ok((Self { publisher, actions, ui_sound_rx, world_units, world_casts, server_end_notice: false }, presenter, config))
     }
 
-    fn task(
-        self,
-        session: Session,
-        world: ClientWorld,
-        test_drivers: bool,
-        stopped_ref: &AtomicBool,
-    ) -> impl FnOnce() -> io::Result<()> + Send + '_ {
-        let run = self.task_with_leave(session, world, test_drivers, stopped_ref);
-        move || run().map(|_| ())
-    }
-
     // EOF and server termination also return Ok. Only a locally written Leave
-    // can confirm the standalone window's exit intent.
+    // can confirm a player-initiated exit rather than a remote disconnect.
     fn task_with_leave(
         self,
         session: Session,

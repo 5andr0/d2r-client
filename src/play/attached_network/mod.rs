@@ -39,7 +39,9 @@ pub(crate) enum AttachedNetworkOutcome {
     CancelledBeforeLogon,
     FaultBeforeD2gs,
     CancelledAfterLogon,
-    Ended,
+    /// The session loop returned cleanly; `sent_leave` distinguishes a local
+    /// Leave write from a remote server end (`0x06`, `0xB0`, `0xB4`, or EOF).
+    Ended { sent_leave: bool },
     Failed { phase: AttachedNetworkPhase, error: io::Error },
     Panicked,
 }
@@ -503,10 +505,10 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
     report.cleanup = Cleanup::Unverified(NetworkUnverified::Session);
     // tcpip-mp 1212: a `realm --test-drivers` launch arms the test drivers of the embedded world too.
     let test_drivers = crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed);
-    match network.task(session, world, test_drivers, control.stop_flag())() {
-        Ok(()) => {
+    match network.task_with_leave(session, world, test_drivers, control.stop_flag())() {
+        Ok(sent_leave) => {
             report.cleanup = Cleanup::Complete;
-            Ended
+            Ended { sent_leave }
         }
         Err(error) => Failed { phase: Playing, error },
     }

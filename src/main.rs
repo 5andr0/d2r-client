@@ -102,11 +102,7 @@ fn direct_play_and_attach_accept_only_classic_ticket_classes() {
 }
 
 fn direct_prompt_allowed(test_drivers: bool, set: impl Fn(&str) -> bool) -> bool {
-    !test_drivers && ![
-        "D2R_STOP_FILE", "D2R_CLIENT_EXIT_AFTER_WORLD_S", "D2R_CLIENT_FRAME_DUMP_DIR",
-        "D2R_HAND", "D2R_REALM_LOOP", "D2R_TCPIP_AUTO",
-        "D2R_NATIVE_LIFECYCLE", "D2R_CLIENT_PROFILE",
-    ].into_iter().any(set)
+    star_prompt::allowed_by_env(test_drivers, set)
 }
 
 #[cfg(test)]

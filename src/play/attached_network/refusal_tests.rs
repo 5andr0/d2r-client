@@ -88,7 +88,7 @@ fn refused_joins_retire_only_the_matching_worker_and_preserve_the_save_verdict()
                     );
                     receiver.end();
                     (
-                        AttachedNetworkOutcome::Ended,
+                        AttachedNetworkOutcome::Ended { sent_leave: false },
                         WorkerReport {
                             attempts: 1,
                             startup_sent: true,
@@ -130,7 +130,10 @@ fn refused_joins_retire_only_the_matching_worker_and_preserve_the_save_verdict()
                                 error,
                             },
                         ) => assert_eq!(crate::open_game::refusal_code(&error), Some(code::GAME_FULL)),
-                        (Phase::Loading | Phase::AssignedBeforeSave, AttachedNetworkOutcome::Ended) => {}
+                        (
+                            Phase::Loading | Phase::AssignedBeforeSave,
+                            AttachedNetworkOutcome::Ended { sent_leave: false },
+                        ) => {}
                         unexpected => panic!("unexpected completion {unexpected:?}"),
                     }
                     break close.expect("a refused join must not poison subsequent joins");

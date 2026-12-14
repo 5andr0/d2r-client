@@ -303,6 +303,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_override_falls_back_to_default_paths() {
+        let root = Scratch::new();
+        let home = root.0.join("home");
+        let local = root.0.join("portable");
+        let empty = std::ffi::OsString::new();
+        let override_dir = Some(empty).filter(|s| !s.is_empty());
+        assert!(claim_with(override_dir.as_deref().map(Path::new), || {
+            claim_in(Some(&home), &local, reserve).unwrap()
+        }));
+        assert!(home.join(MARKER).is_file());
+        assert!(!local.exists());
+    }
+
+    #[test]
     fn denied_home_reservation_never_claims_portable_state() {
         let root = Scratch::new();
         let home = root.0.join("home");

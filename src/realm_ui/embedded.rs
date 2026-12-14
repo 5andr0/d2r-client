@@ -92,12 +92,27 @@ impl GameExit {
     }
 
     fn finish(&mut self, outcome: &AttachedNetworkOutcome) {
-        self.ended = matches!(outcome, AttachedNetworkOutcome::Ended);
+        self.ended = matches!(outcome, AttachedNetworkOutcome::Ended { sent_leave: true });
     }
 
     fn eligible(&self) -> bool {
         self.requested_in_play && self.ended
     }
+}
+
+fn window_hwnd(window: &Window) -> isize {
+    #[cfg(windows)]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            return win32.hwnd.get();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    0
 }
 
 fn interactive(app: &App) -> bool {
@@ -107,8 +122,10 @@ fn interactive(app: &App) -> bool {
         && app.realm_loop.is_none()
         && app.tcpip_auto.is_none()
         && !super::realm_loop::enabled()
-        && !crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed)
-        && std::env::var_os(crate::stop::ENV).is_none()
+        && crate::star_prompt::allowed_by_env(
+            crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed),
+            |name| std::env::var_os(name).is_some(),
+        )
 }
 
 /// A realm-route D2GS 0xB4 refusal before GameFlags as a notice in the classic
@@ -299,7 +316,7 @@ impl Embedded {
                 self.returning = None;
                 // The worker has committed this exact return, including TCP/IP save retirement.
                 if prompt && self.fatal.is_none() && interactive(app) {
-                    crate::star_prompt::after_game();
+                    crate::star_prompt::after_game_on(window_hwnd(self.window()));
                 }
                 if self.rearm_stage(app) {
                     if let Some(trace) = app.witness.as_mut() {
@@ -428,7 +445,7 @@ impl Embedded {
                     let expansion = run.expansion;
                     let witness_outcome = match &outcome {
                         AttachedNetworkOutcome::FaultBeforeD2gs => Some("fault_before_d2gs"),
-                        AttachedNetworkOutcome::Ended => Some("ended"),
+                        AttachedNetworkOutcome::Ended { .. } => Some("ended"),
                         _ => None,
                     };
                     if let (true, Some(outcome), Some(attempts)) = (app.witness.is_some(), witness_outcome, d2gs_logon_attempts) {
@@ -822,8 +839,27 @@ mod game_exit_tests {
             if eof_first {
                 exit.request_native_close(Phase::Playing);
             }
-            exit.finish(&AttachedNetworkOutcome::Ended);
+            exit.finish(&AttachedNetworkOutcome::Ended { sent_leave: true });
             assert_eq!(exit.eligible(), !eof_first);
+        }
+    }
+
+    #[test]
+    fn remote_disconnect_racing_save_and_exit_or_native_close_does_not_qualify() {
+        for native_close in [false, true] {
+            let (_publisher, presenter, _actions) = crate::presentation::channel();
+            let mut exit = GameExit {
+                mailbox: Arc::downgrade(&presenter.shared),
+                ..Default::default()
+            };
+            if native_close {
+                exit.request_native_close(Phase::Playing);
+            } else {
+                exit.request(Phase::Playing);
+            }
+            // The network loop hit EOF, 0xB0, or 0x06 before observing local close and wrote no Leave.
+            exit.finish(&AttachedNetworkOutcome::Ended { sent_leave: false });
+            assert!(!exit.eligible(), "native_close={native_close}");
         }
     }
 
@@ -836,7 +872,7 @@ mod game_exit_tests {
                 host.event(id, Event::LogonConfirmed);
                 let mut loading = GameExit::default();
                 loading.request(host.phase());
-                loading.finish(&AttachedNetworkOutcome::Ended);
+                loading.finish(&AttachedNetworkOutcome::Ended { sent_leave: true });
                 assert!(!loading.eligible());
 
                 host.event(id, Event::FirstWorldPresented);
@@ -846,7 +882,7 @@ mod game_exit_tests {
                 assert!(start.complete.is_none());
                 assert!(!exit.eligible());
                 assert!(host.event(id, Event::PresenterDrained).complete.is_none());
-                exit.finish(&AttachedNetworkOutcome::Ended);
+                exit.finish(&AttachedNetworkOutcome::Ended { sent_leave: true });
                 let done = host.event(id, Event::NetworkDrained).complete;
                 if close {
                     assert_eq!(done, Some(Completion::Quit));
@@ -862,9 +898,13 @@ mod game_exit_tests {
     fn launcher_close_disconnect_and_failed_shutdown_do_not_qualify() {
         let mut exit = GameExit::default();
         exit.request(Phase::Realm);
-        exit.finish(&AttachedNetworkOutcome::Ended);
+        exit.finish(&AttachedNetworkOutcome::Ended { sent_leave: true });
         assert!(!exit.eligible());
-        for outcome in [AttachedNetworkOutcome::Panicked, AttachedNetworkOutcome::CancelledAfterLogon] {
+        for outcome in [
+            AttachedNetworkOutcome::Ended { sent_leave: false },
+            AttachedNetworkOutcome::Panicked,
+            AttachedNetworkOutcome::CancelledAfterLogon,
+        ] {
             let mut failed = GameExit::default();
             failed.request(Phase::Playing);
             failed.finish(&outcome);
