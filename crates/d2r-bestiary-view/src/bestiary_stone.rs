@@ -415,6 +415,7 @@ pub struct GpuFloor {
     reflection: Option<crate::bestiary_view::light::PointGrid>,
     pipeline: terrain::TerrainPipeline,
     shadow: Option<(shadow::TerrainShadowPipeline, shadow::ShadowTargets)>,
+    decal_stage: Option<crate::bestiary_view::cinematic::ground_decals::Stage>,
     material: [wgpu::TextureView; 2],
     samplers: [wgpu::Sampler; 2],
     bank: terrain::BankRing,
@@ -490,11 +491,16 @@ impl GpuFloor {
         let phase = PATCH_MIN.map(|p| (p - HEIGHT_SHEAR * source_y).rem_euclid(PATCH));
         let geometry = FloorGeometry::new(device, &pipeline, mesh)?;
         let motion = if standalone { MovementTables::load(root) } else { MovementTables::default() };
+        let decal_stage = standalone.then(|| crate::bestiary_view::cinematic::ground_decals::Stage::new(root));
         if standalone {
             println!("906 bestiary stone ready after {:.1} ms: shared squares=1 side={SIDE} source_y={source_y:.6} triangles={} mesh_bytes={} material_textures=2 material_bytes={} immutable_uploads=1",
                 start.elapsed().as_secs_f64() * 1000., geometry.vertices / 3, geometry.bytes, 2 * 4 * (512 * 512 + 256 * 256));
         }
-        Ok(Self { reflection, pipeline, shadow, material, samplers, bank, world_group, geometry, donor_group: None, motion, phase })
+        Ok(Self { reflection, pipeline, shadow, decal_stage, material, samplers, bank, world_group, geometry, donor_group: None, motion, phase })
+    }
+
+    pub fn decal_stage(&self) -> Option<&crate::bestiary_view::cinematic::ground_decals::Stage> {
+        self.decal_stage.as_ref()
     }
 
     pub fn shadow_depth(&self) -> &wgpu::TextureView {
@@ -519,8 +525,10 @@ impl GpuFloor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, env: &environment::MapEnvironment, donor: (&str, &terrain::TerrainWindow), frame: &AuthoredFrame, feet: [f32; 3], travel: [f64; 2], ordinal: u64, light: Option<&shadow::FrameLight>, brightness_pct: i32, reflections_pct: i32,
-        ambient: &[d2r_render::map_lights::WorldPointLight]) -> Result<(u32, u32), String> {
+        ambient: &[d2r_render::map_lights::WorldPointLight],
+        events: &[crate::bestiary_view::cinematic::ground_decals::Event<'_>]) -> Result<(u32, u32), String> {
         self.bind_donor(device, donor.0, donor.1)?;
         let mut bank = env.bank(donor.1.original_bank(), frame).map_err(|e| e.to_string())?;
         if let Some(light) = light { light.receiver.patch_terrain_bank(&mut bank).map_err(|e| e.to_string())?; }
@@ -536,9 +544,26 @@ impl GpuFloor {
         };
         set_stone_lights(&mut bank, brightness);
         let grid = self.reflection.as_mut().ok_or("standalone Stone reflection grid")?;
-        grid.stage(queue, &frame.view, reflection)?;
-        if !ambient.is_empty() {
-            grid.with_cast_points(queue, &frame.view, ambient)?;
+        grid.set_point(reflection)?;
+        let light_grid = grid.pack_with_cast_points(queue, &frame.view, ambient)?;
+        if let Some(decal) = self.decal_stage.as_mut() {
+            let shadow_targets = self.shadow.as_ref().filter(|_| light.is_some()).map(|(_, t)| t);
+            if let Err(e) = decal.stage_with_shadow_and_rewrite(
+                events,
+                &frame.view,
+                device,
+                queue,
+                &self.pipeline,
+                shadow_targets,
+                &mut bank,
+                || Ok(light_grid),
+                |wgsl| material_period(&wgsl),
+            ) {
+                if decal.error.is_none() {
+                    eprintln!("906 Bestiary Stone terrain decals withheld: {e}");
+                    decal.error = Some(e);
+                }
+            }
         }
         if ordinal % 8 == 0 && std::env::var("D2R_BESTIARY_NATIVE_DRAG_TRACE").as_deref() == Ok("1") {
             println!("906 bestiary Stone reflection frame={ordinal} floor={feet:?} brightness={brightness_pct} reflections={reflections_pct} point={reflection:?}");
@@ -564,14 +589,33 @@ impl GpuFloor {
         Ok((offset, grid.count[0] * grid.count[1]))
     }
 
-    pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, (offset, instances): (u32, u32), shadowed: bool) {
-        if let Some((shader, _)) = self.shadow.as_ref().filter(|_| shadowed) {
+    pub fn record(&self, pass: &mut wgpu::RenderPass<'_>, draw: (u32, u32), shadowed: bool) {
+        let _ = self.record_with_ground_counts(pass, draw, shadowed);
+    }
+
+    pub fn record_with_ground_counts(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw: (u32, u32),
+        shadowed: bool,
+    ) -> crate::bestiary_view::cinematic::ground_decals::GroundDraws {
+        let mut draws = crate::bestiary_view::cinematic::ground_decals::GroundDraws {
+            terrain: 1,
+            with_decals: 0,
+            unshadowed_receiver: false,
+        };
+        if let Some(decal) = self.decal_stage.as_ref().and_then(|s| s.pipeline_for(shadowed)) {
+            pass.set_pipeline(&decal.pipeline);
+            pass.set_bind_group(3, &decal.decal_group, &[]);
+            draws.with_decals = 1;
+        } else if let Some((shader, _)) = self.shadow.as_ref().filter(|_| shadowed) {
             pass.set_pipeline(&shader.pipeline);
             pass.set_bind_group(3, &shader.shadow_group, &[]);
         } else {
             pass.set_pipeline(&self.pipeline.pipeline);
         }
-        self.record_geometry(pass, (offset, instances), &self.geometry);
+        self.record_geometry(pass, draw, &self.geometry);
+        draws
     }
 
     fn record_geometry(&self, pass: &mut wgpu::RenderPass<'_>, (offset, instances): (u32, u32), geometry: &FloorGeometry) {

@@ -48,7 +48,7 @@ impl PointGrid {
         self.with_cast_points(queue, view, &[])
     }
 
-    fn set_point(&mut self, point: Option<([f32; 3], PointLightDefinition)>) -> Result<(), String> {
+    pub(crate) fn set_point(&mut self, point: Option<([f32; 3], PointLightDefinition)>) -> Result<(), String> {
         self.head = point.map(|(at, definition)| {
             map_lights::point_light_record(at, &definition)
                 .map(|record| WorldPointLight { owner: LightOwner::Object, label: "Bestiary point light".into(), record })
@@ -56,13 +56,15 @@ impl PointGrid {
         Ok(())
     }
 
-    pub(crate) fn with_cast_points(&mut self, queue: &wgpu::Queue, view: &[f32; 16], cast: &[WorldPointLight]) -> Result<(), String> {
-        if self.head.is_none() && cast.is_empty() && self.count == 0 { return Ok(()); }
+    pub(crate) fn pack_with_cast_points(&mut self, queue: &wgpu::Queue, view: &[f32; 16], cast: &[WorldPointLight]) -> Result<map_lights::LightGrid, String> {
         // This private grid contains point records only. The scene's reserved unit
         // record leaves room for the independent preview head light at full cast capacity.
         let capacity = ((LIGHT_BUFFER_BYTES[2] as usize) / map_lights::POINT_RECORD).min(map_lights::GRID_BYTES / 4);
         let points: Vec<_> = self.head.iter().chain(cast).take(capacity).cloned().collect();
         let grid = map_lights::pack(&points, None, view).map_err(|e| e.to_string())?;
+        if self.head.is_none() && cast.is_empty() && self.count == 0 {
+            return Ok(grid);
+        }
         if self.count != points.len() {
             queue.write_buffer(&self.buffers[0], 0, &grid.count.repeat(map_lights::TILE_COUNT));
             self.count = points.len();
@@ -75,7 +77,12 @@ impl PointGrid {
         if !points.is_empty() {
             queue.write_buffer(&self.buffers[2], 0, &grid.data);
         }
-        Ok(())
+        Ok(grid)
+    }
+
+    pub(crate) fn with_cast_points(&mut self, queue: &wgpu::Queue, view: &[f32; 16], cast: &[WorldPointLight]) -> Result<(), String> {
+        if self.head.is_none() && cast.is_empty() && self.count == 0 { return Ok(()); }
+        self.pack_with_cast_points(queue, view, cast).map(|_| ())
     }
 }
 

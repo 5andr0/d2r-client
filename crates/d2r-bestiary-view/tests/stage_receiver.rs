@@ -77,3 +77,19 @@ fn stage_receiver_tiled_decal_prefix_keeps_unassigned_spots() {
     assert_eq!(&tiled.data[..3 * 112], decals.as_flattened());
     assert_eq!(&tiled.data[3 * 112..], base.data.as_slice());
 }
+
+#[test]
+fn installed_stone_decal_receiver_wgsl_carries_single_ring_period_anchor() {
+    d2r_assets::gamefiles::require();
+    let root = std::path::Path::new(".");
+    let scale = "vec2<f32>(0.0055555557f, 0.0055555557f)";
+    for shadow in [false, true] {
+        let program = d2r_render::map_decal_receiver::TerrainDecalProgram::prepare(root, shadow)
+            .expect("terrain decal receiver program");
+        assert_eq!(
+            program.pixel_wgsl.matches(scale).count(),
+            1,
+            "stone material period anchor in terrain decal pixel WGSL (shadow={shadow})"
+        );
+    }
+}

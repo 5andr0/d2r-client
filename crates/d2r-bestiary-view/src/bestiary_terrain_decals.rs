@@ -49,6 +49,22 @@ impl Stage {
 
     pub fn stage(&mut self, events: &[Event<'_>], view: &pd::M4, device: &wgpu::Device, queue: &wgpu::Queue,
         terrain: &TerrainPipeline, bank: &mut [u8], lights: impl FnOnce() -> Result<LightGrid,String>) -> Result<Option<TiledGrid>,String> {
+        self.stage_with_shadow_and_rewrite(events, view, device, queue, terrain, None, bank, lights, Ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_with_shadow_and_rewrite(
+        &mut self,
+        events: &[Event<'_>],
+        view: &pd::M4,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        terrain: &TerrainPipeline,
+        shadow: Option<&d2r_render::map_shadows::ShadowTargets>,
+        bank: &mut [u8],
+        lights: impl FnOnce() -> Result<LightGrid, String>,
+        rewrite: impl FnOnce(String) -> Result<String, String>,
+    ) -> Result<Option<TiledGrid>, String> {
         self.events.clear();
         self.packed_records = 0;
         self.bank_bit16 = false;
@@ -74,7 +90,7 @@ impl Stage {
         if records.is_empty() { return Ok(None); }
         let one = prepend(&lights()?, records).map_err(|e| e.to_string())?;
         let count = one.decals() as usize;
-        let gpu = self.receiver.prepare(device, queue, terrain, None)?;
+        let gpu = self.receiver.prepare_rewritten(device, queue, terrain, shadow, rewrite)?;
         let grid = TiledGrid::from_cell(one);
         gpu.write_grid(queue, &grid.counts, &grid.indices, &grid.data).map_err(|e| e.to_string())?;
         let bit = dr::bank_bit();
@@ -86,7 +102,11 @@ impl Stage {
     }
 
     pub fn pipeline(&self) -> Option<&dr::TerrainDecalPipeline> {
-        self.bound.then(|| self.receiver.pipeline(false)).flatten()
+        self.pipeline_for(false)
+    }
+
+    pub fn pipeline_for(&self, shadows: bool) -> Option<&dr::TerrainDecalPipeline> {
+        self.bound.then(|| self.receiver.pipeline(shadows)).flatten()
     }
 
     /// decal-receiver 1211: the stage's Standard model decal receiver reads the same decal arrays as this terrain

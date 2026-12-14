@@ -58,7 +58,7 @@ mod select_prep;
 pub(crate) mod light;
 
 #[path = "bestiary_cinematic.rs"]
-mod cinematic;
+pub(crate) mod cinematic;
 pub(crate) use cinematic::Experiment as CinematicExperiment;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2535,7 +2535,7 @@ impl BestiaryView {
                                     "original bloodspray liquid unavailable; projected decal uses terrain receiver");
                             }
                             if fx::fallen_decals::projected(&event.program) {
-                                if !cinematic {
+                                if !cinematic && !self.showing_stone {
                                     timed_fx::report(view.trace_id(), &context, &event.program, Some(event.time),
                                         "projected decal requires a resident terrain receiver");
                                 }
@@ -3163,9 +3163,10 @@ impl BestiaryView {
         } else { None };
         let pad_lighting = cinematic::PadLighting::for_actor(self.cinematic_act, camera_mode == Some(CinematicCameraMode::Auto),
             cinematic_site.map_or(Vec3::ZERO, |site| site.displacement), experiment);
+        let decal_ground = cinematic || stone_correction.is_some();
         let r = self.draw(l, &clip, t, (elapsed, scene_origin), w, h, view, (device, queue, env, pipeline, windows, terrain, lights, display),
             casting, (focus, stance), travel.as_ref().map(|(route,_)| route.as_ref()), caster_offset, lighting_focus, cam, &mut stage, live_chaos, stone_correction, receiver_placement, light_tracking, model_stance, cinematic_model, pad_lighting,
-            (ground_effect && cinematic).then_some(((view.serial, effect_cycle), effect_time)),
+            (ground_effect && decal_ground).then_some(((view.serial, effect_cycle), effect_time)),
             timed.as_ref().map(|(effects, context)| timed_fx::Draw { effects, context, time: effect_time, cycle: effect_cycle, detonate }));
         match r {
             Ok((effects, displayed)) => {
@@ -3187,7 +3188,7 @@ impl BestiaryView {
                     println!("906 Bestiary Arachnid layers ui_frame={} actor={} clip={clip} pose={t:.6} mask={}",
                         self.ui_frames, view.trace_id(), visibility.mask(&clip, t));
                 }
-                let start_after_draw = detonate || (ground_effect && cinematic) || timed.is_some() || self.activity.as_ref().is_some_and(|a| {
+                let start_after_draw = detonate || (ground_effect && decal_ground) || timed.is_some() || self.activity.as_ref().is_some_and(|a| {
                     matches!(&a.state, SkillRead::Ready(prepared) if prepared.requires_receiver())
                 });
                 self.clock = Some((view.serial, preview_start(previous_start, t0, self.capture_now.unwrap_or_else(Instant::now), start_after_draw)));
@@ -3375,7 +3376,8 @@ impl BestiaryView {
         let world = if charge_route.is_some() { translate(&world,caster_offset) } else { world };
         let frame = AuthoredFrame { width: w, height: h, seconds: t, view: view_m, projection: proj };
         let settings = view.lighting;
-        let fallen_clock = fallen_clock.filter(|_| self.cinematic.live.is_some());
+        let stone_ground = self.stone.gpu.is_some() && stone_correction.is_some();
+        let fallen_clock = fallen_clock.filter(|_| self.cinematic.live.is_some() || stone_ground);
         let decal_frames = l.fallen_decals.frames(fallen_clock, &world, &frame.view)?;
         if native_drag_trace() && let Some(((serial, cycle), seconds)) = fallen_clock
             && let Some(f) = decal_frames.iter().find(|f| f.source.key == fx::fallen_decals::DURIEL_DEATH)
@@ -3407,10 +3409,10 @@ impl BestiaryView {
             println!("906 Bestiary Fallen decal VM ui_frame={} actor={} mode=cinematic/DT serial={serial} cycle={cycle} time={seconds:.6} spray_tick={spray_tick} spray_handles={spray_handles} arc_tick={arc_tick} arc_handles={arc_handles}",
                 self.ui_frames, view.trace_id());
         }
+        let projections = decal_frames.iter().map(|f| cinematic::ground_decals::Event {
+            program: &f.source.key, instance: f.instance, plans: &f.source.plans, world: f.world,
+        }).collect::<Vec<_>>();
         if let Some(scene) = self.cinematic.live.as_deref_mut() {
-            let projections = decal_frames.iter().map(|f| cinematic::ground_decals::Event {
-                program: &f.source.key, instance: f.instance, plans: &f.source.plans, world: f.world,
-            }).collect::<Vec<_>>();
             scene.prepare_with_decals(device, queue, &frame, self.frame, self.cinematic_experiment.unwrap_or_default().extend_sky(), pad_lighting, &projections)?;
         }
         let cinema = self.cinematic.live.as_deref();
@@ -4082,7 +4084,7 @@ impl BestiaryView {
         let stone_draw = if let Some(stone) = self.stone.gpu.as_mut().filter(|_| stone_correction.is_some())
             && let Some((key, donor)) = ground_donor {
             Some(stone.stage(device, queue, env, (key, donor), &frame, focus, self.stone.motion.travel, self.frame,
-                stone_light.as_ref().filter(|_| stone_shadowed), settings.map_brightness_pct, settings.map_reflections_pct, ambient_points)?)
+                stone_light.as_ref().filter(|_| stone_shadowed), settings.map_brightness_pct, settings.map_reflections_pct, ambient_points, &projections)?)
         } else { None };
         // slice 6b: the stage depth seeds the unit's depth (the platform edge hides the unit)
         let texture = stage.and_then(|sd| if sd.level == usize::MAX {
@@ -4138,7 +4140,7 @@ impl BestiaryView {
             let mut pass = tg.opaque(&mut enc, chaos_under, seeded || chaos_under || cinematic_depth);
             if let Some(scene) = cinema { ground_draws = scene.record_with_ground_counts(&mut pass)?; }
             if let Some(stone) = self.stone.gpu.as_ref() && let Some(draw) = stone_draw {
-                stone.record(&mut pass, draw, stone_shadowed);
+                ground_draws = stone.record_with_ground_counts(&mut pass, draw, stone_shadowed);
                 self.stone_drawn = self.cinematic_viewport.is_some_and(|v| v.backdrop == d2r_ui::bestiary::CinematicBackdrop::Stone);
             }
             if skull_draw.as_ref().is_some_and(|draw| draw.core.is_some()) && let Some((_, _, _, _, resources)) = skull.as_ref() {
@@ -4187,8 +4189,9 @@ impl BestiaryView {
         }
         if cinematic::ground_decals::trace() {
             // The colour pass returns its count after encoding the ground draw.
-            let stage = cinema.map(|scene| &scene.decal_stage);
-            let mode = format!("{}/{}", if cinema.is_some() { "cinematic" } else { "compact" }, view.mode());
+            let stage = cinema.map(|scene| &scene.decal_stage)
+                .or_else(|| self.stone.gpu.as_ref().filter(|_| stone_draw.is_some()).and_then(|s| s.decal_stage()));
+            let mode = format!("{}/{}", if cinema.is_some() { "cinematic" } else if stone_draw.is_some() { "stone" } else { "compact" }, view.mode());
             println!("906 Bestiary terrain decal receiver {}", serde_json::json!({
                 "ui_frame":self.ui_frames, "actor":view.trace_id(), "mode":mode, "serial":view.serial,
                 "cycle":fallen_clock.map(|((_,cycle),_)|cycle), "time":fallen_clock.map_or(f64::from(t),|(_,seconds)|seconds),
