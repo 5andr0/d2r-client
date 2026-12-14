@@ -1,0 +1,132 @@
+{
+  "stage": 1,
+  "name": "shrine-health-dungeon",
+  "title": "Dungeon health shrine and monster hits",
+  "# row": "hit-and-shrine-white-stripes-vfx (P1): check for broken white stripes on a monster hit effect and on a dungeon health shrine activation",
+  "# shrine": "HealthShrineCavesAct1 (objects.txt Class, OperateFn 2) in the Den of Evil; interact 2 = the Health row of shrines.txt (public shrines.txt order)",
+  "level": 8,
+  "act": 0,
+  "ui": true,
+  "duration_ms": 11000,
+  "hero": {
+    "class": "sorceress",
+    "at": [
+      -3,
+      3
+    ]
+  },
+  "units": [
+    {
+      "id": "shrine",
+      "object": "HealthShrineCavesAct1",
+      "at": [
+        -4,
+        -3
+      ],
+      "interact": 2
+    },
+    {
+      "id": "fallen",
+      "monster": 19,
+      "at": [
+        4,
+        -1
+      ],
+      "dir": 8
+    },
+    {
+      "id": "fallen2",
+      "monster": 19,
+      "at": [
+        5,
+        1
+      ],
+      "dir": 8
+    }
+  ],
+  "timeline": [
+    {
+      "at_ms": 1000,
+      "unit": "shrine",
+      "hover": true
+    },
+    {
+      "at_ms": 2000,
+      "unit": "shrine",
+      "object_mode": "OP"
+    },
+    {
+      "at_ms": 3000,
+      "unit": "shrine",
+      "object_mode": "ON"
+    },
+    {
+      "at_ms": 4000,
+      "unit": "shrine",
+      "hover": false
+    },
+    {
+      "at_ms": 5000,
+      "unit": "hero",
+      "skill": 36,
+      "level": 20,
+      "target": "fallen"
+    },
+    {
+      "at_ms": 5400,
+      "unit": "fallen",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 6000,
+      "unit": "hero",
+      "skill": 36,
+      "level": 20,
+      "target": "fallen2"
+    },
+    {
+      "at_ms": 6400,
+      "unit": "fallen2",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 7000,
+      "unit": "hero",
+      "skill": 39,
+      "level": 20,
+      "target": "fallen"
+    },
+    {
+      "at_ms": 7400,
+      "unit": "fallen",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 8000,
+      "unit": "hero",
+      "skill": 36,
+      "level": 20,
+      "target": "fallen"
+    },
+    {
+      "at_ms": 8400,
+      "unit": "fallen",
+      "mode": "DT"
+    }
+  ],
+  "labels": [
+    {
+      "text": "Dungeon health shrine and monster hits (Den of Evil) - offline effect stage"
+    },
+    {
+      "from_ms": 1000,
+      "to_ms": 4000,
+      "text": "HealthShrineCavesAct1: hover 1.0 s, OP 2.0 s, ON 3.0 s"
+    },
+    {
+      "from_ms": 5000,
+      "to_ms": 11000,
+      "text": "Fire Bolt / Ice Bolt at two Fallen, get-hit 0.4 s after each cast, death at 8.4 s"
+    }
+  ]
+}

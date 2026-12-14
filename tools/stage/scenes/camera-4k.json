@@ -1,0 +1,37 @@
+{
+  "stage": 1,
+  "name": "ca1-camera-4k",
+  "title": "Normal view camera framing at 4K (16:9)",
+  "# row": "CA1 (P1): the in-game camera position and perspective at 3840x2160, normal view (not zoomed); compare with a retail 4K screenshot at the same spot",
+  "level": 1,
+  "act": 0,
+  "ui": true,
+  "resolution": [
+    3840,
+    2160
+  ],
+  "duration_ms": 5000,
+  "hero": {
+    "class": "sorceress",
+    "at": [
+      0,
+      0
+    ]
+  },
+  "units": [],
+  "timeline": [
+    {
+      "at_ms": 2500,
+      "unit": "hero",
+      "walk": [
+        4,
+        0
+      ]
+    }
+  ],
+  "labels": [
+    {
+      "text": "Rogue Encampment at 3840x2160, normal view - offline effect stage"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+# Line endings as in the single-repository .gitattributes: files whose bytes are hashed or parsed stay LF on
+# every host (core.autocrlf=true checkouts otherwise break the sha256-pinned inputs, for example
+# tools/cascette-source1029/source_manifest.json). Pinned vendor bytes keep their own -text rules below.
+* text=auto eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.py text eol=lf
+*.cs text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

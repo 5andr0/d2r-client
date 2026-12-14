@@ -1,0 +1,21 @@
+{
+  "stage": 1,
+  "name": "nihlathak-death",
+  "title": "Nihlathak death (monster mode DT)",
+  "# where": "Frigid Highlands (111, act 5): an open outdoor level; the level rectangle's centre is the anchor",
+  "level": 111,
+  "act": 4,
+  "duration_ms": 8000,
+  "hero": {"class": "barbarian", "at": [-4, 3]},
+  "units": [
+    {"id": "nihlathak", "monster": 526, "at": [3, -1], "# class": "monstats nihlathakboss"}
+  ],
+  "timeline": [
+    {"at_ms": 1500, "unit": "nihlathak", "mode": "DT"}
+  ],
+  "labels": [
+    {"text": "Nihlathak (monstats 526) - offline effect stage"},
+    {"from_ms": 0, "to_ms": 1500, "text": "NU: standing"},
+    {"from_ms": 1500, "to_ms": 8000, "text": "0x69 mode DT (death) at 1.5 s"}
+  ]
+}

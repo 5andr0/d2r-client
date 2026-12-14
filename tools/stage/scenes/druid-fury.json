@@ -1,0 +1,24 @@
+{
+  "stage": 1,
+  "name": "druid-fury",
+  "title": "Werewolf Fury",
+  "# what": "F2: the hero's Fury (248) through the window cast path, after the server's werewolf state (0xA8 139)",
+  "# states": "states.txt rows: 139 wolf",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 6000,
+  "hero": {"class": "druid", "at": [0, 0]},
+  "units": [
+    {"id": "fallen", "monster": 19, "at": [2, 1]}
+  ],
+  "timeline": [
+    {"at_ms": 500, "unit": "hero", "state": 139},
+    {"at_ms": 2000, "unit": "hero", "skill": 248, "level": 20, "target": "fallen"},
+    {"at_ms": 3500, "unit": "hero", "skill": 248, "level": 20, "target": "fallen"}
+  ],
+  "labels": [
+    {"text": "Druid Fury in werewolf form - offline effect stage"},
+    {"from_ms": 500, "to_ms": 2000, "text": "Werewolf state (139) at 0.5 s"},
+    {"from_ms": 2000, "to_ms": 6000, "text": "Hero: Fury (248) on a Fallen at 2.0 s and 3.5 s"}
+  ]
+}

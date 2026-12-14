@@ -1,0 +1,35 @@
+{
+  "stage": 1,
+  "name": "objects-act1",
+  "title": "Well, shrine and door: hover, operate, used",
+  "# what": "F1: objects in their modes at fixed steps with the scripted pointer hover (label, highlight, tooltip). objects.txt Class names, resolved from the installed table. The well is Fountain4 (OperateFn 22, SubClass 0): Fountain5 is the act 1 pool (SubClass 32), which the pick layer does not offer.",
+  "level": 2,
+  "act": 0,
+  "ui": true,
+  "# ui": "frames after the UI pass: the hover labels are drawn by the UI layer",
+  "duration_ms": 12000,
+  "hero": {"class": "sorceress", "at": [0, 4]},
+  "units": [
+    {"id": "well", "object": "Fountain4", "at": [-6, -2]},
+    {"id": "shrine", "object": "DeerShrine", "at": [0, -5], "interact": 15, "# interact": "the 0x51 interaction byte is the shrines.txt row; its name labels the shrine (row 15 per the public shrines.txt order; the label shows the installed text)"},
+    {"id": "door", "object": "DoorWoodenLeft", "at": [6, -2]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "well", "hover": true},
+    {"at_ms": 2000, "unit": "well", "object_mode": "OP"},
+    {"at_ms": 3000, "unit": "well", "object_mode": "ON"},
+    {"at_ms": 4000, "unit": "shrine", "hover": true},
+    {"at_ms": 5000, "unit": "shrine", "object_mode": "OP"},
+    {"at_ms": 6000, "unit": "shrine", "object_mode": "ON"},
+    {"at_ms": 7500, "unit": "door", "hover": true},
+    {"at_ms": 8500, "unit": "door", "object_mode": "OP"},
+    {"at_ms": 9500, "unit": "door", "object_mode": "ON"},
+    {"at_ms": 11000, "unit": "door", "hover": false}
+  ],
+  "labels": [
+    {"text": "Act I well, shrine and wooden door - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 4000, "text": "Well (Fountain4, OperateFn 22): hover 1.0 s, OP 2.0 s, ON 3.0 s"},
+    {"from_ms": 4000, "to_ms": 7500, "text": "Shrine (DeerShrine, shrines.txt row 15): hover 4.0 s, OP 5.0 s, ON 6.0 s"},
+    {"from_ms": 7500, "to_ms": 12000, "text": "Wooden door: hover 7.5 s, OP 8.5 s, ON 9.5 s, hover off 11.0 s"}
+  ]
+}

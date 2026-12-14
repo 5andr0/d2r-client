@@ -1,0 +1,3669 @@
+//! `d2r-client realm`: the in-window realm screens over a Battle.net / realm session.
+//!
+//! The window draws `d2r_ui::frontend` (character select, character create, lobby) from the installed layouts
+//! and strings; [`worker`] owns the BNCS and MCP sessions on its own thread. A joined game runs as a child process
+//! (`d2r-client play ...`, the C# launcher's command line): winit allows one event loop per process, and the realm
+//! session keeps answering Battle.net while the game runs. When the game process ends the worker sends MCP_LEFTGAME
+//! and SID_LEAVEGAME. The window returns to the route that started the game.
+//!
+//! Credentials come from the console launcher (`d2r-realm launch --in-window`) over stdin: account and password, one
+//! line each (`--credentials-stdin`), never on the command line or in the environment. The sign-in screen is not
+//! built: there is no installed layout for it (a viewer-authored one waits for approval).
+//!
+//! `--check DIR` drives the same screens headless against the server and writes one PNG per step (create a character
+//! with a random name, choose it, create and join a game, enter it with the console client (`attach`), read the list
+//! and the game's details while it is in the game, leave, delete the character).
+//!
+//! The five-second Join refresh, window title and size, and reuse of the confirmation modal for
+//! connection messages are client choices. Retail parity is unverified.
+
+#[cfg(all(windows, feature = "world"))]
+mod stage;
+mod offline_roster;
+mod terror_choice;
+mod realm_zones;
+mod warlock_create;
+mod warlock_input;
+mod warlock_create_flow;
+mod warlock_dialog;
+#[cfg(all(test, windows, feature = "world"))]
+mod new_character_scene;
+mod cinema;
+pub(crate) mod preview_act;
+mod worker;
+mod return_fence;
+#[cfg(all(windows, feature = "world"))]
+mod embedded;
+#[cfg(all(windows, feature = "world"))]
+mod native_lifecycle;
+pub(crate) mod entry_timing;
+#[cfg(all(windows, feature = "world"))]
+pub(crate) mod window_session;
+#[cfg(all(windows, feature = "world"))]
+pub(crate) mod checked_handoff;
+#[cfg(all(windows, feature = "world"))]
+mod device_lease;
+#[cfg(all(windows, feature = "world"))]
+pub(crate) mod game_lease;
+#[cfg(all(windows, feature = "world"))]
+mod leased_open;
+pub(crate) mod refusals; // Realm refusals in the installed game text (play: 0xB4 ends)
+mod tcpip; // The TCP/IP game (no --server): local characters, a hosted or joined open game
+mod account; // The account screens and the e-mail address request
+mod check_account; // Their live pass (--check --login-screen, D2R_ACCOUNT_CHECK=1)
+mod check_refusals; // The live pass of the refusal texts (--check --refusals)
+mod login; // The Battle.net sign-in screen (no --credentials-stdin)
+mod lobby_check; // The live check's lobby steps
+mod lobby_state; // Lobby members, right click
+pub mod lobby_shots; // `d2r-client lobby-shots DIR`
+#[cfg(any(test, all(windows, feature = "world")))]
+mod lobby_capture; // Map lobby scenes to their capture views.
+#[cfg(all(windows, feature = "world"))]
+mod realm_loop; // Unattended full session-loop audit
+mod tcpip_auto; // tcpip-mp 1212 (--test-drivers only): the unattended TCP/IP host / join of a two-client run
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use d2r_ui::assets::GameReader;
+use d2r_ui::frontend::character_create::{CharacterCreate, CreateEvent, NewCharacter};
+use d2r_ui::frontend::chat::{ChatLine, ChatView, HISTORY};
+use d2r_ui::frontend::friends::{FriendRow, FriendsView};
+use d2r_ui::frontend::ladder::{LadderChoice, LadderRow, LadderView};
+use d2r_ui::frontend::character_select::{CharacterSelect, RosterTab, SelectEvent};
+use d2r_ui::frontend::lobby::{GameDetailsRow, GameRow, Lobby, LobbyEvent, LobbyFrame, TAB_CREATE, TAB_JOIN, TAB_LADDER};
+use d2r_ui::frontend::modal::Modal;
+use d2r_ui::frontend::play_difficulty;
+use d2r_ui::frontend::text_input::TextKey;
+use d2r_ui::frontend::waiting::{self, JoinModal};
+use d2r_ui::frontend::tcpip::{JoinEvent, JoinPanel, JoinState, TcpipMode};
+use d2r_ui::frontend::{CharacterRow, Layouts};
+use d2r_ui::options::store::Shared as Settings;
+use d2r_ui::overlay::{Overlay, Screen as OverlayScreen, VK_ESCAPE};
+use d2r_ui::ui::{Input, Ui};
+use d2_bnet::session::{BncsSession, ClassicAuth, Config, GameTicket};
+
+use crate::presentation::Wake;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowId};
+
+pub use worker::{Cmd, Reply, Worker};
+use worker::{CommittedReturn, GameGeneration, JoinedGame, ReturnTo};
+use preview_act::ConfirmedAct;
+use return_fence::{GameKey, ReturnFence};
+
+/// The MCP_REQUESTLADDERDATA ladder type of a ladder the lobby names (the Ladder tab, a member's rank). The engine's
+/// lobby UI carries no realm protocol: d2-proto `d2_bnet::mcp_client::ladder_type` (BNETDocs) maps it here.
+pub(crate) fn mcp_ladder_type(l: LadderChoice) -> u8 {
+    d2_bnet::mcp_client::ladder_type(l.expansion, l.hardcore, l.class)
+}
+
+const DEFAULT_SERVER: &str = "127.0.0.1";
+/// Launcher secrets removed from the environment of every started game process.
+const LAUNCHER_ENV: [&str; 2] = ["D2R_REALM_PASSWORD", "D2R_REALM_GAME_PASSWORD"];
+const REFRESH_S: f64 = 5.;
+const FRAME: Duration = Duration::from_millis(16);
+const USAGE: &str = "Usage: d2r-client realm [--server HOST] [--credentials-stdin] [--check DIR [--create-account | --login-screen] [--refusals COUNT]]\n\
+       d2r-client --rust-gateway realm --server HOST [--credentials-stdin --check DIR]\n\
+       d2r-client --rust-gateway --d2r realm --server 127.0.0.1 (3.4 private realm, build 95032)\n\
+Use --rust-gateway only with a Rust gateway that supports saved character acts. Without --d2r gameplay uses 1.14d rules.\n\
+       d2r-client realm [--server-exe PATH] [--server-data legacy|d2r] [--server-data-dir DIR]\n\
+Use --shared-stash only with --d2r, build 95032 and a matching game server.\n\
+For 3.4 rules, add --d2r to offline TCP/IP or a private Rust gateway. --server-data d2r alone keeps 1.14d rules.\n\
+Without --server (and without --check) the window opens the TCP/IP game: the local characters, Play or Host with a\n\
+local d2-server (--server-exe, default d2-server.exe beside the client) and Join by address.\n\
+With --server and without --credentials-stdin the window opens on the Battle.net sign-in screen. --credentials-stdin is for --check:\n\
+the account and password come on stdin. --check --login-screen types them into the screen.\n\
+PvPGN realms: the client answers their Diablo II 1.14d version check itself (no classic game files, no CD keys).\n\
+--check --refusals COUNT runs the refusal pass instead: COUNT characters on the account, a missing game, a refused\n\
+channel, a friend position update and a duplicate game create.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Connecting,
+    Select,
+    Create,
+    Lobby,
+    InGame,
+    Closed,
+}
+
+enum PrivatePlay {
+    Picking(String),
+    Starting(String),
+    Returning(String),
+}
+
+/// The realm screens' state machine; commands for the worker collect in `outbox`.
+pub struct Frontend {
+    pub screen: Screen,
+    pub status: String,
+    pub rows: Vec<(CharacterRow, u8)>,
+    offline_rows: Vec<CharacterRow>,
+    /// Only the connected client's read-only Offline tab. TCP/IP receives local looks from its worker.
+    nearby_looks: Vec<worker::Look>,
+    pub chosen: Option<usize>,
+    pub select: CharacterSelect,
+    pub create: CharacterCreate,
+    warlock: warlock_dialog::State,
+    pub lobby: Lobby,
+    pub games: Vec<GameRow>,
+    pub details: Option<GameDetailsRow>,
+    /// game list replies so far (an empty list is still a reply)
+    pub games_seen: u32,
+    pub busy: bool,
+    /// a realm message over any screen (errors, the closed session)
+    pub notice: Option<Modal>,
+    private_play: Option<PrivatePlay>,
+    // Creator preference survives returns, roster changes and switching between Play and Host.
+    terror_zones: bool,
+    realm_zones: realm_zones::State,
+    pub joined: Option<JoinedGame>,
+    #[cfg(all(windows, feature = "world"))]
+    witness_roster: Option<GameGeneration>,
+    return_fence: ReturnFence,
+    stage_entry_blocked: bool,
+    /// tcpip-mp 1212: games joined (`Reply::Joined`); the TCP/IP auto driver counts its games by it, since the select
+    /// does not draw while the game runs.
+    joined_count: u32,
+    /// a create waiting for the server: since when (`now`) and the queue position, once sent
+    pub queue: Option<(f64, Option<u32>)>,
+    /// the join modal: the join request or the game's D2GS logon is under way, or it failed
+    pub join_wait: Option<JoinModal>,
+    /// the lobby chat: history, channel, the server's channel list and the channel's users
+    pub chat: Vec<ChatLine>,
+    pub channel: String,
+    pub channels: Vec<String>,
+    pub users: Vec<String>,
+    /// the signed-in account and its friends list
+    pub account: String,
+    /// The realm's MCP_MOTD of the last lobby entry (stored only; its D2R placement is UNRESOLVED)
+    pub realm_motd: Option<String>,
+    pub friends: Vec<FriendRow>,
+    /// friends list replies so far
+    pub friends_seen: u32,
+    /// the ladder entries held for `ladder_choice`, by rank; `ladder_complete` once a reply adds no rank
+    pub ladder_choice: Option<LadderChoice>,
+    pub ladder: Vec<LadderRow>,
+    pub ladder_complete: bool,
+    pub exit: bool,
+    /// character select's ribbon requests the host window answers (Options, Cinematics, Credits)
+    pub host_events: Vec<SelectEvent>,
+    pub outbox: Vec<Cmd>,
+    /// the roster's statstring appearance (the 3D stage's heroes, `stage`)
+    pub looks: Vec<worker::Look>,
+    refreshed: f64,
+    now: f64,
+    pub lobby_ext: lobby_state::LobbyExt,
+    /// The sign-in screen until the session signed in (`login`)
+    pub login: Option<login::LoginStage>,
+    /// Name of a newly created character to auto-select upon returning to Character Select.
+    pending_created_name: Option<String>,
+    /// The TCP/IP join panel and the character it joins with
+    tcpip_join: Option<(JoinPanel, String)>,
+    /// The last joined address and the public host's port (the settings store's, synced by the window)
+    tcpip_address: String,
+    pub tcpip_port: u16,
+}
+
+impl Default for Frontend {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Connecting,
+            status: "@strConnecting".into(),
+            rows: Vec::new(),
+            offline_rows: Vec::new(),
+            nearby_looks: Vec::new(),
+            chosen: None,
+            select: CharacterSelect::default(),
+            create: CharacterCreate::default(),
+            warlock: warlock_dialog::State::default(),
+            lobby: Lobby::default(),
+            games: Vec::new(),
+            details: None,
+            games_seen: 0,
+            busy: true,
+            notice: None,
+            private_play: None,
+            terror_zones: true,
+            realm_zones: realm_zones::State::new(crate::ruleset::realm_terror_zones()),
+            joined: None,
+            #[cfg(all(windows, feature = "world"))]
+            witness_roster: None,
+            return_fence: ReturnFence::default(),
+            stage_entry_blocked: false,
+            joined_count: 0,
+            queue: None,
+            join_wait: None,
+            chat: Vec::new(),
+            channel: String::new(),
+            channels: Vec::new(),
+            users: Vec::new(),
+            account: String::new(),
+            realm_motd: None,
+            friends: Vec::new(),
+            friends_seen: 0,
+            ladder_choice: None,
+            ladder: Vec::new(),
+            ladder_complete: false,
+            exit: false,
+            host_events: Vec::new(),
+            outbox: Vec::new(),
+            looks: Vec::new(),
+            refreshed: 0.,
+            now: 0.,
+            lobby_ext: Default::default(),
+            login: None,
+            pending_created_name: None,
+            tcpip_join: None,
+            tcpip_address: String::new(),
+            tcpip_port: tcpip::DEFAULT_PORT,
+        }
+    }
+}
+
+impl Frontend {
+    /// Character select of the TCP/IP game: the Offline tab, Play or Host by `public`.
+    pub fn tcpip(public: bool, port: u16) -> Self {
+        let mut front = Self { tcpip_port: port, ..Self::default() };
+        front.select.tcpip = Some(TcpipMode { public });
+        front.select.set_roster(RosterTab::Offline);
+        front
+    }
+
+    fn tcpip_from_settings(settings: &Settings) -> Self {
+        let mut front = Self::tcpip(false, tcpip::DEFAULT_PORT);
+        front.sync_tcpip(settings);
+        front
+    }
+
+    fn set_tcpip_public(&mut self, settings: &Settings, public: bool) {
+        if let Ok(mut store) = settings.write() {
+            store.set(tcpip::PUBLIC_ID, serde_json::Value::Bool(public));
+            if let Err(e) = store.save() {
+                eprintln!("tcpip-ui: the multiplayer setting was not saved: {e}");
+            }
+        }
+        self.sync_tcpip(settings);
+    }
+
+    /// Follow both the multiplayer toggle and the game settings page.
+    fn sync_tcpip(&mut self, settings: &Settings) {
+        let Some(mode) = &mut self.select.tcpip else {
+            return;
+        };
+        let Ok(store) = settings.read() else { return };
+        let choice = tcpip::HostChoice::read(&store);
+        mode.public = choice.public;
+        self.tcpip_port = choice.port;
+    }
+
+    fn send(&mut self, cmd: Cmd) {
+        self.busy |= !matches!(cmd, Cmd::GameDetails(_) | Cmd::ListGames | Cmd::GameEnded { .. } | Cmd::CancelCreate | Cmd::Chat(_) | Cmd::JoinChannel(_) | Cmd::Friends | Cmd::AddFriend(_) | Cmd::RemoveFriend(_) | Cmd::Ladder { .. } | Cmd::Lobby(_)); // Cmd::Lobby
+        match &cmd {
+            Cmd::JoinGame { .. } => {
+                self.join_wait = Some(JoinModal::Wait);
+                self.lobby.join_password.clear();
+            }
+            Cmd::CreateGame(_) | Cmd::CreateGameZones { .. } => self.lobby.game_password.clear(),
+            _ => {}
+        }
+        self.outbox.push(cmd);
+    }
+
+    fn name(&self, i: usize) -> Option<String> {
+        self.rows.get(i).map(|(r, _)| r.name.clone())
+    }
+
+    #[cfg(any(test, all(windows, feature = "world")))]
+    fn stage_looks(&self) -> &[worker::Look] {
+        if self.screen == Screen::Select && self.select.roster() == RosterTab::Offline && self.select.tcpip.is_none() {
+            &self.nearby_looks
+        } else {
+            &self.looks
+        }
+    }
+
+    #[cfg(any(test, all(windows, feature = "world")))]
+    fn select_stage_input(&self) -> Option<(&str, Option<ConfirmedAct>)> {
+        if self.select.roster() == RosterTab::Offline {
+            // Use the row drawn by CharacterSelect. A missing or delayed local look must
+            // never select another class or borrow a same-name hero from the realm.
+            let row = self.offline_rows.get(self.select.selected?)?;
+            let look = self.stage_looks().iter().find(|l| l.name == row.name && l.class == row.class)?;
+            return Some((&row.name, look.confirmed_act));
+        }
+        let (row, _) = self.rows.get(self.select.selected?)?;
+        let act = self.looks.iter().find(|look| look.name == row.name).and_then(|look| look.confirmed_act);
+        Some((row.name.as_str(), act))
+    }
+
+    pub fn reply(&mut self, r: Reply) {
+        let Some(r) = login::reply(self, r) else { return }; // A sign-in under way
+        if self.screen == Screen::Closed {
+            return;
+        }
+        self.apply_reply(r);
+    }
+
+    fn apply_reply(&mut self, r: Reply) {
+        match r {
+            Reply::Status(s) => self.status = s,
+            Reply::WarlockRefreshed { generation, next, result } => self.warlock_refreshed(generation, next, result),
+            Reply::WarlockReady { generation, profile } => self.warlock_ready(generation, profile),
+            Reply::WarlockCreated { generation, result } => self.warlock_created(generation, result),
+            Reply::Looks(_) | Reply::Characters(_) if self.warlock.waiting() => {}
+            Reply::RealmTerrorZones(rows) => self.receive_realm_zones(rows),
+            Reply::Characters(rows) => {
+                self.clear_realm_zones();
+                if self.warlock.open() { self.invalidate_warlock(); }
+                if self.select.tcpip.is_some() {
+                    // The Offline tab shows the TCP/IP roster, row for row
+                    self.offline_rows = rows.iter().map(|(row, _)| row.clone()).collect();
+                }
+                let previous_rows = std::mem::replace(&mut self.rows, rows);
+                self.busy = self.return_fence.returning() || (matches!(self.private_play, Some(PrivatePlay::Starting(_))) && self.screen == Screen::Select);
+                match self.private_play.take() {
+                    Some(PrivatePlay::Picking(name)) => {
+                        if let Some((index, _)) = self.play_character(&name) {
+                            self.select.selected = Some(index);
+                            self.private_play = Some(PrivatePlay::Picking(name));
+                        }
+                    }
+                    Some(PrivatePlay::Starting(name)) => {
+                        self.select.selected = self.rows.iter().position(|(row, _)| row.name == name);
+                        self.private_play = Some(PrivatePlay::Starting(name));
+                    }
+                    Some(PrivatePlay::Returning(name)) => {
+                        self.select.selected = self.rows.iter().position(|(row, _)| row.name == name);
+                        self.private_play = Some(PrivatePlay::Returning(name));
+                    }
+                    None => {}
+                }
+                if !self.return_fence.returning() && matches!(self.screen, Screen::Connecting | Screen::Create | Screen::Lobby) {
+                    if self.screen == Screen::Create
+                        && let Some(created) = self.pending_created_name.take()
+                    {
+                        // A refresh can reorder the roster even when the new name is absent.
+                        // Keep the previous hero by name, never by its old slot.
+                        let find = |name: &str| self.rows.iter().position(|(row, _)| row.name.eq_ignore_ascii_case(name));
+                        self.select.selected = find(&created).or_else(|| {
+                            let (previous, _) = previous_rows.get(self.select.selected?)?;
+                            find(&previous.name)
+                        });
+                    }
+                    self.screen = Screen::Select;
+                    self.chosen = None;
+                }
+            }
+            Reply::CharacterChosen => {
+                if self.return_fence.in_use() { return; }
+                self.busy = false;
+                self.chat.clear();
+                self.channel.clear();
+                self.users.clear();
+                self.lobby_ext = Default::default();
+                self.screen = Screen::Lobby;
+                self.lobby = Lobby::open(TAB_JOIN);
+                self.games.clear();
+                self.details = None;
+                self.refreshed = self.now;
+                self.outbox.push(Cmd::ListGames);
+            }
+            Reply::Games(g) => {
+                if self.lobby.selected.as_ref().is_some_and(|name| !g.iter().any(|row| row.name.eq_ignore_ascii_case(name))) {
+                    let name = self.lobby.selected.take().expect("a selected game");
+                    self.details = None;
+                    if self.lobby.join_name.text().eq_ignore_ascii_case(&name) {
+                        self.lobby.join_name.clear();
+                        self.lobby.join_password.clear();
+                    }
+                }
+                self.games = g;
+                self.games_seen += 1;
+                self.refreshed = self.now;
+            }
+            Reply::Details(d) => self.details = Some(d),
+            Reply::Queued(position) => {
+                let since = self.queue.map_or(self.now, |(t, _)| t);
+                self.queue = Some((since, position));
+                if matches!(self.private_play, Some(PrivatePlay::Starting(_))) {
+                    self.join_wait = None;
+                }
+            }
+            Reply::CreateCancelled => {
+                self.finish_play_request();
+                self.busy = false;
+                self.queue = None;
+            }
+            Reply::Joined(game) => {
+                if !self.return_fence.accept(GameKey::of(&game)) { return; }
+                self.clear_realm_zones();
+                self.invalidate_warlock();
+                self.tcpip_join = None;
+                self.busy = false;
+                self.queue = None;
+                self.join_wait = Some(JoinModal::Wait);
+                self.screen = Screen::InGame;
+                self.joined_count += 1; // tcpip-mp 1212
+                self.joined = Some(game);
+            }
+            Reply::GameReturned(returned) => self.return_fence.observe(returned),
+            Reply::Error(e) => {
+                if self.screen == Screen::Create {
+                    self.pending_created_name = None;
+                }
+                self.finish_play_request();
+                self.busy = self.return_fence.returning() || self.warlock.waiting();
+                self.queue = None;
+                self.join_wait = None;
+                // A failed join shows in the join panel
+                match self.tcpip_join.as_mut() {
+                    Some((panel, _)) => panel.state = JoinState::Failed(e),
+                    None => self.notice = Some(Modal::message(e)),
+                }
+            }
+            Reply::Closed(reason, cause) => {
+                eprintln!("d2r-client realm: the session closed on the {:?} screen ({cause:?}): {reason:?}", self.screen);
+                *self = Self {
+                    screen: Screen::Closed,
+                    warlock: self.warlock.disconnected(),
+                    status: reason.clone(),
+                    account: std::mem::take(&mut self.account),
+                    busy: false,
+                    notice: Some(Modal::message(reason)),
+                    exit: self.exit,
+                    ..Self::default()
+                };
+            }
+            Reply::Chat(lines) => {
+                self.chat.extend(lines);
+                let over = self.chat.len().saturating_sub(HISTORY);
+                self.chat.drain(..over);
+            }
+            Reply::Channel(name) => self.channel = name,
+            Reply::Channels(list) => self.channels = list,
+            Reply::Users(list) => self.users = list,
+            Reply::Account(name) => {
+                self.clear_realm_zones();
+                self.account = name;
+            }
+            Reply::Motd(text) => self.select.motd = text,
+            Reply::RealmMotd(text) => {
+                println!("realm realm MOTD (MCP 0x12, stored, not drawn): {text:?}");
+                self.realm_motd = Some(text);
+            }
+            Reply::Friends(list) => {
+                self.friends = list;
+                self.friends_seen += 1;
+            }
+            Reply::Ladder { ladder, rows } => self.merge_ladder(ladder, rows),
+            Reply::Lobby(r) => self.lobby_ext.reply(r),
+            Reply::Looks(looks) => self.looks = looks,
+            Reply::Email(_) => {} // The sign-in screen takes it (login::reply)
+        }
+    }
+
+    /// A ladder answer: a new ladder replaces the entries, the same ladder adds the ranks not held yet. A reply that
+    /// adds no rank ends the list (realmd ignores the start; PvPGN moves a start past the end back).
+    fn merge_ladder(&mut self, ladder: LadderChoice, rows: Vec<LadderRow>) {
+        if self.ladder_choice != Some(ladder) {
+            self.ladder_choice = Some(ladder);
+            self.ladder.clear();
+        }
+        let before = self.ladder.len();
+        for r in rows {
+            if let Err(at) = self.ladder.binary_search_by_key(&r.rank, |e| e.rank) {
+                self.ladder.insert(at, r);
+            }
+        }
+        self.ladder_complete = self.ladder.len() == before;
+    }
+
+    /// The game process reported its D2GS logon ("D2GS LoadSuccess").
+    pub fn game_connected(&mut self) {
+        self.join_wait = None;
+    }
+
+    /// Finish phase changes only after draining all available replies. Closed clears the fence.
+    fn finish_worker_batch(&mut self) -> Option<CommittedReturn> {
+        let returned = self.return_fence.take_acknowledgement()?;
+        let zones = self.realm_zones.after_return.take();
+        let committed = returned.commit(|looks, rows| {
+            self.apply_reply(Reply::Looks(looks));
+            if let Some(rows) = rows {
+                // A named return can refresh and reorder CHARLIST2. The worker has
+                // already verified the logged-on hero by name and class.
+                if self.screen == Screen::Lobby {
+                    let hero = self.chosen.and_then(|i| self.name(i));
+                    self.chosen = hero.and_then(|name| rows.iter().position(|(r, _)| r.name.eq_ignore_ascii_case(&name)));
+                    self.select.selected = self.chosen;
+                }
+                self.apply_reply(Reply::Characters(rows));
+            }
+        });
+        if !self.return_fence.finish(&committed) { return None; }
+        let (_, destination) = committed.key();
+        self.busy = false;
+        match destination {
+            ReturnTo::Lobby => self.outbox.push(Cmd::ListGames),
+            ReturnTo::CharacterSelect => {
+                self.private_play = None;
+                #[cfg(all(windows, feature = "world"))]
+                { self.witness_roster = Some(committed.key().0); }
+            }
+        }
+        self.commit_warlock_return(&committed);
+        if let Some(rows) = zones { self.receive_realm_zones(rows); }
+        Some(committed)
+    }
+
+    /// The window/check ended the exact game whose ticket it previously received.
+    pub fn game_ended(&mut self, generation: GameGeneration, connected: bool) {
+        self.game_ended_with_preview_act(generation, connected, None);
+    }
+
+    fn game_ended_with_preview_act(&mut self, generation: GameGeneration, connected: bool, confirmed_act: Option<ConfirmedAct>) {
+        let Some(game) = self.return_fence.end(generation) else { return };
+        self.joined = None;
+        // A specific notice (a D2GS 0xB4 refusal, L3sess) replaces the generic Cannot Connect modal.
+        self.join_wait = (!connected && self.notice.is_none()).then_some(JoinModal::CannotConnect);
+        self.queue = None;
+        self.busy = true;
+        self.outbox.retain(|cmd| !matches!(cmd, Cmd::GameEnded { .. } | Cmd::ListGames | Cmd::GameDetails(_) |
+            Cmd::JoinGame { .. } | Cmd::CreateGame(_) | Cmd::CancelCreate | Cmd::PlayPrivate { .. } |
+            Cmd::CreateGameZones { .. } | Cmd::PlayPrivateZones { .. }));
+        self.outbox.push(Cmd::GameEnded { generation, confirmed_act: confirmed_act.filter(|_| connected) });
+        match game.destination {
+            ReturnTo::CharacterSelect => {
+                self.screen = Screen::Select;
+                if let Some(PrivatePlay::Starting(name)) = self.private_play.take() {
+                    self.private_play = Some(PrivatePlay::Returning(name));
+                }
+            }
+            ReturnTo::Lobby => {
+                self.screen = Screen::Lobby;
+                self.lobby = Lobby::open(TAB_JOIN);
+                self.details = None;
+                self.games.clear();
+                self.refreshed = self.now;
+            }
+        }
+    }
+
+    fn play_character(&self, name: &str) -> Option<(usize, u8)> {
+        self.rows.iter().enumerate().find_map(|(i, (row, max))|
+            (row.name == name && !(row.hardcore && row.dead)).then_some((i, *max)))
+    }
+
+    fn resolve_play_difficulty(&mut self, difficulty: Option<u8>) {
+        let Some(PrivatePlay::Picking(name)) = &self.private_play else { return };
+        let Some(difficulty) = difficulty else {
+            self.private_play = None;
+            return;
+        };
+        if self.stage_entry_blocked { return; }
+        if !self.play_character(name).is_some_and(|(_, max)| play_difficulty::eligible(difficulty, max)) {
+            return;
+        }
+        let character = name.clone();
+        if self.block_unconfirmed_creation() {
+            self.private_play = None;
+            return;
+        }
+        let choice = self.realm_choice(&character, difficulty);
+        if self.realm_zones.bound() && (choice.is_none() || self.select.selected.and_then(|i| self.name(i)).as_ref() != Some(&character)) {
+            self.private_play = None;
+            return;
+        }
+        self.private_play = Some(PrivatePlay::Starting(character.clone()));
+        self.join_wait = Some(JoinModal::Wait);
+        // Play or Host a TCP/IP game
+        if let Some(mode) = self.select.tcpip {
+            self.status.clear();
+            let terror_zones = self.creator_terror_zones(&character, difficulty);
+            self.send(Cmd::HostTcpip { character, difficulty, public: mode.public, port: self.tcpip_port, terror_zones });
+            return;
+        }
+        let timing = entry_timing::commit(entry_timing::Route::PrivatePlay);
+        let cmd = match choice {
+            Some(terror_zones) => Cmd::PlayPrivateZones { character, difficulty, timing, terror_zones },
+            None => Cmd::PlayPrivate { character, difficulty, timing },
+        };
+        self.send(cmd);
+    }
+
+    fn finish_play_request(&mut self) {
+        if self.screen == Screen::Select && matches!(self.private_play, Some(PrivatePlay::Starting(_))) {
+            self.private_play = None;
+            self.join_wait = None;
+        }
+    }
+
+    /// CharacterSelect emits a tab click after drawing the previous roster's rows.
+    fn needs_roster_redraw(&self, drawn_tab: RosterTab) -> bool {
+        self.screen == Screen::Select && self.select.roster() != drawn_tab
+    }
+
+    pub fn on_select(&mut self, e: SelectEvent) {
+        // The TCP/IP roster plays and joins; the realm's character requests have no meaning there
+        let tcpip = self.select.tcpip.is_some();
+        let realm_only = matches!(e, SelectEvent::Lobby(_) | SelectEvent::Create | SelectEvent::Delete(_) | SelectEvent::Convert(_) | SelectEvent::Roster(_));
+        if (tcpip && realm_only) || (!tcpip && self.select.roster() == RosterTab::Offline
+            && matches!(e, SelectEvent::Play(_) | SelectEvent::EnterPlay(_) | SelectEvent::Lobby(_) | SelectEvent::Create | SelectEvent::Delete(_) | SelectEvent::Convert(_) | SelectEvent::Join(_)))
+        {
+            return;
+        }
+        match e {
+            // Join opens the TCP/IP join panel; the toggle and the cog are the window's
+            SelectEvent::Join(i) if tcpip && self.private_play.is_none() && !self.busy && self.tcpip_join.is_none() => {
+                if let Some((row, _)) = self.rows.get(i).filter(|(row, _)| !(row.hardcore && row.dead)) {
+                    self.select.selected = Some(i);
+                    self.tcpip_join = Some((JoinPanel::new(&self.tcpip_address), row.name.clone()));
+                }
+            }
+            SelectEvent::Join(_) => {}
+            SelectEvent::SetPublic(_) | SelectEvent::GameSettings => self.host_events.push(e),
+            SelectEvent::Roster(tab) => {
+                if !self.busy && tab != self.select.roster() {
+                    if tab == RosterTab::Offline {
+                        let saves = offline_roster::nearby_saves();
+                        self.nearby_looks = worker::local_looks(&saves);
+                        self.offline_rows = saves.into_iter().map(|save| save.row).collect();
+                    }
+                    self.select.set_roster(tab);
+                }
+            }
+            SelectEvent::Select(_) => {}
+            SelectEvent::Play(i) | SelectEvent::EnterPlay(i) if self.private_play.is_none() && !self.busy => {
+                if let Some((row, max_diff)) = self.rows.get(i).filter(|(row, _)| !(row.hardcore && row.dead)).cloned() {
+                    if self.block_unconfirmed_creation() { return; }
+                    self.select.selected = Some(i);
+                    // Even a Normal-only row may have a confirmed Normal Baal record.
+                    let has_choice = self.play_zone_mask(&row.name).is_some_and(|d| d[0]);
+                    self.private_play = Some(PrivatePlay::Picking(row.name));
+                    // Play (mouse) and Enter (keyboard) on a Normal-only character start Normal
+                    // without the Difficulty Modal; Nightmare/Hell characters open it. Community reports: D2R offers no
+                    // difficulty choice until Nightmare is unlocked (us.forums.blizzard.com/en/d2r/t/167626). D2R parity is
+                    // a hypothesis until a retail capture confirms it. `D2R_REALM_KEYNAV_POLISH=0`: always the modal.
+                    if max_diff == 0 && !has_choice && d2r_ui::frontend::character_select::realm_keynav_polish_on() {
+                        self.resolve_play_difficulty(Some(0));
+                    }
+                }
+            }
+            SelectEvent::Lobby(i) if self.private_play.is_none() && !self.busy => {
+                if let Some(name) = self.name(i) {
+                    self.chosen = Some(i);
+                    self.send(Cmd::ChooseCharacter(name));
+                }
+            }
+            SelectEvent::Play(_) | SelectEvent::EnterPlay(_) | SelectEvent::Lobby(_) => {}
+            SelectEvent::Create => {
+                self.create = CharacterCreate::default();
+                self.screen = Screen::Create;
+            }
+            SelectEvent::Delete(i) => {
+                if let Some(name) = self.name(i) {
+                    self.send(Cmd::DeleteCharacter(name));
+                }
+            }
+            SelectEvent::Convert(i) => {
+                if let Some(name) = self.name(i) {
+                    self.send(Cmd::ConvertCharacter(name));
+                }
+            }
+            SelectEvent::Exit | SelectEvent::ExitGame => self.exit = true,
+            SelectEvent::Options | SelectEvent::Cinematics | SelectEvent::Credits => self.host_events.push(e),
+        }
+    }
+
+    /// The join panel's answer.
+    fn on_tcpip_join(&mut self, e: JoinEvent) {
+        let Some((panel, character)) = self.tcpip_join.as_mut() else { return };
+        match e {
+            JoinEvent::Join(text) => match tcpip::parse_address(&text) {
+                Err(error) => panel.state = JoinState::Failed(error.message()),
+                Ok(_) if self.busy || self.private_play.is_some() => {}
+                Ok(_) => {
+                    panel.state = JoinState::Wait;
+                    let character = character.clone();
+                    self.tcpip_address = text.clone();
+                    self.private_play = Some(PrivatePlay::Starting(character.clone()));
+                    self.send(Cmd::JoinTcpip { character, address: text });
+                }
+            },
+            JoinEvent::Cancel => self.tcpip_join = None,
+            JoinEvent::Dismissed => {}
+        }
+    }
+
+    pub fn on_create(&mut self, e: CreateEvent) {
+        if self.select.tcpip.is_some() || self.warlock.open() { return; }
+        match e {
+            CreateEvent::Back => self.screen = Screen::Select,
+            CreateEvent::Create(c) => {
+                self.pending_created_name = Some(c.name.clone());
+                self.send(Cmd::CreateCharacter(c));
+            }
+        }
+    }
+
+    pub fn on_lobby(&mut self, e: LobbyEvent) {
+        if self.return_fence.returning() { return; }
+        match e {
+            LobbyEvent::Exit => {
+                self.clear_realm_zones();
+                self.send(Cmd::BackToCharacters);
+            }
+            LobbyEvent::Refresh => self.send(Cmd::ListGames),
+            LobbyEvent::Details(name) => {
+                self.details = None;
+                self.send(Cmd::GameDetails(name));
+            }
+            LobbyEvent::Create(g) => {
+                if self.stage_entry_blocked || self.block_unconfirmed_creation() { return; }
+                let cmd = if self.realm_zones.bound() {
+                    let Some(character) = self.chosen.and_then(|i| self.name(i)) else { return };
+                    let Some((_, max)) = self.play_character(&character) else { return };
+                    if !play_difficulty::eligible(g.difficulty, max) { return; }
+                    let Some(terror_zones) = self.realm_choice(&character, g.difficulty) else { return };
+                    Cmd::CreateGameZones { character, game: g, terror_zones }
+                } else {
+                    Cmd::CreateGame(g)
+                };
+                self.send(cmd);
+            }
+            LobbyEvent::Join { name, password } => {
+                if self.stage_entry_blocked { return; }
+                let timing = entry_timing::commit(entry_timing::Route::NamedJoin);
+                self.send(Cmd::JoinGame { name, password, timing });
+            }
+            LobbyEvent::Chat(text) => self.send(Cmd::Chat(text)),
+            LobbyEvent::JoinChannel(name) => self.send(Cmd::JoinChannel(name)),
+            LobbyEvent::Friends => self.send(Cmd::Friends),
+            LobbyEvent::AddFriend(account) => self.send(Cmd::AddFriend(account)),
+            LobbyEvent::RemoveFriend(account) => self.send(Cmd::RemoveFriend(account)),
+            LobbyEvent::Ladder { ladder, start } => {
+                if start == 0 {
+                    // a fresh read of this ladder
+                    self.ladder_choice = None;
+                    self.ladder_complete = false;
+                }
+                self.send(Cmd::Ladder { ladder, start })
+            }
+            e @ (LobbyEvent::Note(_) | LobbyEvent::Rank { .. } | LobbyEvent::Filter { .. } | LobbyEvent::Commands(_)) => lobby_state::on_lobby(self, e),
+        }
+    }
+
+    /// One frame of the current screen; `keys` are this frame's text keys.
+    pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, keys: &[TextKey]) {
+        self.now += f64::from(ui.input.dt);
+        if login::draw(self, ui, keys) {
+            return; // The sign-in screen
+        }
+        let notice = self.notice.is_some() || self.queue.is_some() || self.join_wait.is_some() || matches!(self.screen, Screen::Connecting | Screen::Closed);
+        let picking = matches!(self.private_play, Some(PrivatePlay::Picking(_)));
+        let covered = notice || picking || self.return_fence.returning() || self.tcpip_join.is_some(); // The join panel
+        let screen_keys: &[TextKey] = if covered { &[] } else { keys };
+        // Select owns the opening frame's keys. Only an already open picker can accept a shortcut.
+        let difficulty_keys: &[TextKey] = if picking { keys } else { &[] };
+        let busy = self.busy;
+        let right_click = self.lobby_ext.right_click.take();
+        ui.with_pointer_blocked(covered, |ui| match self.screen {
+            Screen::Connecting | Screen::Closed => {}
+            Screen::Select => {
+                let rows = match self.select.roster() {
+                    RosterTab::Online => self.rows.iter().map(|(row, _)| row.clone()).collect(),
+                    RosterTab::Offline => self.offline_rows.clone(),
+                };
+                let modal = self.select.modal_open();
+                if let Some(e) = self.select.draw(ui, l, &rows, busy, screen_keys) {
+                    self.on_select(e);
+                } else if !modal {
+                    self.draw_warlock_entry(ui, l);
+                }
+            }
+            Screen::Create if self.select.tcpip.is_some() || self.warlock.open() => {
+                self.draw_warlock_form(ui, l, screen_keys);
+            }
+            Screen::Create => {
+                if let Some(e) = self.create.draw(ui, l, busy, screen_keys) {
+                    self.on_create(e);
+                }
+            }
+            Screen::InGame if self.private_play.is_some() => {}
+            Screen::Lobby | Screen::InGame => {
+                let Some((character, max_difficulty)) = self.chosen.and_then(|i| self.rows.get(i)).cloned() else { return };
+                let in_game = self.screen == Screen::InGame;
+                let chat = ChatView { lines: &self.chat, channel: &self.channel, channels: &self.channels, users: &self.users };
+                let friends = FriendsView { me: &self.account, friends: &self.friends, recent: &[] }; // Recent
+                let ladder = LadderView { ladder: self.ladder_choice, entries: &self.ladder, complete: self.ladder_complete, me: &character.name };
+                let frame = LobbyFrame { character: &character, games: &self.games, details: self.details.as_ref(), max_difficulty, busy: busy || in_game, chat, friends, ladder, members: &self.lobby_ext.members, right_click }; // Members, right_click
+                let mask = self.realm_zone_mask(&character.name);
+                let zones = mask.map(|mask| (mask, &mut self.terror_zones));
+                let e = self.lobby.draw_with_zone_choice(ui, l, &frame, if in_game { &[] } else { screen_keys }, zones);
+                if let Some(e) = e.filter(|_| !in_game) {
+                    self.on_lobby(e);
+                }
+            }
+        });
+        if self.screen == Screen::Lobby && self.lobby.tab == TAB_JOIN && !self.busy && self.now - self.refreshed >= REFRESH_S {
+            self.refreshed = self.now;
+            self.outbox.push(Cmd::ListGames);
+        }
+        let enter = keys.contains(&TextKey::Enter);
+        let escape = keys.contains(&TextKey::Escape);
+        if !notice && let Some(PrivatePlay::Picking(name)) = &self.private_play {
+            match self.play_character(name) {
+                Some((_, max)) if !escape => {
+                    let chosen = play_difficulty::draw(ui, &l.play_difficulty, max)
+                        .or_else(|| play_difficulty::key_choice(difficulty_keys, max));
+                    if let Some(eligible) = self.play_zone_mask(name) {
+                        terror_choice::draw(ui, l, eligible, &mut self.terror_zones);
+                    }
+                    if let Some(difficulty) = chosen {
+                        self.resolve_play_difficulty(Some(difficulty));
+                    }
+                }
+                _ => self.resolve_play_difficulty(None),
+            }
+        }
+        // The TCP/IP join panel
+        if !notice || self.tcpip_join.as_ref().is_some_and(|(p, _)| p.state == JoinState::Wait) {
+            if let Some(e) = self.tcpip_join.as_mut().and_then(|(panel, _)| panel.draw(ui, l, if notice { &[] } else { keys })) {
+                self.on_tcpip_join(e);
+            }
+        }
+        if let Some((since, position)) = self.queue.filter(|_| self.notice.is_none()) {
+            if waiting::draw_queue(ui, &l.queue, (self.now - since).max(0.) as u32, position, escape) {
+                self.outbox.push(Cmd::CancelCreate);
+            }
+        }
+        if let Some(state) = self.join_wait.filter(|_| self.notice.is_none()) {
+            if let Some(text) = tcpip::host_status(self, state) {
+                tcpip::draw_host_status(ui, &l.confirm, text);
+            } else if waiting::draw_join(ui, &l.join_modal, state, enter || escape) {
+                self.join_wait = None;
+            }
+        }
+        // The input that opened a notice must not dismiss it in the same frame.
+        if !notice && self.notice.is_some() { return; }
+        if let Some(m) = self.notice.as_mut() {
+            if m.draw(ui, &l.confirm, enter, escape).is_some() {
+                self.notice = None;
+            }
+        } else if self.screen == Screen::Connecting {
+            let mut m = Modal::new(self.status.clone(), "@strCancel", None);
+            if m.draw(ui, &l.confirm, false, escape).is_some() {
+                self.exit = true;
+            }
+        }
+    }
+}
+
+pub(super) struct Options {
+    server: String,
+    credentials_stdin: bool,
+    check: Option<PathBuf>,
+    /// with --check only: create the (disposable) account first
+    create_account: bool,
+    /// With --check, the piped account goes through the sign-in screen (create, then log in)
+    login_screen: bool,
+    /// With --check, the refusal pass with this many characters on the account
+    refusals: Option<usize>,
+    /// --server was given (without it and without --check the window opens the TCP/IP game)
+    server_given: bool,
+    /// The local game server's flags
+    tcpip: tcpip::Flags,
+}
+
+impl Options {
+    /// The TCP/IP game: no --server, no --check and no piped sign-in.
+    fn tcpip_game(&self) -> bool {
+        !self.server_given && self.check.is_none() && !self.credentials_stdin
+    }
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut o = Options { server: DEFAULT_SERVER.into(), credentials_stdin: false, check: None, create_account: false, login_screen: false, refusals: None, server_given: false, tcpip: Default::default() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--server" => {
+                o.server = it.next().ok_or("--server needs a host")?.clone();
+                o.server_given = true;
+            }
+            "--credentials-stdin" => o.credentials_stdin = true,
+            "--check" => o.check = Some(it.next().ok_or("--check needs a directory")?.into()),
+            "--create-account" => o.create_account = true,
+            "--login-screen" => o.login_screen = true,
+            "--refusals" => o.refusals = Some(it.next().and_then(|n| n.parse().ok()).ok_or("--refusals needs a character count")?),
+            other => match o.tcpip.take(other, &mut it) {
+                Some(taken) => taken?, // The local game server's flags
+                None => return Err(USAGE.into()),
+            },
+        }
+    }
+    // The window signs in on its own screen; the pipe is for --check only
+    // (or --test-drivers automated D2R_REALM_LOOP runs).
+    #[cfg(all(windows, feature = "world"))]
+    let allow_loop_stdin = realm_loop::enabled();
+    #[cfg(not(all(windows, feature = "world")))]
+    let allow_loop_stdin = false;
+    let piped = o.check.is_some() == o.credentials_stdin || (allow_loop_stdin && o.credentials_stdin);
+    if !piped || (o.create_account && (o.check.is_none() || o.login_screen)) || (o.login_screen && o.check.is_none()) || (o.refusals.is_some() && o.check.is_none()) {
+        return Err(USAGE.into());
+    }
+    Ok(o)
+}
+
+/// Never send a gateway extension to an implicit address or a local TCP/IP game.
+pub(super) fn rust_gateway_options(args: &[String]) -> Result<Options, String> {
+    let o = options(args)?;
+    if !o.server_given || o.server.trim().is_empty() || o.server.trim_start().starts_with('-')
+        || args.iter().filter(|a| a.as_str() == "--server").count() != 1
+    {
+        return Err("--rust-gateway requires exactly one explicit --server HOST".into());
+    }
+    if o.tcpip != tcpip::Flags::default() {
+        return Err("--rust-gateway cannot use local TCP/IP host options".into());
+    }
+    Ok(o)
+}
+
+/// The check driver launches a classic ticket child and cannot carry the native profile.
+pub(super) fn native_realm_options(args: &[String]) -> Result<Options, String> {
+    let o = rust_gateway_options(args)?;
+    if o.check.is_some() || o.credentials_stdin {
+        return Err("The 3.4 private realm requires interactive sign-in without --check or --credentials-stdin".into());
+    }
+    if !cfg!(all(windows, feature = "world")) {
+        return Err("The 3.4 private realm requires the Windows world client".into());
+    }
+    Ok(o)
+}
+
+/// Preflight the same options we will use to open the window, before any client setup.
+pub(super) fn d2r_options(args: &[String]) -> Result<Options, String> {
+    if args.iter().any(|a| matches!(a.as_str(), "--server" | "--credentials-stdin" | "--check")) {
+        return Err("--d2r alone requires offline TCP/IP. For a 3.4 private realm also specify --rust-gateway and --server HOST".into());
+    }
+    let mut o = options(args)?;
+    if o.tcpip.config().data != "d2r" || args.windows(2).any(|w| w[0] == "--server-data" && w[1] == "legacy") {
+        return Err("--d2r requires --server-data d2r (check D2R_TCPIP_SERVER_DATA)".into());
+    }
+    // Keep the validated source even if the environment changes during setup.
+    o.tcpip.data = Some("d2r".into());
+    if !cfg!(all(windows, feature = "world")) {
+        return Err("--d2r requires the Windows world client for offline TCP/IP".into());
+    }
+    Ok(o)
+}
+
+/// Removes the launcher's secrets ([`LAUNCHER_ENV`]) from a started game process's environment.
+fn without_launcher_env(command: &mut Command) -> &mut Command {
+    for name in LAUNCHER_ENV {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Account and password, one line each; the pipe is then closed by the launcher.
+fn read_credentials() -> Result<(String, String), String> {
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut line = |what: &str| -> Result<String, String> {
+        let l = lines.next().ok_or_else(|| format!("no {what} on stdin"))?.map_err(|e| e.to_string())?;
+        Ok(l.trim_end_matches(['\r', '\n']).to_string())
+    };
+    let account = line("account")?;
+    let password = line("password")?;
+    if account.is_empty() {
+        return Err("empty account on stdin".into());
+    }
+    Ok((account, password))
+}
+
+/// derive/reuse the host's classic 1.14d `itemstatcost.txt` for integrated
+/// `d2r-client realm` sessions (matching `d2r-realm launch`) so `ServerColumns` decodes 1.14d
+/// item stat bitstreams and state lists with the server's widths. Explicit `D2R_CLASSIC_ITEMSTATCOST` always takes
+/// priority. statecols: no opt-out; without this path `ServerColumns::from_env` derives the table itself and
+/// never falls back to the D2R 3.3 widths.
+fn prepare_classic_itemstatcost() {
+    let outcome = d2_tables::classic114::prepare();
+    eprintln!("d2r-client realm: {}", outcome.line());
+    if let d2_tables::classic114::Outcome::Set { path, .. } = outcome {
+        crate::server_stats::ServerColumns::set_realm_default(path);
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.iter().any(|a| a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    open(options(args)?)
+}
+
+pub(super) fn open(o: Options) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::ruleset::d2r() {
+        if crate::ruleset::native_realm() {
+            if !o.server_given || o.check.is_some() || o.credentials_stdin || o.tcpip != tcpip::Flags::default() {
+                return Err("The 3.4 private realm requires an explicit online server and interactive sign-in".into());
+            }
+        } else if !o.tcpip_game() || o.tcpip.data.as_deref() != Some("d2r") {
+            return Err("--d2r requires offline TCP/IP with D2R data".into());
+        }
+    } else {
+        prepare_classic_itemstatcost();
+    }
+    #[cfg(all(windows, feature = "world"))]
+    let witness = if o.check.is_none() { native_lifecycle::Trace::open()? } else { None };
+    crate::play::open_assets()?;
+    crate::ruleset::bind_installed_profile()?;
+    // The pipe only with --credentials-stdin; else the sign-in screen asks
+    let creds = if o.credentials_stdin { Some(read_credentials()?) } else { None };
+    // No classic game files and no CD keys; d2-bnet answers the PvPGN 1.14d version check itself
+    let classic = ClassicAuth::default();
+    let check_dir = o.check.clone();
+    // the options window edits the user's settings (the game client's store) except under `--check`
+    // The same store every attached game uses (`npc_talk::settings_store`), so neither saves a stale copy
+    let store = check_dir.is_none().then(crate::item_sounds::npc_talk::settings_store);
+    let mut overlay = Overlay::new(Box::new(GameReader::new()?), store)?;
+    overlay.assets.set_large_font(false);
+    // the game client's restriction (presentation window): the options window offers only what the client applies
+    overlay.options.restrict_to_npc_speech();
+    crate::ui::menu::configure_realm(&mut overlay); // Every page with the client's notes
+    let layouts = Layouts::load(&overlay.assets)?;
+    let friend_auth = (o.server.clone(), classic.clone());
+    // Without --server the TCP/IP game: its own worker, character select at once, no sign-in
+    let tcpip_game = o.tcpip_game();
+    let (worker, login) = if tcpip_game {
+        (Worker::tcpip(o.tcpip.config(), worker::TcpipSaves::Nearby), None)
+    } else {
+        login::start(&overlay.assets, &o.server, creds, o.create_account, classic, o.login_screen)?
+    };
+    let front = if tcpip_game {
+        let mut front = Frontend::tcpip_from_settings(&overlay.options.store);
+        if crate::ruleset::d2r() {
+            front.warlock = warlock_dialog::State::bound(crate::ruleset::d2r_profile());
+        }
+        front
+    } else {
+        Frontend { login, ..Frontend::default() }
+    };
+    let server = if tcpip_game { "TCP/IP".to_string() } else { o.server };
+    if let Some(dir) = check_dir {
+        return check(&dir, overlay, &layouts, worker, friend_auth, front.login, o.refusals);
+    }
+    let (ui_tx, ui_rx) = crate::ui_sounds::channel();
+    let sounds = Some(crate::item_sounds::ItemSounds::open());
+    let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
+        #[cfg(all(windows, feature = "world"))]
+        stage: stage::StageState::new(),
+        #[cfg(all(windows, feature = "world"))]
+        render_lease: None,
+        #[cfg(all(windows, feature = "world"))]
+        gateway_stage_window: None,
+        #[cfg(all(windows, feature = "world"))]
+        stage_lease_started: false,
+        #[cfg(all(windows, feature = "world"))]
+        embedded: None,
+        #[cfg(all(windows, feature = "world"))]
+        witness,
+        #[cfg(all(windows, feature = "world"))]
+        proxy: event_loop.create_proxy(),
+        #[cfg(all(windows, feature = "world"))]
+        realm_loop: if crate::ruleset::d2r() { None } else { realm_loop::RealmLoop::from_env() },
+        // tcpip-mp 1212: only for a `--test-drivers` launch of the TCP/IP game
+        tcpip_auto: (tcpip_game && crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed))
+            .then(tcpip_auto::TcpipAuto::from_env).flatten(),
+        #[cfg(not(all(windows, feature = "world")))]
+        child: None,
+    };
+    let event_result = event_loop.run_app(&mut app);
+    app.cinema.leave_roster();
+    app.retire_character_audio();
+    #[cfg(all(windows, feature = "world"))]
+    drop(app.embedded.take());
+    #[cfg(all(windows, feature = "world"))]
+    app.drop_surface_for_exit();
+    #[cfg(all(windows, feature = "world"))]
+    app.stage.close();
+    event_result?;
+    #[cfg(all(windows, feature = "world"))]
+    if let Some(trace) = app.witness.as_mut()
+        && app.error.is_none()
+        && matches!(trace.closing, Some(native_lifecycle::Closing::Complete))
+        && app.worker.join_for_witness()
+    {
+        trace.app_exit();
+    }
+    #[cfg(not(all(windows, feature = "world")))]
+    if let Some(mut c) = app.child.take() {
+        let _ = c.child.wait();
+    }
+    match app.error {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+/// The line `d2r-client play` prints once the D2GS logon succeeded (`main.rs`, after `Session::connect`).
+#[cfg(not(all(windows, feature = "world")))]
+const GAME_CONNECTED: &str = "D2GS LoadSuccess";
+
+/// A joined game's process: the C# launcher's command line, without the launcher's secrets. Its stdout is forwarded
+/// line by line; the D2GS logon line marks the game as connected.
+#[cfg(not(all(windows, feature = "world")))]
+struct GameProcess {
+    generation: GameGeneration,
+    child: Child,
+    connected_rx: std::sync::mpsc::Receiver<()>,
+    connected: bool,
+    link: crate::realm_link::RealmLink, // In-game chat and friends
+}
+
+#[cfg(not(all(windows, feature = "world")))]
+impl GameProcess {
+    fn spawn(game: JoinedGame) -> Result<Self, String> {
+        if crate::ruleset::d2r() {
+            return Err("--d2r cannot launch a separate realm ticket client".into());
+        }
+        let args = game.ticket.client_args(false).ok_or("no character chosen")?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped()) // The game link (`crate::realm_link`)
+            .env(crate::realm_link::ENV, "1")
+            .spawn()
+            .map_err(|e| format!("the game did not start: {e}"))?;
+        if let Some(timing) = game.timing {
+            timing.split_spawned();
+        }
+        let (tx, connected_rx) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().expect("piped");
+        let (link_tx, link_rx) = std::sync::mpsc::channel();
+        let link = crate::realm_link::RealmLink::new(child.stdin.take(), link_rx);
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut diagnostic = Some(std::io::stdout());
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(m) = crate::realm_link::ToRealm::decode(&line) { let _ = link_tx.send(m); continue; }
+                if line.starts_with(GAME_CONNECTED) {
+                    let _ = tx.send(());
+                }
+                // Keep draining game stdout and decoding its control lines if the realm's
+                // own diagnostic receiver has closed.
+                if let Some(out) = diagnostic.as_mut()
+                    && writeln!(out, "{line}").is_err()
+                {
+                    diagnostic = None;
+                }
+            }
+        });
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "d2r-client realm: gameplay process {} started (realm pid {})",
+                child.id(), std::process::id());
+        }
+        Ok(Self { generation: game.generation, child, connected_rx, connected: false, link })
+    }
+
+    /// True once, when the D2GS logon line arrives.
+    fn just_connected(&mut self) -> bool {
+        if !self.connected && self.connected_rx.try_recv().is_ok() {
+            self.connected = true;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct Pointer {
+    cursor: [f32; 2],
+    ignore_left_release: bool,
+    down: bool,
+    pressed: bool,
+    released: bool,
+    wheel: i32,
+}
+
+struct Gfx {
+    // Drop the pass and its uploaded planes before the window's device handles.
+    cinema_pass: Option<d2r_cinema::gpu::MoviePass>,
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: d2r_ui::gpu::Renderer,
+    /// The swap chain has been configured once ([`Gfx::ready`]).
+    configured: bool,
+    /// The surface cannot hand out textures (display asleep, a mode change); `surface`.
+    loss: Option<crate::surface::SurfaceLoss>,
+}
+
+/// Switching stages can create a new surface while the loader is still submitting work.
+/// If the initial `Surface::configure` fails, the surface stays unconfigured and
+/// `get_current_texture` can panic. Retry through `surface` and skip frames until ready.
+/// `D2R_SURFACE_READY=0`: one plain `configure` call, as before.
+fn surface_ready_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| surface_ready_for(std::env::var("D2R_SURFACE_READY").ok().as_deref()))
+}
+
+fn surface_ready_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// The realm window is the checked window (leased app device) unless `D2R_CLIENT_CHECKED_WINDOW=0`.
+/// The shipped `Play.cmd` sets the variable to 1, but `d2r-realm.exe` started directly did not, and that window
+/// had no app lease: entering a game failed with `Unverified("retired Stage had no app lease")`.
+/// `D2R_CLIENT_CHECKED_WINDOW=0`: the plain window, as an unset variable gave before.
+#[cfg_attr(not(all(windows, feature = "world")), allow(dead_code))]
+fn checked_window_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// pfcrash test driver only (`D2R_REALM_LOOP` runs): `D2R_SURFACE_FAULT=<n>` leaves the first `n` new
+/// stage surfaces (`Gfx::with_stage`, the crash site) unconfigured, as the lost submit race did, so the unconfigured
+/// path is exercised on demand.
+#[cfg(all(windows, feature = "world"))]
+fn surface_fault() -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LEFT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
+    let left = LEFT.get_or_init(|| {
+        let n = realm_loop::enabled().then(|| std::env::var("D2R_SURFACE_FAULT").ok()?.trim().parse().ok()).flatten();
+        AtomicU32::new(n.unwrap_or(0))
+    });
+    left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+#[cfg(not(all(windows, feature = "world")))]
+fn surface_fault() -> bool {
+    false
+}
+
+/// The first configuration of a new window surface (see [`surface_ready_on`]).
+fn configure_new_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, stage: bool) -> bool {
+    if stage && surface_fault() {
+        eprintln!("d2r-client realm pfcrash: test fault: the new window surface is left unconfigured (D2R_SURFACE_FAULT)");
+        return false;
+    }
+    if !surface_ready_on() {
+        surface.configure(device, config);
+        return true;
+    }
+    let ok = crate::surface::configure(surface, device, config);
+    if !ok {
+        eprintln!("d2r-client realm pfcrash: the new window surface is not configured yet; frames wait for it");
+    }
+    ok
+}
+
+impl Gfx {
+    /// True when the swap chain may be asked for a texture. A surface whose first configuration lost
+    /// the submit race is configured again here; until that holds the frame is skipped and another one requested.
+    fn ready(&mut self) -> bool {
+        if self.configured || !surface_ready_on() {
+            return true;
+        }
+        self.configured = crate::surface::configure(&self.surface, &self.device, &self.config);
+        if self.configured {
+            eprintln!("d2r-client realm pfcrash: the window surface is configured; frames resume");
+        } else {
+            self.window.request_redraw();
+        }
+        self.configured
+    }
+
+    /// Open a standalone realm device when the window has no stage device to share.
+    fn new(window: Arc<Window>) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(crate::presentation::ui_instance_descriptor());
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("graphics adapter: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("d2r-client realm"), ..Default::default() }))
+            .map_err(|e| format!("graphics device: {e}"))?;
+        Self::with_ui_surface(window, surface, &adapter, device, queue)
+    }
+
+    fn with_ui_surface(window: Arc<Window>, surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter,
+        device: wgpu::Device, queue: wgpu::Queue,
+    ) -> Result<Self, String> {
+        let size = window.inner_size();
+        let mut config = surface.get_default_config(adapter, size.width.max(1), size.height.max(1)).ok_or("the window surface does not support this adapter")?;
+        let formats = surface.get_capabilities(adapter).formats;
+        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
+            config.format = f;
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if realm_loop::enabled() && surface.get_capabilities(adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        let configured = configure_new_surface(&surface, &device, &config, false);
+        let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
+        Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
+    }
+
+    /// The window on the 3D stage's device (`stage`; the game window's `Gfx::with_world` rule): the
+    /// surface adapter must be the stage device's, the swap chain takes the display route's format at the stage's
+    /// extent, with COPY_DST for the copy route.
+    #[cfg(all(windows, feature = "world"))]
+    fn with_stage(window: Arc<Window>, stage: &stage::StageState, extent: [u32; 2],
+        lease: Option<&leased_open::Borrow>,
+    ) -> Result<Self, String> {
+        use d2r_render::display_hdr;
+        let (instance, device, queue, presentation) = stage.gpu().ok_or("no open stage")?;
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("stage surface: {e}"))?;
+        let standalone_adapter = || pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("stage surface adapter: {e}"));
+        let adapter = if let Some(lease) = lease {
+            lease.device.check_health()?;
+            if device != *lease.device.device() || queue != *lease.device.queue() {
+                return Err("Stage did not use the authorized realm app device and queue".into());
+            }
+            lease.device.adapter().clone()
+        } else {
+            standalone_adapter()?
+        };
+        let (shown, drawn) = (adapter.get_info(), device.adapter_info());
+        if shown.name != drawn.name || shown.backend != drawn.backend {
+            return Err(format!("the surface adapter {} ({:?}) is not the stage device's {} ({:?})", shown.name, shown.backend, drawn.name, drawn.backend));
+        }
+        let caps = surface.get_capabilities(&adapter);
+        let plan = display_hdr::host_present(&caps, None, presentation, extent);
+        if let Some(refusal) = plan.refusal {
+            return Err(format!("the stage frame cannot be shown on this surface: {refusal:?}"));
+        }
+        let mut config = surface.get_default_config(&adapter, plan.extent[0], plan.extent[1]).ok_or("the window surface does not support the stage adapter")?;
+        config.format = plan.choice.format;
+        config.color_space = plan.choice.color_space;
+        if plan.route == Some(display_hdr::PresentRoute::Copy) {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        if realm_loop::enabled() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        let configured = configure_new_surface(&surface, &device, &config, true);
+        let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
+        Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
+    }
+}
+
+struct App {
+    server: String,
+    worker: Worker,
+    overlay: Overlay,
+    layouts: Layouts,
+    front: Frontend,
+    gfx: Option<Gfx>,
+    input: Pointer,
+    keys: Vec<TextKey>,
+    shift: bool,
+    last: Instant,
+    #[cfg(not(all(windows, feature = "world")))]
+    child: Option<GameProcess>,
+    #[cfg(all(windows, feature = "world"))]
+    embedded: Option<embedded::Embedded>,
+    #[cfg(all(windows, feature = "world"))]
+    witness: Option<native_lifecycle::Trace>,
+    #[cfg(all(windows, feature = "world"))]
+    proxy: winit::event_loop::EventLoopProxy<Wake>,
+    error: Option<String>,
+    /// the installed layout sounds of each frame (`crate::ui_sounds`, off with `D2R_CLIENT_UI_SOUNDS=0`) played
+    /// through the item sound player's 2D UI route
+    ui_tx: crate::ui_sounds::UiSoundSender,
+    ui_rx: crate::ui_sounds::UiSoundReceiver,
+    sounds: Option<crate::item_sounds::ItemSounds>,
+    character_scene_audio: crate::item_sounds::character_scene_audio::CharacterSceneAudio,
+    class_select_audio: crate::item_sounds::character_scene_audio::ClassSelectAudio,
+    cinema: cinema::Host,
+    /// The start-up logo movie (`viewer.intro_video`, `ui::intro`)
+    intro: crate::ui::intro::Movie,
+    /// the 3D stage under character select and create (world builds)
+    #[cfg(all(windows, feature = "world"))]
+    stage: stage::StageState,
+    #[cfg(all(windows, feature = "world"))]
+    render_lease: Option<std::rc::Rc<std::cell::RefCell<leased_open::Lease>>>,
+    #[cfg(all(windows, feature = "world"))]
+    gateway_stage_window: Option<Arc<Window>>,
+    #[cfg(all(windows, feature = "world"))]
+    stage_lease_started: bool,
+    #[cfg(all(windows, feature = "world"))]
+    realm_loop: Option<realm_loop::RealmLoop>,
+    /// tcpip-mp 1212: the unattended TCP/IP host / join (`D2R_TCPIP_AUTO`, test drivers only).
+    tcpip_auto: Option<tcpip_auto::TcpipAuto>,
+}
+
+impl App {
+    #[cfg(all(windows, feature = "world"))]
+    fn initial_surface(&mut self, window: Arc<Window>, checked_window: bool) -> Result<Gfx, String> {
+        if !checked_window {
+            return Gfx::new(window);
+        }
+        use d2r_render::world_host::app_device::try_negotiate;
+        let (gpu, retained, surface) = try_negotiate(window.clone())?
+            .ok_or("no compatible DX12 app device for the checked realm window")?;
+        let gfx = Gfx::with_ui_surface(window, surface, gpu.adapter(), gpu.device().clone(), gpu.queue().clone())?;
+        self.render_lease = Some(std::rc::Rc::new(std::cell::RefCell::new(device_lease::AppDevice::new(gpu, retained))));
+        Ok(gfx)
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    fn drop_surface_for_exit(&mut self) {
+        self.cinema.leave_roster();
+        if let Some(gfx) = self.gfx.take() {
+            d2r_ui::gpu::retire_device(&gfx.device);
+        }
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    fn restore_checked_surface(&self, window: Arc<Window>) -> Result<Gfx, String> {
+        let lease = self.render_lease.as_ref().ok_or("missing realm app device")?;
+        let realm = lease.borrow().realm().map_err(str::to_string)?;
+        let gpu = &realm.device;
+        gpu.check_health()?;
+        let surface = gpu.instance().create_surface(window.clone()).map_err(|e| format!("realm return surface: {e}"))?;
+        Gfx::with_ui_surface(window, surface, gpu.adapter(), gpu.device().clone(), gpu.queue().clone())
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    fn poll_witness_close(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        use native_lifecycle::Closing;
+        let Some(closing) = self.witness.as_ref().and_then(|trace| trace.closing) else { return false };
+        match closing {
+            Closing::Awaiting { seq, deadline } => {
+                if self.witness.as_ref().is_some_and(|trace| trace.close_acknowledged(seq)) {
+                    self.retire_character_audio();
+                    self.drop_surface_for_exit();
+                    if self.stage.start_detach().is_ok() {
+                        if let Some(trace) = self.witness.as_mut() { trace.closing = Some(Closing::Draining); }
+                    } else {
+                        self.error = Some("native lifecycle final stage retirement could not start".into());
+                        event_loop.exit();
+                    }
+                } else if Instant::now() >= deadline {
+                    self.error = Some("native lifecycle final census was not acknowledged".into());
+                    event_loop.exit();
+                }
+            }
+            Closing::Draining => match self.stage.poll_detach() {
+                std::task::Poll::Ready(Ok(())) => {
+                    if self.render_lease.is_some() && self.stage.take_live_close().is_err() {
+                        self.error = Some("native lifecycle final live Stage receipt is missing".into());
+                        event_loop.exit();
+                        return true;
+                    }
+                    if let Some(trace) = self.witness.as_mut() { trace.closing = Some(Closing::Complete); }
+                    event_loop.exit();
+                }
+                std::task::Poll::Ready(Err(_)) => {
+                    self.error = Some("native lifecycle final stage retirement was unverified".into());
+                    event_loop.exit();
+                }
+                std::task::Poll::Pending => {}
+            },
+            Closing::Complete => event_loop.exit(),
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
+        true
+    }
+
+    /// The installed stage list is fixed at open. During a gateway roster change, release
+    /// the surface before draining the old scene. Keep this window and realm generation.
+    #[cfg(all(windows, feature = "world"))]
+    fn refresh_gateway_stage(&mut self) -> bool {
+        if self.error.is_some() || !self.stage.gateway_update_needed(&self.front, crate::ruleset::rust_gateway()) {
+            return false;
+        }
+        let Some(gfx) = self.gfx.take() else { return false };
+        self.retire_character_audio();
+        self.gateway_stage_window = Some(gfx.window.clone());
+        d2r_ui::gpu::retire_device(&gfx.device);
+        drop(gfx);
+        self.clear_handoff_input();
+        self.front.stage_entry_blocked = true;
+        if let Err(error) = self.stage.start_gateway_refresh() {
+            self.error = Some(format!("gateway stage retirement: {error:?}"));
+        }
+        true
+    }
+
+    /// Keep processing window close events while the renderer drains. The next ordinary
+    /// stage_tick opens from the latest complete roster and prioritizes the selected act.
+    #[cfg(all(windows, feature = "world"))]
+    fn poll_gateway_stage(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.gateway_stage_window.is_none() { return false; }
+        if self.error.is_some() {
+            event_loop.exit();
+            return true;
+        }
+        match self.stage.poll_detach() {
+            std::task::Poll::Pending => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
+                return true;
+            }
+            std::task::Poll::Ready(Err(error)) => {
+                self.error = Some(format!("gateway stage drain: {error:?}"));
+                event_loop.exit();
+                return true;
+            }
+            std::task::Poll::Ready(Ok(())) => {}
+        }
+        let window = self.gateway_stage_window.take().expect("pending gateway window");
+        let restored = (|| -> Result<Gfx, String> {
+            let realm = self.render_lease.as_ref().map(|lease| lease.borrow().realm()).transpose()?;
+            self.stage.finish_gateway_refresh(realm.as_ref())?;
+            if realm.is_some() { self.restore_checked_surface(window) } else { Gfx::new(window) }
+        })();
+        match restored {
+            Ok(gfx) => {
+                self.gfx = Some(gfx);
+                self.stage_lease_started = false;
+                false
+            }
+            Err(error) => {
+                self.error = Some(format!("gateway stage restore: {error}"));
+                event_loop.exit();
+                true
+            }
+        }
+    }
+
+    /// Opens the 3D stage once the roster is known (character select shown) and moves the window onto
+    /// its device when it is ready; a refused adoption keeps the window's own device.
+    #[cfg(all(windows, feature = "world"))]
+    fn stage_tick(&mut self) {
+        let Some(g) = self.gfx.as_ref() else { return };
+        let realm = match self.render_lease.as_ref().map(|lease| lease.borrow().realm()).transpose() {
+            Ok(realm) => realm,
+            Err(error) => { self.error = Some(error.into()); return; }
+        };
+        if matches!(self.front.screen, Screen::Select | Screen::Lobby) {
+            let extent = [g.config.width, g.config.height];
+            // Character select shows the selected character's act first (an idle stage only reads it).
+            if self.front.screen == Screen::Select {
+                self.stage.first_shown(self.front.select_stage_input().and_then(|(_, act)| act));
+            }
+            // Open with the worker's roster (local for TCP/IP). Keep all connected
+            // realm acts even if the read-only Offline tab is active during the open.
+            if let Some((lease, realm)) = self.render_lease.as_ref().zip(realm.as_ref()) {
+                if !self.stage_lease_started {
+                    self.stage_lease_started = true;
+                    if let Err(error) = self.stage.want_leased(&self.front.looks, extent, &mut lease.borrow_mut(), realm) {
+                        self.error = Some(error);
+                        return;
+                    }
+                }
+            } else {
+                self.stage.want(&self.front.looks, extent);
+            }
+        }
+        if !self.stage.poll() {
+            return;
+        }
+        let Some(g) = self.gfx.take() else { return };
+        let (window, extent) = (g.window.clone(), [g.config.width, g.config.height]);
+        // the window's own swap chain and device go before the stage's surface is made for the same window
+        drop(g);
+        match Gfx::with_stage(window.clone(), &self.stage, extent, realm.as_ref()) {
+            Ok(g) => {
+                eprintln!("d2r-client realm: the window presents the 3D stage ({:?}, {}x{})", g.config.format, g.config.width, g.config.height);
+                self.front.create.class_labels = false;
+                self.gfx = Some(g);
+            }
+            Err(e) => {
+                self.retire_character_audio();
+                self.stage.refuse(&e);
+                if realm.is_some() {
+                    self.error = Some(e);
+                    return;
+                }
+                match Gfx::new(window) {
+                    Ok(g) => self.gfx = Some(g),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+    }
+
+    /// Ribbon actions are queued on release. The opener's input stays on the roster.
+    fn host_event(&mut self, e: SelectEvent) {
+        if self.cinema.screen.is_some() || self.overlay.screen != OverlayScreen::Closed {
+            return;
+        }
+        match e {
+            SelectEvent::Options => crate::ui::menu::open_options(&mut self.overlay), // The options layout (the cog shares the window)
+            // The multiplayer toggle writes the setting; the cog opens the game settings (public, port)
+            SelectEvent::SetPublic(public) => {
+                self.front
+                    .set_tcpip_public(&self.overlay.options.store, public);
+            }
+            SelectEvent::GameSettings => crate::ui::menu::open_online_game_settings(&mut self.overlay),
+            SelectEvent::Cinematics | SelectEvent::Credits if cinema::available(&self.front) && !self.intro.active() => {
+                self.keys.clear();
+                self.input.cut_cinema_gesture();
+                self.front.lobby_ext.right_click = None;
+                if let Err(error) = self.cinema.open(e, &self.overlay.assets) {
+                    self.front.notice = Some(Modal::message(error));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn retire_character_audio(&mut self) {
+        if let Some(sounds) = &mut self.sounds {
+            self.character_scene_audio.retire(sounds);
+            self.class_select_audio.retire(sounds);
+        }
+    }
+
+    fn retire_hidden_character_audio(&mut self) {
+        if let Some(sounds) = &mut self.sounds {
+            if self.front.screen != Screen::Select {
+                self.character_scene_audio.retire(sounds);
+            }
+            if self.front.screen != Screen::Create {
+                self.class_select_audio.retire(sounds);
+            }
+        }
+    }
+
+    fn pump(&mut self) {
+        if let Some(w) = login::take_worker(&mut self.front) {
+            self.front.detach_warlock();
+            self.worker = w; // Log In started the session
+        }
+        while let Some(r) = self.front.next_worker_reply(&self.worker) {
+            let r = refusals::localize(&self.overlay.assets, r);
+            #[cfg(not(all(windows, feature = "world")))]
+            if let Some(c) = self.child.as_mut() { lobby_state::to_game(&mut c.link, &r); }
+            #[cfg(all(windows, feature = "world"))]
+            if let Some(link) = self.embedded.as_mut().and_then(embedded::Embedded::relay) {
+                lobby_state::to_game(link, &r);
+            }
+            let was_create = self.front.screen == Screen::Create;
+            let creating = self.front.warlock.open() || self.front.warlock.waiting();
+            self.front.reply(r);
+            if creating && !self.front.warlock.open() && !self.front.warlock.waiting() {
+                self.keys.clear();
+                self.input.cut_cinema_gesture();
+            }
+            if was_create && self.front.screen != Screen::Create {
+                #[cfg(all(windows, feature = "world"))]
+                self.stage.leave_class_menu();
+                if let Some(sounds) = &mut self.sounds { self.class_select_audio.retire(sounds); }
+            }
+        }
+        #[cfg(not(all(windows, feature = "world")))]
+        self.front.finish_worker_batch();
+        #[cfg(all(windows, feature = "world"))]
+        let ready = self.front.finish_worker_batch();
+        // A realm reply can take the screen or open a higher-priority notice between redraws.
+        if self.cinema.screen.is_some() && !cinema::available(&self.front) {
+            self.cinema.close();
+            self.input.cut_cinema_gesture();
+            if let Some(g) = &mut self.gfx { g.cinema_pass = None; }
+        }
+        if self.front.screen != Screen::Select || self.front.exit {
+            self.cinema.leave_roster();
+        }
+        #[cfg(not(all(windows, feature = "world")))]
+        self.pump_child();
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(mut host) = self.embedded.take() {
+            if let Some(ready) = ready { host.ready(self, ready); }
+            if self.front.screen == Screen::Closed {
+                host.recover_closed(self);
+            } else {
+                host.rearm_after_sign_in(self);
+                if self.front.screen == Screen::InGame
+                    && let Some(link) = host.relay()
+                {
+                    lobby_state::from_game(link, &mut self.front);
+                }
+                if let Some(game) = self.front.joined.take() {
+                    host.start(self, game);
+                }
+            }
+            self.embedded = Some(host);
+        }
+        #[cfg(not(all(windows, feature = "world")))]
+        let no_game = self.child.is_none();
+        #[cfg(all(windows, feature = "world"))]
+        let no_game = self.embedded.as_ref().is_some_and(embedded::Embedded::realm_visible);
+        if self.front.screen == Screen::Closed && no_game && !self.front.exit {
+            if crate::ruleset::d2r() && !crate::ruleset::native_realm() {
+                // A closed offline worker must never lead to a realm sign-in.
+                self.error = Some(self.front.status.clone());
+                return;
+            }
+            let classic = ClassicAuth::default();
+            match login::LoginStage::recover(&self.overlay.assets, &self.server, classic, &self.front.account, &self.front.status) {
+                Ok(login) => {
+                    self.front.detach_warlock();
+                    self.worker = login::idle_worker();
+                    self.front.login = Some(login);
+                    self.front.screen = Screen::Connecting;
+                    self.front.notice = None;
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        self.retire_hidden_character_audio();
+        let mut offline_lost = false;
+        for cmd in self.front.outbox.drain(..) {
+            if cmd.is_warlock() {
+                offline_lost |= self.worker.commands.send(cmd).is_err();
+                continue;
+            }
+            #[cfg(all(windows, feature = "world"))]
+            if let Some(trace) = self.witness.as_mut()
+                && let Some(host) = self.embedded.as_ref()
+            {
+                let generation = match &cmd { Cmd::GameEnded { generation, .. } => Some(*generation), _ => None };
+                let difficulty = match &cmd { Cmd::PlayPrivate { difficulty, .. } | Cmd::PlayPrivateZones { difficulty, .. } => Some(*difficulty), _ => None };
+                // PlayPrivate enters the outbox only after Frontend::resolve_play_difficulty checks eligibility.
+                if let Some(difficulty) = difficulty {
+                    trace.mark(host.window(), None, "private_choice", serde_json::json!({"difficulty": difficulty, "eligible": true}));
+                }
+                if self.worker.commands.send(cmd).is_ok()
+                    && let Some(generation) = generation
+                {
+                    host.witness_game_ended(trace, generation);
+                }
+                continue;
+            }
+            self.worker.send(cmd);
+        }
+        if offline_lost && let Some(closed) = self.front.offline_worker_lost() {
+            self.front.reply(closed);
+        }
+    }
+
+    #[cfg(not(all(windows, feature = "world")))]
+    fn pump_child(&mut self) {
+        if self.front.screen != Screen::Closed
+            && let Some(c) = self.child.as_mut()
+        {
+            lobby_state::from_game(&mut c.link, &mut self.front);
+        }
+        if let Some(c) = self.child.as_mut() {
+            // the realm window steps aside once the game is connected
+            if c.just_connected() && self.front.screen == Screen::InGame {
+                self.front.game_connected();
+                if let Some(g) = &self.gfx {
+                    g.window.set_minimized(true);
+                }
+            }
+            if !matches!(c.child.try_wait(), Ok(None)) {
+                let connected = c.connected || c.just_connected();
+                let generation = c.generation;
+                self.child = None;
+                self.front.game_ended(generation, connected);
+                if let Some(g) = &self.gfx {
+                    g.window.set_minimized(false);
+                    g.window.focus_window();
+                }
+            }
+        }
+        if let Some(game) = self.front.joined.take() {
+            self.retire_character_audio();
+            let generation = game.generation;
+            match GameProcess::spawn(game) {
+                Ok(mut c) => { lobby_state::link_started(&mut c.link, &self.front); self.child = Some(c) }
+                Err(e) => {
+                    self.front.notice = Some(Modal::message(e));
+                    self.front.game_ended(generation, true);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    fn clear_handoff_input(&mut self) {
+        self.cinema.focus_lost();
+        self.input = Pointer { cursor: [-1., -1.], ..Pointer::default() };
+        self.keys.clear();
+        self.shift = false;
+        self.front.lobby_ext.right_click = None;
+        self.last = Instant::now();
+    }
+
+    fn draw(&mut self) {
+        // the last frame's ribbon buttons (the options window opens one frame after the click)
+        for e in std::mem::take(&mut self.front.host_events) {
+            self.host_event(e);
+        }
+        self.front.sync_tcpip(&self.overlay.options.store);
+        #[cfg(all(windows, feature = "world"))]
+        {
+            self.stage_tick();
+            if self.refresh_gateway_stage() { return; }
+            self.front.stage_entry_blocked = self.render_lease.is_some() && self.stage.gpu().is_none();
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(driver) = self.realm_loop.as_mut() {
+            let stage_open = self.stage.is_open();
+            let returning = self.front.return_fence.returning();
+            driver.tick(&mut self.front, stage_open, returning);
+        }
+        if let Some(driver) = self.tcpip_auto.as_mut() {
+            // tcpip-mp 1212: as the Play / Host button, no entry while the select's 3D stage is not open and ready
+            #[cfg(all(windows, feature = "world"))]
+            let stage_ready = self.stage.is_open() && !self.front.stage_entry_blocked;
+            #[cfg(not(all(windows, feature = "world")))]
+            let stage_ready = !self.front.stage_entry_blocked;
+            driver.tick(&mut self.front, Instant::now(), stage_ready);
+        }
+        let Some(g) = self.gfx.as_mut() else { return };
+        if !g.ready() {
+            return;
+        }
+        let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
+        let frame = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                if !crate::surface::recover_on() {
+                    self.error = Some("surface texture validation error".into());
+                    return;
+                }
+                // The realm window waits for its surface (display asleep, a mode change) instead of
+                // closing; the wgpu error is named and the surface configured again with backoff (`surface`).
+                let now = std::time::Instant::now();
+                let loss = g.loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+                let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
+                if loss.first_time(&named) {
+                    eprintln!("d2r-client realm pfcrash: surface texture unavailable: {named} (the window waits)");
+                }
+                if loss.due(now) {
+                    if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
+                        if loss.first_time(&e) {
+                            eprintln!("d2r-client realm pfcrash: reconfiguration failed: {e} (retrying with backoff)");
+                        }
+                    }
+                    loss.failed(now);
+                }
+                // Nothing can be shown: pace the retries instead of spinning the event loop.
+                std::thread::sleep(loss.wait(now).clamp(std::time::Duration::from_millis(16), std::time::Duration::from_millis(100)));
+                g.window.request_redraw();
+                return;
+            }
+        };
+        if let Some(loss) = g.loss.take() {
+            eprintln!("d2r-client realm pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
+                loss.elapsed(std::time::Instant::now()).as_millis(), loss.tries());
+        }
+        // The start-up logo movie is the whole frame until it ends; a key or a left click skips it.
+        if self.intro.active() {
+            let skip = std::mem::take(&mut self.input.pressed) | !std::mem::take(&mut self.keys).is_empty();
+            if crate::ui::intro::realm_frame(&mut self.intro, &g.device, &g.queue, &frame.texture, g.config.format, g.renderer.device_epoch(), skip) {
+                #[cfg(all(windows, feature = "world"))]
+        if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
+            realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
+        }
+        g.window.pre_present_notify();
+                g.queue.present(frame);
+                #[cfg(all(windows, feature = "world"))]
+                note_presented();
+                g.window.request_redraw();
+                self.last = Instant::now();
+                return;
+            }
+        }
+        let (w, h) = (frame.texture.width(), frame.texture.height());
+        let now = Instant::now();
+        let input = Input {
+            cursor: self.input.cursor,
+            down: self.input.down,
+            pressed: std::mem::take(&mut self.input.pressed),
+            released: std::mem::take(&mut self.input.released),
+            wheel: std::mem::take(&mut self.input.wheel),
+            dt: (now - self.last).as_secs_f32().min(0.25),
+        };
+        self.last = now;
+        let keys = std::mem::take(&mut self.keys);
+        // the options window takes the pointer and keys while open; the screen below sees an idle frame
+        let options_open = self.overlay.screen != OverlayScreen::Closed;
+        let screen_input = if options_open { Input { cursor: [-1., -1.], down: false, pressed: false, released: false, wheel: 0, dt: input.dt } } else { input.clone() };
+        let screen_keys = if options_open { Vec::new() } else { keys };
+        #[cfg(all(windows, feature = "world"))]
+        let was_create = self.front.screen == Screen::Create;
+        let (front, layouts) = (&mut self.front, &self.layouts);
+        let drawn_tab = front.select.roster();
+        let fullscreen = self.cinema.covers_screen();
+        let cinema_keys = self.cinema.frame_keys();
+        let mut cinema_event = None;
+        let mut out = self.overlay.custom(&screen_input, w, h, |ui| {
+            if let Some(screen) = &mut self.cinema.screen {
+                if !fullscreen {
+                    ui.with_pointer_blocked(true, |ui| front.draw(ui, layouts, &[]));
+                }
+                cinema_event = screen.draw(ui, cinema_keys);
+            } else {
+                if front.screen == Screen::Select { self.cinema.tick_roster(); }
+                front.draw(ui, layouts, &screen_keys);
+            }
+        });
+        #[cfg(all(windows, feature = "world"))]
+        if was_create && self.front.screen != Screen::Create {
+            self.stage.leave_class_menu();
+        }
+        if options_open {
+            let menu = self.overlay.frame(&input, w, h);
+            out.list.quads.extend(menu.list.quads);
+            out.sounds.extend(menu.sounds);
+            // closing the options window returns to the pause menu, which the realm window does not have
+            if self.overlay.screen == OverlayScreen::Pause {
+                self.overlay.open(OverlayScreen::Closed);
+            }
+        }
+        let (sound, music, _) = self.overlay.audio_state();
+        crate::ui::audio::apply(sound, music, &self.overlay.options.store);
+        self.ui_tx.frame(&out.sounds);
+        self.cinema.finish_frame(fullscreen, cinema_event, &mut self.input, &mut self.front.notice);
+        let next_fullscreen = self.cinema.covers_screen();
+        if !next_fullscreen {
+            g.cinema_pass = None;
+        }
+        if (fullscreen && !next_fullscreen) || self.front.needs_roster_redraw(drawn_tab) {
+            // Input was consumed, but the draw list still belongs to the film, credits
+            // or previous tab. Keep the last presentation until UI and stage agree.
+            g.window.request_redraw();
+            return;
+        }
+        if let Some(sounds) = self.sounds.as_mut() {
+            if self.front.screen != Screen::Select {
+                self.character_scene_audio.retire(sounds);
+            }
+            let selected = if self.front.screen == Screen::Create { self.front.create.class } else { None };
+            self.class_select_audio.frame(selected, self.front.create.selected_loop(), self.ui_rx.drain(), sounds);
+            sounds.tick();
+        }
+        // The 3D stage of the shown screen into the swap image first; the UI loads over it
+        #[cfg(all(windows, feature = "world"))]
+        let (staged, select_act) = {
+            // Sync the displayed roster after input, including the first frame
+            // after adoption and any roster refresh on game return.
+            if matches!(self.front.screen, Screen::Select | Screen::Lobby) {
+                self.stage.sync_lobby_roster(self.front.stage_looks());
+            }
+            let shown = match self.front.screen {
+                _ if fullscreen => stage::Shown::Other,
+                Screen::Select if self.front.select.roster() == RosterTab::Offline => {
+                    stage::Shown::Offline(self.front.select_stage_input())
+                }
+                Screen::Select => stage::Shown::Select(self.front.select_stage_input()),
+                Screen::Create => stage::Shown::Create(self.front.create.class),
+                _ => stage::Shown::Other,
+            };
+            let staged = self.stage.frame(shown, &frame.texture);
+            let select_act = if staged { self.stage.presented_roster_act() } else { None };
+            (staged, select_act)
+        };
+        #[cfg(not(all(windows, feature = "world")))]
+        let staged = false;
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("d2r-client realm") });
+        if fullscreen {
+            let pass = g.cinema_pass.get_or_insert_with(|| d2r_cinema::gpu::MoviePass::new(&g.device, g.config.format));
+            let movie = self.cinema.screen.as_ref().and_then(|screen| screen.movie(w, h));
+            pass.encode(&g.device, &g.queue, &mut encoder, &view, movie.as_ref(), w, h);
+        } else {
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("d2r-client realm clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: if staged { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) }, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+        }
+        #[cfg(all(windows, feature = "world"))]
+        let lobby = if self.stage.is_open() && !fullscreen {
+            lobby_capture::views(&self.front).map(|(split, views)| {
+                (lobby_capture::stage_views(views), lobby_capture::split_list(&mut out.list, split))
+            })
+        } else { None };
+        g.renderer.encode(&g.device, &g.queue, &mut encoder, &view, &out.list, self.overlay.glyphs(), w, h);
+        g.queue.submit([encoder.finish()]);
+        #[cfg(all(windows, feature = "world"))]
+        let mut scene_submitted = staged;
+        #[cfg(all(windows, feature = "world"))]
+        let lobby_views = lobby.as_ref().map(|(views, _)| views.len());
+        #[cfg(all(windows, feature = "world"))]
+        if let Some((views, foreground)) = lobby {
+            let mut over = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("d2r-client realm lobby foreground") });
+            g.renderer.encode(&g.device, &g.queue, &mut over, &view, &foreground, self.overlay.glyphs(), w, h);
+            match self.stage.submit_lobby_batch(&g.queue, over.finish(), &frame.texture, &views) {
+                Ok(drawn) => scene_submitted = drawn,
+                Err(error) => { self.error = Some(error); return; }
+            }
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(driver) = self.realm_loop.as_mut() {
+            driver.note_draw(self.front.screen, lobby_views, self.stage.take_lobby_note());
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
+            realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
+        }
+        g.window.pre_present_notify();
+        g.queue.present(frame);
+        #[cfg(all(windows, feature = "world"))]
+        note_presented();
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(sounds) = &mut self.sounds {
+            self.character_scene_audio.update(select_act, f64::from(input.dt), sounds);
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if scene_submitted && let Some(trace) = self.witness.as_mut() {
+            trace.scene(&g.window, self.front.screen);
+        }
+    }
+
+    fn key(&mut self, key: &Key, text: Option<&str>) {
+        let k = match key.as_ref() {
+            Key::Named(NamedKey::Backspace) => Some(TextKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(TextKey::Delete),
+            Key::Named(NamedKey::ArrowLeft) => Some(TextKey::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(TextKey::Right),
+            Key::Named(NamedKey::ArrowUp) => Some(TextKey::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(TextKey::Down),
+            Key::Named(NamedKey::Home) => Some(TextKey::Home),
+            Key::Named(NamedKey::End) => Some(TextKey::End),
+            Key::Named(NamedKey::Tab) => Some(if self.shift { TextKey::BackTab } else { TextKey::Tab }),
+            Key::Named(NamedKey::Enter) => Some(TextKey::Enter),
+            Key::Named(NamedKey::Escape) => Some(TextKey::Escape),
+            _ => None,
+        };
+        // the open options window takes Escape (close, or cancel an open dropdown)
+        if self.overlay.screen != OverlayScreen::Closed {
+            if k == Some(TextKey::Escape) {
+                self.overlay.key(VK_ESCAPE);
+            }
+            return;
+        }
+        match k {
+            Some(k) => self.keys.push(k),
+            None if self.front.warlock.open() => self.keys.extend(text.unwrap_or("").chars().map(TextKey::Char)),
+            None => self.keys.extend(text.unwrap_or("").chars().filter(|c| !c.is_control()).map(TextKey::Char)),
+        }
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(windows, feature = "world"))]
+        if self.embedded.is_some() { return; }
+        if self.gfx.is_some() {
+            return;
+        }
+        let title = if crate::ruleset::native_realm() {
+            format!("Diablo II - 3.4 (95032) - {}", self.server)
+        } else {
+            format!("Diablo II - {}", self.server)
+        };
+        let attributes = Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(1600., 900.));
+        #[cfg(all(windows, feature = "world"))]
+        let checked_window = checked_window_for(std::env::var("D2R_CLIENT_CHECKED_WINDOW").ok().as_deref());
+        #[cfg(all(windows, feature = "world"))]
+        let attributes = attributes.with_visible(!checked_window);
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.error = Some(format!("window: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        #[cfg(all(windows, feature = "world"))]
+        {
+            if checked_window {
+                crate::presentation::fit_initial_window(&window);
+                window.set_visible(true);
+            }
+            if let Some(trace) = self.witness.as_mut() {
+                trace.mark(&window, None, "window_created", serde_json::json!({}));
+            }
+            self.embedded.insert(embedded::Embedded::new(window.clone(), self.proxy.clone()));
+        }
+        #[cfg(all(windows, feature = "world"))]
+        let surface = self.initial_surface(window, checked_window);
+        #[cfg(not(all(windows, feature = "world")))]
+        let surface = Gfx::new(window);
+        match surface {
+            Ok(g) => self.gfx = Some(g),
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(mut host) = self.embedded.take() {
+            host.wake(self);
+            self.embedded = Some(host);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(windows, feature = "world"))]
+        if self.poll_witness_close(event_loop) || self.poll_gateway_stage(event_loop) { return; }
+        self.pump();
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(mut host) = self.embedded.take() {
+            let deadline = host.poll(self, event_loop);
+            let quit = host.quit_ready();
+            let owns_game = !host.realm_visible();
+            self.embedded = Some(host);
+            if quit {
+                event_loop.exit();
+                return;
+            }
+            if owns_game {
+                let realm_deadline = Instant::now() + FRAME;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.map_or(realm_deadline, |game| game.min(realm_deadline))));
+                return;
+            }
+        }
+        if self.front.exit || self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
+        let minimized = self.gfx.as_ref().is_some_and(|g| g.window.is_minimized().unwrap_or(false));
+        // While the game child runs, the realm skips its 3D stage even if restored.
+        // The realm event loop still polls the child and can feed its own watchdog.
+        #[cfg(all(windows, feature = "world"))]
+        if minimized || self.front.screen == Screen::InGame {
+            d2r_render::world_limits::heartbeat_waiting();
+        }
+        if let Some(g) = &self.gfx
+            && !minimized
+        {
+            g.window.request_redraw();
+        }
+        // the worker and the game process are polled: wake at the frame rate, slower while minimized
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + if minimized { Duration::from_millis(250) } else { FRAME }));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(mut host) = self.embedded.take() {
+            if !host.owns(id) {
+                self.embedded = Some(host);
+                return;
+            }
+            if !host.realm_visible() {
+                host.window_event(self, id, event);
+                self.embedded = Some(host);
+                return;
+            }
+            self.embedded = Some(host);
+        }
+        #[cfg(not(all(windows, feature = "world")))]
+        let _ = id;
+        #[cfg(all(windows, feature = "world"))]
+        if self.witness.as_ref().is_some_and(|trace| trace.closing.is_some()) {
+            return;
+        }
+        #[cfg(all(windows, feature = "world"))]
+        if let Some(window) = &self.gateway_stage_window {
+            if matches!(event, WindowEvent::CloseRequested)
+                && !self.witness.as_mut().is_some_and(|trace| trace.close_requested(window))
+            {
+                event_loop.exit();
+            }
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                #[cfg(all(windows, feature = "world"))]
+                if let (Some(trace), Some(gfx)) = (self.witness.as_mut(), self.gfx.as_ref()) {
+                    if trace.close_requested(&gfx.window) { return; }
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Resized(s) => {
+                if let Some(g) = self.gfx.as_mut()
+                    && s.width > 0
+                    && s.height > 0
+                {
+                    g.config.width = s.width;
+                    g.config.height = s.height;
+                    g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => self.input.cursor = [position.x as f32, position.y as f32],
+            WindowEvent::CursorLeft { .. } => self.input.cursor = [-1., -1.],
+            WindowEvent::Focused(false) => {
+                if self.cinema.screen.is_some() { self.input.cut_cinema_gesture(); }
+                self.cinema.focus_lost();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if self.cinema.screen.is_none() => {
+                let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
+                if realm_opt_keys && self.overlay.screen == OverlayScreen::Options {
+                    if let Some(g) = self.gfx.as_ref() {
+                        let _ = self.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(2), self.input.cursor, g.config.width, g.config.height);
+                    }
+                } else {
+                    self.front.lobby_ext.right_click = Some(self.input.cursor);
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
+                let swallowed = realm_opt_keys
+                    && state == ElementState::Pressed
+                    && self.overlay.screen == OverlayScreen::Options
+                    && self.overlay.options.capturing()
+                    && self.gfx.as_ref().is_some_and(|g| {
+                        self.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(1), self.input.cursor, g.config.width, g.config.height)
+                    });
+                if !swallowed {
+                    self.input.left(state);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 40.).round() as i32,
+                };
+                self.input.wheel += notches;
+            }
+            WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
+                if realm_opt_keys && self.overlay.screen != OverlayScreen::Closed && event.state == ElementState::Pressed && !event.repeat {
+                    let _ = crate::ui::menu::key(&mut self.overlay, &event);
+                    return;
+                }
+                let owns_input = self.overlay.screen == OverlayScreen::Closed && self.cinema.screen.is_some();
+                if !self.cinema.key(owns_input, event.physical_key, &event.logical_key, event.state, event.repeat)
+                    && event.state == ElementState::Pressed
+                {
+                    if matches!(&event.logical_key, Key::Named(NamedKey::F5))
+                        && !event.repeat && self.overlay.screen == OverlayScreen::Closed
+                        && self.cinema.screen.is_none() && !self.intro.active()
+                        && self.front.refresh_warlocks()
+                    {
+                        self.keys.clear();
+                        self.input.cut_cinema_gesture();
+                        return;
+                    }
+                    if matches!(&event.logical_key, Key::Named(NamedKey::Enter)) && self.front.warlock.ignore_enter(event.repeat) {
+                        return;
+                    }
+                    self.key(&event.logical_key, event.text.as_deref());
+                }
+            }
+            WindowEvent::RedrawRequested => self.draw(),
+            _ => {}
+        }
+    }
+}
+
+/// A small xorshift over the clock for the check's character and game names (letters only).
+fn letters(seed: &mut u64, n: usize) -> String {
+    (0..n)
+        .map(|i| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            let c = (b'a' + (*seed % 26) as u8) as char;
+            if i == 0 { c.to_ascii_uppercase() } else { c }
+        })
+        .collect()
+}
+
+struct Check<'a> {
+    dir: &'a Path,
+    overlay: Overlay,
+    layouts: &'a Layouts,
+    worker: Worker,
+    front: Frontend,
+    log: Vec<String>,
+    /// the character this check created, until it is deleted
+    created: Option<String>,
+    /// the server and its classic sign-in inputs, for the friend account
+    friend_auth: (String, ClassicAuth),
+}
+
+impl Check<'_> {
+    /// After a failed step: back to character select and delete the check's character (best effort).
+    fn clean_up(&mut self) {
+        let Some(name) = self.created.take() else { return };
+        self.front.notice = None;
+        if let Some(game) = self.front.return_fence.active() {
+            self.front.game_ended(game.generation, true);
+        }
+        if self.front.return_fence.returning()
+            && self.wait("clean-up: game return", |f| !f.return_fence.returning()).is_err()
+        {
+            self.log.push(format!("clean-up: {name} left on the account"));
+            return;
+        }
+        if self.front.screen != Screen::Select {
+            self.front.on_lobby(LobbyEvent::Exit);
+            self.front.screen = Screen::Lobby;
+            if self.wait("clean-up: back to characters", |f| f.screen == Screen::Select && !f.busy).is_err() {
+                self.log.push(format!("clean-up: {name} left on the account"));
+                return;
+            }
+        }
+        match self.delete(&name) {
+            Ok(()) => self.log.push(format!("clean-up: {name} deleted")),
+            Err(e) => self.log.push(format!("clean-up: {name} left on the account ({e})")),
+        }
+    }
+
+    /// The realm can refuse deletion (1) until the game server saves the character after leaving.
+    /// Retry every 5 s for up to a minute.
+    fn delete(&mut self, name: &str) -> Result<(), String> {
+        for attempt in 1..=12 {
+            let index = self.front.rows.iter().position(|(r, _)| r.name == name).ok_or_else(|| format!("{name} is not listed"))?;
+            self.front.on_select(SelectEvent::Delete(index));
+            match self.wait("character delete", |f| !f.busy) {
+                Ok(()) if !self.front.rows.iter().any(|(r, _)| r.name == name) => return Ok(()),
+                Ok(()) => return Err(format!("{name} is still listed after the delete")),
+                Err(e) if self.front.notice.is_some() && attempt < 12 => {
+                    self.front.notice = None;
+                    self.front.busy = false;
+                    self.log.push(format!("delete attempt {attempt}: {e}; again in 5 s"));
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    fn flush(&mut self) {
+        for cmd in self.front.outbox.drain(..) {
+            self.log.push(format!("send {}", describe_cmd(&cmd)));
+            self.worker.send(cmd);
+        }
+    }
+
+    /// Feeds replies until `done` holds (30 s at most).
+    fn wait(&mut self, what: &str, done: impl Fn(&Frontend) -> bool) -> Result<(), String> {
+        self.flush();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(&self.front) {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.worker.replies.recv_timeout(left) {
+                Ok(first) => {
+                    for r in std::iter::once(first).chain(self.worker.replies.try_iter()) {
+                        let r = refusals::localize(&self.overlay.assets, r);
+                        self.log.push(format!("reply {}", describe_reply(&r)));
+                        self.front.reply(r);
+                    }
+                    self.front.finish_worker_batch();
+                    self.flush();
+                }
+                Err(_) => return Err(format!("{what}: no reply in 30 s")),
+            }
+            if let Some(m) = &self.front.notice {
+                return Err(format!("{what}: {}", m.prompt));
+            }
+        }
+        Ok(())
+    }
+
+    fn shot(&mut self, name: &str) -> Result<(), String> {
+        let (w, h) = (1920, 1080);
+        let input = Input { cursor: [-1., -1.], dt: 1. / 60., ..Default::default() };
+        let (front, layouts) = (&mut self.front, self.layouts);
+        // two frames: scroll offsets and list layouts settle from the previous frame
+        let _ = self.overlay.custom(&input, w, h, |ui| front.draw(ui, layouts, &[]));
+        let out = self.overlay.custom(&input, w, h, |ui| front.draw(ui, layouts, &[]));
+        // the check's frames never auto-refresh the list
+        self.front.outbox.retain(|c| !matches!(c, Cmd::ListGames));
+        let path = self.dir.join(name);
+        d2r_ui::frontend::write_png(&path, &out.list, self.overlay.glyphs(), w, h).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.log.push(format!("frame {}", path.display()));
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x9e37_79b9, |d| d.as_nanos() as u64) | 1;
+        self.lobby_login()?; // --login-screen
+        self.wait("sign-in", |f| f.screen != Screen::Connecting)?;
+        self.shot("realm-select.png")?;
+        let start_rows = self.front.rows.len();
+        self.front.on_select(SelectEvent::Create);
+        let name = letters(&mut seed, 10);
+        self.front.create.class = Some(1);
+        self.front.create.name.set_text(&name);
+        self.shot("realm-create.png")?;
+        self.front.on_create(CreateEvent::Create(NewCharacter { name: name.clone(), class: 1, hardcore: false, ladder: false, expansion: true }));
+        self.wait("character create", |f| !f.busy && f.screen == Screen::Select)?;
+        let index = self.front.rows.iter().position(|(r, _)| r.name == name).ok_or_else(|| format!("{name} is not in the list after the create"))?;
+        self.created = Some(name.clone());
+        self.log.push(format!("created {name} (rows {start_rows} -> {})", self.front.rows.len()));
+        self.front.select.selected = Some(index);
+        self.shot("realm-select-created.png")?;
+        self.front.on_select(SelectEvent::Lobby(index));
+        self.wait("character logon", |f| f.screen == Screen::Lobby && !f.busy)?;
+        self.chat()?;
+        self.friends(&mut seed)?;
+        self.ladder()?;
+        self.lobby()?;
+        let game = letters(&mut seed, 8);
+        self.front.lobby.game_name.set_text(&game);
+        self.front.lobby.description.set_text("realm check");
+        self.shot("realm-lobby-create.png")?;
+        let request = self.front.lobby.create_request().ok_or("the create tab refused the request")?;
+        self.front.on_lobby(LobbyEvent::Create(request));
+        // a server with a creation queue (PvPGN d2cs) sends positions first: the check shows the queue panel and cancels
+        let refused = match self.wait("game create and join", |f| f.joined.is_some() || f.queue.is_some_and(|(_, p)| p.is_some())) {
+            Ok(()) if self.front.joined.is_some() => {
+                self.in_game(&game)?;
+                None
+            }
+            Ok(()) => {
+                let position = self.front.queue.and_then(|(_, p)| p);
+                self.shot("realm-queue.png")?;
+                self.front.outbox.push(Cmd::CancelCreate);
+                self.wait("create cancel", |f| f.queue.is_none() && !f.busy)?;
+                self.log.push(format!("create queued at position {}, cancelled (MCP_CANCELGAMECREATE)", position.unwrap_or(0)));
+                self.join_tab_read_only()?;
+                None
+            }
+            // a refused create (a busy or full game server fleet): the join tab with the server's list instead, read only
+            Err(e) if self.front.joined.is_none() && self.front.notice.is_some() => {
+                self.front.notice = None;
+                self.log.push(format!("create refused, the join tab shows the server's list: {e}"));
+                self.join_tab_read_only()?;
+                Some(e)
+            }
+            Err(e) => return Err(e),
+        };
+        self.front.on_lobby(LobbyEvent::Exit);
+        self.wait("back to characters", |f| f.screen == Screen::Select && !f.busy)?;
+        self.delete(&name)?;
+        self.created = None;
+        self.log.push(format!("deleted {name}"));
+        match refused {
+            Some(e) => Err(format!("every step passed except the game create, refused by the server: {e}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The lobby chat: the channel, a talk line (echoed locally) and a whisper to the account's own name, then a frame
+    /// with the channel list open.
+    fn chat(&mut self) -> Result<(), String> {
+        self.wait("chat channel", |f| !f.channel.is_empty())?;
+        let line = "realm check line";
+        self.front.on_lobby(LobbyEvent::Chat(line.into()));
+        self.wait("chat line", |f| f.chat.iter().any(|l| matches!(l, ChatLine::Talk { text, .. } if text == line)))?;
+        let me = self.front.chat.iter().rev().find_map(|l| match l {
+            ChatLine::Talk { who, text } if text == line => Some(who.clone()),
+            _ => None,
+        });
+        let me = me.unwrap_or_default();
+        let seen = self.front.chat.len();
+        self.front.on_lobby(LobbyEvent::Chat(format!("/w {me} realm whisper")));
+        self.wait("whisper", |f| f.chat[seen..].iter().any(|l| matches!(l, ChatLine::WhisperTo { .. } | ChatLine::Error(_))))?;
+        let answered: Vec<String> = self.front.chat[seen..].iter().map(|l| format!("{l:?}")).collect();
+        self.log.push(format!("chat in {:?} ({} channels listed, {} users): whisper to self answered {answered:?}", self.front.channel, self.front.channels.len(), self.front.users.len()));
+        self.front.lobby.chat.channels_open = !self.front.channels.is_empty();
+        self.shot("realm-lobby-chat.png")?;
+        self.front.lobby.chat.channels_open = false;
+        Ok(())
+    }
+
+    /// Replies that come within `d` (the server's answer lines after a command's reply).
+    fn settle(&mut self, d: Duration) {
+        self.flush();
+        let end = Instant::now() + d;
+        while let Ok(r) = self.worker.replies.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            let r = refusals::localize(&self.overlay.assets, r);
+            self.log.push(format!("reply {}", describe_reply(&r)));
+            self.front.reply(r);
+            self.flush();
+        }
+    }
+
+    /// A second disposable account on its own connection, for the friends step: PvPGN adds existing accounts only
+    /// (`That user does not exist.`), realmd adds any name. Its random password is dropped unprinted.
+    fn friend_account(&self, seed: &mut u64) -> Result<String, String> {
+        let name = format!("rf{}", letters(seed, 10).to_lowercase());
+        let password = letters(seed, 16);
+        let (server, classic) = &self.friend_auth;
+        let mut config = Config::resolve(server).map_err(|e| format!("friend account: {e}"))?;
+        config.classic = classic.clone();
+        let mut bncs = BncsSession::connect(config).map_err(|e| format!("friend account: {e}"))?;
+        bncs.create_account(&name, &password).map_err(|e| format!("friend account: {e}"))?;
+        Ok(name)
+    }
+
+    /// The friends list: open it, add a second disposable account with `/f a`, read the list, shoot it and remove the account.
+    /// Only the server's info and error answers are logged in full (they name the second account only).
+    fn friends(&mut self, seed: &mut u64) -> Result<(), String> {
+        let seen = self.front.friends_seen;
+        self.front.lobby.friends.open = true;
+        self.front.on_lobby(LobbyEvent::Friends);
+        self.wait("friends list", |f| f.friends_seen > seen)?;
+        let before = self.front.friends.len();
+        let other = self.friend_account(seed)?;
+        let lines = self.front.chat.len();
+        let seen = self.front.friends_seen;
+        self.front.on_lobby(LobbyEvent::AddFriend(other.clone()));
+        self.wait("friend add", |f| f.friends_seen > seen)?;
+        self.settle(Duration::from_millis(500));
+        // only the answers that name the second account: other info lines can name other users
+        let answer = |f: &Frontend, from: usize, other: &str| -> Vec<String> {
+            f.chat[from.min(f.chat.len())..]
+                .iter()
+                .filter(|l| matches!(l, ChatLine::Info(t) | ChatLine::Error(t) if t.to_lowercase().contains(other)))
+                .map(|l| format!("{l:?}"))
+                .collect()
+        };
+        let added = self.front.friends.iter().any(|f| f.account.eq_ignore_ascii_case(&other));
+        let said = answer(&self.front, lines, &other);
+        self.log.push(format!("friends: {before} listed; /f a of a second disposable account -> listed {added}, {} now; server said {said:?}", self.front.friends.len()));
+        self.shot("realm-lobby-friends.png")?;
+        if added {
+            let lines = self.front.chat.len();
+            let seen = self.front.friends_seen;
+            self.front.on_lobby(LobbyEvent::RemoveFriend(other.clone()));
+            self.wait("friend remove", |f| f.friends_seen > seen)?;
+            self.settle(Duration::from_millis(500));
+            let gone = !self.front.friends.iter().any(|f| f.account.eq_ignore_ascii_case(&other));
+            let said = answer(&self.front, lines, &other);
+            self.log.push(format!("friends: /f r -> removed {gone}, {} listed; server said {said:?}", self.front.friends.len()));
+            if !gone {
+                return Err("friend remove: the second account is still listed".into());
+            }
+        }
+        self.front.lobby.friends.open = false;
+        Ok(())
+    }
+
+    /// The Ladder tab: the expansion overall ladder (the tab's first type), then Classic Hardcore (type 0x00).
+    fn ladder(&mut self) -> Result<(), String> {
+        self.front.lobby.tab = TAB_LADDER;
+        self.front.lobby.ladder = Default::default();
+        // the tab's draw asks for its type
+        self.shot("realm-lobby-ladder-asked.png")?;
+        self.wait("ladder 0x1b", |f| f.ladder_choice.map(mcp_ladder_type) == Some(0x1B))?;
+        self.log.push(format!("ladder 0x1b: {} entries, complete {}", self.front.ladder.len(), self.front.ladder_complete));
+        self.shot("realm-lobby-ladder.png")?;
+        self.front.lobby.ladder.kind = 3;
+        self.shot("realm-lobby-ladder-asked-0x00.png")?;
+        self.wait("ladder 0x00", |f| f.ladder_choice.map(mcp_ladder_type) == Some(0x00))?;
+        self.log.push(format!("ladder 0x00: {} entries, complete {}", self.front.ladder.len(), self.front.ladder_complete));
+        self.front.lobby.tab = TAB_CREATE;
+        Ok(())
+    }
+
+    /// The joined game: the console client enters it, so the server sees a real join and a real leave (a ticket that
+    /// is never used would hold a game server seat until the server times it out). While it is in the game, the join
+    /// tab reads the list and the game's details.
+    fn in_game(&mut self, game: &str) -> Result<(), String> {
+        let joined = self.front.joined.take().expect("joined");
+        let ticket = joined.ticket;
+        self.log.push(format!("joined {}", ticket.game_name));
+        // the join modal waits for the game's D2GS logon
+        self.shot("realm-join-wait.png")?;
+        let mut game_client = GameClient::enter(&ticket)?;
+        self.front.game_connected();
+        self.log.push("console client: D2GS world loaded".into());
+        self.front.lobby = Lobby::open(TAB_JOIN);
+        self.front.screen = Screen::Lobby;
+        self.front.outbox.push(Cmd::ListGames);
+        self.front.outbox.push(Cmd::GameDetails(game.to_string()));
+        self.front.lobby.selected = Some(game.to_string());
+        // The realm compares game names case-insensitively.
+        let listed = self.wait("game list and details", |f| f.details.is_some() && f.games.iter().any(|g| g.name.eq_ignore_ascii_case(game)));
+        let shot = listed.and_then(|()| self.shot("realm-lobby-join.png"));
+        let shot = shot.and_then(|()| self.lobby_filter(game));
+        let shot = shot.and_then(|()| self.lobby_in_game(&mut game_client)); // In-game chat and friends
+        let left = game_client.leave();
+        self.log.push(format!("console client: {}", match &left { Ok(()) => "left the game".to_string(), Err(e) => e.clone() }));
+        shot?;
+        left?;
+        self.front.game_ended(joined.generation, true);
+        self.wait("game return", |f| !f.return_fence.returning())
+    }
+
+    /// The join tab with the server's list and the first listed game's details (MCP_GAMELIST and MCP_GAMEINFO only).
+    fn join_tab_read_only(&mut self) -> Result<(), String> {
+        self.front.lobby = Lobby::open(TAB_JOIN);
+        self.front.screen = Screen::Lobby;
+        let seen = self.front.games_seen;
+        self.front.outbox.push(Cmd::ListGames);
+        self.wait("game list", |f| f.games_seen > seen)?;
+        if let Some(first) = self.front.games.first().map(|g| g.name.clone()) {
+            self.front.details = None;
+            self.front.lobby.selected = Some(first.clone());
+            self.front.outbox.push(Cmd::GameDetails(first));
+            self.wait("game details", |f| f.details.is_some())?;
+        }
+        self.shot("realm-lobby-join.png")
+    }
+}
+
+/// The check's game process: `d2r-client attach ...` (the console client). It stays in the game while its stdin is
+/// open; closing stdin makes it send the leave and exit.
+struct GameClient {
+    child: Child,
+    pub(super) lines: std::sync::mpsc::Receiver<String>, // The console's `W` lines (in-game chat step)
+}
+
+impl GameClient {
+    fn enter(ticket: &GameTicket) -> Result<Self, String> {
+        if crate::ruleset::d2r() {
+            return Err("--d2r cannot launch a realm check client".into());
+        }
+        let args = ticket.client_args(true).ok_or("no character chosen")?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&args)
+            .env("D2R_WIRE_CONSOLE", "1") // The wire console (`say` sends 0x15, `W log` shows 0x26)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("the console client did not start: {e}"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().expect("piped");
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line == "D2GS world loaded." || line == "LOADED" { // LOADED is the wire console's line
+                    let _ = tx.send(());
+                }
+                if line.starts_with("W ") { let _ = lines_tx.send(line); }
+            }
+        });
+        let mut client = Self { child, lines };
+        if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            let _ = client.leave();
+            return Err("the console client did not load the world in 60 s".into());
+        }
+        Ok(client)
+    }
+
+    /// lane lobby: one line to the wire console's stdin (`say <line>`, `log`).
+    pub(super) fn input(&mut self, line: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let stdin = self.child.stdin.as_mut().ok_or("the console's stdin is closed")?;
+        writeln!(stdin, "{line}").and_then(|()| stdin.flush()).map_err(|e| e.to_string())
+    }
+
+    /// Closes stdin and waits up to 30 s for the client to leave and exit.
+    fn leave(&mut self) -> Result<(), String> {
+        drop(self.child.stdin.take());
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(s)) if s.success() => return Ok(()),
+                Ok(Some(s)) => return Err(format!("the console client exited with {s}")),
+                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) => return Err("the console client did not exit in 30 s".into()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
+fn describe_cmd(c: &Cmd) -> String {
+    match c {
+        Cmd::CreateWarlock { .. } => "CreateWarlock".into(),
+        Cmd::JoinGame { name, .. } => format!("JoinGame {{ name: {name:?}, password: <hidden> }}"),
+        Cmd::CreateGameZones { game, .. } => format!("CreateGameZones (difficulty {})", game.difficulty),
+        Cmd::PlayPrivateZones { difficulty, .. } => format!("PlayPrivateZones (difficulty {difficulty})"),
+        Cmd::PlayPrivate { difficulty, .. } => format!("Private Play (difficulty {difficulty})"),
+        Cmd::Email(a) => format!("Email({})", if a.is_some() { "register" } else { "skip" }), // No address in the log
+        Cmd::CreateGame(g) => format!("CreateGame {{ name: {:?}, difficulty: {}, max_players: {}, level_difference: {} }}", g.name, g.difficulty, g.max_players, g.level_difference),
+        other => format!("{other:?}"),
+    }
+}
+
+fn describe_reply(r: &Reply) -> String {
+    match r {
+        Reply::WarlockRefreshed { result, .. } => format!("WarlockRefreshed (success {})", result.is_ok()),
+        Reply::WarlockCreated { result, .. } => format!("WarlockCreated (success {})", result.is_ok()),
+        Reply::RealmTerrorZones(rows) => format!("RealmTerrorZones ({} rows)", rows.len()),
+        Reply::Characters(rows) => format!("Characters ({} rows)", rows.len()),
+        Reply::Looks(l) => format!("Looks ({})", l.len()),
+        Reply::Games(g) => format!("Games ({} rows: {:?})", g.len(), g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()),
+        Reply::Joined(g) => format!("Joined {:?}", g.destination),
+        Reply::GameReturned(returned) => format!("GameReturned {:?}", returned.key().1),
+        // other users' names and lines stay out of the log: counts and kinds only, the check's own lines in full
+        Reply::Users(u) => format!("Users ({})", u.len()),
+        Reply::Channels(c) => format!("Channels ({})", c.len()),
+        Reply::Friends(f) => format!("Friends ({})", f.len()),
+        Reply::Ladder { ladder, rows } => format!("Ladder {{ type: {:#04x}, entries: {} }}", mcp_ladder_type(*ladder), rows.len()),
+        Reply::Account(_) => "Account".into(),
+        Reply::Motd(text) => format!("Motd ({} chars)", text.chars().count()),
+        Reply::RealmMotd(text) => format!("RealmMotd ({} chars)", text.chars().count()),
+        Reply::Chat(lines) => format!(
+            "Chat {:?}",
+            lines
+                .iter()
+                .map(|l| match l {
+                    ChatLine::Talk { text, .. } | ChatLine::WhisperTo { text, .. } | ChatLine::WhisperFrom { text, .. } if text.starts_with("realm") => format!("{l:?}"),
+                    ChatLine::ChannelJoined(c) => format!("ChannelJoined({c:?})"),
+                    ChatLine::Error(e) => format!("Error({e:?})"),
+                    other => format!("{}", format!("{other:?}").split([' ', '(', '{']).next().unwrap_or("")),
+                })
+                .collect::<Vec<_>>()
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+fn check(dir: &Path, overlay: Overlay, layouts: &Layouts, worker: Worker, friend_auth: (String, ClassicAuth), login: Option<login::LoginStage>, refusals: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    let mut c = Check { dir, overlay, layouts, worker, front: Frontend { login, ..Frontend::default() }, log: Vec::new(), created: None, friend_auth };
+    let result = match refusals {
+        Some(count) => c.refusals(count),
+        None if std::env::var("D2R_ACCOUNT_CHECK").is_ok_and(|v| v == "1") => c.account(),
+        None => c.run(),
+    };
+    if result.is_err() {
+        c.clean_up();
+    }
+    for line in &c.log {
+        println!("realm check: {line}");
+    }
+    match result {
+        Ok(()) => {
+            println!("realm check: ok");
+            Ok(())
+        }
+        Err(e) => Err(format!("realm check failed: {e}").into()),
+    }
+}
+
+#[cfg(all(test, windows, feature = "world"))]
+pub(crate) use tests::picker_return::picker_lobby_visits;
+
+/// A presented realm frame shows that the window thread runs, so it refreshes an armed frame watchdog. Realm screens
+/// without a 3D frame (a closed session, the Lobby between two captures) otherwise let the heartbeat age until the
+/// watchdog ends a running window. A hang inside the stage or a capture never reaches the present and is still caught.
+#[cfg(all(windows, feature = "world"))]
+fn note_presented() {
+    d2r_render::world_limits::heartbeat_waiting();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(windows, feature = "world"))]
+    mod realm_watchdog;
+
+    #[cfg(all(windows, feature = "world"))]
+    pub(super) mod picker_return;
+
+    #[cfg(d2r_private_overlay)]
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/tests/_hook_realm_ui_tests.rs"));
+
+    mod play_difficulty_input;
+    mod refusal_return; // D2GS 0xB4 refusals on the realm route
+    mod tcpip_settings;
+    mod tcpip_join_input;
+
+    /// The MCP ladder types of the lobby's ladders (moved from d2r-ui `ladder_types` / `titles_and_ladders` when
+    /// the engine dropped d2-bnet): the Ladder tab's choices and a member's overall or class ladder.
+    #[test]
+    fn ladder_type_of_the_lobby_ladders() {
+        use d2r_ui::frontend::ladder::Ladder;
+        use d2r_ui::frontend::lobby::members::{rank_ladder, LobbyMember};
+        let mut l = Ladder::default();
+        assert_eq!(mcp_ladder_type(l.choice()), 0x1B);
+        l.class = 2; // assassin
+        assert_eq!(mcp_ladder_type(l.choice()), 0x1B + 6 + 1);
+        l.kind = 3;
+        l.class = 1; // amazon
+        assert_eq!(mcp_ladder_type(l.choice()), 0x01);
+        l.kind = 2;
+        l.class = 0;
+        assert_eq!(mcp_ladder_type(l.choice()), 0x09);
+        l.kind = 1;
+        assert_eq!(mcp_ladder_type(l.choice()), 0x13);
+        let member = |class: u8, flags: u16| LobbyMember { class: Some(class), flags, ..LobbyMember::default() };
+        assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x20), false)), 0x1B);
+        assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x20), true)), 0x1B + 2);
+        assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x04), true)), 0x02);
+    }
+
+    #[test]
+    fn surface_ready_switch() {
+        assert!(surface_ready_for(None));
+        assert!(surface_ready_for(Some("1")));
+        assert!(!surface_ready_for(Some("0")));
+    }
+
+    #[test]
+    fn started_games_inherit_no_launcher_secret() {
+        let mut command = Command::new("d2r-client");
+        without_launcher_env(&mut command);
+        let removed: Vec<_> = command.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        for name in ["D2R_REALM_PASSWORD", "D2R_REALM_GAME_PASSWORD"] {
+            assert!(removed.iter().any(|r| r.eq_ignore_ascii_case(name)), "{name} not removed: {removed:?}");
+        }
+    }
+
+    #[test]
+    fn checked_window_is_the_default() {
+        assert!(checked_window_for(None));
+        assert!(checked_window_for(Some("1")));
+        assert!(checked_window_for(Some("")));
+        assert!(!checked_window_for(Some("0")));
+    }
+
+    fn row(name: &str) -> (CharacterRow, u8) {
+        (CharacterRow { name: name.into(), class: 1, level: 1, hardcore: false, dead: false, expansion: true, ladder: false, title: None }, 0)
+    }
+
+    fn joined_fixture(ticket: GameTicket) -> Reply {
+        Reply::Joined(JoinedGame { ticket, generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby, timing: None,
+            #[cfg(all(windows, feature = "world"))]
+            direct_named_join: false,
+        })
+    }
+
+    fn returned_fixture(destination: ReturnTo) -> Reply {
+        Reply::GameReturned(worker::ReturnedGame::fixture(GameGeneration::fixture(1), destination, Vec::new(), vec![(row("Cd").0, 2), row("Ab")]))
+    }
+
+    #[test]
+    fn terror_choice_off_survives_a_fenced_return_and_switch_to_host() {
+        let mut f = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+        let look = worker::Look {
+            name: "Scout".into(), class: 1, appearance: [0xff; 11], colors: [0xff; 11],
+            worn: Vec::new(), native_terror: Some([true; 3]), confirmed_act: None,
+        };
+        let rows = vec![(row("Scout").0, 2)];
+        f.reply(Reply::Looks(vec![look.clone()]));
+        f.reply(Reply::Characters(rows.clone()));
+        f.on_select(SelectEvent::Play(0));
+        f.terror_zones = false;
+        f.resolve_play_difficulty(Some(0));
+        assert!(matches!(f.outbox.pop(), Some(Cmd::HostTcpip { public: false, terror_zones: false, .. })));
+        let Reply::Joined(mut game) = joined_fixture(GameTicket {
+            address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2,
+            game_name: String::new(), character: Some(("Scout".into(), 1)),
+        }) else { unreachable!() };
+        game.destination = ReturnTo::CharacterSelect;
+        let generation = game.generation;
+        f.reply(Reply::Joined(game));
+        f.game_ended(generation, true);
+        assert!(matches!(f.outbox.pop(), Some(Cmd::GameEnded { .. })));
+        f.reply(Reply::GameReturned(worker::ReturnedGame::fixture(
+            generation, ReturnTo::CharacterSelect, vec![look], rows,
+        )));
+        f.finish_worker_batch().expect("returned to the roster");
+        f.select.tcpip = Some(TcpipMode { public: true });
+        f.on_select(SelectEvent::EnterPlay(0));
+        assert_eq!(f.terror_difficulties("Scout"), Some([true; 3]));
+        assert!(!f.terror_zones);
+        f.resolve_play_difficulty(Some(2));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { public: true, terror_zones: false, .. }]));
+    }
+
+    #[test]
+    fn offline_stage_follows_tcpip_rows_late_looks_and_return() {
+        let mut f = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+        f.reply(Reply::Characters(vec![row("Ab"), (row("Cd").0, 2)]));
+        assert_eq!((f.screen, f.select.roster()), (Screen::Select, RosterTab::Offline));
+        assert_eq!(f.offline_rows, [row("Ab").0, row("Cd").0]);
+        f.select.selected = Some(1);
+        assert_eq!(f.select_stage_input(), None);
+        let mut look = worker::Look {
+            name: "Cd".into(), class: 1, appearance: [0xff; 11], colors: [0xff; 11], worn: Vec::new(), native_terror: None, confirmed_act: None,
+        };
+        f.reply(Reply::Looks(vec![look.clone()]));
+        assert_eq!(f.select_stage_input(), Some(("Cd", None)));
+        f.select.selected = Some(0);
+        assert_eq!(f.select_stage_input(), None, "no look for the selected row");
+        f.on_select(SelectEvent::Play(1));
+        f.resolve_play_difficulty(Some(2));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { .. }]));
+        f.outbox.clear();
+        let Reply::Joined(mut game) = joined_fixture(GameTicket {
+            address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2,
+            game_name: String::new(), character: Some(("Cd".into(), 1)),
+        }) else { unreachable!() };
+        game.destination = ReturnTo::CharacterSelect;
+        f.reply(Reply::Joined(game));
+        f.game_ended(GameGeneration::fixture(1), true);
+        look.colors[0] = 3;
+        look.appearance[5] = 0x35;
+        look.worn = vec![("oba".into(), "rarm".into())];
+        f.reply(Reply::GameReturned(worker::ReturnedGame::fixture(
+            GameGeneration::fixture(2), ReturnTo::CharacterSelect, vec![look.clone()], vec![row("Cd")],
+        )));
+        assert!(f.finish_worker_batch().is_none());
+        assert!(f.stage_looks()[0].worn.is_empty());
+        f.reply(Reply::GameReturned(worker::ReturnedGame::fixture(
+            GameGeneration::fixture(1), ReturnTo::CharacterSelect, vec![look], vec![row("Cd"), row("Ab")],
+        )));
+        assert_eq!(f.stage_looks()[0].colors[0], 0xff);
+        assert!(f.stage_looks()[0].worn.is_empty());
+        f.finish_worker_batch().expect("TCP/IP return");
+        assert_eq!(f.offline_rows[0].name, "Cd");
+        assert_eq!(f.select.selected, Some(0));
+        assert_eq!(f.select_stage_input(), Some(("Cd", None)));
+        assert_eq!(f.stage_looks()[0].colors[0], 3);
+        assert_eq!(f.stage_looks()[0].worn, [("oba".to_owned(), "rarm".to_owned())]);
+        f.reply(Reply::Characters(Vec::new()));
+        assert_eq!(f.select_stage_input(), None, "removed row");
+    }
+
+    #[test]
+    fn offline_tab_redraw_only_on_committed_switch() {
+        let mut f = Frontend::default();
+        reply_roster(&mut f, &[("OnlineHero", 4, None)]);
+        f.select.selected = Some(0);
+        let online = f.select.roster();
+        assert!(!f.needs_roster_redraw(online));
+
+        // Seed the tab without scanning local saves. The first visit has no saved selection.
+        f.select.set_roster(RosterTab::Offline);
+        assert!(f.needs_roster_redraw(online));
+        let offline = f.select.roster();
+        assert!(!f.needs_roster_redraw(offline));
+        f.busy = true;
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert!(!f.needs_roster_redraw(offline), "blocked switch");
+        f.busy = false;
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert_eq!(f.select_stage_input(), Some(("OnlineHero", None)));
+        assert!(f.needs_roster_redraw(offline), "old list would cover the restored hero");
+        assert!(!f.needs_roster_redraw(online), "next frame");
+    }
+
+    #[test]
+    fn offline_stage_isolates_same_name_on_connected_tabs() {
+        let mut f = Frontend::default();
+        let act = ConfirmedAct::from_world_index(4);
+        reply_roster(&mut f, &[("Shared", 4, act)]);
+        f.select.selected = Some(0);
+        f.offline_rows = vec![row("Shared").0];
+        f.select.set_roster(RosterTab::Offline);
+        f.select.selected = Some(0);
+        assert!(f.stage_looks().is_empty());
+        assert_eq!(f.select_stage_input(), None);
+        f.nearby_looks = f.looks.clone();
+        assert_eq!(f.select_stage_input(), None, "stale class");
+        f.nearby_looks[0].class = 1;
+        f.nearby_looks[0].confirmed_act = None;
+        assert_eq!(f.select_stage_input(), Some(("Shared", None)));
+        assert_eq!(f.stage_looks()[0].class, 1);
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert_eq!(f.select_stage_input(), Some(("Shared", act)));
+        assert_eq!(f.stage_looks()[0].class, 4);
+    }
+
+    #[test]
+    fn offline_tab_restores_online_selection_and_cannot_send_realm_actions() {
+        let mut f = Frontend::default();
+        f.screen = Screen::Select;
+        f.busy = false;
+        f.rows = vec![row("First"), row("Second")];
+        f.select.selected = Some(1);
+
+        f.on_select(SelectEvent::Roster(RosterTab::Offline));
+        assert_eq!(f.select.roster(), RosterTab::Offline);
+        assert_eq!(f.select.selected, None);
+        for event in [SelectEvent::Play(0), SelectEvent::Lobby(0), SelectEvent::Create, SelectEvent::Delete(0), SelectEvent::Convert(0)] {
+            f.on_select(event);
+        }
+        assert!(f.outbox.is_empty() && f.private_play.is_none());
+        assert_eq!(f.screen, Screen::Select);
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert_eq!(f.select.roster(), RosterTab::Online);
+        assert_eq!(f.select.selected, Some(1));
+        assert_eq!(f.rows.len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed D2R CASC assets for the realm UI"]
+    fn offline_roster_populated_row_click_restores_online_selection() {
+        use d2r_ui::draw::Rect;
+        use d2r_ui::frontend::tree;
+        use d2r_ui::jsonc::xy_of;
+        use d2r_ui::ui::id;
+
+        let reader = GameReader::new().expect("installed D2R CASC archives (D2R_GAME)");
+        let mut overlay = Overlay::new(Box::new(reader), None).expect("installed realm UI assets");
+        overlay.assets.set_large_font(false);
+        crate::ui::menu::configure_realm(&mut overlay);
+        let layouts = Layouts::load(&overlay.assets).expect("installed realm layouts");
+
+        let mut front = Frontend {
+            screen: Screen::Select,
+            busy: false,
+            rows: vec![row("OnlineFirst"), row("OnlineSecond"), row("OnlinePrior")],
+            offline_rows: vec![row("LocalFirst").0, row("LocalSecond").0],
+            ..Frontend::default()
+        };
+        front.select.selected = Some(2);
+
+        let (w, h) = (1920, 1080);
+        let idle = Input {
+            cursor: [-1., -1.],
+            dt: 1. / 60.,
+            ..Input::default()
+        };
+        let mut offline_row = [0.; 2];
+        let mut online_tab = [0.; 2];
+        overlay.custom(&idle, w, h, |ui| {
+            let select = &layouts.select;
+            let list = select.index("CharacterList").expect("character list");
+            let template = select
+                .index_in(list, "CharacterTemplate")
+                .expect("row template");
+            let row_height = ui.px(select.nodes[template].size[1]);
+            let view = tree::rect(ui, &select.nodes[list], [0., 0.]);
+            let second =
+                Rect::new(view.x, view.y + row_height, view.w, row_height).intersect(&view);
+            assert!(
+                second.w > 0. && second.h > 0.,
+                "second roster row is visible"
+            );
+            offline_row = second.center();
+
+            let tabs = select.get("Tabs").expect("roster tabs");
+            let [tab_w, tab_h] = xy_of(tabs.fields.get("tabSize"));
+            assert!(tab_w > 0. && tab_h > 0., "Online tab is visible");
+            let [x, y] = tree::origin(ui, tabs, [0., 0.]);
+            online_tab = Rect::new(x, y, ui.px(tab_w), ui.px(tab_h)).center();
+
+            front.draw(ui, &layouts, &[]);
+        });
+        assert_eq!(
+            (front.select.roster(), front.select.selected),
+            (RosterTab::Online, Some(2))
+        );
+
+        // Seed the Offline tab directly so the test never scans for the user's local saves.
+        front.select.set_roster(RosterTab::Offline);
+        let mut frame = |front: &mut Frontend, input: &Input| {
+            let drawn_tab = front.select.roster();
+            let mut active = None;
+            let output = overlay.custom(input, w, h, |ui| {
+                front.draw(ui, &layouts, &[]);
+                active = ui.st.active;
+            });
+            (output.consumed, active, front.needs_roster_redraw(drawn_tab))
+        };
+        assert!(!frame(&mut front, &idle).2);
+        assert_eq!(front.select.selected, Some(0));
+
+        let row_release = Input {
+            cursor: offline_row,
+            released: true,
+            ..idle.clone()
+        };
+        assert_eq!(frame(&mut front, &row_release), (false, None, false));
+        assert_eq!(front.select.selected, Some(0), "release without a press");
+
+        for (cursor, widget, before, after) in [
+            (
+                offline_row,
+                id(&["frontend/select/row", "1"]),
+                (RosterTab::Offline, Some(0)),
+                (RosterTab::Offline, Some(1)),
+            ),
+            (
+                online_tab,
+                id(&["frontend/select", "Tabs", "0"]),
+                (RosterTab::Offline, Some(1)),
+                (RosterTab::Online, Some(2)),
+            ),
+        ] {
+            let press = Input {
+                cursor,
+                down: true,
+                pressed: true,
+                ..idle.clone()
+            };
+            assert_eq!(frame(&mut front, &press), (true, Some(widget), false));
+            assert_eq!(
+                (front.select.roster(), front.select.selected),
+                before,
+                "selection on press"
+            );
+            let release = Input {
+                cursor,
+                released: true,
+                ..idle.clone()
+            };
+            assert_eq!(frame(&mut front, &release), (true, None, before.0 != after.0));
+            assert_eq!(
+                (front.select.roster(), front.select.selected),
+                after,
+                "selection on release"
+            );
+        }
+
+        assert!(!frame(&mut front, &idle).2, "the fresh Online list can present");
+        assert_eq!(
+            front
+                .select
+                .selected
+                .and_then(|i| front.rows.get(i))
+                .map(|(r, _)| r.name.as_str()),
+            Some("OnlinePrior")
+        );
+        assert!(front.outbox.is_empty() && front.private_play.is_none());
+    }
+
+    #[test]
+    fn the_realm_motd_is_stored_apart_from_the_news_motd() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Motd("news".into()));
+        f.reply(Reply::RealmMotd("realm text".into()));
+        assert_eq!((f.select.motd.as_str(), f.realm_motd.as_deref()), ("news", Some("realm text")));
+    }
+
+    fn reply_roster(f: &mut Frontend, roster: &[(&str, u8, Option<ConfirmedAct>)]) {
+        let looks = roster.iter().map(|&(name, class, confirmed_act)| worker::Look {
+            name: name.into(), class, appearance: [0xff; 11], colors: [0xff; 11], worn: Vec::new(), native_terror: None, confirmed_act,
+        }).collect();
+        let rows = roster.iter().map(|&(name, class, _)| {
+            let mut entry = row(name);
+            entry.0.class = class;
+            entry
+        }).collect();
+        let before = (f.screen, f.busy, f.select.selected);
+        f.reply(Reply::Looks(looks));
+        assert_eq!((f.screen, f.busy, f.select.selected), before);
+        f.reply(Reply::Characters(rows));
+        assert_eq!((f.screen, f.busy), (Screen::Select, false));
+    }
+
+    fn submit_new_character(f: &mut Frontend, name: &str) {
+        f.on_select(SelectEvent::Create);
+        assert_eq!((f.screen, f.busy), (Screen::Create, false));
+        let request = NewCharacter { name: name.into(), class: 1, hardcore: false, ladder: false, expansion: true };
+        f.on_create(CreateEvent::Create(request.clone()));
+        assert_eq!((f.screen, f.busy), (Screen::Create, true));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::CreateCharacter(sent)] if sent == &request));
+        f.outbox.clear();
+    }
+
+    #[test]
+    fn new_character_create_selects_returned_name() {
+        let older = ("Older", 4, ConfirmedAct::from_world_index(4));
+        for (prior, submitted, returned) in [(false, "FirstHero", "fIRSTHero"), (true, "NextHero", "nEXTHero")] {
+            let mut f = Frontend::default();
+            let mut roster = if prior { vec![older] } else { Vec::new() };
+            reply_roster(&mut f, &roster);
+            if prior {
+                f.select.selected = Some(0);
+                assert_eq!(f.select_stage_input(), Some((older.0, older.2)));
+            }
+            submit_new_character(&mut f, submitted);
+            let index = roster.len();
+            roster.push((returned, 1, None));
+            reply_roster(&mut f, &roster);
+            assert_eq!(f.select.selected, Some(index));
+            assert_eq!(f.rows[index].0.class, 1);
+            let (name, act) = f.select_stage_input().expect("online hero");
+            assert_eq!((name, act), (returned, None));
+            assert!(f.looks.iter().any(|look| look.name == name && look.class == 1));
+            assert_eq!(preview_act::stage_index(act), 0);
+            assert!(f.pending_created_name.is_none() && f.outbox.is_empty());
+
+            f.select.set_roster(RosterTab::Offline);
+            f.select.selected = Some(0);
+            assert_eq!(f.select_stage_input(), None);
+        }
+    }
+
+    #[test]
+    fn created_character_keeps_the_main_lobby_view_across_member_refreshes() {
+        use d2r_ui::frontend::lobby::members::{Figure, LobbyMember};
+        use lobby_capture::{Who, views};
+
+        let mut f = Frontend::default();
+        let prior = ("Prior", 1, ConfirmedAct::from_world_index(4));
+        let other = ("Other", 1, None);
+        reply_roster(&mut f, &[prior, other]);
+        f.select.selected = Some(0);
+        submit_new_character(&mut f, "willow");
+        // Neither the old slot nor the last row identifies the new hero.
+        reply_roster(&mut f, &[other, ("Willow", 1, None), prior]);
+        let index = f.select.selected.expect("created row");
+        assert_eq!(f.select_stage_input(), Some(("Willow", None)));
+        f.on_select(SelectEvent::Lobby(index));
+        assert!(matches!(f.outbox.pop(), Some(Cmd::ChooseCharacter(name)) if name == "Willow"));
+        f.reply(Reply::CharacterChosen);
+        assert!(matches!(f.outbox.as_slice(), [Cmd::ListGames]));
+
+        let member = |user: &str, byte| LobbyMember {
+            user: user.into(), statstring: vec![byte], ..Default::default()
+        };
+        f.reply(Reply::Lobby(worker::LobbyReply::Members(vec![member("Ash", 1), member("Elm", 2)])));
+        // A membership update can arrive between layout and the stage request.
+        f.lobby.members.capture_split = Some(7);
+        for (view, user) in [None, Some("Ash"), Some("Elm")].into_iter().enumerate() {
+            let rect = d2r_ui::draw::Rect { x: view as f32 * 40., y: 0., w: 40., h: 60. };
+            f.lobby.members.figures.push(Figure { view, rect, user: user.map(String::from) });
+        }
+        let (_, initial) = views(&f).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(initial[2].who, Who::Member { user: "Elm", statstring: &[2] });
+
+        f.reply(Reply::Lobby(worker::LobbyReply::Members(vec![member("Elm", 3), member("Oak", 4)])));
+        let (split, next) = views(&f).unwrap();
+        assert_eq!((split, next.len()), (7, 2));
+        assert_eq!(next[0].view, 0);
+        assert_eq!(next[0].who, Who::Own("Willow"));
+        assert_eq!(next[1].view, 2);
+        assert_eq!(next[1].who, Who::Member { user: "Elm", statstring: &[3] });
+    }
+
+    #[test]
+    fn new_character_missing_from_refresh_does_not_select_an_unrelated_slot() {
+        let mut f = Frontend::default();
+        let prior = ("Prior", 4, ConfirmedAct::from_world_index(3));
+        let other = ("Other", 2, None);
+        let last = ("Last", 0, None);
+        reply_roster(&mut f, &[prior, other, last]);
+        f.select.selected = Some(0);
+        submit_new_character(&mut f, "Missing");
+        reply_roster(&mut f, &[other, prior, last]);
+        assert_eq!(f.select.selected, Some(1));
+        assert_eq!(f.select_stage_input(), Some((prior.0, prior.2)));
+        assert!(f.pending_created_name.is_none() && f.outbox.is_empty());
+
+        // If neither name survived, leave the normal default to CharacterSelect::draw.
+        submit_new_character(&mut f, "Absent");
+        reply_roster(&mut f, &[other, last]);
+        assert_eq!(f.select.selected, None);
+        assert_eq!(f.select_stage_input(), None);
+        assert!(f.pending_created_name.is_none() && f.outbox.is_empty());
+    }
+
+    #[test]
+    fn new_character_refusal_keeps_previous_selection() {
+        let mut f = Frontend::default();
+        reply_roster(&mut f, &[("Taken", 1, None), ("Chosen", 3, None)]);
+        f.select.selected = Some(1);
+        submit_new_character(&mut f, "taken");
+        f.reply(Reply::Error("refused".into()));
+        assert_eq!((f.screen, f.busy), (Screen::Create, false));
+        assert!(f.notice.take().is_some() && f.pending_created_name.is_none());
+        f.on_create(CreateEvent::Back);
+        assert_eq!((f.screen, f.select.selected), (Screen::Select, Some(1)));
+        assert_eq!(f.select_stage_input(), Some(("Chosen", None)));
+        assert!(f.outbox.is_empty());
+    }
+
+    #[test]
+    fn screens_follow_the_replies() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![row("Ab"), row("Cd")]));
+        assert_eq!((f.screen, f.busy), (Screen::Select, false));
+        f.on_select(SelectEvent::Lobby(1));
+        assert!(f.busy && matches!(f.outbox.pop(), Some(Cmd::ChooseCharacter(n)) if n == "Cd"));
+        f.reply(Reply::CharacterChosen);
+        assert_eq!((f.screen, f.lobby.tab), (Screen::Lobby, TAB_JOIN));
+        assert!(matches!(f.outbox.pop(), Some(Cmd::ListGames)));
+        f.reply(Reply::Error("refused".into()));
+        assert!(!f.busy && f.notice.is_some());
+        f.notice = None;
+        f.reply(joined_fixture(GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: "g".into(), character: Some(("Cd".into(), 1)) }));
+        assert_eq!(f.screen, Screen::InGame);
+        assert!(f.joined.take().is_some());
+        f.game_ended(GameGeneration::fixture(1), true);
+        assert_eq!(f.screen, Screen::Lobby);
+        assert!(matches!(f.outbox.as_slice(), [Cmd::GameEnded { .. }]));
+        f.outbox.clear();
+        f.reply(returned_fixture(ReturnTo::Lobby));
+        f.finish_worker_batch().expect("matching return");
+        f.on_lobby(LobbyEvent::Exit);
+        f.reply(Reply::Characters(vec![row("Ab")]));
+        assert_eq!((f.screen, f.chosen), (Screen::Select, None));
+        f.reply(Reply::Closed("gone".into(), Default::default()));
+        assert_eq!(f.screen, Screen::Closed);
+    }
+
+    #[test]
+    fn the_create_queue_and_the_join_waits() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![row("Ab")]));
+        f.on_select(SelectEvent::Lobby(0));
+        f.reply(Reply::CharacterChosen);
+        f.outbox.clear();
+        // a queued create: the position moves, the start time stays, a cancel keeps the screen
+        f.now = 10.;
+        f.reply(Reply::Queued(None));
+        f.now = 12.;
+        f.reply(Reply::Queued(Some(3)));
+        assert_eq!(f.queue, Some((10., Some(3))));
+        f.reply(Reply::CreateCancelled);
+        assert!(f.queue.is_none() && !f.busy && f.screen == Screen::Lobby);
+        // a refused create clears the queue
+        f.reply(Reply::Queued(Some(1)));
+        f.reply(Reply::Error("full".into()));
+        assert!(f.queue.is_none() && f.notice.is_some());
+        f.notice = None;
+        // join: the wait modal from the request until the game's D2GS logon
+        f.on_lobby(LobbyEvent::Join { name: "g".into(), password: String::new() });
+        assert_eq!(f.join_wait, Some(JoinModal::Wait));
+        f.reply(joined_fixture(GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: "g".into(), character: Some(("Ab".into(), 1)) }));
+        assert_eq!((f.join_wait, f.screen), (Some(JoinModal::Wait), Screen::InGame));
+        f.game_connected();
+        assert_eq!(f.join_wait, None);
+        f.game_ended(GameGeneration::fixture(1), true);
+        assert_eq!((f.join_wait, f.screen), (None, Screen::Lobby));
+        f.reply(returned_fixture(ReturnTo::Lobby));
+        f.finish_worker_batch().expect("matching return");
+        // a game process that ends before its D2GS logon: cannot connect
+        f.reply(joined_fixture(GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: "g".into(), character: Some(("Ab".into(), 1)) }));
+        f.game_ended(GameGeneration::fixture(1), false);
+        assert_eq!((f.join_wait, f.screen), (Some(JoinModal::CannotConnect), Screen::Lobby));
+    }
+
+    #[test]
+    fn private_play_only_dispatches_a_confirmed_eligible_difficulty() {
+        let mut f = Frontend::default();
+        let mut dead = row("Dead");
+        dead.0.hardcore = true;
+        dead.0.dead = true;
+        f.reply(Reply::Characters(vec![row("Normal"), (row("Nightmare").0, 1), dead]));
+        f.on_select(SelectEvent::Play(2));
+        assert!(f.private_play.is_none());
+        // A Nightmare-unlocked character opens the modal; Hell and out-of-range choices are refused.
+        f.on_select(SelectEvent::Play(1));
+        f.resolve_play_difficulty(Some(2));
+        f.resolve_play_difficulty(Some(255));
+        assert!(f.outbox.is_empty() && !f.busy);
+        f.resolve_play_difficulty(None);
+        assert!(f.private_play.is_none() && f.outbox.is_empty() && f.screen == Screen::Select);
+
+        f.on_select(SelectEvent::Play(1));
+        // A roster reorder preserves the selected character, and the fresh max still gates the request.
+        f.reply(Reply::Characters(vec![row("Nightmare"), row("Normal")]));
+        f.resolve_play_difficulty(Some(1));
+        assert!(f.outbox.is_empty() && f.select.selected == Some(0));
+        f.reply(Reply::Characters(vec![(row("Nightmare").0, 1)]));
+        f.resolve_play_difficulty(Some(1));
+        f.resolve_play_difficulty(Some(0));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::PlayPrivate { character, difficulty: 1, .. }] if character == "Nightmare"));
+        f.reply(Reply::Queued(Some(2)));
+        assert!(f.busy && f.queue.is_some() && f.join_wait.is_none());
+        f.reply(Reply::CreateCancelled);
+        assert!(f.private_play.is_none() && f.queue.is_none() && !f.busy && f.screen == Screen::Select);
+
+        f.outbox.clear();
+        f.on_select(SelectEvent::Play(0));
+        f.resolve_play_difficulty(Some(0));
+        f.reply(Reply::Error("refused".into()));
+        assert!(f.private_play.is_none() && !f.busy && f.notice.is_some() && f.screen == Screen::Select);
+    }
+
+    #[test]
+    fn private_play_returns_to_a_fresh_roster_and_lobby_remains_available() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![row("Ab"), (row("Cd").0, 2)]));
+        f.on_select(SelectEvent::Play(1));
+        f.resolve_play_difficulty(Some(2));
+        f.outbox.clear();
+        let Reply::Joined(mut game) = joined_fixture(GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: String::new(), character: Some(("Cd".into(), 1)) }) else { unreachable!() };
+        game.destination = ReturnTo::CharacterSelect;
+        f.reply(Reply::Joined(game));
+        assert_eq!((f.screen, f.join_wait), (Screen::InGame, Some(JoinModal::Wait)));
+        f.joined.take();
+        f.game_ended(GameGeneration::fixture(1), false);
+        f.game_ended(GameGeneration::fixture(1), false);
+        assert_eq!((f.screen, f.join_wait, f.busy), (Screen::Select, Some(JoinModal::CannotConnect), true));
+        f.on_select(SelectEvent::Lobby(0));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::GameEnded { .. }]));
+        f.reply(Reply::Characters(vec![(row("Cd").0, 2), row("Ab")]));
+        assert_eq!((f.screen, f.select.selected, f.busy), (Screen::Select, Some(0), true));
+        f.reply(returned_fixture(ReturnTo::CharacterSelect));
+        f.finish_worker_batch().expect("matching private return");
+        assert!(!f.busy);
+        f.outbox.clear();
+        f.join_wait = None;
+        f.on_select(SelectEvent::Lobby(0));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::ChooseCharacter(name)] if name == "Cd"));
+        f.outbox.clear();
+        f.reply(Reply::CharacterChosen);
+        assert_eq!((f.screen, f.lobby.tab), (Screen::Lobby, TAB_JOIN));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::ListGames]));
+    }
+
+    #[test]
+    fn recovery_clears_a_pending_handoff_when_the_session_closes() {
+        let mut f = Frontend { screen: Screen::Lobby, account: "account".into(), chosen: Some(0), ..Frontend::default() };
+        f.rows.push(row("Ab"));
+        f.on_lobby(LobbyEvent::Join { name: "g".into(), password: "fixture".into() });
+        let ticket = GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: "g".into(), character: Some(("Ab".into(), 1)) };
+        f.reply(joined_fixture(ticket.clone()));
+        f.reply(Reply::Closed("gone".into(), Default::default()));
+        f.game_ended(GameGeneration::fixture(1), false);
+        f.reply(joined_fixture(ticket));
+        assert_eq!((f.screen, f.account.as_str(), f.chosen), (Screen::Closed, "account", None));
+        assert!(f.joined.is_none() && f.join_wait.is_none() && f.queue.is_none() && f.outbox.is_empty());
+        assert!(f.rows.is_empty() && f.games.is_empty() && f.details.is_none());
+    }
+
+    #[test]
+    fn recovery_refreshes_once_without_replaying_a_join_after_game_exit() {
+        let mut f = Frontend { screen: Screen::InGame, account: "account".into(), chosen: Some(0), ..Frontend::default() };
+        f.return_fence.accept(GameKey { generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby });
+        f.lobby.join_password.set_text("fixture");
+        f.outbox.push(Cmd::JoinGame { name: "g".into(), password: "fixture".into(), timing: None });
+        f.game_ended(GameGeneration::fixture(1), false);
+        f.game_ended(GameGeneration::fixture(1), false);
+        assert_eq!((f.screen, f.account.as_str(), f.chosen), (Screen::Lobby, "account", Some(0)));
+        assert_eq!(f.join_wait, Some(JoinModal::CannotConnect));
+        assert!(f.lobby.join_password.is_empty());
+        assert!(matches!(f.outbox.as_slice(), [Cmd::GameEnded { .. }]));
+    }
+
+    #[test]
+    fn game_return_requires_matching_ack_and_closed_wins_the_batch() {
+        let mut f = Frontend::default();
+        for closed in [false, true] {
+            f.screen = Screen::InGame;
+            let key = GameKey { generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby };
+            assert!(f.return_fence.accept(key));
+            f.game_ended(key.generation, true);
+            f.reply(Reply::Games(Vec::new()));
+            f.reply(Reply::Characters(vec![row("Ab")]));
+            f.reply(returned_fixture(ReturnTo::CharacterSelect));
+            assert!(f.busy && f.screen == Screen::Lobby && f.finish_worker_batch().is_none());
+            f.reply(returned_fixture(ReturnTo::Lobby));
+            if closed {
+                f.reply(Reply::Closed("gone".into(), Default::default()));
+                assert!(f.finish_worker_batch().is_none() && f.outbox.is_empty());
+            } else {
+                assert!(f.busy);
+                assert_eq!(f.finish_worker_batch().map(|ready| ready.key()), Some((key.generation, key.destination)));
+                assert!(matches!(f.outbox.as_slice(), [Cmd::GameEnded { .. }, Cmd::ListGames]));
+                f.outbox.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_clears_a_selected_game_after_list_removal() {
+        let mut f = Frontend { screen: Screen::Lobby, ..Frontend::default() };
+        f.lobby.selected = Some("old game".into());
+        f.lobby.join_name.set_text("Old Game");
+        f.lobby.join_password.set_text("fixture");
+        f.reply(Reply::Games(vec![GameRow { name: "other".into(), players: 1 }]));
+        assert!(f.lobby.selected.is_none() && f.lobby.join_name.is_empty() && f.lobby.join_password.is_empty());
+        assert_eq!(f.games[0].name, "other");
+    }
+
+    #[test]
+    fn rust_gateway_preflight_requires_one_explicit_online_host() {
+        let check = |words: &[&str]| rust_gateway_options(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for words in [
+            &[][..],
+            &["--server"],
+            &["--server", "  "],
+            &["--server", "--check"],
+            &["--credentials-stdin", "--check", "out"],
+            &["--server", "one.test", "--server", "two.test"],
+            &["--server", "one.test", "--server-data", "d2r"],
+            &["--server", "one.test", "--server-data-dir", "data"],
+            &["--server", "one.test", "--server-exe", "local.exe"],
+        ] {
+            assert!(check(words).is_err(), "{words:?}");
+        }
+        let login = check(&["--server", "gateway.test"]).unwrap();
+        assert_eq!(login.server, "gateway.test");
+        assert!(!login.tcpip_game() && !login.credentials_stdin);
+        let scripted = check(&["--server", "gateway.test", "--credentials-stdin", "--check", "out"]).unwrap();
+        assert!(scripted.credentials_stdin);
+        assert_eq!(scripted.check.as_deref(), Some(Path::new("out")));
+    }
+
+    #[test]
+    fn realm_help_distinguishes_rules_from_server_data() {
+        assert!(USAGE.contains("For 3.4 rules, add --d2r"));
+        assert!(USAGE.contains("offline TCP/IP or a private Rust gateway"));
+        assert!(USAGE.contains("--server-data d2r alone keeps 1.14d rules"));
+    }
+
+    #[test]
+    fn native_realm_requires_an_explicit_interactive_gateway() {
+        let check = |words: &[&str]| native_realm_options(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for words in [
+            &[][..],
+            &["--server", ""],
+            &["--server", "one", "--server", "two"],
+            &["--server", "one", "--server-data", "d2r"],
+            &["--server", "one", "--server-data-dir", "data"],
+            &["--server", "one", "--server-exe", "local.exe"],
+            &["--server", "one", "--credentials-stdin", "--check", "out"],
+        ] {
+            assert!(check(words).is_err(), "{words:?}");
+        }
+        let login = check(&["--server", "127.0.0.1"]);
+        assert_eq!(login.is_ok(), cfg!(all(windows, feature = "world")));
+        if let Ok(o) = login {
+            assert_eq!(o.server, "127.0.0.1");
+            assert!(!o.tcpip_game());
+        }
+    }
+
+    #[test]
+    fn d2r_preflight_requires_offline_tcpip_and_d2r_data() {
+        let check = |words: &[&str]| d2r_options(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for words in [
+            &["--server", "realm.test"][..],
+            &["--credentials-stdin"],
+            &["--credentials-stdin", "--check", "dir"],
+            &["--login-screen"],
+            &["--create-account"],
+            &["--server-data", "legacy"],
+            &["--server-data", "legacy", "--server-data", "d2r"],
+            &["--server-data", "unknown"],
+            &["--server-exe"],
+        ] {
+            assert!(check(words).is_err(), "{words:?}");
+        }
+        let offline = check(&["--server-data", "d2r", "--server-exe", "a server.exe", "--server-data-dir", "game data"]);
+        assert_eq!(offline.is_ok(), cfg!(all(windows, feature = "world")));
+        if let Ok(o) = offline {
+            assert!(o.tcpip_game());
+            assert_eq!(o.tcpip.config().data_dir, PathBuf::from("game data"));
+        }
+    }
+
+    #[test]
+    fn options_need_the_credentials_pipe() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Without the pipe the window opens on the sign-in screen; the check still needs the pipe
+        assert!(!options(&a(&["--server", "realm.test"])).unwrap().credentials_stdin);
+        assert!(options(&a(&["--check", "d"])).is_err());
+        assert!(options(&a(&["--login-screen"])).is_err());
+        assert!(options(&a(&["--credentials-stdin", "--check", "d", "--login-screen", "--create-account"])).is_err());
+        assert!(options(&a(&["--credentials-stdin", "--check", "d", "--login-screen"])).unwrap().login_screen);
+        assert!(options(&a(&["--credentials-stdin", "--server", "192.0.2.1"])).is_err());
+        assert!(options(&a(&["--password", "x", "--credentials-stdin"])).is_err());
+        assert!(options(&a(&["--credentials-stdin", "--create-account"])).is_err(), "disposable accounts belong to the check");
+        // The classic game files are gone; the client answers the PvPGN version check itself
+        assert!(options(&a(&["--credentials-stdin", "--check", "d", "--classic-file", "a.exe"])).is_err());
+    }
+
+    #[test]
+    fn check_names_are_letters() {
+        let mut seed = 12345;
+        let n = letters(&mut seed, 10);
+        assert!(n.len() == 10 && n.chars().all(|c| c.is_ascii_alphabetic()) && n.chars().next().unwrap().is_ascii_uppercase());
+    }
+
+    #[test]
+    fn enter_play_launches_normal_only_and_opens_modal_for_nightmare() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![row("NormalHero"), (row("NightmareHero").0, 1)]));
+        // Normal-only character: mouse Play and keyboard Enter both start Normal (difficulty 0) without the modal.
+        f.on_select(SelectEvent::Play(0));
+        assert!(matches!(f.outbox.as_slice(), [Cmd::PlayPrivate { difficulty: 0, .. }]), "Play: {:?}", f.outbox);
+        f.outbox.clear();
+        f.private_play = None;
+        f.busy = false;
+        f.join_wait = None;
+        f.on_select(SelectEvent::EnterPlay(0));
+        assert!(
+            matches!(f.outbox.as_slice(), [Cmd::PlayPrivate { character, difficulty: 0, .. }] if character == "NormalHero"),
+            "Normal-only Enter must launch directly: {:?}",
+            f.outbox
+        );
+        // Reset state, test Nightmare-unlocked character: EnterPlay opens Difficulty Modal (PrivatePlay::Picking).
+        f.outbox.clear();
+        f.private_play = None;
+        f.busy = false;
+        f.join_wait = None;
+        f.on_select(SelectEvent::EnterPlay(1));
+        assert!(f.outbox.is_empty(), "Nightmare character Enter must open Difficulty Modal before launching");
+        assert!(matches!(f.private_play, Some(PrivatePlay::Picking(ref n)) if n == "NightmareHero"));
+        // Escape cleanly closes Difficulty Modal back to Character Select.
+        f.resolve_play_difficulty(None);
+        assert!(f.private_play.is_none() && f.screen == Screen::Select);
+    }
+}

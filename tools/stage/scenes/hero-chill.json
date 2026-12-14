@@ -1,0 +1,31 @@
+{
+  "stage": 1,
+  "name": "hero-chill",
+  "title": "Chilled and frozen hero",
+  "# what": "F2: compare cold, freeze and both together on the local hero next to a chilled Fallen",
+  "# states": "states.txt rows: 1 freeze, 11 cold. The client's monster tint reads the same rows.",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 6000,
+  "hero": {"class": "sorceress", "at": [0, 0]},
+  "units": [
+    {"id": "fallen", "monster": 19, "at": [4, -1]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "hero", "state": 11},
+    {"at_ms": 1000, "unit": "fallen", "state": 11},
+    {"at_ms": 3000, "unit": "hero", "state": 11, "on": false},
+    {"at_ms": 3000, "unit": "hero", "state": 1},
+    {"at_ms": 4000, "unit": "hero", "state": 11},
+    {"at_ms": 5000, "unit": "hero", "state": 1, "on": false},
+    {"at_ms": 5000, "unit": "hero", "state": 11, "on": false},
+    {"at_ms": 5000, "unit": "fallen", "state": 11, "on": false}
+  ],
+  "labels": [
+    {"text": "Chilled and frozen hero - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 3000, "text": "Cold state (11) on the hero and the Fallen at 1.0 s"},
+    {"from_ms": 3000, "to_ms": 4000, "text": "Freeze only (1) on the hero at 3.0 s"},
+    {"from_ms": 4000, "to_ms": 5000, "text": "Cold and freeze (11 and 1) on the hero at 4.0 s"},
+    {"from_ms": 5000, "to_ms": 6000, "text": "Both states off at 5.0 s"}
+  ]
+}

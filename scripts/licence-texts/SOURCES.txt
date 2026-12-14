@@ -1,0 +1,18 @@
+Standard licence texts for scripts/package_licences.py (mit-zip-licences-1210)
+
+The package licence folder uses these texts for crates that ship no licence file of their own and for a
+non-AGPL licence that an own crate declares without a text. The generator reads them with line
+endings normalised to LF. Each file is the unchanged licence text from the source named here:
+
+Apache-2.0.txt: addr2line-0.25.1/LICENSE-APACHE (crates.io archive), as in the playtest package template's
+  licenses/standard-licences/ (z51a); sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.
+MIT.txt: rustversion-1.0.23/LICENSE-MIT (crates.io archive), as in the z51a template; it carries no copyright
+  line (the copyright holders are the authors named per crate); sha256
+  23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.
+MPL-2.0.txt: cooked-waker-5.0.0/LICENSE (crates.io archive), as in the z51a template; sha256 of the CRLF original
+  2684de17300e0a434686f1ec7f8af6045207a4b457a3fe04b2b9ce655e7c5d50.
+GPL-3.0.txt: primase-foundations-0.3.6/LICENSE (crates.io archive), as in the z51a template's translator
+  notices; sha256 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986.
+LGPL-2.1.txt: the GNU Lesser General Public License version 2.1 as distributed with vkd3d (LICENSE of the vkd3d
+  source tree, kept in the engine's former baseline notices); sha256
+  dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551.

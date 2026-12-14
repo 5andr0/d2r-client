@@ -1,0 +1,1784 @@
+//! The realm worker thread: owns the Battle.net (BNCS) and realm (MCP) sessions for the in-window
+//! realm screens. The window thread sends [`Cmd`]s and reads [`Reply`]s; between commands the worker answers
+//! Battle.net pings (`BncsSession::pump`), also while the game runs in its own process.
+//!
+//! The account password lives only in this thread until SID_LOGONRESPONSE2 / SRP is done, then it is dropped.
+
+use std::net::SocketAddr;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use d2r_ui::frontend::character_create::NewCharacter;
+use d2r_ui::frontend::chat::ChatLine;
+use d2r_ui::frontend::friends::FriendRow;
+use d2r_ui::frontend::ladder::{LadderChoice, LadderRow};
+use d2r_ui::frontend::lobby::{GameDetailsRow, GameRow, NewGameRequest};
+use d2r_ui::frontend::CharacterRow;
+use d2_bnet::bncs_server::{self as bs, chat_event as ev};
+use d2_bnet::mcp_client as mc;
+use d2_bnet::mcp_server as ms;
+use d2_bnet::session::{BncsSession, BncsState, Character, ClassicAuth, Config, GameTicket, McpSession, McpState, NewGame, RealmError, RealmResult, random_u32};
+
+#[path = "worker_game_return.rs"]
+mod game_return;
+pub use game_return::{GameGeneration, ReturnTo};
+use game_return::{GameReturns, RestoredGame};
+use super::entry_timing::{Accepted, Commit};
+use super::preview_act::ConfirmedAct;
+
+mod roster_acts;
+use roster_acts::RosterActs;
+
+use super::refusals::Subject;
+
+#[path = "worker_tcpip.rs"]
+mod tcpip; // The TCP/IP game's worker (no realm)
+pub(super) use tcpip::local_looks;
+pub(super) use tcpip::Saves as TcpipSaves;
+
+#[path = "lobby_worker.rs"]
+mod lobby_worker; // Lobby members, Join filter, ranks
+pub use lobby_worker::{LobbyCmd, LobbyReply};
+
+/// The roster size the realm list asks for (the d2r-realm launcher's `LIST_CAPACITY`).
+pub const LIST_CAPACITY: u32 = 16;
+/// Idle wait between Battle.net pumps.
+const IDLE: Duration = Duration::from_millis(250);
+/// Send BNCS SID_NULL (0x00) every 180 seconds on the chat connection.
+const KEEP_ALIVE: Duration = Duration::from_secs(180);
+
+/// Whether the next SID_NULL is due (`since` = time since the last one). Off: `D2R_REALM_KEEPALIVE=0`.
+fn keep_alive_due(since: Duration) -> bool {
+    since >= KEEP_ALIVE && keep_alive_on()
+}
+
+fn keep_alive_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_REALM_KEEPALIVE").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+fn session_lost(error: &RealmError) -> bool {
+    matches!(error, RealmError::Closed | RealmError::Io(_) | RealmError::Wire(_))
+}
+
+fn game_unavailable(error: &RealmError) -> bool {
+    matches!(error, RealmError::Refused {
+        step: "game join", code: ms::result::JOIN_NO_SUCH_GAME, ..
+    } | RealmError::Refused {
+        step: "game info", code: ms::GAME_INFO_NONE | ms::GAME_LIST_END, ..
+    })
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    CreateCharacter(NewCharacter),
+    /// Reconcile the offline roster without retrying a previous write.
+    RefreshWarlocks { generation: u64 },
+    /// Consume the native offline worker's single-use offer. Never sent to MCP.
+    CreateWarlock { generation: u64, profile: d2_gs::d2r::Profile, name: String, class: u8, edition: u8 },
+    DeleteCharacter(String),
+    ConvertCharacter(String),
+    /// MCP_CHARLOGON
+    ChooseCharacter(String),
+    /// Confirmed Play picker choice. Difficulty is 0 Normal, 1 Nightmare, or 2 Hell.
+    PlayPrivate { character: String, difficulty: u8, timing: Option<Commit> },
+    PlayPrivateZones { character: String, difficulty: u8, timing: Option<Commit>, terror_zones: bool },
+    /// back to character select: a fresh realm logon and MCP session
+    BackToCharacters,
+    ListGames,
+    GameDetails(String),
+    /// MCP_CREATEGAME, then the join
+    CreateGame(NewGameRequest),
+    CreateGameZones { character: String, game: NewGameRequest, terror_zones: bool },
+    /// MCP_CANCELGAMECREATE while a create waits in the server's queue
+    CancelCreate,
+    JoinGame { name: String, password: String, timing: Option<Commit> },
+    /// Gameplay has drained. Only the matching active generation can return.
+    GameEnded { generation: GameGeneration, confirmed_act: Option<ConfirmedAct> },
+    /// SID_CHATCOMMAND: a chat line or a slash command
+    Chat(String),
+    /// SID_JOINCHANNEL
+    JoinChannel(String),
+    /// SID_FRIENDSLIST (and again whenever the server announces a friends change)
+    Friends,
+    /// `/f a account`, then the list
+    AddFriend(String),
+    /// `/f r account`, then the list
+    RemoveFriend(String),
+    /// MCP_REQUESTLADDERDATA of the ladder (`super::mcp_ladder_type`) from rank `start`
+    Ladder { ladder: LadderChoice, start: u16 },
+    Lobby(LobbyCmd),
+    /// The answer to the server's e-mail address request (`account`): Some = REGISTER, None = skip
+    Email(Option<String>),
+    /// Play (private) or Host (public) a TCP/IP game with a local character; difficulty 0 to 2, the
+    /// public host's port
+    HostTcpip { character: String, difficulty: u8, public: bool, port: u16, terror_zones: bool },
+    /// Join the TCP/IP game at `address` (`host[:port]`) with a local character
+    JoinTcpip { character: String, address: String },
+    Quit,
+}
+
+/// One roster character's statstring appearance (the 3D stage's hero, `stage`).
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub name: String,
+    /// MCP class, Amazon = 0
+    pub class: u8,
+    /// the 11 appearance components (0xFF: none)
+    pub appearance: [u8; 11],
+    /// The 11 statstring item color transform bytes (0xFF: none)
+    pub colors: [u8; 11],
+    /// Exact active (code, body location) pairs from this local return only.
+    /// Empty for realm characters, cold listings and unconfirmed saves.
+    pub worn: Vec<(String, String)>,
+    /// Last observed game act, falling back to the saved act from the optional Rust gateway.
+    pub confirmed_act: Option<ConfirmedAct>,
+    /// Local creator eligibility, refreshed with the roster, including fenced returns.
+    pub native_terror: Option<[bool; 3]>,
+}
+
+/// The one ticket transferred to the game host, with its separate worker return identity.
+pub struct JoinedGame {
+    pub generation: GameGeneration,
+    pub destination: ReturnTo,
+    pub ticket: GameTicket,
+    pub(super) timing: Option<Accepted>,
+    #[cfg(all(windows, feature = "world"))]
+    pub(super) direct_named_join: bool,
+}
+
+impl std::fmt::Debug for JoinedGame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinedGame")
+            .field("generation", &self.generation)
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One committed realm update from the worker. Looks and any refreshed character list
+/// travel with the return acknowledgment in one mailbox message.
+#[derive(Debug)]
+pub struct ReturnedGame {
+    restored: RestoredGame,
+    looks: Vec<Look>,
+    rows: Option<CharacterRows>,
+}
+
+type CharacterRows = Vec<(CharacterRow, u8)>;
+
+impl ReturnedGame {
+    pub(crate) fn key(&self) -> (GameGeneration, ReturnTo) { self.restored.key() }
+
+    pub(crate) fn accept(self, expected: (GameGeneration, ReturnTo)) -> Option<AcceptedReturn> {
+        (self.key() == expected).then_some(AcceptedReturn(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(generation: GameGeneration, destination: ReturnTo, looks: Vec<Look>, rows: CharacterRows) -> Self {
+        Self::fixture_with_rows(generation, destination, looks, (destination == ReturnTo::CharacterSelect).then_some(rows))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_rows(generation: GameGeneration, destination: ReturnTo, looks: Vec<Look>, rows: Option<CharacterRows>) -> Self {
+        let (restored, rows) = game_return::fixture(generation, destination, rows);
+        Self { restored, looks, rows }
+    }
+}
+
+/// Held by the matching frontend return fence until the reply batch ends.
+pub(crate) struct AcceptedReturn(ReturnedGame);
+
+/// Move-only authority for the committed ordinary realm/roster return.
+pub(crate) struct CommittedReturn(RestoredGame);
+
+impl AcceptedReturn {
+    /// Call at the end of the reply batch. Any private roster must be installed before the
+    /// capability is released. The frontend discards the accepted return on Closed.
+    pub(crate) fn commit(self, install: impl FnOnce(Vec<Look>, Option<CharacterRows>)) -> CommittedReturn {
+        let ReturnedGame { restored, looks, rows } = self.0;
+        install(looks, rows);
+        CommittedReturn(restored)
+    }
+}
+
+impl CommittedReturn {
+    pub(crate) fn key(&self) -> (GameGeneration, ReturnTo) { self.0.key() }
+}
+
+/// Why the sessions closed, for a screen that words it itself (the sign-in screen).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CloseCause {
+    /// The server refused the account logon with this status (`d2_bnet::bncs_server::logon`).
+    AccountLogon { code: u32, info: Option<String> },
+    /// The connection failed or closed, or the server did not answer in time.
+    Connection,
+    #[default]
+    Other,
+}
+
+impl CloseCause {
+    pub fn of(e: &RealmError) -> Self {
+        match e {
+            RealmError::Refused { step: "account logon", code, info } => Self::AccountLogon { code: *code, info: info.clone() },
+            RealmError::Io(_) | RealmError::Timeout { .. } | RealmError::Closed => Self::Connection,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The close of a failed step: its notice for the user and its cause.
+fn closed(e: &RealmError, subject: &Subject) -> Reply {
+    let cause = CloseCause::of(e);
+    eprintln!("d2r-client realm: the realm session closes after {e} ({cause:?})");
+    Reply::Closed(super::refusals::notice(e, subject), cause)
+}
+
+/// A strict read-only rescan. It does not confirm a previous submission.
+#[derive(Debug)]
+pub struct WarlockRoster {
+    pub profile: d2_gs::d2r::Profile,
+    pub looks: Vec<Look>,
+    pub rows: CharacterRows,
+}
+
+/// One reconciled offline roster. Apply its looks and rows together only for
+/// the pending generation, then select the exact name.
+#[derive(Debug)]
+pub struct CreatedWarlock {
+    pub name: String,
+    pub looks: Vec<Look>,
+    pub rows: Vec<(CharacterRow, u8)>,
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    WarlockRefreshed { generation: u64, next: Option<u64>, result: Result<WarlockRoster, String> },
+    WarlockReady { generation: u64, profile: Option<d2_gs::d2r::Profile> },
+    WarlockCreated { generation: u64, result: Result<CreatedWarlock, String> },
+    Status(String),
+    /// rows with the highest difficulty each may create
+    Characters(Vec<(CharacterRow, u8)>),
+    /// Complete current private realm roster in character-list order. Empty clears support.
+    RealmTerrorZones(Vec<(String, u8)>),
+    /// the roster's appearance, sent just before each `Characters`
+    Looks(Vec<Look>),
+    CharacterChosen,
+    Games(Vec<GameRow>),
+    Details(GameDetailsRow),
+    Joined(JoinedGame),
+    /// A restored destination carries its fresh roster whenever it reselected characters.
+    GameReturned(ReturnedGame),
+    /// the create waits: sent once when it goes out, then whenever MCP_CREATEQUEUE moves the position
+    Queued(Option<u32>),
+    /// the queued create was cancelled
+    CreateCancelled,
+    /// a refused or failed step; the screen stays
+    Error(String),
+    /// the sessions are gone: the notice and its cause
+    Closed(String, CloseCause),
+    /// new chat history lines
+    Chat(Vec<ChatLine>),
+    /// the channel the account entered (SID_CHATEVENT channel)
+    Channel(String),
+    /// SID_GETCHANNELLIST
+    Channels(Vec<String>),
+    /// the channel's users (show-user and join events, minus leaves)
+    Users(Vec<String>),
+    /// the signed-in account
+    Account(String),
+    /// the realm's message of the day (SID_NEWS_INFO, the entry with timestamp 0); empty without one
+    Motd(String),
+    /// Request MCP_MOTD (0x12) on every lobby entry. Store and log it while its display location is unknown.
+    RealmMotd(String),
+    Friends(Vec<FriendRow>),
+    /// one MCP_REQUESTLADDERDATA answer, every list's entries with their ranks
+    Ladder { ladder: LadderChoice, rows: Vec<LadderRow> },
+    Lobby(LobbyReply),
+    /// The server's e-mail address request during the sign-in (`account`)
+    Email(super::account::EmailReply),
+}
+
+pub struct Worker {
+    pub commands: Sender<Cmd>,
+    pub replies: Receiver<Reply>,
+    pub thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// `create_account`: SID_CREATEACCOUNT2 first (the headless check's disposable accounts only). `classic`: the
+    /// classic SID_AUTH_CHECK (game files and CD keys) for a server that checks it (PvPGN); empty for realmd.
+    pub fn spawn(server: String, account: String, password: String, create_account: bool, classic: ClassicAuth) -> Self {
+        let (commands, cmd_rx) = mpsc::channel();
+        let (reply_tx, replies) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("realm worker".into())
+            .spawn(move || run(&server, account, password, create_account, classic, cmd_rx, reply_tx))
+            .ok();
+        Self { commands, replies, thread }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.commands.send(cmd);
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    pub(super) fn join_for_witness(&mut self) -> bool {
+        let _ = self.commands.send(Cmd::Quit);
+        self.thread.take().is_some_and(|thread| thread.join().is_ok())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A refusal in the user's words (the step and the server's code).
+pub fn describe(e: &RealmError) -> String {
+    match e {
+        RealmError::Refused { step: "game info", code: ms::GAME_INFO_NONE | ms::GAME_LIST_END, .. } => "The realm has no details for this game.".into(),
+        RealmError::Refused { step: "version check", code, info } => version_check_text(*code, info.as_deref()),
+        RealmError::Protocol(m) if unsupported_check(m) => unsupported_check_text(m),
+        RealmError::Refused { step, code, info } => match info {
+            Some(i) => format!("The realm refused the {step} (code 0x{code:02x}): {i}"),
+            None => format!("The realm refused the {step} (code 0x{code:02x})."),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// d2-bnet's refusal to answer a version check it does not know (another archive or equation, lockdown, an unknown
+/// challenge): only PvPGN's default Lord of Destruction 1.14 check is answered, with no game files.
+fn unsupported_check(m: &str) -> bool {
+    ["the realm asks for the classic version check", "the realm asks for the lockdown check", "the version challenge for"].iter().any(|p| m.starts_with(p))
+}
+
+pub fn unsupported_check_text(m: &str) -> String {
+    format!("This realm's version check is not supported: the client answers only the Diablo II: Lord of Destruction 1.14d check of PvPGN realms. Details: {m}")
+}
+
+/// A refused SID_AUTH_CHECK (BNETDocs result codes: 0x100-0x102 and 0x0NN the version, 0x200-0x203 the classic CD
+/// key, 0x210-0x213 the expansion key). The PvPGN version response identifies Diablo II 1.14d and sends no CD keys.
+pub fn version_check_text(code: u32, info: Option<&str>) -> String {
+    let info = info.map(str::trim).filter(|i| !i.is_empty());
+    let text = match code {
+        0x100 => "The realm asks for a newer game version than Diablo II 1.14d.".to_string(),
+        0x102 => "The realm asks for an older game version than Diablo II 1.14d.".to_string(),
+        0x200..=0x2ff => {
+            let key = if code & 0x10 != 0 { "expansion CD key" } else { "classic CD key" };
+            let why = match code & 0xf {
+                0 => "a valid",
+                1 => "an unused",
+                2 => "an unbanned",
+                3 => "a matching",
+                _ => "a",
+            };
+            format!("The realm asks for {why} {key}. This client does not send CD keys.")
+        }
+        _ => "The realm did not accept this client's Diablo II 1.14d version answer.".to_string(),
+    };
+    match info {
+        Some(i) => format!("{text} (code 0x{code:03x}: {i})"),
+        None => format!("{text} (code 0x{code:03x})"),
+    }
+}
+
+/// The statstring summary as a character select row. The title is the installed `PlayerTitle` key of the title
+/// progression ([`d2r_ui::frontend::title_key`]; the screen shows its word without the name slot).
+pub fn row(c: &Character) -> CharacterRow {
+    let s = c.summary.as_ref();
+    let hardcore = s.is_some_and(|s| s.hardcore());
+    // In Diablo II statstrings, bit 0x08 (`FLAG_DIED`) means "has died at least once" on
+    // softcore too; ONLY Hardcore characters become permanently dead/unplayable (`offline_roster.rs:77`).
+    let dead = hardcore && s.is_some_and(|s| s.dead());
+    CharacterRow {
+        name: c.name.clone(),
+        class: s.map_or(0, |s| s.class),
+        level: s.map_or(1, |s| s.level),
+        hardcore,
+        dead,
+        expansion: s.is_some_and(|s| s.expansion()),
+        ladder: s.is_some_and(|s| s.ladder()),
+        title: s.and_then(|s| d2r_ui::frontend::title_key(s.class, s.expansion(), s.hardcore(), s.title_progression())).map(str::to_string),
+    }
+}
+
+/// The highest difficulty a character may create: the title progression counts completed difficulties in steps of
+/// four (classic) or five (expansion; BNETDocs statstring and The Arreat Summit titles, public documentation).
+/// The server still decides (it refuses a game the character may not enter).
+pub fn max_difficulty(c: &Character) -> u8 {
+    c.summary.as_ref().map_or(0, |s| (s.title_progression() / if s.expansion() { 5 } else { 4 }).min(2))
+}
+
+fn private_play_choice(roster: &[Character], name: &str, difficulty: u8) -> RealmResult<((String, u8), u32, Subject)> {
+    let c = roster.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        .ok_or(RealmError::Refused { step: "character logon", code: d2_bnet::mcp_server::result::CHAR_NOT_FOUND, info: None })?;
+    let summary = c.summary.as_ref().ok_or_else(|| RealmError::Protocol("the selected character has no realm summary".into()))?;
+    if summary.hardcore() && summary.dead() {
+        return Err(RealmError::Refused { step: "game creation", code: d2_bnet::mcp_server::result::DEAD_HARDCORE, info: None });
+    }
+    let wire = [mc::difficulty::NORMAL, mc::difficulty::NIGHTMARE, mc::difficulty::HELL];
+    let difficulty = wire.get(usize::from(difficulty)).filter(|_| difficulty <= max_difficulty(c))
+        .ok_or_else(|| RealmError::Protocol("that difficulty is unavailable for the selected character".into()))?;
+    let subject = Subject { name: None, expansion: summary.expansion(), ladder: Some(summary.ladder()) };
+    Ok(((c.name.clone(), summary.class), *difficulty, subject))
+}
+
+/// The legacy launcher's unnamed private-game settings (`d2r-realm/launch.rs`), with the
+/// confirmed difficulty. The generated name and password are used only on the realm wire.
+fn private_game(difficulty: u32, mut random: impl FnMut() -> u32) -> NewGame {
+    let mut letters = |count| -> String {
+        (0..count).map(|_| {
+            let r = random();
+            let c = (b'a' + (r % 26) as u8) as char;
+            if r & 0x100 != 0 { c.to_ascii_uppercase() } else { c }
+        }).collect()
+    };
+    let name = format!("d2r-{}", letters(5));
+    NewGame { difficulty, ..NewGame::normal(&name, &letters(7)) }
+}
+
+enum CreateInput {
+    Continue,
+    Cancel,
+    Quit,
+}
+
+fn create_input(rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> CreateInput {
+    let mut input = CreateInput::Continue;
+    loop {
+        match rx.try_recv() {
+            Ok(Cmd::CancelCreate) => input = CreateInput::Cancel,
+            Ok(Cmd::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
+                later.clear();
+                later.push(Cmd::Quit);
+                return CreateInput::Quit;
+            }
+            // A second game request during a create must not run when this one ends.
+            Ok(Cmd::CreateGame(_) | Cmd::CreateGameZones { .. } | Cmd::PlayPrivateZones { .. } | Cmd::JoinGame { .. } | Cmd::PlayPrivate { .. } | Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. }) => {}
+            Ok(other) => later.push(other),
+            Err(mpsc::TryRecvError::Empty) => return input,
+        }
+    }
+}
+
+/// The level range of a game's details. `0xFF` is unrestricted (the create request: BNETDocs MCP_CREATEGAME, PvPGN). realmd enforces no
+/// range and sends difference 0 with the highest level present, which its source notes the client shows as one
+/// level (open-source server code); with no level (an empty game) there is nothing to show.
+fn details_row(name: &str, d: &d2_bnet::mcp_server::GameDetails) -> GameDetailsRow {
+    let level_range = (d.level_difference != 0xff && d.level > 0)
+        .then(|| (d.level.saturating_sub(d.level_difference).max(1), d.level.saturating_add(d.level_difference).min(99)));
+    let players = d.players.iter().enumerate().map(|(i, p)| (p.clone(), d.classes.get(i).copied().unwrap_or(0), d.levels.get(i).copied().unwrap_or(0))).collect();
+    GameDetailsRow { name: name.into(), elapsed_s: d.uptime, level_range, description: d.description.clone(), players }
+}
+
+/// Refresh `self.roster` from fresh `SID_ENTERCHAT` /
+/// `SID_CHATEVENT` chat statstrings on `ReturnTo::Lobby` and dynamically reload changed Character Select hero
+/// appearances on `StageState`. `D2R_LOBBY_APPEARANCE_REFRESH=0` restores the previous frozen behavior.
+pub(crate) fn lobby_appearance_refresh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_LOBBY_APPEARANCE_REFRESH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Update the matching roster entry from a chat statstring (`SID_ENTERCHAT` reply or own `SHOW_USER`/`JOIN`).
+/// Returns true if the stored `CharacterSummary` changed.
+pub(crate) fn apply_chat_statstring_to_roster(
+    roster: &mut [Character],
+    fallback_hero: Option<&str>,
+    statstring: &[u8],
+) -> bool {
+    let Some(parsed) = d2_bnet::statstring::parse_chat(statstring) else {
+        return false;
+    };
+    let Some(summary) = parsed.summary else {
+        return false;
+    };
+    let target = parsed
+        .character
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .or(fallback_hero);
+    let Some(name) = target else {
+        return false;
+    };
+    let Some(entry) = roster.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name)) else {
+        return false;
+    };
+    if entry.summary.as_ref() == Some(&summary) {
+        return false;
+    }
+    entry.summary = Some(summary);
+    true
+}
+
+fn send_with_zones(tx: &Sender<Reply>, reply: Reply, opted_in: bool, zones: &[(String, u8)]) {
+    let publish = opted_in && matches!(reply, Reply::Characters(_) | Reply::GameReturned(_));
+    let _ = tx.send(reply);
+    if publish {
+        let _ = tx.send(Reply::RealmTerrorZones(zones.to_vec()));
+    }
+}
+
+fn wait_for_zone_create(
+    rx: &Receiver<Cmd>,
+    later: &mut Vec<Cmd>,
+    timeout: Duration,
+    cancelled: &mut bool,
+    mut poll: impl FnMut(Duration) -> RealmResult<bool>,
+) -> RealmResult<Option<()>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match create_input(rx, later) {
+            CreateInput::Quit => return Ok(None),
+            CreateInput::Cancel => *cancelled = true,
+            CreateInput::Continue => {}
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(RealmError::Timeout { step: "game creation" });
+        }
+        let result = poll(IDLE.min(remaining));
+        if matches!(result, Ok(false)) {
+            continue;
+        }
+        // Esc may have arrived in the same poll as a successful response.
+        *cancelled |= !matches!(create_input(rx, later), CreateInput::Continue);
+        return match result {
+            Err(e) if session_lost(&e) || !*cancelled => Err(e),
+            _ if *cancelled => Ok(None),
+            _ => Ok(Some(())),
+        };
+    }
+}
+
+/// Match a complete snapshot before exposing any of it. Never bind a partial answer
+/// by position or keep a mask from a previous roster.
+fn canonical_zones(roster: &[Character], rows: Vec<ms::TerrorCharacter>) -> Vec<(String, u8)> {
+    if rows.len() != roster.len() {
+        return Vec::new();
+    }
+    let mut masks = std::collections::HashMap::new();
+    for row in rows {
+        if row.name.is_empty() || row.mask & !7 != 0 || masks.insert(row.name.to_ascii_lowercase(), row.mask).is_some() {
+            return Vec::new();
+        }
+    }
+    roster
+        .iter()
+        .map(|hero| {
+            let mask = masks.remove(&hero.name.to_ascii_lowercase())?;
+            Some((hero.name.clone(), mask))
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+fn validate_zones(
+    opted_in: bool,
+    rows: &[(String, u8)],
+    hero: &(String, u8),
+    character: &str,
+    difficulty: u8,
+    enabled: Option<bool>,
+) -> RealmResult<()> {
+    match enabled {
+        None if !opted_in => Ok(()),
+        Some(on)
+            if opted_in
+                && difficulty < 3
+                && hero.0.eq_ignore_ascii_case(character)
+                && rows
+                    .iter()
+                    .any(|(name, mask)| name == &hero.0 && (!on || mask & (1 << difficulty) != 0)) =>
+        {
+            Ok(())
+        }
+        _ => Err(RealmError::Protocol(
+            "game creation requires a current realm choice for this character and difficulty".into(),
+        )),
+    }
+}
+
+/// Only a known disconnect permits a replacement ticket on the opted-in realm.
+/// Probe before sending any roster request. Never replay a partially completed refresh.
+fn needs_reopen(dropped: bool, probe: impl FnOnce() -> RealmResult<()>) -> RealmResult<bool> {
+    if dropped {
+        return Ok(true);
+    }
+    match probe() {
+        Ok(()) => Ok(false),
+        Err(e) if session_lost(&e) => {
+            eprintln!("realm: the realm closed the MCP connection ({e})");
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn at_character_select(state: McpState, opted_in: bool, chosen: bool) -> bool {
+    // CHARLIST2 keeps the previous MCP selection. Back and private returns
+    // clear the worker selection until the player explicitly chooses a hero.
+    state == McpState::Started || (opted_in && state == McpState::CharacterChosen && !chosen)
+}
+
+struct Realm {
+    config: Config,
+    bncs: BncsSession,
+    mcp: McpSession,
+    roster: Vec<Character>,
+    zones: Vec<(String, u8)>,
+    chosen: Option<(String, u8)>,
+    game_returns: GameReturns,
+    /// the realm's title (the chat statstring's first part)
+    realm: String,
+    preview_acts: RosterActs,
+    /// the channel to return to after a game
+    channel: Option<String>,
+    users: Vec<String>,
+    /// the window has read the friends list: friends changes re-read it
+    friends_watch: bool,
+    lobby: lobby_worker::LobbyWorker,
+    /// The realm closed the MCP connection while the character was in a game (PvPGN); the game's
+    /// end logs on to the realm again ([`Self::mcp_after_game`]).
+    mcp_dropped: bool,
+}
+
+impl Realm {
+    fn connect(server: &str, account: &str, password: String, create_account: bool, classic: ClassicAuth, rx: &Receiver<Cmd>, tx: &Sender<Reply>) -> RealmResult<Self> { // Rx
+        let mut config = Config::resolve(server)?;
+        config.classic = classic;
+        let _ = tx.send(Reply::Status(format!("Connecting to {server}")));
+        let mut bncs = BncsSession::connect(config.clone())?;
+        let created = if create_account { bncs.create_account(account, &password).map(|_| ()) } else { Ok(()) };
+        let signed_in = created.and_then(|()| bncs.logon(account, &password));
+        drop(password);
+        signed_in?;
+        super::account::email_request(&mut bncs, rx, tx)?; // The e-mail address request
+        // Request the news after logon.
+        // SOURCE (public documentation, BNETDocs SID_NEWS_INFO): the entry with timestamp 0 is the message of the day.
+        // HYPOTHESIS: D2R's character select shows it in the ribbon's MotD section. A refusal or no answer leaves it
+        // empty; the sign-in goes on.
+        let motd = bncs.news(0).ok().and_then(|n| n.entries.into_iter().find(|e| e.timestamp == 0)).map(|e| e.text).unwrap_or_default();
+        let _ = tx.send(Reply::Motd(motd));
+        let (mcp, realm, endpoint) = Self::realm_logon(&mut bncs, &config)?;
+        let preview_acts = RosterActs::new(realm.clone(), endpoint);
+        Ok(Self { config, bncs, mcp, roster: Vec::new(), zones: Vec::new(), chosen: None, game_returns: Default::default(), realm, preview_acts, channel: None, users: Vec::new(), friends_watch: false, lobby: Default::default(), mcp_dropped: false }) // Lobby
+    }
+
+    fn realm_logon(bncs: &mut BncsSession, config: &Config) -> RealmResult<(McpSession, String, SocketAddr)> {
+        // the launcher's rule: the first realm the server lists, else realmd's name
+        let realm = bncs.query_realms().ok().and_then(|r| r.first().map(|r| r.title.clone())).unwrap_or_else(|| "Local D2".into());
+        let ticket = bncs.logon_realm(&realm)?;
+        #[cfg(d2r_private_overlay)]
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker_stmt.rs"));
+        Ok((McpSession::connect(&ticket, config)?, realm, ticket.address))
+    }
+
+    fn select_again(&mut self) -> RealmResult<Reply> {
+        self.reselect_roster().map(Reply::Characters)
+    }
+
+    fn reselect_roster(&mut self) -> RealmResult<CharacterRows> {
+        if !crate::ruleset::realm_terror_zones() || self.mcp_needs_reopen()? {
+            self.relogon_realm()?;
+        }
+        self.chosen = None;
+        self.refresh_roster()
+    }
+
+    /// SID_LOGONREALMEX and a new MCP connection (MCP_STARTUP) on the signed-in Battle.net session.
+    fn relogon_realm(&mut self) -> RealmResult<()> {
+        self.zones.clear();
+        let (mcp, realm, endpoint) = Self::realm_logon(&mut self.bncs, &self.config)?;
+        self.preview_acts.reopen(&realm, endpoint);
+        (self.mcp, self.realm) = (mcp, realm);
+        self.mcp_dropped = false;
+        Ok(())
+    }
+
+    fn mcp_needs_reopen(&mut self) -> RealmResult<bool> {
+        needs_reopen(self.mcp_dropped, || self.mcp.pump(Duration::from_millis(1)))
+    }
+
+    /// The realm connection after a game, before the lobby. A PvPGN realm (MadWars, z54b) closed
+    /// the MCP connection while the character was in the game. SOURCE (community note, vL forum 2005,
+    /// https://vl.bnetdocs.org/index.php?msg=134420): the classic client drops the realm socket once the game
+    /// server accepts it and, after the game, queries the realms and logs on to the realm again. HYPOTHESIS: the
+    /// 1.14d client does this after every game; this client keeps a live MCP connection (realmd keeps it) and logs
+    /// on again only when it was closed: SID_LOGONREALMEX, MCP_STARTUP, then MCP_CHARLOGON of the game's character.
+    fn mcp_after_game(&mut self) -> RealmResult<()> {
+        if !self.mcp_needs_reopen()? {
+            return Ok(());
+        }
+        let (hero, _) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("the realm logon after a game requires the game's character".into()))?;
+        eprintln!("realm: logging on to the realm again after the game (SID_LOGONREALMEX, MCP_STARTUP, MCP_CHARLOGON {hero})");
+        self.relogon_realm()?;
+        self.mcp.char_logon(&hero)
+    }
+
+    /// One idle step of the worker: Battle.net and MCP traffic. realm-classic: an MCP close while a game is
+    /// active is noted for [`Self::mcp_after_game`]; the session goes on (the window stays in the game).
+    fn idle_pump(&mut self) -> RealmResult<()> {
+        self.bncs.pump(Duration::from_millis(20))?;
+        if self.mcp_dropped {
+            return Ok(());
+        }
+        match self.mcp.pump(Duration::from_millis(1)) {
+            Err(e) if session_lost(&e) && self.game_returns.active() => {
+                eprintln!("realm: the realm closed the MCP connection during the game ({e}); the realm logon follows after the game");
+                self.mcp_dropped = true;
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// SID_ENTERCHAT with the realm character ("realm,character"), SID_GETCHANNELLIST and SID_JOINCHANNEL: the last
+    /// channel, else the first the server lists. Normal entry reports a refusal in chat.
+    /// Return requires confirmation so it cannot acknowledge a failed Lobby restoration.
+    /// Forced join (flags 2) is assumed. The original first-join flags are unconfirmed.
+    fn enter_chat(&mut self, tx: &Sender<Reply>, require_ready: bool) -> RealmResult<()> {
+        let Some((hero, _)) = self.chosen.clone() else {
+            return Err(RealmError::Protocol("lobby entry requires a selected character".into()));
+        };
+        let statstring = format!("{},{hero}", self.realm);
+        match self.bncs.enter_chat(&hero, statstring.as_bytes()) {
+            Ok(reply) => {
+                if lobby_appearance_refresh_on()
+                    && apply_chat_statstring_to_roster(&mut self.roster, Some(&hero), &reply.statstring.0)
+                {
+                    let _ = tx.send(Reply::Looks(self.looks()));
+                }
+            }
+            Err(e) => {
+                if require_ready || session_lost(&e) {
+                    return Err(e);
+                }
+                let _ = tx.send(Reply::Chat(vec![ChatLine::Error(super::refusals::notice(&e, &Default::default()))]));
+                return Ok(());
+            }
+        }
+        let channels = match self.bncs.channel_list() {
+            Ok(channels) => channels,
+            Err(e) if session_lost(&e) => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        let channel = self.channel.clone().or_else(|| channels.first().cloned()).unwrap_or_else(|| "Diablo II".into());
+        let _ = tx.send(Reply::Channels(channels));
+        self.join_channel(&channel, tx, require_ready)?;
+        self.realm_motd(tx)
+    }
+
+    /// MCP_MOTD on lobby entry (protod2gs coverage gap 2). Off: `D2R_REALM_MOTD=0`. A refusal or
+    /// timeout costs no line in the chat; the session stays.
+    fn realm_motd(&mut self, tx: &Sender<Reply>) -> RealmResult<()> {
+        if std::env::var("D2R_REALM_MOTD").is_ok_and(|v| v.trim() == "0") {
+            return Ok(());
+        }
+        match self.mcp.motd() {
+            Ok(text) => {
+                let _ = tx.send(Reply::RealmMotd(text));
+            }
+            Err(e) if session_lost(&e) => return Err(e),
+            Err(e) => eprintln!("realm realm MOTD (MCP 0x12) not read: {e}"),
+        }
+        Ok(())
+    }
+
+    fn join_channel(&mut self, channel: &str, tx: &Sender<Reply>, require_ready: bool) -> RealmResult<()> {
+        match self.bncs.join_channel(2, channel) {
+            Ok(events) => self.forward(events, tx),
+            Err(e) if require_ready || session_lost(&e) => return Err(e),
+            Err(e) => {
+                let _ = tx.send(Reply::Chat(vec![ChatLine::Error(super::refusals::notice(&e, &Default::default()))]));
+            }
+        }
+        Ok(())
+    }
+
+    /// SID_LEAVECHAT when the account is in chat.
+    fn leave_chat(&mut self) -> RealmResult<()> {
+        if self.bncs.state() == BncsState::InChat {
+            self.bncs.leave_chat()?;
+        }
+        Ok(())
+    }
+
+    fn clear_presence(&mut self, tx: &Sender<Reply>) {
+        self.users.clear();
+        self.lobby.members.clear();
+        let _ = tx.send(Reply::Users(Vec::new()));
+        let _ = tx.send(Reply::Lobby(LobbyReply::Members(Vec::new())));
+    }
+
+    /// Chat events as history lines, the channel and its users.
+    fn forward(&mut self, events: Vec<bs::ChatEvent>, tx: &Sender<Reply>) {
+        let mut lines = Vec::new();
+        let users_before = self.users.clone();
+        for e in events {
+            self.lobby.event(&e, self.bncs.unique_name());
+            let (who, text) = (e.username.clone(), e.text());
+            match e.event_id {
+                ev::TALK => lines.push(ChatLine::Talk { who, text }),
+                ev::EMOTE => lines.push(ChatLine::Emote { who, text }),
+                ev::WHISPER => lines.push(ChatLine::WhisperFrom { who, text }),
+                ev::WHISPER_SENT => lines.push(ChatLine::WhisperTo { who, text }),
+                ev::INFO => lines.push(ChatLine::Info(text)),
+                ev::ERROR => lines.push(ChatLine::Error(text)),
+                ev::BROADCAST => lines.push(ChatLine::Broadcast(text)),
+                ev::CHANNEL => {
+                    self.users.clear();
+                    self.channel = Some(text.clone());
+                    let _ = tx.send(Reply::Channel(text.clone()));
+                    lines.push(ChatLine::ChannelJoined(text));
+                }
+                ev::SHOW_USER | ev::JOIN => {
+                    if !self.users.contains(&who) {
+                        self.users.push(who.clone());
+                    }
+                    if lobby_appearance_refresh_on()
+                        && self.bncs.unique_name().is_some_and(|u| u.eq_ignore_ascii_case(&who))
+                    {
+                        let fallback = self.chosen.as_ref().map(|(name, _)| name.as_str());
+                        if apply_chat_statstring_to_roster(&mut self.roster, fallback, &e.text.0) {
+                            let _ = tx.send(Reply::Looks(self.looks()));
+                        }
+                    }
+                }
+                ev::LEAVE => self.users.retain(|u| *u != who),
+                // A typed `/join` the server refuses
+                ev::CHANNEL_FULL | ev::CHANNEL_DOES_NOT_EXIST | ev::CHANNEL_RESTRICTED => lines.extend(super::refusals::channel_refused(e.event_id, &text)),
+                _ => {}
+            }
+        }
+        if self.users != users_before {
+            let _ = tx.send(Reply::Users(self.users.clone()));
+        }
+        self.lobby.flush(tx);
+        if !lines.is_empty() {
+            let _ = tx.send(Reply::Chat(lines));
+        }
+    }
+
+    /// The events the session queued since the last call. Other unasked messages are dropped here (no request is
+    /// open between commands); SID_FRIENDSUPDATE, SID_FRIENDSADD and SID_FRIENDSREMOVE (0x66 to 0x68, which PvPGN
+    /// sends) re-read the list while the window shows it. realm: SID_FRIENDSPOSITION (0x69, BNETDocs) re-reads it
+    /// too; SID_MESSAGEBOX and SID_FLOODDETECTED go to the chat history (`refusals::unasked`).
+    fn pending_events(&mut self, tx: &Sender<Reply>) {
+        let events = self.bncs.take_events();
+        if !events.is_empty() {
+            self.forward(events, tx);
+        }
+        let unasked = self.bncs.take_unsolicited();
+        let lines: Vec<ChatLine> = unasked.iter().filter_map(super::refusals::unasked).collect();
+        if !lines.is_empty() {
+            let _ = tx.send(Reply::Chat(lines));
+        }
+        let changed = unasked.iter().any(|m| (0x66..=0x69).contains(&m.id()));
+        if changed && self.friends_watch {
+            if let Ok(r) = self.friends() {
+                let _ = tx.send(r);
+            }
+        }
+    }
+
+    fn friends(&mut self) -> RealmResult<Reply> {
+        let list = self.bncs.friends()?;
+        Ok(Reply::Friends(
+            list.into_iter().map(|f| FriendRow { account: f.account, status: f.status, location: f.location, location_name: f.location_name }).collect(),
+        ))
+    }
+
+    /// `/f a` or `/f r` (the server answers with an info or error line), then the list.
+    fn friend_command(&mut self, command: &str, account: &str) -> RealmResult<Reply> {
+        self.bncs.send_chat(&format!("/f {command} {account}"))?;
+        self.friends_watch = true;
+        self.friends()
+    }
+
+    /// MCP_REQUESTLADDERDATA: every list of the answer; rank = the list's rank base + index + 1. Slots without a name
+    /// are dropped: PvPGN d2dbs pads each ladder of its ladder file with zeroed entries (`d2ladder_writetofile`
+    /// `emptydata`) and its own readers skip an empty `charname` (open-source server code); d2cs sends them as they are.
+    fn ladder(&mut self, ladder: LadderChoice, start: u16) -> RealmResult<Reply> {
+        let (_, lists) = self.mcp.ladder(super::mcp_ladder_type(ladder), start)?;
+        Ok(Reply::Ladder { ladder, rows: ladder_rows(&lists) })
+    }
+
+    fn characters(&mut self) -> RealmResult<Reply> {
+        self.refresh_roster().map(Reply::Characters)
+    }
+
+    fn refresh_roster(&mut self) -> RealmResult<CharacterRows> {
+        self.zones.clear();
+        let roster = self.mcp.char_list2(LIST_CAPACITY)?;
+        // char_list2 may retry for a larger account. Resolve the final roster before publishing Looks.
+        self.preview_acts.refresh(&roster, crate::ruleset::rust_gateway(), || self.mcp.character_acts())?;
+        self.roster = roster;
+        if crate::ruleset::realm_terror_zones() {
+            match self.request_zones() {
+                Ok(rows) => self.zones = canonical_zones(&self.roster, rows),
+                Err(e) if session_lost(&e) => return Err(e),
+                Err(e) => eprintln!("realm: terror zone eligibility unavailable: {e}"),
+            }
+        }
+        for c in &self.roster {
+            if let Some(s) = c.summary.as_ref() {
+                eprintln!(
+                    "realm: charlist {} class={} lvl={} flags=0x{:04x} act={} appearance={:02x?} colors={:02x?}",
+                    c.name, s.class, s.level, s.flags, s.act, s.appearance, s.colors
+                );
+            }
+        }
+        Ok(self.roster.iter().map(|c| (row(c), max_difficulty(c))).collect())
+    }
+
+    fn request_zones(&mut self) -> RealmResult<Vec<ms::TerrorCharacter>> {
+        let nonce = self.mcp.begin_terror_eligibility()?;
+        let deadline = std::time::Instant::now() + self.config.timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(RealmError::Timeout {
+                    step: "terror zone eligibility",
+                });
+            }
+            if let Some(rows) = self.mcp.poll_terror_eligibility(nonce, IDLE.min(remaining))? {
+                return Ok(rows);
+            }
+            self.bncs.pump(Duration::from_millis(20))?;
+        }
+    }
+
+    fn looks(&self) -> Vec<Look> {
+        self.roster
+            .iter()
+            .map(|c| Look {
+                name: c.name.clone(),
+                class: c.summary.as_ref().map_or(0, |s| s.class),
+                appearance: c.summary.as_ref().map_or([0xFF; 11], |s| s.appearance),
+                colors: c.summary.as_ref().map_or([0xFF; 11], |s| s.colors),
+                worn: Vec::new(),
+                native_terror: None,
+                confirmed_act: c.summary.as_ref().and_then(|summary| self.preview_acts.get(&c.name, summary.class)),
+            })
+            .collect()
+    }
+
+    /// Sends `r`; a character list goes after the roster's looks.
+    fn send(&self, tx: &Sender<Reply>, r: Reply) {
+        if matches!(r, Reply::Characters(_)) {
+            let _ = tx.send(Reply::Looks(self.looks()));
+        }
+        send_with_zones(tx, r, crate::ruleset::realm_terror_zones(), &self.zones);
+    }
+
+    fn games(&mut self) -> RealmResult<Reply> {
+        let list = self.mcp.game_list_filtered(lobby_worker::filter_word(self.lobby.difficulty), &self.lobby.search)?; // The Join filter
+        Ok(Reply::Games(list.into_iter().filter_map(|g| Some(GameRow { name: g.game_name?, players: g.players })).collect()))
+    }
+
+    fn join_game(&mut self, name: &str, password: &str, destination: ReturnTo, timing: Option<Commit>) -> RealmResult<Reply> {
+        let (character, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("game join requires a selected character".into()))?;
+        let game = self.game_returns.reserve(destination).ok_or_else(|| RealmError::Protocol("game handoff is unavailable".into()))?;
+        let mut ticket = self.mcp.join_game(name, password)?;
+        let timing = timing.map(Commit::mcp_accepted);
+        // HYPOTHESIS: the client leaves chat before SID_NOTIFYJOIN and enters it again after the game
+        if let Err(e) = self.leave_chat().and_then(|()| self.bncs.notify_join(name, password)) {
+            self.mcp.left_game();
+            return Err(e);
+        }
+        if destination == ReturnTo::CharacterSelect {
+            ticket.game_name = String::new();
+        }
+        ticket.character = Some((character, class));
+        let generation = self.game_returns.handoff(game);
+        Ok(Reply::Joined(JoinedGame { generation, destination, ticket, timing,
+            #[cfg(all(windows, feature = "world"))]
+            direct_named_join: false,
+        }))
+    }
+
+    fn game_ended(&mut self, generation: GameGeneration, confirmed_act: Option<ConfirmedAct>, tx: &Sender<Reply>) -> Option<Reply> {
+        let game = self.game_returns.take(generation)?;
+        // The worker still owns the character selected for this handoff. A private return
+        // may reopen on a different MCP endpoint, which clears these observations.
+        if let (Some((character, class)), Some(act)) = (self.chosen.as_ref(), confirmed_act)
+            && self.roster.iter().any(|entry| listed_as(entry, character, *class))
+        {
+            self.preview_acts.remember(character, *class, act);
+        }
+        self.mcp.left_game();
+        self.clear_presence(tx);
+        let restored = self.bncs.leave_game().and_then(|()| match game.destination {
+            ReturnTo::Lobby => {
+                let rows = if crate::ruleset::realm_terror_zones() {
+                    // Refresh eligibility and validate the hero even on a surviving MCP.
+                    let (name, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("missing lobby character".into()))?;
+                    let rows = self.reselect_roster()?;
+                    let hero = self.roster.iter().find(|c| listed_as(c, &name, class))
+                        .ok_or_else(|| RealmError::Protocol("the lobby character changed during the game".into()))?;
+                    // left_game retains CharacterChosen. Only a new MCP needs CHARLOGON.
+                    if self.mcp.state() == McpState::Started {
+                        self.mcp.char_logon(&hero.name)?;
+                    }
+                    self.chosen = Some((hero.name.clone(), class));
+                    Some(rows)
+                } else {
+                    self.mcp_after_game()?;
+                    None
+                };
+                self.enter_chat(tx, true)?;
+                // Detect an MCP EOF here even when the optional MOTD request is disabled.
+                self.mcp.pump(Duration::from_millis(1))?;
+                let _ = self.mcp.take_unsolicited();
+                Ok(rows)
+            }
+            ReturnTo::CharacterSelect => self.reselect_roster().map(Some),
+        });
+        Some(match game.restored(restored) {
+            Ok((restored, rows)) => Reply::GameReturned(ReturnedGame { restored, looks: self.looks(), rows }),
+            Err(e) => closed(&e, &Default::default()),
+        })
+    }
+
+    fn play_private(&mut self, character: &str, difficulty: u8, timing: Option<Commit>, zones: Option<bool>, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Reply> {
+        if self.game_returns.active()
+            || !at_character_select(self.mcp.state(), crate::ruleset::realm_terror_zones(), self.chosen.is_some())
+        {
+            return Err(RealmError::Protocol("private Play requires character select".into()));
+        }
+        let (hero, wire, subject) = private_play_choice(&self.roster, character, difficulty)?;
+        validate_zones(crate::ruleset::realm_terror_zones(), &self.zones, &hero, character, difficulty, zones)?;
+        if !matches!(create_input(rx, later), CreateInput::Continue) {
+            return Ok(Reply::CreateCancelled);
+        }
+        let attempt = self.mcp.char_logon(&hero.0).and_then(|()| {
+            self.chosen = Some(hero);
+            let game = private_game(wire, random_u32);
+            if self.create(&game, zones, rx, tx, later)?.is_none() {
+                return Ok(None);
+            }
+            self.join_game(&game.name, &game.password, ReturnTo::CharacterSelect, timing).map(Some)
+        });
+        let result = match attempt {
+            Ok(Some(joined)) => return Ok(joined),
+            Ok(None) => Reply::CreateCancelled,
+            Err(e @ (RealmError::Closed | RealmError::Io(_) | RealmError::Wire(_))) => return Err(e),
+            Err(e) => Reply::Error(super::refusals::notice(&e, &subject)),
+        };
+        // On refusal, timeout or cancellation the old MCP session may still have the
+        // character selected. Restore select over the signed-in BNCS connection.
+        match self.select_again() {
+            Ok(r) => self.send(tx, r),
+            Err(e) => return Ok(closed(&e, &Default::default())),
+        }
+        Ok(result)
+    }
+
+    /// MCP_CREATEGAME and its wait. A server with a creation queue (PvPGN d2cs) sends MCP_CREATEQUEUE positions first;
+    /// each change goes to the window. While waiting, Battle.net pings are answered and `CancelCreate` sends
+    /// MCP_CANCELGAMECREATE; other commands wait in `later`.
+    /// HYPOTHESIS: once the server has queued the create there is no client deadline (the queue panel has only a
+    /// waiting prompt and the elapsed time; the user cancels). Before any queue message, the session timeout applies.
+    fn create(&mut self, new: &NewGame, zones: Option<bool>, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Option<()>> {
+        if !matches!(create_input(rx, later), CreateInput::Continue) {
+            return Ok(None);
+        }
+        if let Some(enabled) = zones {
+            return self.create_zones(new, enabled, rx, tx, later);
+        }
+        let request_id = self.mcp.begin_create_game(new)?;
+        let _ = tx.send(Reply::Queued(None));
+        let deadline = std::time::Instant::now() + self.config.timeout;
+        let mut shown = None;
+        loop {
+            match create_input(rx, later) {
+                CreateInput::Continue => {}
+                CreateInput::Cancel => {
+                    self.mcp.cancel_create()?;
+                    return Ok(None);
+                }
+                CreateInput::Quit => {
+                    let _ = self.mcp.cancel_create();
+                    return Ok(None);
+                }
+            }
+            if self.mcp.poll_create_game(request_id, IDLE)?.is_some() {
+                // The realm may accept creation while Esc is in flight. Once creation
+                // has completed, cancellation suppresses the join without cancelling it again.
+                return Ok(matches!(create_input(rx, later), CreateInput::Continue).then_some(()));
+            }
+            let position = self.mcp.queue_position();
+            if position != shown {
+                shown = position;
+                let _ = tx.send(Reply::Queued(position));
+            }
+            if shown.is_none() && std::time::Instant::now() >= deadline {
+                return Err(RealmError::Timeout { step: "game creation" });
+            }
+            self.bncs.pump(Duration::from_millis(20))?;
+        }
+    }
+
+    // An atomic private create has no classic queue or cancel packet. Drain the
+    // correlated reply even on Esc, suppress the join, and never retry as 0x03.
+    fn create_zones(
+        &mut self,
+        new: &NewGame,
+        enabled: bool,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+        later: &mut Vec<Cmd>,
+    ) -> RealmResult<Option<()>> {
+        let nonce = self.mcp.begin_create_game_with_terror_zones(new, enabled)?;
+        let _ = tx.send(Reply::Queued(None));
+        let mut cancelled = false;
+        let outcome = wait_for_zone_create(rx, later, self.config.timeout, &mut cancelled, |wait| {
+            let reply = self.mcp.poll_create_game_with_terror_zones(nonce, wait)?;
+            if reply.is_none() {
+                self.bncs.pump(Duration::from_millis(20))?;
+            }
+            Ok(reply.is_some())
+        });
+        if matches!(outcome, Err(RealmError::Timeout { .. })) {
+            // The nonce can still be outstanding. Require a fresh roster before another create.
+            self.zones.clear();
+            let _ = tx.send(Reply::RealmTerrorZones(Vec::new()));
+            if cancelled {
+                return Ok(None);
+            }
+        }
+        outcome
+    }
+
+    fn create_named(
+        &mut self,
+        g: NewGameRequest,
+        choice: Option<(String, bool)>,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+        later: &mut Vec<Cmd>,
+    ) -> RealmResult<Reply> {
+        let opted_in = crate::ruleset::realm_terror_zones();
+        let zones = match choice {
+            Some((character, enabled)) => {
+                let (hero, _, _) = private_play_choice(&self.roster, &character, g.difficulty)?;
+                if self.game_returns.active() || self.mcp.state() != McpState::CharacterChosen || self.chosen.as_ref() != Some(&hero) {
+                    return Err(RealmError::Protocol("the selected lobby character changed".into()));
+                }
+                validate_zones(opted_in, &self.zones, &hero, &character, g.difficulty, Some(enabled))?;
+                Some(enabled)
+            }
+            None if !opted_in => None,
+            None => return Err(RealmError::Protocol("missing realm creation choice".into())),
+        };
+        let difficulty = [mc::difficulty::NORMAL, mc::difficulty::NIGHTMARE, mc::difficulty::HELL][usize::from(g.difficulty.min(2))];
+        let new = NewGame {
+            name: g.name,
+            password: g.password,
+            description: g.description,
+            difficulty,
+            level_difference: g.level_difference,
+            max_players: g.max_players,
+        };
+        match self.create(&new, zones, rx, tx, later)? {
+            Some(()) => self.join_game(&new.name, &new.password, ReturnTo::Lobby, None),
+            None => Ok(Reply::CreateCancelled),
+        }
+    }
+
+    /// What a command is about, for its refusal text (`refusals`).
+    fn subject(&self, cmd: &Cmd) -> Subject {
+        let name = match cmd {
+            Cmd::CreateCharacter(c) => Some(c.name.clone()),
+            Cmd::DeleteCharacter(n) | Cmd::ConvertCharacter(n) | Cmd::ChooseCharacter(n) => Some(n.clone()),
+            Cmd::JoinGame { name, .. } => Some(name.clone()),
+            Cmd::CreateGame(g) | Cmd::CreateGameZones { game: g, .. } => Some(g.name.clone()),
+            _ => None,
+        };
+        let target = match cmd {
+            Cmd::PlayPrivate { character, .. } | Cmd::PlayPrivateZones { character, .. } | Cmd::CreateGameZones { character, .. } => Some(character.as_str()),
+            _ => self.chosen.as_ref().map(|(name, _)| name.as_str()),
+        };
+        let summary = target.and_then(|name| self.roster.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+            .and_then(|c| c.summary.as_ref());
+        let expansion = summary.is_some_and(|s| s.expansion());
+        let ladder = summary.map(|s| s.ladder());
+        Subject { name, expansion, ladder }
+    }
+
+    fn handle(&mut self, cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Option<Reply>> {
+        Ok(Some(match cmd {
+            Cmd::RefreshWarlocks { generation } => Reply::WarlockRefreshed {
+                generation,
+                next: None,
+                result: Err("Roster refresh requires offline TCP/IP with 3.4 rules.".into()),
+            },
+            Cmd::CreateWarlock { generation, .. } => Reply::WarlockCreated {
+                generation,
+                result: Err("Warlock creation requires offline TCP/IP with 3.4 rules.".into()),
+            },
+            Cmd::CreateCharacter(c) => {
+                let mut flags = if c.expansion { mc::char_flags::EXPANSION } else { mc::char_flags::CLASSIC };
+                if c.hardcore {
+                    flags |= mc::char_flags::HARDCORE;
+                }
+                if c.ladder {
+                    flags |= mc::char_flags::LADDER;
+                }
+                self.mcp.char_create(u32::from(c.class), flags, &c.name)?;
+                self.preview_acts.forget(&c.name);
+                self.characters()?
+            }
+            Cmd::DeleteCharacter(name) => {
+                self.mcp.char_delete(&name)?;
+                self.preview_acts.forget(&name);
+                self.characters()?
+            }
+            Cmd::ConvertCharacter(name) => {
+                self.mcp.char_upgrade(&name)?;
+                self.characters()?
+            }
+            Cmd::ChooseCharacter(_) | Cmd::BackToCharacters if self.game_returns.active() => {
+                return Err(RealmError::Protocol("character selection requires the current game to return".into()));
+            }
+            Cmd::ChooseCharacter(name) => {
+                self.mcp.char_logon(&name)?;
+                let class = self.roster.iter().find(|c| c.name == name).and_then(|c| c.summary.as_ref()).map_or(0, |s| s.class);
+                self.chosen = Some((name.clone(), class));
+                self.channel = None;
+                let _ = tx.send(Reply::CharacterChosen);
+                self.enter_chat(tx, false)?;
+                return Ok(None);
+            }
+            Cmd::PlayPrivate { character, difficulty, timing } => self.play_private(&character, difficulty, timing, None, rx, tx, later)?,
+            Cmd::PlayPrivateZones { character, difficulty, timing, terror_zones } =>
+                self.play_private(&character, difficulty, timing, Some(terror_zones), rx, tx, later)?,
+            Cmd::BackToCharacters => {
+                self.leave_chat()?;
+                self.clear_presence(tx);
+                self.select_again()?
+            }
+            Cmd::Chat(text) => {
+                self.bncs.send_chat(&text)?;
+                // A typed `/f a|r|p|d` changes the list; realmd sends no SID_FRIENDSADD to POSITION
+                // (0x66 to 0x69, bncs.zig answers with info lines), so the window re-reads it
+                if super::refusals::changes_friends(&text) {
+                    self.friends_watch = true;
+                    return self.friends().map(Some);
+                }
+                // the server does not echo a talk line to its sender; slash commands answer with events
+                if !text.starts_with('/') {
+                    let who = self.bncs.unique_name().map(str::to_string).or_else(|| self.chosen.as_ref().map(|c| c.0.clone())).unwrap_or_default();
+                    let _ = tx.send(Reply::Chat(vec![ChatLine::Talk { who, text }]));
+                }
+                return Ok(None);
+            }
+            Cmd::JoinChannel(name) => {
+                self.join_channel(&name, tx, false)?;
+                return Ok(None);
+            }
+            Cmd::Friends => {
+                self.friends_watch = true;
+                self.friends()?
+            }
+            Cmd::AddFriend(account) => self.friend_command("a", &account)?,
+            Cmd::RemoveFriend(account) => self.friend_command("r", &account)?,
+            Cmd::Ladder { ladder, start } => self.ladder(ladder, start)?,
+            Cmd::Lobby(c) => self.lobby_cmd(c)?,
+            Cmd::ListGames => self.games()?,
+            Cmd::GameDetails(name) => {
+                let info = self.mcp.game_info(&name)?;
+                let Some(details) = info.details else {
+                    return Err(RealmError::Refused { step: "game info", code: info.status, info: None });
+                };
+                Reply::Details(details_row(&name, &details))
+            }
+            Cmd::CreateGame(g) => self.create_named(g, None, rx, tx, later)?,
+            Cmd::CreateGameZones { character, game, terror_zones } =>
+                self.create_named(game, Some((character, terror_zones)), rx, tx, later)?,
+            // a cancel that arrives after the create ended has nothing to cancel
+            Cmd::CancelCreate => return Ok(None),
+            Cmd::JoinGame { name, password, timing } => {
+                let reply = self.join_game(&name, &password, ReturnTo::Lobby, timing)?;
+                #[cfg(all(windows, feature = "world"))]
+                let reply = match reply {
+                    Reply::Joined(game) => Reply::Joined(JoinedGame { direct_named_join: true, ..game }),
+                    other => other,
+                };
+                reply
+            }
+            Cmd::GameEnded { generation, confirmed_act } => return Ok(self.game_ended(generation, confirmed_act, tx)),
+            Cmd::Email(_) => return Ok(None), // Only the sign-in reads it
+            // Only the TCP/IP worker hosts or joins an open game
+            Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. } => return Err(RealmError::Protocol("a TCP/IP game needs the TCP/IP character select".into())),
+            Cmd::Quit => return Ok(None),
+        }))
+    }
+}
+
+fn listed_as(entry: &Character, name: &str, class: u8) -> bool {
+    entry.name.eq_ignore_ascii_case(name) && entry.summary.as_ref().is_some_and(|summary| summary.class == class)
+}
+
+/// The rows of one ladder answer (see `Realm::ladder`).
+fn ladder_rows(lists: &[d2_bnet::mcp_server::LadderData]) -> Vec<LadderRow> {
+    lists
+        .iter()
+        .flat_map(|l| {
+            l.entries.iter().enumerate().filter(|(_, e)| !e.name().is_empty()).map(move |(i, e)| LadderRow {
+                rank: l.rank_base + i as u32 + 1,
+                name: e.name(),
+                class: e.class(),
+                level: e.level(),
+                experience: e.experience,
+                died: e.died(),
+            })
+        })
+        .collect()
+}
+
+fn run(server: &str, account: String, password: String, create_account: bool, classic: ClassicAuth, rx: Receiver<Cmd>, tx: Sender<Reply>) {
+    let mut realm = match Realm::connect(server, &account, password, create_account, classic, &rx, &tx) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(closed(&e, &Default::default()));
+            return;
+        }
+    };
+    let _ = tx.send(Reply::Status(format!("Signed in to {server}")));
+    let _ = tx.send(Reply::Account(account));
+    match realm.characters() {
+        Ok(r) => realm.send(&tx, r),
+        Err(e) => {
+            let _ = tx.send(closed(&e, &Default::default()));
+            return;
+        }
+    }
+    // commands that came while a create waited in the queue
+    let mut later: Vec<Cmd> = Vec::new();
+    let mut keep_alive = std::time::Instant::now();
+    loop {
+        if keep_alive_due(keep_alive.elapsed()) {
+            keep_alive = std::time::Instant::now();
+            if let Err(e) = realm.bncs.send(d2_bnet::bncs_client::KeepAlive {}.into()) {
+                let _ = tx.send(closed(&e, &Default::default()));
+                return;
+            }
+        }
+        let next = if later.is_empty() { rx.recv_timeout(IDLE) } else { Ok(later.remove(0)) };
+        match next {
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(cmd) => {
+                let subject = realm.subject(&cmd); // The refusal's name and kind
+                let reply = match realm.handle(cmd, &rx, &tx, &mut later) {
+                    Ok(r) => r,
+                    Err(e) if session_lost(&e) => {
+                        realm.send(&tx, closed(&e, &subject));
+                        return;
+                    }
+                    Err(e) if game_unavailable(&e) => {
+                        // The shown list may still contain the unavailable row. Clear it now,
+                        // then request a fresh list without retrying the rejected join.
+                        realm.send(&tx, Reply::Games(Vec::new()));
+                        later.retain(|c| !matches!(c, Cmd::ListGames));
+                        later.push(Cmd::ListGames);
+                        Some(Reply::Error(super::refusals::notice(&e, &subject)))
+                    }
+                    Err(e) => Some(Reply::Error(super::refusals::notice(&e, &subject))),
+                };
+                let closed = matches!(&reply, Some(Reply::Closed(..)));
+                if let Some(r) = reply {
+                    realm.send(&tx, r);
+                }
+                if closed {
+                    return;
+                }
+                realm.pending_events(&tx);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = realm.idle_pump() {
+                    let _ = tx.send(closed(&e, &Default::default()));
+                    return;
+                }
+                // There is no MCP request outstanding while the worker is idle.
+                if !realm.mcp_dropped {
+                    let _ = realm.mcp.take_unsolicited();
+                }
+                realm.pending_events(&tx);
+            }
+        }
+    }
+    if realm.game_returns.active() {
+        realm.mcp.left_game();
+        let _ = realm.bncs.leave_game();
+    }
+}
+
+#[cfg(test)]
+mod pvpgn_tests;
+
+#[cfg(d2r_private_overlay)]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2_bnet::statstring::CharacterSummary;
+
+    #[test]
+    fn version_check_refusals_read_as_version_or_cd_key() {
+        let v = |code, info: Option<&str>| describe(&RealmError::Refused { step: "version check", code, info: info.map(Into::into) });
+        assert_eq!(v(0x101, Some("")), "The realm did not accept this client's Diablo II 1.14d version answer. (code 0x101)");
+        assert_eq!(v(0x100, Some("ver-IX86-1.mpq")), "The realm asks for a newer game version than Diablo II 1.14d. (code 0x100: ver-IX86-1.mpq)");
+        assert_eq!(v(0x102, None), "The realm asks for an older game version than Diablo II 1.14d. (code 0x102)");
+        assert_eq!(v(0x200, None), "The realm asks for a valid classic CD key. This client does not send CD keys. (code 0x200)");
+        assert_eq!(v(0x211, Some("someone")), "The realm asks for an unused expansion CD key. This client does not send CD keys. (code 0x211: someone)");
+        assert_eq!(v(0x01, None), "The realm did not accept this client's Diablo II 1.14d version answer. (code 0x001)");
+        let unknown = RealmError::Protocol("the realm asks for the classic version check ver-IX86-3.mpq with the equation \"A=1\"; only ...".into());
+        assert!(describe(&unknown).starts_with("This realm's version check is not supported: the client answers only the Diablo II: Lord of Destruction 1.14d check of PvPGN realms. Details: the realm asks for the classic version check ver-IX86-3.mpq"));
+        let lockdown = RealmError::Protocol("the realm asks for the lockdown check lockdown-IX86-07.mpq; configure ...".into());
+        assert!(describe(&lockdown).starts_with("This realm's version check is not supported"));
+        assert_eq!(describe(&RealmError::Protocol("other".into())), "protocol error: other");
+        // other steps keep the generic text
+        assert_eq!(describe(&RealmError::Refused { step: "account logon", code: 1, info: None }), "The realm refused the account logon (code 0x01).");
+    }
+
+    #[test]
+    fn keep_alive_every_180_seconds() {
+        assert!(!keep_alive_due(Duration::from_secs(179)));
+        assert!(keep_alive_due(Duration::from_secs(180)));
+        let body = d2_bnet::bncs_client::BncsClient::from(d2_bnet::bncs_client::KeepAlive {});
+        assert_eq!((body.id(), body.encode_body().unwrap()), (0x00, vec![]));
+    }
+
+    #[test]
+    fn recovery_distinguishes_lost_session_unavailable_game_and_other_refusals() {
+        assert!(session_lost(&RealmError::Closed));
+        assert!(session_lost(&std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()));
+        for (step, code) in [
+            ("game join", ms::result::JOIN_NO_SUCH_GAME),
+            ("game info", ms::GAME_INFO_NONE),
+            ("game info", ms::GAME_LIST_END),
+        ] {
+            let e = RealmError::Refused { step, code, info: None };
+            assert!(game_unavailable(&e));
+            assert!(!session_lost(&e));
+        }
+        assert!(!game_unavailable(&RealmError::Refused { step: "game join", code: ms::result::JOIN_WRONG_PASSWORD, info: None }));
+        let timeout = RealmError::Timeout { step: "game info" };
+        assert!(!game_unavailable(&timeout));
+        assert!(!session_lost(&timeout));
+    }
+
+    /// A new PvPGN character has 0xFF in 11 appearance, 11 colour and two trailing bytes.
+    /// Status combines creation flags with 0x01 for a character that has never entered a game.
+    /// The ladder byte (1 or 0xFF) occupies the act position.
+    /// BNETDocs "Diablo II statstrings": 0xFF in a gfx slot is "nothing there". The row is a playable level 1
+    /// expansion ladder Sorceress; the 0x01 bit changes nothing here.
+    #[test]
+    fn a_new_pvpgn_sorceress_reads_as_a_playable_expansion_ladder_sorceress() {
+        let mut blob = vec![0x84, 0x80];
+        blob.extend([0xFF; 11]); // gfx
+        blob.push(1 + 1); // class + 1: Sorceress
+        blob.extend([0xFF; 11]); // colors
+        blob.push(1); // level
+        blob.extend([0x61 | 0x80, 0x80, 0x80, 0x80]); // status | 0x80, u1 (mask)
+        blob.push(1); // ladder byte (the act field)
+        blob.extend([0xFF, 0xFF]); // u2; the end byte 0 terminates the C string
+        let summary = d2_bnet::statstring::parse_character(&blob).expect("statstring");
+        assert_eq!((summary.class, summary.level, summary.flags, summary.act), (1, 1, 0x61, 1));
+        assert_eq!((summary.appearance, summary.colors), ([0xFF; 11], [0xFF; 11]));
+        assert!(summary.expansion() && summary.ladder() && !summary.hardcore() && !summary.dead());
+        let c = Character { name: "PleaseWork".into(), expiration: 0, statstring: blob, summary: Some(summary) };
+        let r = row(&c);
+        assert!((r.class, r.level, r.expansion, r.ladder, r.hardcore, r.dead) == (1, 1, true, true, false, false), "{r:?}");
+        assert_eq!(max_difficulty(&c), 0, "a new character plays Normal");
+    }
+
+    fn character(flags: u16, level: u8) -> Character {
+        Character {
+            name: "Ab".into(),
+            expiration: 0,
+            statstring: Vec::new(),
+            summary: Some(CharacterSummary { class: 3, level, flags, act: 0, appearance: [0; 11], colors: [0; 11], guild_tag: Vec::new() }),
+        }
+    }
+
+    #[test]
+    fn rows_and_difficulty_limits() {
+        // expansion, hardcore, ladder; progression 10 (two difficulties done in expansion)
+        let c = character(0x20 | 0x04 | 0x40 | (10 << 8), 61);
+        let r = row(&c);
+        assert!((r.expansion, r.hardcore, r.ladder, r.dead) == (true, true, true, false) && r.level == 61 && r.class == 3);
+        assert_eq!(max_difficulty(&c), 2);
+        assert_eq!(max_difficulty(&character(0x20 | (5 << 8), 40)), 1);
+        assert_eq!(max_difficulty(&character(4 << 8, 30)), 1, "classic: four steps per difficulty");
+        assert_eq!(max_difficulty(&character(0x20 | (4 << 8), 30)), 0);
+    }
+
+    #[test]
+    fn softcore_died_flag_stays_playable_while_hardcore_died_blocks_play() {
+        let mut sc = character(0x20 | 0x08, 12); // Expansion Softcore + FLAG_DIED
+        sc.name = "Asd".into();
+        let sc_row = row(&sc);
+        assert!(!sc_row.hardcore && !sc_row.dead, "softcore character that died before must stay playable");
+        assert!(private_play_choice(&[sc], "Asd", 0).is_ok());
+
+        let mut hc = character(0x20 | 0x04 | 0x08, 12); // Expansion Hardcore + FLAG_DIED
+        hc.name = "DeadHC".into();
+        let hc_row = row(&hc);
+        assert!(hc_row.hardcore && hc_row.dead, "hardcore character that died must remain locked");
+        assert!(private_play_choice(&[hc], "DeadHC", 0).is_err());
+    }
+
+    #[test]
+    fn private_play_revalidates_the_confirmed_character_and_difficulty() {
+        for (flags, max) in [(0, 0), (0x20 | (5 << 8), 1), (0x20 | (10 << 8), 2), (0x40 | (8 << 8), 2)] {
+            let roster = [character(flags, 61)];
+            for (choice, wire) in [mc::difficulty::NORMAL, mc::difficulty::NIGHTMARE, mc::difficulty::HELL].into_iter().enumerate() {
+                let result = private_play_choice(&roster, "ab", choice as u8);
+                if choice <= max {
+                    let (hero, difficulty, subject) = result.unwrap();
+                    assert_eq!((hero, difficulty), (("Ab".into(), 3), wire));
+                    assert_eq!(subject.expansion, flags & 0x20 != 0);
+                    assert_eq!(subject.ladder, Some(flags & 0x40 != 0));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+            assert!(private_play_choice(&roster, "Ab", 3).is_err());
+            assert!(private_play_choice(&roster, "SomeoneElse", 0).is_err());
+        }
+        assert!(private_play_choice(&[character(0x04 | 0x08, 61)], "Ab", 0).is_err());
+        let mut no_summary = character(0, 61);
+        no_summary.summary = None;
+        assert!(private_play_choice(&[no_summary], "Ab", 0).is_err());
+    }
+
+    #[test]
+    fn private_play_uses_the_launcher_settings_for_each_difficulty() {
+        for difficulty in [mc::difficulty::NORMAL, mc::difficulty::NIGHTMARE, mc::difficulty::HELL] {
+            let mut values = (0..12).map(|i| if i % 2 == 0 { i } else { i | 0x100 });
+            let game = private_game(difficulty, || values.next().expect("12 draws"));
+            assert!(values.next().is_none());
+            assert!(game.name.starts_with("d2r-") && game.name.len() == 9);
+            assert!(game.name[4..].bytes().all(|c| c.is_ascii_alphabetic()));
+            assert!(game.password.len() == 7 && game.password.bytes().all(|c| c.is_ascii_alphabetic()));
+            assert_eq!((game.difficulty, game.level_difference, game.max_players), (difficulty, 0, 8));
+            assert!(game.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn realm_zones_reselect_probes_once_only_when_needed() {
+        assert!(!needs_reopen(false, || Ok(())).unwrap());
+        assert!(needs_reopen(true, || panic!("already disconnected")).unwrap());
+        assert!(needs_reopen(false, || Err(RealmError::Closed)).unwrap());
+        let timeout = || Err(RealmError::Timeout { step: "probe" });
+        assert!(matches!(needs_reopen(false, timeout), Err(RealmError::Timeout { .. })));
+    }
+
+    #[test]
+    fn realm_zones_reselect_private_play_after_back_or_private_return() {
+        use McpState::*;
+        assert!(at_character_select(Started, false, false));
+        assert!(at_character_select(Started, true, false));
+        assert!(at_character_select(CharacterChosen, true, false));
+        assert!(!at_character_select(CharacterChosen, false, false));
+        assert!(!at_character_select(CharacterChosen, true, true));
+        assert!(!at_character_select(Joined, true, false));
+    }
+
+    #[test]
+    fn realm_zones_publish_after_roster_and_return_only_when_opted_in() {
+        let (tx, rx) = mpsc::channel();
+        let rows = [("Ab".into(), 1)];
+        send_with_zones(&tx, Reply::Characters(Vec::new()), false, &rows);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Characters(_))));
+        assert!(rx.try_recv().is_err());
+        send_with_zones(&tx, Reply::Characters(Vec::new()), true, &[]);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Characters(_))));
+        assert!(matches!(rx.try_recv(), Ok(Reply::RealmTerrorZones(v)) if v.is_empty()));
+        for dest in [ReturnTo::Lobby, ReturnTo::CharacterSelect] {
+            let returned = ReturnedGame::fixture(GameGeneration::fixture(1), dest, Vec::new(), Vec::new());
+            send_with_zones(&tx, Reply::GameReturned(returned), true, &rows);
+            assert!(matches!(rx.try_recv(), Ok(Reply::GameReturned(_))));
+            assert!(matches!(rx.try_recv(), Ok(Reply::RealmTerrorZones(v)) if v == rows));
+        }
+        send_with_zones(&tx, Reply::CharacterChosen, true, &rows);
+        assert!(matches!(rx.try_recv(), Ok(Reply::CharacterChosen)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn realm_zones_complete_canonical_roster_or_clear() {
+        let mut other = character(0x20, 42);
+        other.name = "Cd".into();
+        let roster = [character(0x20, 61), other];
+        let row = |name: &str, mask| ms::TerrorCharacter { name: name.into(), mask };
+        assert_eq!(
+            canonical_zones(&roster, vec![row("cD", 0), row("AB", 5)]),
+            vec![("Ab".into(), 5), ("Cd".into(), 0)]
+        );
+        for rows in [
+            vec![],
+            vec![row("Ab", 1)],
+            vec![row("AB", 1), row("ab", 2)],
+            vec![row("Ab", 1), row("Ef", 2)],
+            vec![row("Ab", 1), row("Cd", 8)],
+            vec![row("Ab", 1), row("Cd", 2), row("Ef", 3)],
+        ] {
+            assert!(canonical_zones(&roster, rows).is_empty());
+        }
+        let mut duplicate = roster;
+        duplicate[1].name = "aB".into();
+        assert!(canonical_zones(&duplicate, vec![row("Ab", 1), row("Cd", 2)]).is_empty());
+    }
+
+    #[test]
+    fn realm_zones_explicit_choice_matches_session_hero_and_difficulty() {
+        let hero = ("Ab".into(), 3);
+        let rows = [("Ab".into(), 5), ("Cd".into(), 2)];
+        for difficulty in 0..=3 {
+            for on in [false, true] {
+                assert_eq!(
+                    validate_zones(true, &rows, &hero, "ab", difficulty, Some(on)).is_ok(),
+                    difficulty < 3 && (!on || difficulty != 1)
+                );
+                assert!(validate_zones(false, &rows, &hero, "Ab", difficulty, Some(on)).is_err());
+                assert!(validate_zones(true, &rows, &hero, "Cd", difficulty, Some(on)).is_err());
+                assert!(validate_zones(true, &[], &hero, "Ab", difficulty, Some(on)).is_err());
+            }
+        }
+        assert!(validate_zones(false, &[], &hero, "Ab", 0, None).is_ok());
+        assert!(validate_zones(true, &rows, &hero, "Ab", 0, None).is_err());
+    }
+
+    #[test]
+    fn realm_zones_cancel_drains_reply_and_suppresses_late_join() {
+        for cancel_poll in [0, 1, 2] {
+            let (tx, rx) = mpsc::channel();
+            let mut later = Vec::new();
+            let mut polls = 0;
+            let mut cancelled = false;
+            let result = wait_for_zone_create(&rx, &mut later, Duration::from_secs(5), &mut cancelled, |wait| {
+                assert!(wait <= IDLE);
+                polls += 1;
+                if polls == cancel_poll {
+                    tx.send(Cmd::PlayPrivateZones {
+                        character: "Ab".into(),
+                        difficulty: 0,
+                        timing: None,
+                        terror_zones: true,
+                    })
+                    .unwrap();
+                    tx.send(Cmd::CancelCreate).unwrap();
+                    tx.send(Cmd::Friends).unwrap();
+                }
+                Ok(polls == 2)
+            })
+            .unwrap();
+            assert_eq!(polls, 2);
+            assert_eq!(result.is_some(), cancel_poll == 0);
+            assert_eq!(matches!(later.as_slice(), [Cmd::Friends]), cancel_poll != 0);
+        }
+    }
+
+    #[test]
+    fn realm_zones_bounded_wait_and_refusal_do_not_join() {
+        let (_tx, rx) = mpsc::channel();
+        let mut later = Vec::new();
+        let mut cancelled = false;
+        let result = wait_for_zone_create(&rx, &mut later, Duration::ZERO, &mut cancelled, |_| panic!("expired"));
+        assert!(matches!(result, Err(RealmError::Timeout { .. })));
+        let result = wait_for_zone_create(&rx, &mut later, Duration::from_secs(5), &mut cancelled, |_| {
+            Err(RealmError::Refused {
+                step: "game creation",
+                code: 1,
+                info: None,
+            })
+        });
+        assert!(matches!(result, Err(RealmError::Refused { .. })));
+    }
+
+    #[test]
+    fn private_play_queue_cancel_discards_duplicate_game_requests() {
+        let (tx, rx) = mpsc::channel();
+        let mut later = Vec::new();
+        tx.send(Cmd::PlayPrivate { character: "Ab".into(), difficulty: 0, timing: None }).unwrap();
+        tx.send(Cmd::CancelCreate).unwrap();
+        tx.send(Cmd::JoinGame { name: "fixture".into(), password: String::new(), timing: None }).unwrap();
+        tx.send(Cmd::Friends).unwrap();
+        assert!(matches!(create_input(&rx, &mut later), CreateInput::Cancel));
+        assert!(matches!(later.as_slice(), [Cmd::Friends]));
+        assert!(matches!(create_input(&rx, &mut later), CreateInput::Continue));
+        drop(tx);
+        assert!(matches!(create_input(&rx, &mut later), CreateInput::Quit));
+        assert!(matches!(later.as_slice(), [Cmd::Quit]));
+    }
+
+    #[test]
+    fn level_range_follows_the_difference() {
+        let d = d2_bnet::mcp_server::GameDetails { uptime: 9, level: 5, level_difference: 10, max_players: 8, classes: [0; 16], levels: [0; 16], description: String::new(), players: vec!["a".into()] };
+        assert_eq!(details_row("g", &d).level_range, Some((1, 15)));
+        let d = d2_bnet::mcp_server::GameDetails { level_difference: 0xff, ..d };
+        assert_eq!(details_row("g", &d).level_range, None);
+        // realmd: difference 0 and the highest level present; an empty game has none
+        let d = d2_bnet::mcp_server::GameDetails { level_difference: 0, level: 30, ..d };
+        assert_eq!(details_row("g", &d).level_range, Some((30, 30)));
+        let d = d2_bnet::mcp_server::GameDetails { level: 0, ..d };
+        assert_eq!(details_row("g", &d).level_range, None);
+    }
+
+    #[test]
+    fn ladder_rows_rank_and_drop_empty_slots() {
+        use d2_bnet::mcp_server::{LadderData, LadderEntry};
+        let entry = |name: &str, stats: u32| {
+            let mut n = name.as_bytes().to_vec();
+            n.resize(16, 0);
+            LadderEntry { experience: 7, stats, name: n }
+        };
+        // PvPGN d2dbs pads a ladder with zeroed slots
+        let lists = [LadderData { rank_base: 4, name_size: 16, entries: vec![entry("first", 0x0301), entry("second", 0x0502), entry("", 0), entry("", 0)] }];
+        let rows = ladder_rows(&lists);
+        assert_eq!(rows.iter().map(|r| (r.rank, r.name.as_str())).collect::<Vec<_>>(), [(5, "first"), (6, "second")]);
+        assert_eq!(rows[0].class, 1);
+        assert!(ladder_rows(&[LadderData { rank_base: 0, name_size: 16, entries: vec![entry("", 0)] }]).is_empty());
+    }
+
+    #[test]
+    fn chat_statstring_refreshes_lobby_roster_appearance() {
+        let mut roster = vec![character(0x20, 40)];
+        // Build a synthetic D2XP chat statstring (`PX2DLocal,Ab,<33-byte statstring>`) with armor byte 0x05 in slot 1.
+        let mut raw = [0xffu8; 33];
+        raw[0] = 0x84; // version / count lo
+        raw[1] = 0x80; // count hi
+        raw[2] = 0x02; // helm (appearance[0])
+        raw[3] = 0x05; // torso armor (appearance[1])
+        raw[13] = 4; // class 3 -> wire class 4 (Paladin)
+        raw[25] = 41; // level
+        raw[26] = 0x20; // flags low (expansion)
+        raw[27] = 0x01; // flags high
+        let mut stat = b"PX2DLocal,Ab,".to_vec();
+        stat.extend_from_slice(&raw);
+
+        assert!(apply_chat_statstring_to_roster(&mut roster, Some("Ab"), &stat));
+        let summary = roster[0].summary.as_ref().unwrap();
+        assert_eq!(summary.appearance[0], 0x02);
+        assert_eq!(summary.appearance[1], 0x05);
+        assert_eq!(summary.level, 41);
+        // Same statstring again reports no change.
+        assert!(!apply_chat_statstring_to_roster(&mut roster, Some("Ab"), &stat));
+        // Another character's statstring does not overwrite Ab.
+        let mut other = b"PX2DLocal,Other,".to_vec();
+        other.extend_from_slice(&raw);
+        assert!(!apply_chat_statstring_to_roster(&mut roster, Some("Ab"), &other));
+    }
+}

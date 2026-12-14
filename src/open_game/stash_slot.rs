@@ -1,0 +1,427 @@
+//! One local modern stash per physical save directory and death mode.
+//! Only the paired transaction may replace the snapshot during a session.
+use super::{Identity, guard_save_path, invalid, linked};
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
+
+const SOFT: &str = "ModernSharedStashSoftCoreV2.d2i";
+const HARD: &str = "ModernSharedStashHardCoreV2.d2i";
+
+#[repr(C)]
+#[derive(Default, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct StandardInfo {
+    allocation: i64,
+    eof: i64,
+    links: u32,
+    deleting: u8,
+    directory: u8,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandleEx(handle: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
+    fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
+}
+
+fn file_id(file: &File) -> io::Result<FileId> {
+    let mut id = FileId::default();
+    // SAFETY: FileIdInfo (18) writes FILE_ID_INFO to this sized, aligned buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(), 18, std::ptr::from_mut(&mut id).cast(), size_of::<FileId>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if id.index == [0; 16] {
+        return Err(invalid("Missing local file identity."));
+    }
+    Ok(id)
+}
+
+fn single_file(file: &File) -> io::Result<()> {
+    let mut info = StandardInfo::default();
+    // SAFETY: FileStandardInfo (1) writes FILE_STANDARD_INFO for the live handle.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(), 1, std::ptr::from_mut(&mut info).cast(), size_of::<StandardInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.directory != 0 || info.deleting != 0 || info.links != 1 {
+        return Err(invalid("The shared stash must be one unaliased file."));
+    }
+    Ok(())
+}
+
+// Same existence-only reservation as reserve_native_slot. A physical directory
+// key also covers drive aliases, short names and non-ASCII case variants.
+// The primary file ID cannot be the key: first use and atomic replacement
+// must stay covered by the same reservation.
+fn reserve(dir: &FileId, hardcore: bool) -> io::Result<OwnedHandle> {
+    let key = u128::from_le_bytes(dir.index);
+    let name: Vec<u16> = format!("Global\\D2R-OpenStash-{:016x}-{key:032x}-{hardcore}\0", dir.volume)
+        .encode_utf16()
+        .collect();
+    // SAFETY: valid terminated name, default security, no thread ownership.
+    let (raw, status) = unsafe {
+        SetLastError(0);
+        let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        (raw, GetLastError())
+    };
+    if raw.is_null() {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    // SAFETY: every successful call returns a fresh owned handle, even on contention.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if status == ERROR_ALREADY_EXISTS {
+        return Err(invalid("This shared stash is already in use. Close the other game and retry."));
+    }
+    Ok(handle)
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    id: FileId,
+    modified: u64,
+    bytes: Vec<u8>,
+}
+
+fn read_slot(path: &Path, max: usize) -> io::Result<Option<Snapshot>> {
+    // Refuse ambiguous case variants even on case-sensitive directories.
+    let parent = path.parent().ok_or_else(|| invalid("Missing stash directory."))?;
+    let leaf = path.file_name().ok_or_else(|| invalid("Missing stash name."))?;
+    let mut present = false;
+    for entry in fs::read_dir(parent)? {
+        let name = entry?.file_name();
+        if name.eq_ignore_ascii_case(leaf) {
+            if present || name != leaf {
+                return Err(invalid("Ambiguous shared stash name."));
+            }
+            present = true;
+        }
+    }
+
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let opened = OpenOptions::new().read(true).share_mode(1).custom_flags(OPEN_REPARSE_POINT).open(path);
+    let file = match opened {
+        Err(e) if !present && e.raw_os_error() == Some(2) => return Ok(None), // ERROR_FILE_NOT_FOUND
+        Ok(_) if !present => return Err(invalid("Unexpected shared stash alias or concurrent creation.")),
+        other => other?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || linked(&meta) || meta.len() > max as u64 {
+        return Err(invalid("Unsafe or oversized shared stash."));
+    }
+    single_file(&file)?;
+    let id = file_id(&file)?;
+    let mut bytes = Vec::new();
+    (&file).take(meta.len()).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    single_file(&file)?;
+    if bytes.len() as u64 != meta.len() || meta.len() != after.len() || meta.last_write_time() != after.last_write_time() {
+        return Err(invalid("The shared stash changed while reading."));
+    }
+    Ok(Some(Snapshot { id, modified: meta.last_write_time(), bytes }))
+}
+
+pub(super) struct StashSlot {
+    character: PathBuf,
+    path: PathBuf,
+    max: usize,
+    snapshot: Option<Snapshot>,
+    _reservation: OwnedHandle,
+    directories: Vec<File>,
+}
+
+impl StashSlot {
+    /// Caller supplies the identity from the admitted native_image, never a roster hint.
+    pub(super) fn acquire(character: &Path, identity: &Identity, max_bytes: usize) -> io::Result<Self> {
+        if identity.edition != 3 || identity.mode & !0x44 != 0 || !character.is_absolute() {
+            return Err(invalid("A local modern 3.4 character is required for shared stash access."));
+        }
+        let directories = guard_save_path(character)?;
+        let dir = directories.last().ok_or_else(|| invalid("Missing shared stash directory."))?;
+        let hardcore = identity.mode & 4 != 0;
+        let path = character.with_file_name(if hardcore { HARD } else { SOFT });
+        let reservation = reserve(&file_id(dir)?, hardcore)?;
+        let snapshot = read_slot(&path, max_bytes)?;
+        Ok(Self { character: character.to_owned(), path, max: max_bytes, snapshot, _reservation: reservation, directories })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn bytes(&self) -> Option<&[u8]> {
+        self.snapshot.as_ref().map(|s| s.bytes.as_slice())
+    }
+
+    fn reread(&self) -> io::Result<Option<Snapshot>> {
+        // Recheck the route as well as retaining the original handles. A
+        // drive mapping can change without renaming the original directory.
+        let current = guard_save_path(&self.character)?;
+        if current.len() != self.directories.len() {
+            return Err(invalid("The shared stash directory changed."));
+        }
+        for (now, held) in current.iter().zip(&self.directories) {
+            if file_id(now)? != file_id(held)? {
+                return Err(invalid("The shared stash directory changed."));
+            }
+        }
+        read_slot(&self.path, self.max)
+    }
+
+    pub(super) fn check_unchanged(&self) -> io::Result<()> {
+        if self.reread()? != self.snapshot {
+            return Err(invalid("The shared stash changed outside this game."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_after_write(&mut self, expected: Option<&[u8]>) -> io::Result<()> {
+        let next = self.reread()?;
+        if next.as_ref().map(|s| s.bytes.as_slice()) != expected {
+            return Err(invalid("The shared stash does not match the paired save."));
+        }
+        self.snapshot = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "d2r-stash-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn acquire(&self, mode: u8) -> io::Result<StashSlot> {
+            StashSlot::acquire(&self.0.join("Hero.d2s"), &identity(mode), 4)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn identity(mode: u8) -> Identity {
+        Identity { name: "Hero".into(), class: 3, created: 1, edition: 3, mode }
+    }
+
+    #[test]
+    fn only_modern_and_no_legacy_fallback() {
+        let d = Scratch::new();
+        fs::write(d.0.join("SharedStashSoftCoreV2.d2i"), b"old").unwrap();
+        for edition in [0, 1, 2, 4] {
+            let other = Identity { edition, ..identity(0) };
+            assert!(StashSlot::acquire(&d.0.join("Hero.d2s"), &other, 4).is_err());
+        }
+        assert!(d.acquire(1).is_err());
+        assert_eq!(d.acquire(0).unwrap().bytes(), None);
+        assert!(!d.0.join(SOFT).exists());
+    }
+
+    #[test]
+    fn mode_reservation_survives_initialization_and_releases_on_drop() {
+        let d = Scratch::new();
+        let other = || StashSlot::acquire(&d.0.join("Other.d2s"), &identity(0x40), 4);
+        let mut sc = d.acquire(0).unwrap();
+        let hc = d.acquire(4).unwrap();
+        assert_eq!(sc.path(), d.0.join(SOFT));
+        assert_eq!(hc.path(), d.0.join(HARD));
+        assert!(other().is_err());
+        assert!(d.acquire(0x44).is_err());
+        let alias = fs::canonicalize(&d.0).unwrap().join("Other.d2s");
+        assert!(StashSlot::acquire(&alias, &identity(0), 4).is_err());
+        sc.check_unchanged().unwrap();
+        fs::write(sc.path(), b"").unwrap();
+        assert!(sc.check_unchanged().is_err());
+        assert!(sc.refresh_after_write(None).is_err());
+        sc.refresh_after_write(Some(b"")).unwrap();
+        assert_eq!(sc.bytes(), Some(&b""[..]));
+        assert!(other().is_err());
+        hc.check_unchanged().unwrap();
+        drop(sc);
+        other().unwrap().check_unchanged().unwrap();
+        StashSlot::acquire(&alias, &identity(0), 4).unwrap();
+    }
+
+    use std::time::{Duration, Instant};
+
+    const CHILD_DIR: &str = "D2R_STASH_SLOT_TEST_CHILD";
+    const POLL: Duration = Duration::from_millis(10);
+
+    #[test]
+    #[ignore = "helper for shared_stash_across_processes"]
+    fn hold_softcore_until_exit() {
+        let Some(leaf) = std::env::var_os(CHILD_DIR) else { return };
+        let suffix = leaf.to_str().unwrap().strip_prefix("d2r-stash-").unwrap();
+        let (owner, tag) = suffix.split_once('-').unwrap();
+        let owner = owner.parse::<u32>().unwrap();
+        let tag = tag.parse::<usize>().unwrap();
+        assert_ne!(owner, std::process::id());
+        let dir = std::env::temp_dir().join(format!("d2r-stash-{owner}-{tag}"));
+        let sc = StashSlot::acquire(&dir.join("Hero.d2s"), &identity(0), 4).unwrap();
+        assert_eq!(sc.path(), dir.join(SOFT));
+        fs::create_dir(dir.join("ready")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.join("finish").is_dir() {
+            assert!(Instant::now() < deadline, "parent did not signal finish");
+            std::thread::sleep(POLL);
+        }
+        // Only process teardown should close the reservation in this helper.
+        std::mem::forget(sc);
+    }
+
+    struct Holder(std::process::Child);
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && matches!(self.0.try_wait(), Ok(None)) {
+                    std::thread::sleep(POLL);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "spawns a second Windows test process"]
+    fn shared_stash_across_processes() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let d = Scratch::new();
+        let mut child = Holder(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "open_game::stash_slot::tests::hold_softcore_until_exit", "--test-threads=1"])
+                .env(CHILD_DIR, d.0.file_name().unwrap())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !d.0.join("ready").is_dir() {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                panic!("stash holder exited before ready: {status}");
+            }
+            assert!(Instant::now() < deadline, "stash holder never became ready");
+            std::thread::sleep(POLL);
+        }
+
+        let other = || {
+            let id = Identity { name: "Other".into(), ..identity(0) };
+            StashSlot::acquire(&d.0.join("Other.d2s"), &id, 4)
+        };
+        let err = other().err().expect("second softcore hero acquired the shared stash");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("shared stash is already in use"), "{err}");
+        let hard = Identity { name: "Hardy".into(), ..identity(4) };
+        let hc = StashSlot::acquire(&d.0.join("Hardy.d2s"), &hard, 4).unwrap();
+        assert_eq!(hc.path(), d.0.join(HARD));
+        assert!(child.0.try_wait().unwrap().is_none());
+        fs::create_dir(d.0.join("finish")).unwrap();
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success(), "stash holder failed: {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "stash holder did not exit");
+            std::thread::sleep(POLL);
+        }
+        let sc = other().unwrap();
+        assert_eq!(sc.path(), d.0.join(SOFT));
+        hc.check_unchanged().unwrap();
+    }
+
+    #[test]
+    fn detect_replacement_content_deletion_and_failed_refresh() {
+        let d = Scratch::new();
+        let path = d.0.join(SOFT);
+        fs::write(&path, b"gold").unwrap();
+        let mut slot = d.acquire(0).unwrap();
+        fs::rename(&path, d.0.join("previous")).unwrap();
+        fs::write(&path, b"gold").unwrap();
+        assert!(slot.check_unchanged().is_err());
+        slot.refresh_after_write(Some(b"gold")).unwrap();
+        slot.check_unchanged().unwrap();
+        fs::write(&path, b"new!").unwrap();
+        assert!(slot.check_unchanged().is_err());
+        assert!(slot.refresh_after_write(Some(b"oops")).is_err());
+        assert_eq!(slot.bytes(), Some(&b"gold"[..]));
+        slot.refresh_after_write(Some(b"new!")).unwrap();
+        fs::write(&path, b"large").unwrap();
+        assert!(slot.refresh_after_write(Some(b"large")).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(slot.check_unchanged().is_err());
+        slot.refresh_after_write(None).unwrap();
+        slot.check_unchanged().unwrap();
+    }
+
+    #[test]
+    fn unsafe_siblings_and_aliases_fail_closed_without_leaking_a_reservation() {
+        let d = Scratch::new();
+        let path = d.0.join(SOFT);
+        fs::create_dir(&path).unwrap();
+        assert!(d.acquire(0).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"large").unwrap();
+        assert!(d.acquire(0).is_err());
+        fs::write(&path, b"ok").unwrap();
+        let slot = d.acquire(0).unwrap();
+        fs::hard_link(&path, d.0.join(HARD)).unwrap();
+        assert!(slot.check_unchanged().is_err());
+        assert!(d.acquire(4).is_err());
+        drop(slot);
+        assert!(d.acquire(0).is_err());
+        fs::remove_file(d.0.join(HARD)).unwrap();
+        d.acquire(0).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(d.0.join(SOFT.to_ascii_lowercase()), b"ok").unwrap();
+        assert!(d.acquire(0).is_err());
+    }
+
+    #[test]
+    fn reject_junction_at_parent_or_leaf() {
+        let d = Scratch::new();
+        let target = Scratch::new();
+        for leaf in ["redirect", SOFT] {
+            let link = d.0.join(leaf);
+            super::super::test_junction::create(&link, &target.0);
+            let hero = if leaf == SOFT { d.0.join("Hero.d2s") } else { link.join("Hero.d2s") };
+            assert!(StashSlot::acquire(&hero, &identity(0), 4).is_err());
+            fs::remove_dir(&link).unwrap();
+        }
+        assert_eq!(fs::read_dir(&target.0).unwrap().count(), 0);
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "d2r-stage-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "The offline effect stage's stand-in 1.14d game server (dev tool, not shipped)"
+
+# Its own workspace, excluded from d2r-client's (`exclude` there): this tool needs d2-gs's server direction, and Cargo
+# unifies the features of every package one build selects, so as a member a `cargo build --workspace` would give
+# the client exe d2-gs `server` too. Here no invocation can build both. The scene crate is a member of this
+# workspace and a path dependency of d2r-client.
+[workspace]
+resolver = "3"
+members = [".", "scene"]
+
+[dependencies]
+d2r-stage-scene = { path = "scene" }
+# The server direction only (S->C encoders). Tests also decode with the client direction.
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["server"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", features = ["client", "server"] }
+
+# Profiles are read from the workspace root only: builds pass --profile (iter or release), as for d2r-client.
+[profile.iter]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"

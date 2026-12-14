@@ -1,0 +1,33 @@
+{
+  "stage": 1,
+  "name": "hero-bo-move",
+  "title": "Hero Battle Orders, walks and teleports",
+  "# what": "F2/F3 check: the hero's own cast (window cast path), the server's BO state (0xA8 32), hero / monster / player runs and walks, 0x15 teleports",
+  "# states": "states.txt rows: 32 battleorders",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 8000,
+  "hero": {"class": "barbarian", "at": [0, 0]},
+  "units": [
+    {"id": "sorc", "player": "sorceress", "name": "Sorc", "at": [-5, 3]},
+    {"id": "fallen", "monster": 19, "at": [6, -3]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "hero", "skill": 149, "level": 20},
+    {"at_ms": 1400, "unit": "hero", "state": 32},
+    {"at_ms": 1400, "unit": "sorc", "state": 32},
+    {"at_ms": 3000, "unit": "hero", "run": [5, 4]},
+    {"at_ms": 3000, "unit": "fallen", "walk": [-2, -4]},
+    {"at_ms": 3500, "unit": "sorc", "run": [2, 6]},
+    {"at_ms": 5500, "unit": "hero", "teleport": [-3, -2]},
+    {"at_ms": 6000, "unit": "fallen", "teleport": [4, 0]},
+    {"at_ms": 7000, "unit": "hero", "state": 32, "on": false}
+  ],
+  "labels": [
+    {"text": "Hero cast, runs, walks and teleports in the Blood Moor - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 3000, "text": "Hero: Battle Orders (149) at 1.0 s; BO state (32) on hero and Sorc at 1.4 s"},
+    {"from_ms": 3000, "to_ms": 5500, "text": "Hero runs (3.0 s), Fallen walks (3.0 s), Sorc runs (3.5 s)"},
+    {"from_ms": 5500, "to_ms": 7000, "text": "Teleport (0x15): hero at 5.5 s, Fallen at 6.0 s"},
+    {"from_ms": 7000, "to_ms": 8000, "text": "BO state off on the hero at 7.0 s"}
+  ]
+}

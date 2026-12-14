@@ -1,0 +1,27 @@
+{
+  "stage": 1,
+  "name": "amazon-inner-sight",
+  "title": "Inner Sight",
+  "# what": "F2: the hero's Inner Sight (8) through the window cast path, then the server's innersight state on the monsters (0xA8 17)",
+  "# states": "states.txt rows: 17 innersight",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 6000,
+  "hero": {"class": "amazon", "at": [0, 0]},
+  "units": [
+    {"id": "fallen-a", "monster": 19, "at": [5, -2]},
+    {"id": "fallen-b", "monster": 19, "at": [6, 2]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "hero", "skill": 8, "level": 20},
+    {"at_ms": 1500, "unit": "fallen-a", "state": 17},
+    {"at_ms": 1500, "unit": "fallen-b", "state": 17},
+    {"at_ms": 5000, "unit": "fallen-a", "state": 17, "on": false},
+    {"at_ms": 5000, "unit": "fallen-b", "state": 17, "on": false}
+  ],
+  "labels": [
+    {"text": "Amazon Inner Sight - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 1500, "text": "Hero: Inner Sight (8) at 1.0 s"},
+    {"from_ms": 1500, "to_ms": 5000, "text": "Inner Sight state (17) on both Fallen from 1.5 s to 5.0 s"}
+  ]
+}

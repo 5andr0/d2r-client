@@ -1,0 +1,705 @@
+use super::{Action, Snapshot, item_hints};
+use crate::presentation::{Location, SharedBank, StashView};
+use d2_gs::stash::{Action as Request, Slot, Tab};
+use d2r_ui::stash_panel::{GoldTransfer, StashMove, StashPanel, StashPlace};
+use d2r_ui::stash_tabs::{AdvancedClick, PERSONAL, SHARED, StashTabs};
+
+/// A personal open exists independently of projection success, including in classic.
+fn epoch(snapshot: &Snapshot) -> Option<(u32, bool, Option<(u64, bool)>)> {
+    let image = snapshot.shared_bank.as_ref().map(|bank| (bank.generation, bank.pending));
+    Some((snapshot.stash.as_ref()?.opened, snapshot.shared_negotiated, image))
+}
+
+pub(super) fn retire_changed(
+    previous: &Snapshot,
+    next: &Snapshot,
+    queue: &mut std::collections::VecDeque<super::MousePress>,
+    trace: bool,
+    over_bank: impl Fn([f32; 2]) -> bool,
+) -> bool {
+    if epoch(previous) == epoch(next) {
+        return false;
+    }
+    queue.retain_mut(|press| {
+        if !over_bank(press.cursor) {
+            return true;
+        }
+        if trace {
+            super::press_trace::finish(&mut press.trace, "bank-changed");
+        }
+        false
+    });
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    opened: u32,
+    generation: u64,
+    pub(super) view: (usize, u8),
+}
+
+/// The panel clears its local selection when an arrow changes the displayed page.
+/// Keep only the original grid address and draw handle across that transition.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageCarry {
+    source: Target,
+    id: u32,
+    location: Location,
+}
+
+impl PageCarry {
+    pub(super) fn pick(source: Target, item: &d2r_ui::inventory::Item<'_>) -> Self {
+        Self { source, id: item.id, location: item.location }
+    }
+
+    pub(super) fn navigate(self, snapshot: &Snapshot, panel: &StashPanel, event: d2r_ui::stash_tabs::TabsEvent) -> Option<Self> {
+        let d2r_ui::stash_tabs::TabsEvent::SharedPage(page) = event else { return None };
+        let next = Target::current(snapshot, panel)?;
+        if next.view != (SHARED, page) || snapshot.cursor_item.is_some() {
+            return None;
+        }
+        self.item(snapshot.shared_bank.as_deref()?, next)?;
+        Some(self)
+    }
+
+    pub(super) fn item(self, bank: &SharedBank, dest: Target) -> Option<&crate::presentation::ItemView> {
+        let (Tab::Shared(a), Tab::Shared(b)) = (self.source.tab()?, dest.tab()?) else { return None };
+        if a == b || a >= 5 || b >= 5 || bank.pending || bank.generation != self.source.generation
+            || self.source.opened != dest.opened || self.source.generation != dest.generation
+        {
+            return None;
+        }
+        let source = bank.pages.get(usize::from(a))?;
+        let destination = bank.pages.get(usize::from(b))?;
+        if [source, destination].iter().any(|p| p.opened != dest.opened || p.size != [10, 10] || p.incomplete_footprints) {
+            return None;
+        }
+        let item = source.items.iter().find(|i| i.id == self.id && i.location == self.location)?;
+        let Location::Bag { column, row } = item.location else { return None };
+        let [w, h] = item.size;
+        (w > 0 && h > 0 && column.saturating_add(w) <= 10 && row.saturating_add(h) <= 10).then_some(item)
+    }
+
+    pub(super) fn movement(self, snapshot: &Snapshot, dest: Target, request: StashMove) -> Option<Action> {
+        let item = self.item(snapshot.shared_bank.as_deref()?, dest)?;
+        let Location::Bag { column: x, row: y } = item.location else { return None };
+        let StashPlace::Stash { column, row } = request.to else { return None };
+        let page = dest.grid(snapshot)?;
+        if page.withdraw_only || request.item_id != self.id || request.from != StashPlace::Inventory(self.location)
+            || !d2r_ui::stash_panel::fits(&super::StashParts::new(page).inventory(), self.id, item.size, column, row)
+        {
+            return None;
+        }
+        dest.wrap(snapshot, Request::Move {
+            from: Slot { tab: self.source.tab()?, x, y },
+            to: Slot { tab: dest.tab()?, x: column, y: row },
+            count: 0,
+        })
+    }
+}
+
+impl Target {
+    pub(super) fn current(snapshot: &Snapshot, panel: &StashPanel) -> Option<Self> {
+        let (opened, true, image) = epoch(snapshot)? else { return None };
+        let (generation, pending) = image?;
+        if pending || !panel.is_open() {
+            return None;
+        }
+        let tab = panel.tabs.tab();
+        let page = if tab == SHARED { panel.tabs.page() } else { 0 };
+        let target = Self {
+            opened,
+            generation,
+            view: (tab, page),
+        };
+        if tab <= SHARED {
+            let grid = target.grid(snapshot)?;
+            if grid.opened != opened || grid.size != [10, 10] {
+                return None;
+            }
+        }
+        Some(target)
+    }
+
+    fn tab(self) -> Option<Tab> {
+        match self.view {
+            (PERSONAL, 0) => Some(Tab::Personal),
+            (SHARED, page) => Some(Tab::Shared(page)),
+            _ => None,
+        }
+    }
+
+    fn grid(self, snapshot: &Snapshot) -> Option<&StashView> {
+        match self.tab()? {
+            Tab::Personal => snapshot.stash.as_deref(),
+            Tab::Shared(page) => snapshot.shared_bank.as_ref()?.pages.get(usize::from(page)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn limit(self, snapshot: &Snapshot, direction: GoldTransfer) -> Option<u32> {
+        let page = self.grid(snapshot)?;
+        match direction {
+            GoldTransfer::Deposit => page.max_deposit,
+            GoldTransfer::Withdraw => page.max_withdraw,
+        }
+    }
+
+    fn wrap(self, snapshot: &Snapshot, action: Request) -> Option<Action> {
+        if epoch(snapshot) != Some((self.opened, true, Some((self.generation, false)))) || snapshot.cursor_item.is_some() {
+            return None;
+        }
+        Some(Action::SharedBank {
+            opened: self.opened,
+            generation: self.generation,
+            action,
+        })
+    }
+
+    pub(super) fn gold(self, snapshot: &Snapshot, direction: GoldTransfer, amount: u32) -> Option<Action> {
+        if amount == 0 || amount > self.limit(snapshot, direction)? {
+            return None;
+        }
+        let value = i32::try_from(amount).ok()?;
+        let amount = match direction {
+            GoldTransfer::Deposit => value,
+            GoldTransfer::Withdraw => -value,
+        };
+        self.wrap(
+            snapshot,
+            Request::Gold {
+                tab: self.tab()?,
+                amount,
+            },
+        )
+    }
+
+    pub(super) fn movement(self, snapshot: &Snapshot, request: StashMove) -> Option<Action> {
+        let page = self.grid(snapshot)?;
+        if page.incomplete_footprints || (page.withdraw_only && matches!(request.to, StashPlace::Stash { .. })) {
+            return None;
+        }
+        let slot = |place| match place {
+            StashPlace::Stash { column: x, row: y } if x < 10 && y < 10 => Some(Slot { tab: self.tab()?, x, y }),
+            StashPlace::Inventory(Location::Bag { column: x, row: y }) if x < 10 && y < 4 => Some(Slot {
+                tab: Tab::Backpack,
+                x,
+                y,
+            }),
+            _ => None,
+        };
+        let from = slot(request.from)?;
+        let to = slot(request.to)?;
+        let items = if from.tab == Tab::Backpack {
+            &snapshot.inventory.as_ref()?.items
+        } else {
+            &page.items
+        };
+        if !items.iter().any(|i| {
+            i.id == request.item_id
+                && i.location
+                    == (Location::Bag {
+                        column: from.x,
+                        row: from.y,
+                    })
+        }) {
+            return None;
+        }
+        self.wrap(snapshot, Request::Move { from, to, count: 0 })
+    }
+
+    pub(super) fn shortcut(
+        self,
+        snapshot: &Snapshot,
+        tabs: &StashTabs,
+        bag: Option<u32>,
+        stash: Option<u32>,
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<Action> {
+        if !ctrl && !shift {
+            return None;
+        }
+        let inv = snapshot.inventory.as_deref()?;
+        if let Some(id) = bag {
+            let item = inv.items.iter().find(|i| i.id == id)?;
+            let Location::Bag { column: x, row: y } = item.location else {
+                return None;
+            };
+            if x >= 10 || y >= 4 {
+                return None;
+            }
+            let personal_grid = ctrl && shift && self.view == (PERSONAL, 0);
+            let material = item.hover.base_code.as_deref().is_some_and(|code| tabs.has_material_slot(code));
+            if (!ctrl && shift) || (material && !personal_grid) {
+                return self.wrap(
+                    snapshot,
+                    Request::Deposit {
+                        from: Slot {
+                            tab: Tab::Backpack,
+                            x,
+                            y,
+                        },
+                    },
+                );
+            }
+            let [column, row] = item_hints::stash_cell_for(self.grid(snapshot)?, item.size)?;
+            self.movement(
+                snapshot,
+                StashMove {
+                    item_id: id,
+                    from: StashPlace::Inventory(item.location),
+                    to: StashPlace::Stash { column, row },
+                },
+            )
+        } else {
+            let id = stash?;
+            let item = self.grid(snapshot)?.items.iter().find(|i| i.id == id)?;
+            let Location::Bag { column, row } = item.location else {
+                return None;
+            };
+            if column >= 10 || row >= 10 {
+                return None;
+            }
+            if shift && self.tab()? == Tab::Personal {
+                return self.wrap(
+                    snapshot,
+                    Request::Deposit {
+                        from: Slot {
+                            tab: Tab::Personal,
+                            x: column,
+                            y: row,
+                        },
+                    },
+                );
+            }
+            let [x, y] = item_hints::bag_cell_for(inv, item.size, &[], None)?;
+            self.movement(
+                snapshot,
+                StashMove {
+                    item_id: id,
+                    from: StashPlace::Stash { column, row },
+                    to: StashPlace::Inventory(Location::Bag { column: x, row: y }),
+                },
+            )
+        }
+    }
+
+    pub(super) fn withdraw(self, snapshot: &Snapshot, click: AdvancedClick, size: [u8; 2]) -> Option<Action> {
+        if self.view != (click.tab, 0) || !(2..=4).contains(&click.tab) {
+            return None;
+        }
+        let bank: &SharedBank = snapshot.shared_bank.as_deref()?;
+        let (_, index, available) = bank.materials.iter().find(|(code, _, _)| code == &click.code)?;
+        if *available == 0 {
+            return None;
+        }
+        let from = Slot::material(*index);
+        let [x, y] = item_hints::bag_cell_for(snapshot.inventory.as_deref()?, size, &[], None)?;
+        let to = Slot {
+            tab: Tab::Backpack,
+            x,
+            y,
+        };
+        self.wrap(snapshot, Request::Move { from, to, count: 1 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod cross_page;
+    use super::*;
+    use crate::presentation::{InventoryView, ItemView};
+    use d2r_ui::stash_tabs::StashCaps;
+    use std::sync::Arc;
+
+    #[cfg(d2r_private_overlay)]
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/shared_bank/_hook_shared_bank_tests.rs"));
+
+    fn item(id: u32, column: u8, row: u8) -> ItemView {
+        ItemView {
+            id,
+            label: String::new(),
+            size: [1, 1],
+            location: Location::Bag { column, row },
+            art: None,
+            usable: false,
+            hover: Default::default(),
+        }
+    }
+
+    fn fixture() -> (Snapshot, StashPanel) {
+        let grid = StashView {
+            opened: 4,
+            size: [10, 10],
+            items: vec![item(1, 9, 9)],
+            max_withdraw: Some(5),
+            ..Default::default()
+        };
+        let page = StashView {
+            items: vec![item(2, 9, 9)],
+            max_withdraw: Some(50),
+            max_deposit: Some(30),
+            ..grid.clone()
+        };
+        let bank = SharedBank {
+            generation: 77,
+            pages: vec![grid.clone(), page],
+            materials: vec![("r01".into(), 0x1234, 2)],
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            stash: Some(grid.into()),
+            shared_negotiated: true,
+            shared_bank: Some(bank.into()),
+            inventory: Some(
+                InventoryView {
+                    size: [10, 4],
+                    items: vec![item(3, 0, 0)],
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let mut panel = StashPanel::default();
+        panel.set_open(true);
+        panel.tabs.set_caps(StashCaps {
+            shared_pages: 2,
+            advanced: Some(vec![]),
+            ..Default::default()
+        });
+        panel.tabs.load(
+            || serde_json::json!({
+                "fields": {"backgroundFile": ["personal"]},
+                "children": [{"name": "advancedstash_gems", "children": [
+                    {"type": "AdvancedStashSlotWidget", "fields": {"itemCode": "xyz"}}
+                ]}]
+            }),
+            &Default::default(),
+        );
+        assert!(panel.tabs.select(SHARED));
+        panel.tabs.set_page(1);
+        (snapshot, panel)
+    }
+
+    fn expected(action: Request) -> Option<Action> {
+        Some(Action::SharedBank {
+            opened: 4,
+            generation: 77,
+            action,
+        })
+    }
+
+    #[test]
+    fn personal_requires_negotiation_and_a_ready_image_even_after_recovery() {
+        let (mut snapshot, mut panel) = fixture();
+        assert!(panel.tabs.select(PERSONAL));
+        let target = Target::current(&snapshot, &panel).unwrap();
+        let check_locked = |s: &Snapshot| {
+            assert_eq!(Target::current(s, &panel), None);
+            assert_eq!(target.shortcut(s, &panel.tabs, Some(3), None, true, false), None);
+            assert_eq!(target.gold(s, GoldTransfer::Withdraw, 1), None);
+            assert!((Action::CloseStash { opened: 4 }).matches_stash(s.stash.as_ref().map(|grid| grid.opened), None));
+        };
+        snapshot.shared_negotiated = false;
+        check_locked(&snapshot);
+        snapshot.shared_negotiated = true;
+        let image = snapshot.shared_bank.take();
+        check_locked(&snapshot); // Both initial absence and projection errors publish None.
+        snapshot.shared_bank = image;
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pending = true;
+        check_locked(&snapshot);
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pending = false;
+        let ready = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(
+            ready.gold(&snapshot, GoldTransfer::Withdraw, 1),
+            expected(Request::Gold { tab: Tab::Personal, amount: -1 })
+        );
+        assert_eq!(
+            ready.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false),
+            expected(Request::Move {
+                from: Slot { tab: Tab::Backpack, x: 0, y: 0 },
+                to: Slot { tab: Tab::Personal, x: 0, y: 0 },
+                count: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn queued_bank_press_cannot_cross_opens_or_projection_changes() {
+        use super::super::{MouseButton, MousePress};
+        let (ready, _) = fixture();
+        let mut missing = ready.clone();
+        missing.shared_bank = None;
+        let mut classic = missing.clone();
+        classic.shared_negotiated = false;
+        let check = |a: &Snapshot, b: &Snapshot, via_closed: bool| {
+            let mut queue = std::collections::VecDeque::new();
+            let bag = [20., 30.];
+            let outside = [500., 300.];
+            assert!(MousePress::record(&mut queue, MouseButton::Left, false, true, bag, false));
+            queue.back_mut().unwrap().bank_ctrl = true;
+            assert!(MousePress::record(&mut queue, MouseButton::Right, false, true, outside, false));
+            let hit = |cursor| cursor == bag;
+            assert!(!retire_changed(a, a, &mut queue, false, hit));
+            assert!(queue.front().unwrap().bank_ctrl);
+            if via_closed {
+                let closed = Snapshot::default();
+                assert!(retire_changed(a, &closed, &mut queue, false, hit));
+                assert!(retire_changed(&closed, b, &mut queue, false, hit));
+            } else {
+                assert!(retire_changed(a, b, &mut queue, false, hit));
+            }
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue.pop_front().unwrap().cursor, outside);
+        };
+        for a in [&classic, &missing, &ready] {
+            let mut b = (*a).clone();
+            Arc::make_mut(b.stash.as_mut().unwrap()).opened += 1;
+            check(a, &b, false);
+            check(a, &b, true);
+        }
+        check(&classic, &missing, false);
+        check(&missing, &ready, false);
+        check(&ready, &missing, false);
+        let mut pending = ready.clone();
+        Arc::make_mut(pending.shared_bank.as_mut().unwrap()).pending = true;
+        check(&ready, &pending, false);
+        check(&pending, &ready, false);
+    }
+
+    #[test]
+    fn grid_permission_is_independent_of_gold_and_allows_withdrawals() {
+        let (mut snapshot, panel) = fixture();
+        let target = Target::current(&snapshot, &panel).unwrap();
+        let request = StashMove {
+            item_id: 3,
+            from: StashPlace::Inventory(Location::Bag { column: 0, row: 0 }),
+            to: StashPlace::Stash { column: 0, row: 0 },
+        };
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pages[1].max_deposit = Some(0);
+        let deposit = expected(Request::Move {
+            from: Slot { tab: Tab::Backpack, x: 0, y: 0 },
+            to: Slot { tab: Tab::Shared(1), x: 0, y: 0 },
+            count: 0,
+        });
+        assert_eq!(target.gold(&snapshot, GoldTransfer::Deposit, 1), None);
+        assert_eq!(target.movement(&snapshot, request), deposit);
+        assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), deposit);
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pages[1].withdraw_only = true;
+        assert_eq!(target.movement(&snapshot, request), None);
+        assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
+        let rearrange = StashMove { item_id: 2, from: StashPlace::Stash { column: 9, row: 9 }, ..request };
+        assert_eq!(target.movement(&snapshot, rearrange), None);
+        assert!(target.shortcut(&snapshot, &panel.tabs, None, Some(2), true, false).is_some());
+    }
+
+    #[test]
+    fn page_and_gold_are_bound_to_the_visible_grid() {
+        let (snapshot, mut panel) = fixture();
+        let target = Target::current(&snapshot, &panel).unwrap();
+        let tab = Tab::Shared(1);
+        assert_eq!(
+            target.gold(&snapshot, GoldTransfer::Withdraw, 50),
+            expected(Request::Gold { tab, amount: -50 })
+        );
+        assert_eq!(
+            target.gold(&snapshot, GoldTransfer::Deposit, 30),
+            expected(Request::Gold { tab, amount: 30 })
+        );
+        assert_eq!(target.gold(&snapshot, GoldTransfer::Deposit, 31), None);
+        assert_eq!(target.shortcut(&snapshot, &panel.tabs, None, Some(1), true, false), None);
+        assert_eq!(
+            target.shortcut(&snapshot, &panel.tabs, None, Some(2), true, false),
+            expected(Request::Move {
+                from: Slot { tab, x: 9, y: 9 },
+                to: Slot {
+                    tab: Tab::Backpack,
+                    x: 0,
+                    y: 1
+                },
+                count: 0
+            })
+        );
+        assert!(panel.tabs.select(PERSONAL));
+        let personal = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(personal.view, (PERSONAL, 0));
+        assert_eq!(personal.gold(&snapshot, GoldTransfer::Withdraw, 6), None);
+        assert_eq!(
+            personal.shortcut(&snapshot, &panel.tabs, None, Some(1), false, true),
+            expected(Request::Deposit {
+                from: Slot {
+                    tab: Tab::Personal,
+                    x: 9,
+                    y: 9
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn ctrl_material_uses_empty_installed_slot_on_any_page_and_ctrl_shift_overrides_personal() {
+        let (mut snapshot, mut panel) = fixture();
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).materials.clear();
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some("xyz".into());
+        let from = Slot { tab: Tab::Backpack, x: 0, y: 0 };
+        for tab in [SHARED, PERSONAL, 2, 3, 4] {
+            assert!(panel.tabs.select(tab));
+            let target = Target::current(&snapshot, &panel).unwrap();
+            let shortcut = |shift| target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, shift);
+            assert_eq!(shortcut(false), expected(Request::Deposit { from }));
+            if tab == PERSONAL {
+                assert_eq!(
+                    shortcut(true),
+                    expected(Request::Move {
+                        from,
+                        to: Slot { tab: Tab::Personal, x: 0, y: 0 },
+                        count: 0,
+                    })
+                );
+            } else {
+                assert_eq!(shortcut(true), expected(Request::Deposit { from }));
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_nonmaterial_moves_to_selected_grid_and_plain_click_is_not_a_shortcut() {
+        let (mut snapshot, mut panel) = fixture();
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some("abc".into());
+        let target = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, false, false), None);
+        assert_eq!(
+            target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false),
+            expected(Request::Move {
+                from: Slot { tab: Tab::Backpack, x: 0, y: 0 },
+                to: Slot { tab: Tab::Shared(1), x: 0, y: 0 },
+                count: 0,
+            })
+        );
+        assert!(panel.tabs.select(2));
+        let advanced = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(advanced.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
+    }
+
+    #[test]
+    fn advanced_slot_uses_canonical_index_and_shift_uses_backpack() {
+        let (mut snapshot, mut panel) = fixture();
+        assert!(panel.tabs.select(4));
+        let target = Target::current(&snapshot, &panel).unwrap();
+        let click = AdvancedClick {
+            tab: 4,
+            code: "r01".into(),
+            ctrl: false,
+            shift: false,
+        };
+        assert_eq!(
+            target.withdraw(&snapshot, click.clone(), [1, 1]),
+            expected(Request::Move {
+                from: Slot {
+                    tab: Tab::Materials,
+                    x: 0x34,
+                    y: 0x12
+                },
+                to: Slot {
+                    tab: Tab::Backpack,
+                    x: 0,
+                    y: 1
+                },
+                count: 1,
+            })
+        );
+        assert_eq!(
+            target.shortcut(&snapshot, &panel.tabs, Some(3), None, false, true),
+            expected(Request::Deposit {
+                from: Slot {
+                    tab: Tab::Backpack,
+                    x: 0,
+                    y: 0
+                }
+            })
+        );
+        assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
+        assert_eq!(target.withdraw(&snapshot, click.clone(), [10, 4]), None);
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).materials[0].2 = 0;
+        assert_eq!(target.withdraw(&snapshot, click, [1, 1]), None);
+    }
+
+    #[test]
+    fn direct_deposits_reject_sources_outside_the_wire_grid() {
+        let (mut snapshot, mut panel) = fixture();
+        assert!(panel.tabs.select(PERSONAL));
+        let target = Target::current(&snapshot, &panel).unwrap();
+        for (column, row) in [(10, 0), (0, 4)] {
+            let bag = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+            bag.hover.base_code = Some("xyz".into());
+            bag.location = Location::Bag { column, row };
+            assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
+        }
+        for (column, row) in [(10, 0), (0, 10)] {
+            Arc::make_mut(snapshot.stash.as_mut().unwrap()).items[0].location = Location::Bag { column, row };
+            assert_eq!(target.shortcut(&snapshot, &panel.tabs, None, Some(1), false, true), None);
+        }
+    }
+
+    #[test]
+    fn recovered_material_image_with_99_dispatches_one_from_the_new_generation() {
+        let (mut snapshot, mut panel) = fixture();
+        assert!(panel.tabs.select(2));
+        let old = Target::current(&snapshot, &panel).unwrap();
+        let click = AdvancedClick { tab: 2, code: "xyz".into(), ctrl: true, shift: false };
+        let mut image = snapshot.shared_bank.take().unwrap();
+        assert_eq!(Target::current(&snapshot, &panel), None);
+        assert_eq!(old.withdraw(&snapshot, click.clone(), [1, 1]), None);
+        let bank = Arc::make_mut(&mut image);
+        bank.generation += 1;
+        bank.materials = vec![("xyz".into(), 42, 99)];
+        snapshot.shared_bank = Some(image);
+        assert_eq!(old.withdraw(&snapshot, click.clone(), [1, 1]), None);
+        let ready = Target::current(&snapshot, &panel).unwrap();
+        let Some(Action::SharedBank { opened: 4, generation, action }) = ready.withdraw(&snapshot, click, [1, 1]) else {
+            panic!("expected a material withdrawal");
+        };
+        assert_eq!(generation, 78);
+        assert_eq!(
+            action,
+            Request::Move {
+                from: Slot::material(42),
+                to: Slot { tab: Tab::Backpack, x: 0, y: 1 },
+                count: 1,
+            }
+        );
+        let request = d2_gs::stash::Request { nonce: 1, generation, action };
+        assert_eq!(d2_gs::stash::Request::decode(&request.encode().unwrap()).unwrap(), request);
+        assert_eq!(snapshot.shared_bank.as_ref().unwrap().materials[0].2, 99);
+    }
+
+    #[test]
+    fn stale_pending_and_closed_banks_reject_requests() {
+        let (mut snapshot, mut panel) = fixture();
+        let target = Target::current(&snapshot, &panel).unwrap();
+        let tabs = panel.tabs.clone();
+        let send = |snapshot: &Snapshot| target.shortcut(snapshot, &tabs, Some(3), None, false, true);
+        let action = send(&snapshot).unwrap();
+        assert!(action.matches_stash(Some(4), Some(true)));
+        assert!(!action.matches_stash(Some(5), Some(true)));
+        assert!(!action.matches_stash(Some(4), None));
+        panel.set_open(false);
+        assert!(Target::current(&snapshot, &panel).is_none());
+        panel.set_open(true);
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pending = true;
+        assert!(Target::current(&snapshot, &panel).is_none());
+        assert_eq!(send(&snapshot), None);
+        let bank = Arc::make_mut(snapshot.shared_bank.as_mut().unwrap());
+        bank.pending = false;
+        bank.generation += 1;
+        assert_eq!(send(&snapshot), None);
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).generation = 77;
+        Arc::make_mut(snapshot.stash.as_mut().unwrap()).opened += 1;
+        assert_eq!(send(&snapshot), None);
+        snapshot.stash = None;
+        assert!(Target::current(&snapshot, &panel).is_none());
+        assert_eq!(send(&snapshot), None);
+    }
+}

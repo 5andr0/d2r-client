@@ -1,0 +1,2363 @@
+{
+  "schema": "regression-registry/1",
+  "doc": [
+    "Accepted fixes that later changes must not undo. Read by scripts/release_gate.py (gpu.log_assertions) and by",
+    "regression checks that run the listed tests and keep the listed rollback gates reachable.",
+    "tests[]: package, features, filters (libtest name filters), ignored (run --ignored), data (installed|fixture|none),",
+    "verified (the filter matched at least one test on the seeding tree).",
+    "rollback_gates[]: D2R_* env gates whose read path must stay reachable from non-test code.",
+    "retired_gates[]: former rollback gates that were removed on purpose.",
+    "gpu.scenarios: release-gate route scenarios that exercise the fix. gpu.gate_rules: built-in hard-fail rules.",
+    "gpu.inspect: contact-sheet frames for the visual check. gpu.log_assertions[]: {pattern, expect present|absent,",
+    "scenario (null = whole log), advisory (true = warning only until calibrated on a passing build)}.",
+    "Known gaps: the negative-coordinate water and drop sound, highlight and Barbarian ord 31-36 gates have no test;",
+    "the Chaos Sanctuary route has only the move script; the ord32 test is weak."
+  ],
+  "fixes": [
+    {
+      "id": "harro-negative-coord-water",
+      "summary": "Admit water/lava placements in negative-X/Z owner windows (forward_places_in iterates owner_windows).",
+      "area": "Kurast Docks wooden bridge water (Act III)",
+      "rollback_gates": [
+        "D2R_WATER_ALL_OWNER_WINDOWS"
+      ],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "kurast",
+          "lut"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-terrain-zero-normals",
+      "summary": "Replace NaN/zero GR2 vertex normals with area-weighted geometric face normals (no black terrain triangles).",
+      "area": "Bloody Foothills / Shenk ramps (Act V)",
+      "rollback_gates": [
+        "D2R_TERRAIN_ZERO_NORMAL"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "terrain_zero_normal_sanitized_to_geometric_face_normal"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "frigid"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-shrine-water-tint",
+      "summary": "Write water_tint into raw[64..80] (sample 112..128) and carry waterTint1204 through live/native Convert for shrine bowls.",
+      "area": "Health/Mana shrine bowls (Bloody Foothills, all acts)",
+      "rollback_gates": [
+        "D2R_WATER_MESH_TINT"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "water_tint_writes_color_at_sample_112_128"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "lut",
+          "kurast",
+          "pandemonium",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-torch-foliage-withhold",
+      "summary": "Withhold Foliage/TerrainMask groups on models with non-foliage drawables; keep host clutter domain on mixed-biome grass rings.",
+      "area": "Frigid Highlands torches and grass (Act V)",
+      "rollback_gates": [
+        "D2R_ACTOR_WITHHOLD_FOLIAGE",
+        "D2R_CLUTTER_MIXED_HOST"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "tiki_torch_2_withholds_foliage_keeps_standard"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "frigid",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-portal-lift-rotation",
+      "summary": "Town/Red portal VFX rotate once via owner_q and are lifted +2.2 HD above ground.",
+      "area": "Town Portal / Tristram Red Portal (Stony Field)",
+      "rollback_gates": [
+        "D2R_PORTAL_NO_DOUBLE_ROT",
+        "D2R_PORTAL_GROUND_LIFT"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "portal_definition_places_its_program_at_the_object",
+            "portal_hadriel_shrine_statue_facing_regression"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-rof-statue-heads",
+      "summary": "River of Flame knight statue popGroup recomputed live per frame with Z hysteresis.",
+      "area": "River of Flame bridge statues (Act IV)",
+      "rollback_gates": [
+        "D2R_DATA_EVENT_LIVE"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "statue_head_pop_group_turns_and_resets_live"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "river",
+          "pandemonium"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-cross-act-wp-lit",
+      "summary": "Preserve waypoint travel/lit state across UnloadComplete and cross-act ActLoaded; promote WP mode 0->1 on menu open.",
+      "area": "Cross-act waypoint Frigid Highlands -> Cold Plains",
+      "rollback_gates": [
+        "D2R_WP_CROSS_ACT_LIT"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "cross_act_waypoint_travel_keeps_destination_lit_and_menu_promotes",
+            "stash_pick::tests"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "frigid",
+          "rogue",
+          "river"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-ground-drop-gating",
+      "summary": "Gate drop animation/sound on ItemMode::Dropping; no player-focus throwing arc for DropToGround.",
+      "area": "Ground item drops on WP/AOI sync, potion throw, gold drop sounds",
+      "rollback_gates": [
+        "D2R_GROUND_FRESH_MODE",
+        "D2R_DROP_FROM_PLAYER_ARC"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "aoi_on_ground_items_do_not_replay_drop_animation",
+            "ground_pick::tests"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      },
+      "retired_gates": [
+        {
+          "gate": "D2R_ITEM_ONGROUND_DROP_SOUND",
+          "why": "read only by ItemSounds::is_server_drop, which has no non-test caller; the live server_item_live path is gated by D2R_ITEM_GROUND_DROP_SOUND"
+        }
+      ]
+    },
+    {
+      "id": "harro-arcane-void-unbounded",
+      "summary": "Exempt Arcane Sanctuary void from the 12-tile dungeon biome margin cap; non-void dungeons keep the cap.",
+      "area": "Arcane Sanctuary (Act II); Act IV mesa",
+      "rollback_gates": [
+        "D2R_ARCANE_VOID_UNBOUNDED"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "multi_cell_arcane_preset_and_void_resolve_to_arcane_biome",
+            "act4_lava_caps_margin_while_arcane_void_stays_unbounded"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "act_iv_scene_keeps_vfx_and_environment_when_one_plane_is_unsupported"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "pandemonium",
+          "river",
+          "lut"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-shrine-sem2-bool-defaults",
+      "summary": "Install CParticleAttributeDeclaration bool defaults and gate semantic-2 Enabled so Health shrines draw only crimson water.",
+      "area": "Health/Mana shrine water (caves, sewers, catacombs)",
+      "rollback_gates": [
+        "D2R_PVM_BOOL_DEFAULTS",
+        "D2R_PARTICLE_SEM2_ENABLED"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "health_vs_mana_shrine_particles_respect_sem2_enabled"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-shrine-layers-icon",
+      "summary": "Neutral timeline mesh layers on shrines, torso-offset icon centering, cave shrine square ground-quad guard.",
+      "area": "Shrines: Stony Field horn shrine, Cave 1, Sewer 2, desert/stele shrines",
+      "rollback_gates": [
+        "D2R_OBJECT_TIMELINE_LAYERS",
+        "D2R_SHRINE_ICON_TORSO_OFFSET"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "neutral_timeline_layer_mask_enables_shrine_skulls_and_banners",
+            "cave_shrines_withhold_square_ground_quads"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "shrine_icon_torso_offset_centers_over_stele_and_desert_shrines"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-critter-flight-audio",
+      "summary": "Ambient critter winged flight arcs and monsounds/sounds.txt 3D critter audio.",
+      "area": "Ambient critters: Lut Gholein beetles, Sewers bats/rats, Cave 1",
+      "rollback_gates": [
+        "D2R_CRITTER_FLIGHT",
+        "D2R_CRITTER_SOUNDS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "ambient_critters::tests"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "installed_critter_kinds_load_without_withheld"
+          ],
+          "ignored": true,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "lut"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-critter-squish-decals",
+      "summary": "Critter squish Diablo_Decal programs feed terrain blood decals; death clip timing and no-death critters go straight to Dead.",
+      "area": "Trampled critters (Sewers, caves)",
+      "rollback_gates": [
+        "D2R_CRITTER_SPLATTER_FX"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "monfx"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "ambient_critters"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "installed_critter_squish_decals_emit_samples"
+          ],
+          "ignored": true,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-object-mode-layers-doors",
+      "summary": "Per-mode SetSingleMeshLayerVisibility layer masks for object timelines and hideAllMeshWhenInOpenedMode doors (integration fix: Arc group1 bind in masked Standard record path).",
+      "area": "Doors/chests/racks open state, Cairn Stones, Act II desert doors",
+      "rollback_gates": [
+        "D2R_OBJECT_TIMELINE_LAYERS",
+        "D2R_HIDE_OPENED_DOOR"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "mode_timeline_layers_and_hide_open_unit",
+            "object_pick"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "object_pick"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "lut",
+          "frigid",
+          "wsk"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-pvm-decl-defaults",
+      "summary": "Install missing float/int CParticleAttributeDeclaration defaults (LightPosition, ObjectState) for object particles.",
+      "area": "Shrine/fountain object lights (Catacombs)",
+      "rollback_gates": [
+        "D2R_PVM_DECL_DEFAULTS",
+        "D2R_PVM_BOOL_DEFAULTS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "installed_casc_object_defaults_and_mode_layers"
+          ],
+          "ignored": true,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-act5-snow",
+      "summary": "Act V uses original snow.particles weather; omitted ExportedType float default fixed in PVM bind.",
+      "area": "Harrogath / Act V snow weather",
+      "rollback_gates": [
+        "D2R_SNOW",
+        "D2R_PVM_DECL_DEFAULTS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "act5_selects_snow_weather_program"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-particles",
+          "features": "",
+          "filters": [
+            "env_weather_camp_particles_audit"
+          ],
+          "ignored": true,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "frigid"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-multi-building-wall-fade",
+      "summary": "Match walls to nearest VisualDataBox per building; skip floorModel props without FadeTarget.",
+      "area": "Lut Gholein palace, Kurast, Travincal, Harrogath roofs/walls",
+      "rollback_gates": [
+        "D2R_WALL_BOX_MATCH",
+        "D2R_WALL_NO_FLOOR"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "multi_building_wall_target_matching_and_numeric_tid"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "kurast",
+          "lut"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-warp-dest-highlight",
+      "summary": "Disambiguate multi-destination warps from DS1 Vis slots and add additive doorway hover highlight.",
+      "area": "Warp doorways (Palace Cellar, WSK, Spider Forest, Kurast temples)",
+      "rollback_gates": [
+        "D2R_WARP_VIS_DEST",
+        "D2R_WARP_HIGHLIGHT"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "multi_destination_duplicate_warp_class_disambiguates_labels",
+            "act5_split_direction_warp_pick_boxes_preserve_left_and_right"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "installed_all_acts_warp_edges_resolve_localized_labels"
+          ],
+          "ignored": true,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "warp_doorway_highlight_selects_only_doorway_mesh"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "wsk",
+          "kurast"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-object-hover-highlight",
+      "summary": "Additive depth-Equal highlight pass for hovered world objects (camp and server objects).",
+      "area": "Hovered chests/caskets/waypoints (Catacombs 2, Harrogath)",
+      "rollback_gates": [
+        "D2R_OBJ_HIGHLIGHT"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "door_live_feeds_and_highlight_bank",
+            "door_pose_variants_are_shared_by_pose"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "rogue",
+          "river",
+          "frigid",
+          "wsk"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-extra-containers",
+      "summary": "SubClass 0/128 breakables, racks, secret doors tracked by door_pick with hover labels.",
+      "area": "Barrels/urns/racks/caskets Acts I-V",
+      "rollback_gates": [
+        "D2R_EXTRA_CONTAINERS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "extra_containers_cover_breakables_racks_and_automap_with_zero_overlap"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "lut",
+          "kurast",
+          "pandemonium",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-frustum-object-lights",
+      "summary": "Acts I-V frustum point-light culling with camera-axis sort, plus authored object point lights.",
+      "area": "Halls of Pain, WSK2, Harrogath flags; dungeons with many torches",
+      "rollback_gates": [
+        "D2R_VISIBLE_LIGHTS",
+        "D2R_OBJ_LIGHTS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "visible_lights_cull_and_sort_by_camera_axis_and_object_lights",
+            "river_lights"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "wsk"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-automap-landmarks",
+      "summary": "Preload objects.txt AutoMap landmark cels and emit live automap icons from DoorDefinition::automap.",
+      "area": "Automap landmarks (wells, quest chests, town)",
+      "rollback_gates": [
+        "D2R_AUTOMAP_LANDMARKS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "automap_marks::"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "frigid",
+          "wsk"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-quest-objects-refill",
+      "summary": "Quest object single ownership/labels and shrine/well refill respawn with 0x0E 3|0x15 parity.",
+      "area": "Quest objects; shrine/well refill (Stony Field, wells)",
+      "rollback_gates": [
+        "D2R_QUEST_OBJECT_PARITY",
+        "D2R_SHRINE_WELL_REFILL",
+        "D2R_OBJECT_REFILL_RESPAWN"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "door_well_refill_roundtrip_and_message_0x15",
+            "portal_quest_parity_and_shrine_well_refill_roundtrip"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-server-object-lights",
+      "summary": "Authored point lights on unbound server objects (Malus), extinguished on hide/despawn; entity_torso part targeting.",
+      "area": "Horadric Malus (Monastery Barracks), Colossal Altar (Arreat Summit)",
+      "rollback_gates": [
+        "D2R_SERVER_OBJ_LIGHTS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "server_object_point_lights_and_torso_entity_name",
+            "bank_definition_paths_and_root_world"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-act5-lava",
+      "summary": "Lava host and lava FX generalized to Act V Hell portals 125..127.",
+      "area": "Abaddon / Pit of Acheron / Infernal Pit (Act V)",
+      "rollback_gates": [
+        "D2R_ACT5_LAVA"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "act5_lava_portals_enabled"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath",
+          "frigid"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-rotated-reflective-planes",
+      "summary": "Retain horizontal rotated/scaled reflective planes in all three classify paths; plane disk memo version bumped.",
+      "area": "Kurast Docks water, Durance blood moats, Crystalline Passage ice",
+      "rollback_gates": [
+        "D2R_ROTATED_PLANES",
+        "D2R_PIECE_PLANES_FAST",
+        "D2R_PIECE_PLANES_DIRECT",
+        "D2R_PLANES_PAR",
+        "D2R_PLANE_DISK_MEMO"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "horizontal_rotated_and_scaled_reflective_planes_retained_in_hybrid_plan",
+            "rotated_planes_same_in_all_classify_paths",
+            "plane_disk_memo_uses_v2_filename"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "map_pieces"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "kurast"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-native-dumps",
+      "summary": "Frame dumps open a borderless native 1920x1080 window when a dump folder and D2R_WINDOW_SIZE are set.",
+      "area": "cpu-only",
+      "rollback_gates": [
+        "D2R_DUMP_NATIVE"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "native_dump_covers_a_1920x1080_monitor"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-drop-origin-ray",
+      "summary": "Dropped item flight starts at the dropper's drawn unit-ray position and lands on the correct floor height.",
+      "area": "Item drops on stairs/bridges/raised floors",
+      "rollback_gates": [
+        "D2R_DROP_ORIGIN_RAY"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-core",
+          "features": "map-viewer",
+          "filters": [
+            "unit_ray"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "drop_physics_smooth_arc_landing_and_settled_gleam",
+            "ground_actors"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-automap-portal-cross",
+      "summary": "Town Portal / Red Portal automap mark uses classic units.sprite frame 7 in shrine colour.",
+      "area": "Automap portal markers (Stony Field)",
+      "rollback_gates": [
+        "D2R_AUTOMAP_PORTAL_CROSS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "classic_portal_marks_town_and_red_portals_with_the_shrine_cross"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "harro-object-item-titles",
+      "summary": "Selectable objects missing from objects.json get titles from installed item/monster strings.",
+      "area": "Object hover titles (misc objects)",
+      "rollback_gates": [
+        "D2R_OBJECT_ITEM_LABELS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "item_and_monster_strings_title_objects_outside_objects_json"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "harro-chaos-route",
+      "summary": "Scripted BossNav route aims at the fixed Chaos Sanctuary entry from levels.txt 108.",
+      "area": "Scripted route River of Flame -> Chaos Sanctuary (test driver)",
+      "rollback_gates": [
+        "D2R_MOVE_CHAOS_GOAL"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "move_script"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "river",
+          "chaos"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "loadperf-caster-prez-stamps-validate",
+      "summary": "Dynamic-offset caster bind group, group-0-only Standard depth prepass, fast stamps dedup, parallel prepare validate.",
+      "area": "Shadows/depth in all acts; Act III join stamps",
+      "rollback_gates": [
+        "D2R_CASTER_DYN_BG",
+        "D2R_STD_PREZ_GROUP0",
+        "D2R_STAMPS_FAST_DEDUP",
+        "D2R_PREP_PAR_VALIDATE"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "stamps_fast_matches_legacy_exact",
+            "prep_par_validate_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-map",
+          "features": "map-viewer",
+          "filters": [
+            "caster_dyn_bg_gate_and_offset_alignment",
+            "std_prez_group0_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "kurast",
+          "lut",
+          "rogue",
+          "pandemonium",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "loadperf-group1-dedup-multipack-warmpool",
+      "summary": "Standard/AlphaThreshold group-1 dedup and dynamic group 0, multi-bucket palette pack, cow stage fast path, bounded warm pool, composite grass SHA.",
+      "area": "Acts I-V movement/load; roof shadows; alpha-tested foliage",
+      "rollback_gates": [
+        "D2R_STD_GROUP1_DEDUP",
+        "D2R_AT_DYN_BG",
+        "D2R_PALETTE_MULTIPACK",
+        "D2R_COW_STAGE_FAST",
+        "D2R_WARM_POOL",
+        "D2R_GRASS_COMPOSITE_SHA"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "grass_composite_sha_memoizes_shared_suffix",
+            "warm_pool_for_each_exact_coverage"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-map",
+          "features": "map-viewer",
+          "filters": [
+            "std_group1_dedup_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "multipack_equals_per_mesh_buffers"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-scene",
+          "features": "map-viewer",
+          "filters": [
+            "at_dyn_bg_offsets_and_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "lut",
+          "kurast",
+          "pandemonium",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "loadperf-player-gpuskin-upload",
+      "summary": "Player GPU skinning with async pose worker, post fast staging, non-blocking upload, warm skip of cached models/textures.",
+      "area": "Player skinning everywhere; Acts II-V join",
+      "rollback_gates": [
+        "D2R_PLAYER_GPUSKIN",
+        "D2R_POST_FAST",
+        "D2R_UPLOAD_NO_HOL",
+        "D2R_WARM_SKIP_CACHED"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "warm_skip_cached_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-map",
+          "features": "map-viewer",
+          "filters": [
+            "upload_no_hol_gate_and_progress"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-display",
+          "features": "map-viewer",
+          "filters": [
+            "post_fast_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "player_gpuskin_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "loadperf-terrain-cache-shadow-fast",
+      "summary": "Terrain compute base-array cache, cast-ahead skip of live textures, parallel prepare_renderer, fast shadow staging.",
+      "area": "Roof shadows; Acts II-V join",
+      "rollback_gates": [
+        "D2R_TC_BASE_CACHE",
+        "D2R_CAST_AHEAD_SKIP_LIVE",
+        "D2R_PREP_PAR_RENDERER",
+        "D2R_SHADOW_RECORD_FAST"
+      ],
+      "tests": [
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "fast_sha256_matches_full_write_to_bit_for_bit",
+            "prep_par_renderer_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "shadow_record_fast_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "cast_ahead_skip_live_gate"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "palette_rows_match_palette_bytes"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "loadperf-image-share-object-caches",
+      "summary": "Start image share, staged owner fast index, object bounds cache, pre-object dirty tracking, fast packet resolve, lava/water reflection fast path.",
+      "area": "Acts I-V movement/load; object picking; lava/water reflections",
+      "rollback_gates": [
+        "D2R_START_IMAGE_SHARE",
+        "D2R_STAGED_GROUP_FAST",
+        "D2R_OBJECT_BOUNDS_CACHE",
+        "D2R_PRE_OBJECT_DIRTY",
+        "D2R_PREP_FAST_RESOLVE",
+        "D2R_REFL_LAVA_FAST"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "object_bounds_cache_gate_and_bits"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-scene",
+          "features": "map-viewer",
+          "filters": [
+            "refl_lava_fast_gate_and_visibility"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "start_image_share_gate_and_guard",
+            "pre_object_dirty_rebind_cache",
+            "ground_snapshot_follows_floor_arcs"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-actor",
+          "features": "map-viewer",
+          "filters": [
+            "drawn_rows_bounds_screen_rect_and_staged_owners"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-map",
+          "features": "",
+          "filters": [
+            "prep_fast_resolve_binary_search_and_hex"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "lut",
+          "kurast",
+          "pandemonium",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-tooltip-statspend-labelmode",
+      "summary": "Item tooltip viewport fit, Ctrl/Shift stat spend counts, live Options Item Label Display.",
+      "area": "Item tooltips, Character sheet stat spend, Options",
+      "rollback_gates": [
+        "D2R_TOOLTIP_FIT",
+        "D2R_SHIFT_STAT_SPEND",
+        "D2R_LIVE_ITEM_LABEL_MODE"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "stat_spend_modifiers_and_options_item_label_display"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "tall_tooltip_fits_viewport_and_low_durability_tints"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-options",
+          "features": "",
+          "filters": [
+            "gameplay"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-waypoint-immunities-pause",
+      "summary": "Waypoint click-outside, monster immunity masks on the target bar, pause clean resume, stash tab polish.",
+      "area": "Waypoint/Stash panels, monster name bar, pause menu",
+      "rollback_gates": [
+        "D2R_WAYPOINT_CLICK_OUTSIDE",
+        "D2R_MONSTER_IMMUNITIES",
+        "D2R_PAUSE_CLEAN_RESUME",
+        "D2R_STASH_TAB_POLISH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "waypoint_pause_resume_and_monster_immunities"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-assets",
+          "features": "",
+          "filters": [
+            "monster_immunities_mask_applies_umods_and_two_immunity_cap"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "monster_target",
+            "stash_panel"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "river"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-autogold-labels-party",
+      "summary": "Immunity bar spacing, Party click-outside, live Auto-Gold Pickup, crowded ground-label stacking, Controls capture polish.",
+      "area": "Auto-Gold pickup, ground labels, Party panel, Controls rebind",
+      "rollback_gates": [
+        "D2R_MONSTER_IMMUNITIES",
+        "D2R_PARTY_CLICK_OUTSIDE",
+        "D2R_AUTO_GOLD_PICKUP",
+        "D2R_CLIENT_GROUND_LABEL_STACK",
+        "D2R_CONTROLS_CAPTURE_POLISH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "auto_gold_party_click_outside_and_controls_rebind_persistence",
+            "ground_pick::"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "monster_target",
+            "ground_labels"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-options",
+          "features": "",
+          "filters": [
+            "gameplay"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "movement-globe-zoom-difficulty",
+      "summary": "HUD globe pin, zoom-accurate picking, difficulty modal keys, trade safety.",
+      "area": "Lower HUD globes, camera zoom picking, difficulty select",
+      "rollback_gates": [
+        "D2R_HUD_GLOBE_PIN",
+        "D2R_ZOOM_POLISH",
+        "D2R_DIFFICULTY_KEYS"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "hud_globe_pin_zoom_projection_difficulty_keys_and_trade_safety"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "playtest_hud",
+            "play_difficulty"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "movement-bestiary-swap-altenter",
+      "summary": "Bestiary Esc/orbit UX, weapon swap sync, Ctrl quick-move guard, Alt+Enter, resize reflow, disconnect cleanup.",
+      "area": "Bestiary, weapon swap, Alt+Enter / resize, Save & Exit",
+      "rollback_gates": [
+        "D2R_BESTIARY_ORBIT_UX",
+        "D2R_PAUSE_CLEAN_RESUME",
+        "D2R_CTRL_QUICK_MOVE",
+        "D2R_ALT_ENTER",
+        "D2R_RESIZE_REFLOW",
+        "D2R_DISCONNECT_CLEANUP"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "bestiary_weapon_swap_ctrl_guard_resize_and_disconnect"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "bestiary_escape_clears_search_and_isolates_hotkeys"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "movement-automap-skilltree-belt",
+      "summary": "Automap V minimap toggle, Skill Tree spend guard, picker clean close, merc potion guard, belt UX polish.",
+      "area": "Automap/minimap, Skill Tree, skill picker, Belt",
+      "rollback_gates": [
+        "D2R_AUTOMAP_MINIMAP_V",
+        "D2R_SKILL_TREE_SPEND_GUARD",
+        "D2R_PICKER_CLOSE_CLEAN",
+        "D2R_MERC_POTION_GUARD",
+        "D2R_BELT_UX_POLISH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "automap_v_toggle_picker_clean_close_and_belt_ux",
+            "merc_potion_guard_blocks_dead_missing_or_zero_life_hireling",
+            "belt_pointer_reset_hover_clears_transient_popup_and_press",
+            "automap_tab_toggle_shift_m_layout_cycle_and_pan_gates"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "skill_tree_spend_guard_blocks_locked_zero_point_maxed_and_prereq_unmet"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-questalert-wp-merc",
+      "summary": "Quest Alert UX, waypoint click-outside press consumption, Mercenary panel safety.",
+      "area": "Quest Alert, Waypoint menu, Mercenary panel",
+      "rollback_gates": [
+        "D2R_QUEST_ALERT_UX",
+        "D2R_WAYPOINT_CLICK_OUTSIDE",
+        "D2R_MERC_PANEL_SAFETY"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "quest_alert_waypoint_outside_and_merc_safety"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "river"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-vendor-stash-options",
+      "summary": "Vendor repair RMB, vendor QoL guards, stash tab polish, Options clean close.",
+      "area": "Vendor repair/sell, Stash, Options close",
+      "rollback_gates": [
+        "D2R_VENDOR_REPAIR_RMB",
+        "D2R_VENDOR_QOL",
+        "D2R_STASH_TAB_POLISH",
+        "D2R_OPTIONS_CLEAN_CLOSE"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "vendor_repair_rmb_stash_modal_and_options_clean_close",
+            "quest_sell_guard_and_shift_rmb_full_belt_or_low_gold_refusal"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "vendor_panel",
+            "stash_panel"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-shiftstand-corpse-resist",
+      "summary": "Shift stand-still clean release, loot-over-corpse priority, Character Sheet resist colours, full-inventory pickup guard.",
+      "area": "Shift stand still, loot on corpses, Character Sheet resistances, full inventory",
+      "rollback_gates": [
+        "D2R_SHIFT_STAND_CLEAN",
+        "D2R_GROUND_CORPSE_PRIORITY",
+        "D2R_CHARSHEET_RESIST_COLOR",
+        "D2R_GROUND_FULL_INV_GUARD"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "movement_charsheet_and_ground_loot",
+            "corpse_priority_full_bag_guard_and_auto_gold_zero_ghost_labels"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-ui",
+          "features": "gpu",
+          "filters": [
+            "resistance_color_coding_gold_red_white_and_caps"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "movement-shiftcompare-keynav",
+      "summary": "Shift-compare tooltips, wheel skill-cycle guard, Quick Cast safety, realm keyboard navigation.",
+      "area": "Item compare tooltips, Quick Cast, wheel skill cycle, Character Select/Lobby",
+      "rollback_gates": [
+        "D2R_SHIFT_COMPARE_TIP",
+        "D2R_REALM_KEYNAV_POLISH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "shift_compare_targets_and_wheel_guard",
+            "quick_cast_guard_tests"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-conviction-levelup-monsounds",
+      "summary": "Conviction target overlay, hireling level-up sound/VFX, monster Init loop voices owned and stopped.",
+      "area": "Conviction overlay, hireling level-up, monster loop sounds",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "levelup_shrines_curses_auras_and_monsounds_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "unique_enchant_death_and_init_loop_guard",
+            "unit_overlay_visual",
+            "state_overlays"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "installed_unit_overlay_plans_all_resolve",
+            "enchant",
+            "curse"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-bosses-footsteps-town-audio",
+      "summary": "Boss VFX/audio parity, connected hero footsteps, town-service sounds.",
+      "area": "Boss VFX, footsteps, town services",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "bosses_items_footsteps_and_town_services_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "trap"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-hireling-knockback-anims",
+      "summary": "Hireling VFX/audio, player knockback/hit voices, zombie neck, core monster anim bindings.",
+      "area": "Hireling VFX/audio, knockback, zombie neck",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "hirelings_block_impacts_voices_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "hireling_vfx_and_core_monster_anim_bindings",
+            "kind_load_follows_mode_flags"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "monster_pack_missiles_excludes_dummy_and_includes_bosses"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-states-gear-corpses",
+      "summary": "State tints and fade, gear slots, corpse and boss death VFX/audio.",
+      "area": "Tints, fade, gear slots, boss deaths",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "states_gear_corpses_bosses_audio_audit"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "states_gear_corpses_and_boss_vfx_parity"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-missiles-enchants-summons",
+      "summary": "Monster missiles, enchants, auras and summons VFX/audio parity.",
+      "area": "Monster missiles, auras, summons",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "monsters_enchants_auras_summons_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "monster_missiles_enchants_auras_and_summons_parity"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-npc-voices-music-breakpoints",
+      "summary": "NPC voices, area music/ambience, breakpoint-synced cues and channel teardown.",
+      "area": "NPC voices, area music, breakpoints",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "npcs_136_areas_breakpoints_and_channels_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "areas_channels_and_breakpoints_vfx_parity"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-audio",
+          "features": "",
+          "filters": [
+            "tables",
+            "music",
+            "items"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-statsound-remote-whirlwind",
+      "summary": "Stat point spend UI sound and one owned 3D Whirlwind voice per remote player.",
+      "area": "Stat point spend sound; other players' Whirlwind",
+      "rollback_gates": [
+        "D2R_CLIENT_UI_SOUNDS",
+        "D2R_REMOTE_WHIRLWIND_SOUND"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "items_ui_remote_whirlwind_and_multistage_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "remote_whirlwind_starts_mid_spin_and_keeps_one_voice_per_unit",
+            "remote_whirlwind_stops_on_state_end_and_restarts_while_spinning",
+            "remote_whirlwind_stops_on_unit_removal_and_act_load",
+            "remote_whirlwind_without_state_plays_the_clip_once",
+            "ui_sounds"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-whirlwind-end-latch",
+      "summary": "No Whirlwind sound restart at the local spin end while the state lingers.",
+      "area": "Local Whirlwind spin end",
+      "rollback_gates": [
+        "D2R_WHIRLWIND_END_LATCH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "whirlwind_owner_end_is_not_restarted_by_the_lingering_state"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-leap-attack-landing",
+      "summary": "Leap Attack lands past the target like the server; stale render tests updated.",
+      "area": "Leap Attack landing",
+      "rollback_gates": [
+        "D2R_LEAP_ATTACK_LANDING"
+      ],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "leap_attack_lands_past_the_target_like_the_server"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        },
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "hd_missile_names",
+            "fire_bolt_deferred_schedule_uses_classic_action_with_the_hd_marker_as_fallback"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "barb-greeting-fold",
+      "summary": "Fold the ord36 NPC greeting table into the classic greeting row lookup.",
+      "area": "Town NPC greeting",
+      "rollback_gates": [],
+      "tests": [
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "acts1_to_5_npc_greeting_rows",
+            "wire_greeting_follows_the_classic_flags",
+            "npcs_136_areas_breakpoints_and_channels_48k_pcm"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "int-sem2-fast-convert",
+      "summary": "Port the semantic-2 Enabled gate into the default fast convert_rows_fast path; refresh test fixtures (ground_pick mode/pet, on_demand 3-tuple, objfx version).",
+      "area": "Health/Mana shrine water",
+      "rollback_gates": [
+        "D2R_PARTICLE_SEM2_ENABLED"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-skills",
+          "features": "map-viewer",
+          "filters": [
+            "health_vs_mana_shrine_particles_respect_sem2_enabled",
+            "hireling_vfx_and_core_monster_anim_bindings"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "object_effect_switches_and_host_state_transition"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": true
+        },
+        {
+          "package": "d2r-client",
+          "features": "world",
+          "filters": [
+            "ground_pick::"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [],
+        "note": "not on the release gate route"
+      }
+    },
+    {
+      "id": "playtest-dyn-offset-bind-group",
+      "summary": "wgpu: dynamic-offset bind group set on a pipeline without a dynamic layout (D2R_CASTER_DYN_BG path); freezes on waypoint travel, River of Flame, huts.",
+      "area": "Waypoint travel; River of Flame; Rogue Encampment, Lut Gholein and Harrogath roofed buildings",
+      "rollback_gates": [
+        "D2R_CASTER_DYN_BG"
+      ],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "river",
+          "pandemonium",
+          "rogue",
+          "harrogath",
+          "lut"
+        ],
+        "gate_rules": [
+          "wgpu-validation",
+          "frame-watchdog"
+        ],
+        "inspect": [
+          "river.arrived",
+          "rogue.roof1-shot",
+          "harrogath.hut-inside",
+          "lut.roof1-shot"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-act4-walk-loadscreen",
+      "summary": "Loading screen shown while walking in Act IV without a level change.",
+      "area": "Pandemonium Fortress walk",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "pandemonium"
+        ],
+        "gate_rules": [
+          "loadscreen-without-level-change"
+        ],
+        "inspect": [],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-torch-foliage-withhold-bypassed",
+      "summary": "harro Batch 21 tiki-torch foliage withhold bypassed after the merge (jagged dark polygons).",
+      "area": "Frigid Highlands torches (Act V)",
+      "rollback_gates": [
+        "D2R_ACTOR_WITHHOLD_FOLIAGE"
+      ],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "frigid"
+        ],
+        "gate_rules": [],
+        "inspect": [
+          "frigid.player-shot"
+        ],
+        "log_assertions": [
+          {
+            "pattern": "WITHHELD: technique (FoliageMaterial|TerrainMaskMaterial) requires cutout",
+            "expect": "present",
+            "advisory": true,
+            "scenario": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "playtest-frigid-player-not-drawn",
+      "summary": "Player not drawn in Frigid Highlands.",
+      "area": "Frigid Highlands (Act V)",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "frigid"
+        ],
+        "gate_rules": [],
+        "inspect": [
+          "frigid.player-shot"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-chests-not-clickable",
+      "summary": "Stash and outdoor chests do not respond to clicks.",
+      "area": "Rogue Encampment stash; outdoor chests",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "frigid",
+          "wsk"
+        ],
+        "gate_rules": [
+          "stash-not-clickable",
+          "stash-no-server-open",
+          "chest-no-server-operate"
+        ],
+        "inspect": [
+          "rogue.bank-shot",
+          "frigid.chest-shot"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-item-drop-animation",
+      "summary": "Dropped items appear at rest without the drop/flip clip.",
+      "area": "Item drop (Rogue Encampment)",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "gate_rules": [
+          "drop-no-server-ground-or-no-drop-clip"
+        ],
+        "inspect": [
+          "rogue.drop-f1"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-minimap-doubled-markers",
+      "summary": "Minimap landmarks drawn twice.",
+      "area": "Minimap (Rogue Encampment)",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "gate_rules": [],
+        "inspect": [
+          "rogue.map-shot"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-actor-depth",
+      "summary": "Check that the Pandemonium Fortress gargoyle covers the player's feet. Check player depth behind and in front of the Blood Moor cottage outside the Rogue Encampment.",
+      "area": "Pandemonium Fortress gargoyle by the brazier south of the spawn; Rogue Encampment roofed building",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "pandemonium",
+          "rogue"
+        ],
+        "gate_rules": [],
+        "inspect": [
+          "pandemonium.depth-gargoyle-shot",
+          "pandemonium.depth-gargoyle2-shot",
+          "rogue.depth-behind-shot",
+          "rogue.depth-front-shot"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "playtest-movement-drift",
+      "summary": "Hero drifts / 0x5F corrections after stopping.",
+      "area": "All towns",
+      "rollback_gates": [],
+      "tests": [],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "pandemonium",
+          "harrogath",
+          "lut",
+          "kurast"
+        ],
+        "gate_rules": [
+          "drift-after-stop"
+        ],
+        "inspect": [],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "camp-weighted-clutter-depth",
+      "summary": "Exclude opaque depth ties from weighted clutter shading on both vertex layouts.",
+      "area": "Outdoor clutter",
+      "rollback_gates": [
+        "D2R_CLUTTER_STRICT_DEPTH"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "map_clutter_draw::clutter_weighted_depth_tests::weighted_clutter_excludes_equal_depth_on_both_layouts",
+            "map_clutter_draw::clutter_weighted_depth_tests::rollback_restores_region_default_and_only_changes_depth_compare"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": true
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "camp-weed-backface-cull",
+      "summary": "Cull upright weed card back faces in Act I outdoors while preserving ground mats and explicit face diagnostics.",
+      "area": "Rogue Encampment and Act I outdoor weeds",
+      "rollback_gates": [
+        "D2R_CLUTTER_WEED_BACKFACE_CULL"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render",
+          "features": "map-viewer",
+          "filters": [
+            "map_clutter_draw::weed_backface_tests::installed_decorator_blades_and_mats_are_distinct_at_each_lod",
+            "map_clutter_draw::weed_backface_tests::rollback_and_explicit_face_diagnostics_keep_material_semantics",
+            "map_clutter_draw::weed_backface_tests::"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": false
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue"
+        ],
+        "log_assertions": []
+      }
+    },
+    {
+      "id": "camp-region-foliage-cull",
+      "summary": "Select face culling per placed foliage part and mirrored transform across depth, opaque and weighted passes.",
+      "area": "Placed foliage in Act I and Harrogath",
+      "rollback_gates": [
+        "D2R_FOLIAGE_CULL"
+      ],
+      "tests": [
+        {
+          "package": "d2r-render-scene",
+          "features": "map-viewer",
+          "filters": [
+            "map_binder::region_foliage_tests::resolves_each_binding_without_using_shadow_mask",
+            "map_foliage_gpu::region_foliage_pipeline_selection"
+          ],
+          "ignored": false,
+          "data": "fixtures",
+          "verified": false
+        },
+        {
+          "package": "d2r-render-scene",
+          "features": "map-viewer",
+          "filters": [
+            "map_binder::region_foliage_tests::installed_act_one_weed_bindings"
+          ],
+          "ignored": false,
+          "data": "installed",
+          "verified": false
+        }
+      ],
+      "gpu": {
+        "scenarios": [
+          "rogue",
+          "harrogath"
+        ],
+        "log_assertions": []
+      }
+    }
+  ]
+}

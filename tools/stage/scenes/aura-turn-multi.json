@@ -1,0 +1,39 @@
+{
+  "stage": 1,
+  "name": "aura-turn-multi",
+  "title": "Aura turn: one aura's overlays at a time per unit, 2 s each",
+  "# what": "aura-turn 1212: units holding several states.txt aura states show one state's overlays at a time and hand over every 2 s (next higher held state id, else the lowest)",
+  "# source": "The scene assumes 50 updates at 25 Hz per overlay turn (2 s). D2R timing remains unverified.",
+  "# states": "states.txt rows: 26 shout, 32 battleorders, 33 might, 51 battlecommand, 147 barbs, 148 wolverine, 149 oaksage, 157 quickness",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 16000,
+  "hero": {"class": "paladin", "at": [0, 0]},
+  "units": [
+    {"id": "pal", "player": "paladin", "name": "Pal", "at": [-5, 3]},
+    {"id": "druid", "player": "druid", "name": "Druid", "at": [5, 3]},
+    {"id": "fallen", "monster": 19, "at": [4, -4]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "hero", "state": 33},
+    {"at_ms": 1100, "unit": "hero", "state": 148},
+    {"at_ms": 1000, "unit": "pal", "state": 33},
+    {"at_ms": 1100, "unit": "pal", "state": 32},
+    {"at_ms": 1100, "unit": "pal", "state": 149},
+    {"at_ms": 1100, "unit": "pal", "state": 157},
+    {"at_ms": 1000, "unit": "druid", "state": 147},
+    {"at_ms": 1100, "unit": "druid", "state": 157},
+    {"at_ms": 1000, "unit": "fallen", "state": 26},
+    {"at_ms": 1100, "unit": "fallen", "state": 32},
+    {"at_ms": 1100, "unit": "fallen", "state": 51},
+    {"at_ms": 13000, "unit": "pal", "state": 32, "on": false},
+    {"at_ms": 13000, "unit": "pal", "state": 149, "on": false},
+    {"at_ms": 13000, "unit": "pal", "state": 157, "on": false}
+  ],
+  "labels": [
+    {"text": "Aura turn (aura-turn 1212): one aura's overlays per unit, handing over every 2 s - offline effect stage"},
+    {"from_ms": 0, "to_ms": 1000, "text": "No states yet"},
+    {"from_ms": 1000, "to_ms": 13000, "text": "Hero: Might 33 + Wolverine 148 | Pal: Might 33, BO 32, Oak Sage 149, Quickness 157 | Druid: Barbs 147, Quickness 157 | Fallen: Shout 26, BO 32, BC 51"},
+    {"from_ms": 13000, "to_ms": 16000, "text": "Pal: BO, Oak Sage and Quickness end at 13.0 s; Might stays shown"}
+  ]
+}

@@ -1,0 +1,52 @@
+{
+ "#": "Northwest route through the third hunt. Stop scripted approaches at the first live resolved pair. A seat is an observation trigger only. A gap over five seconds is inconclusive.",
+ "name": "imp-watch",
+ "row": "imp-jumpoff-capture",
+ "label": "Frigid Highlands passive imp and siege beast watch",
+ "character": {
+  "loadout": "../loadouts/act5-barb.json"
+ },
+ "cap": 480,
+ "exit_after_s": 440,
+ "steps": [
+  "start 300 Report",
+  "wp-nav 200 BossNav 0 6",
+  "wp-press 400 WaypointPress",
+  "wp-menu 300 AwaitWaypointMenu",
+  "wp-travel 100 WaypointTravel 111",
+  "arrival 4000 Report",
+  "arrival 4000 Report",
+  "frigid-wp 1500 Shot",
+  "rec-on 200 Rec",
+  "arm 0 ArmImpWatch watch rec-off",
+  "explore1 5000 Walk -30 -20",
+  "beast-near1 300 Hunt siegebeast 10",
+  "beast-watch1 2500 Shot",
+  "beast-watch1b 2500 Shot",
+  "explore2 5000 Walk -30 -20",
+  "beast-near2 300 Hunt siegebeast 10",
+  "beast-watch2 2500 Shot",
+  "beast-watch2b 2500 Shot",
+  "explore3 5000 Walk -20 -30",
+  "beast-near3 300 Hunt siegebeast 10",
+  "beast-watch3 2500 Shot",
+  "beast-watch3b 2500 Shot",
+  "watch 150000 Report",
+  "rec-off 3000 Rec",
+  "rec-close 1500 Report",
+  "leave 500 Leave"
+ ],
+ "env": {
+  "D2R_MOUNT_TRACE": "1",
+  "D2R_MONSTER_MODE_TRACE": "*",
+  "D2R_MOVE_DEADLINE_MS": "412000",
+  "D2R_GATE_UNIT_ESCAPE": "0"
+ },
+ "checks": [
+  {"label": "arrived in the Frigid Highlands", "re": "level Some\\(111\\)", "min": 1},
+  {"label": "one live pair latched", "re": "^imp-watch latch ", "min": 1, "max": 1},
+  {"label": "observation ended once", "re": "^imp-watch end ", "min": 1, "max": 1},
+  {"label": "recording toggled off", "re": "^move script: rec-off: record key toggled", "min": 1, "max": 1},
+  {"label": "normal leave", "re": "^move script: leave: Leave", "min": 1, "max": 1}
+ ]
+}

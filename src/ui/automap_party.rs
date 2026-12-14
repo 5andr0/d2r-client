@@ -1,0 +1,321 @@
+//! Presentation input for already confirmed party automap points.
+
+use super::am::{PARTY_FRAME_COUNT, PartyIcon};
+use crate::party_feed::PartyView;
+use crate::play::movement::others::{OtherLife, OthersView};
+use crate::wire::automap_party::ConfirmedView;
+use crate::world_feed::WorldIdentity;
+use std::collections::BTreeMap;
+
+/// Draw other players (party green, hostile red, neutral white) and the local player's own
+/// corpse (yellow) on the automap using the verified installed `data/hd/global/ui/automap/units.sprite` frames
+/// (`D2R_AUTOMAP_OTHERS=0` restores the previous withheld state).
+pub fn automap_others_on() -> bool {
+    std::env::var("D2R_AUTOMAP_OTHERS").map_or(true, |v| v.trim() != "0")
+}
+
+/// Verified `data/hd/global/ui/automap/units.sprite` frame indices (68x36 crosses):
+/// 0 = local blue (drawn by `automap_draw`), 1 = party green, 2 = own corpse purple/magenta (RGB 253,1,253),
+/// 5 = hostile red, 6 = neutral white, 7 = yellow.
+pub const FRAME_PARTY: u8 = 1;
+pub const FRAME_CORPSE: u8 = 2;
+pub const FRAME_HOSTILE: u8 = 5;
+pub const FRAME_NEUTRAL: u8 = 6;
+
+/// A point publication's world, loaded plan, explicit level and roster revision.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub world: WorldIdentity,
+    /// Borrow the active list returned by `generated::plan_levels` at publication.
+    /// An equal list from another world open has a different identity.
+    pub plan: &'a [(String, [i64; 4])],
+    pub level: u16,
+    pub local_player: u32,
+    pub roster_revision: u64,
+}
+
+impl Scope<'_> {
+    fn matches(self, other: Self) -> bool {
+        !self.plan.is_empty()
+            && std::ptr::eq(self.plan, other.plan)
+            && self.world == other.world
+            && self.level != 0
+            && self.level == other.level
+            && self.local_player == other.local_player
+            && self.roster_revision == other.roster_revision
+    }
+}
+
+pub struct ConfirmedPoint {
+    /// Explicit paired level from the point's owner.
+    pub level: u16,
+    /// Act subtiles. The owner has already retired old player incarnations and points.
+    pub act_subtiles: [u32; 2],
+    /// An installed `units.sprite` frame qualified for this marker by the caller.
+    pub hd_frame: Option<u8>,
+}
+
+/// A frame-local contribution. The point map is keyed by typed roster player GUID.
+pub struct Frame<'a> {
+    pub scope: Scope<'a>,
+    /// Current Show Party Members setting, supplied by the presentation owner.
+    pub show: bool,
+    pub points: &'a BTreeMap<u32, ConfirmedPoint>,
+    /// Players with a primary actor marker on this frame, if such a producer is present.
+    pub primary_players: &'a [u32],
+}
+
+/// The retained retail profile encodes Show Party Members as `AutoMap Party: 1` (default on when absent).
+pub(super) fn show_from_profile(data: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return automap_others_on();
+    };
+    match v.get("AutoMap Party").and_then(serde_json::Value::as_u64) {
+        Some(n) => n == 1,
+        None => automap_others_on(),
+    }
+}
+
+/// A point publication can contribute only to the roster and world it was built for.
+pub(super) fn bind_view<'a>(
+    view: &ConfirmedView,
+    world: WorldIdentity,
+    level: u16,
+    roster: &PartyView,
+    plan: &'a [(String, [i64; 4])],
+) -> Option<(Scope<'a>, BTreeMap<u32, ConfirmedPoint>)> {
+    if plan.is_empty() || view.world != world || level == 0 || view.level != level
+        || view.local != roster.local || view.roster_revision != roster.revision
+        || Some(view.party) != roster.local_party
+    {
+        return None;
+    }
+    let scope = Scope { world, plan, level, local_player: roster.local, roster_revision: roster.revision };
+    let frame = automap_others_on().then_some(FRAME_PARTY);
+    let points = view.points.iter().map(|(&player, &act_subtiles)| {
+        (player, ConfirmedPoint { level, act_subtiles, hd_frame: frame })
+    }).collect();
+    Some((scope, points))
+}
+
+/// Automap icons for live in-view other players and the local player's own corpse from
+/// `OthersView`. Returns `(icons, primary_player_ids)` so out-of-view `party_automap` does not draw a duplicate cross.
+pub(super) fn live_other_icons(
+    others: &OthersView,
+    now_ms: f64,
+    local_player: Option<u32>,
+    roster: Option<&PartyView>,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+) -> (Vec<PartyIcon>, Vec<u32>) {
+    if !automap_others_on() {
+        return (Vec::new(), Vec::new());
+    }
+    let local = local_player.or_else(|| roster.map(|r| r.local));
+    let local_party = roster.and_then(|r| r.local_party);
+    let mut icons = Vec::new();
+    let mut primary = Vec::new();
+    let mut seen_corpses = Vec::new();
+    for (unit, _) in &others.units {
+        let frame = if let Some(owner) = unit.corpse_of {
+            if local == Some(owner) {
+                seen_corpses.push(unit.id);
+                FRAME_CORPSE
+            } else {
+                continue;
+            }
+        } else if unit.life == OtherLife::Dead {
+            continue;
+        } else {
+            let member = roster.and_then(|r| r.members.iter().find(|m| m.player == unit.id));
+            let hostile = member.is_some_and(|m| m.hostile() == Some(true) || m.hostile_to_you() == Some(true));
+            let allied = !hostile && local_party.is_some() && member.is_some_and(|m| m.party == local_party);
+            if hostile {
+                FRAME_HOSTILE
+            } else if allied {
+                FRAME_PARTY
+            } else {
+                FRAME_NEUTRAL
+            }
+        };
+        let plan_hd = project_to_plan(unit.at(now_ms));
+        if plan_hd.iter().all(|v| v.is_finite()) {
+            icons.push(PartyIcon { plan_hd, frame });
+            if unit.corpse_of.is_none() {
+                primary.push(unit.id);
+            }
+        }
+    }
+    for (cid, pos, _) in &others.own_corpses {
+        if seen_corpses.contains(cid) {
+            continue;
+        }
+        let plan_hd = project_to_plan(*pos);
+        if plan_hd.iter().all(|v| v.is_finite()) {
+            icons.push(PartyIcon { plan_hd, frame: FRAME_CORPSE });
+        }
+    }
+    (icons, primary)
+}
+
+/// Return `(plan_hd, player_name)` for EACH own corpse in view
+/// or persisted in the current act, so the overlay draws the red player name centered directly above every
+/// purple/magenta own-corpse cross.
+pub(super) fn own_corpse_plan_labels(
+    others: &OthersView,
+    now_ms: f64,
+    local_player: Option<u32>,
+    roster: Option<&PartyView>,
+    fallback_name: &str,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+) -> Vec<([f32; 2], String)> {
+    if !automap_others_on() {
+        return Vec::new();
+    }
+    let local = local_player.or_else(|| roster.map(|r| r.local));
+    let mut labels = Vec::new();
+    let mut seen_corpses = Vec::new();
+    for (unit, _) in &others.units {
+        let Some(owner) = unit.corpse_of else { continue };
+        if local != Some(owner) {
+            continue;
+        }
+        seen_corpses.push(unit.id);
+        let plan_hd = project_to_plan(unit.at(now_ms));
+        if !plan_hd.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let unit_name = String::from_utf8_lossy(unit.name.split(|&b| b == 0).next().unwrap_or_default());
+        let name = if !unit_name.trim().is_empty() {
+            unit_name.trim().to_owned()
+        } else {
+            fallback_name.to_owned()
+        };
+        if !name.is_empty() {
+            labels.push((plan_hd, name));
+        }
+    }
+    for (cid, pos, raw_name) in &others.own_corpses {
+        if seen_corpses.contains(cid) {
+            continue;
+        }
+        let plan_hd = project_to_plan(*pos);
+        if !plan_hd.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let unit_name = String::from_utf8_lossy(raw_name.split(|&b| b == 0).next().unwrap_or_default());
+        let name = if !unit_name.trim().is_empty() {
+            unit_name.trim().to_owned()
+        } else {
+            fallback_name.to_owned()
+        };
+        if !name.is_empty() {
+            labels.push((plan_hd, name));
+        }
+    }
+    labels
+}
+
+pub(super) fn project(
+    active: Scope<'_>,
+    frame: &Frame<'_>,
+    roster: &PartyView,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+    room_contains: impl Fn(u16, [f32; 2]) -> bool,
+) -> Vec<PartyIcon> {
+    if !frame.show
+        || !active.matches(frame.scope)
+        || roster.local != active.local_player
+        || roster.revision != active.roster_revision
+    {
+        return Vec::new();
+    }
+    let Some(party) = roster.local_party else { return Vec::new() };
+    frame.points.iter().filter_map(|(&player, point)| {
+        let frame_index = point.hd_frame.filter(|&index| index < PARTY_FRAME_COUNT)?;
+        if point.level != active.level
+            || player == active.local_player
+            || frame.primary_players.contains(&player)
+            || !roster.members.iter().any(|m| m.player == player && m.party == Some(party))
+        {
+            return None;
+        }
+        let plan_hd = project_to_plan(point.act_subtiles.map(|n| n as f32));
+        room_contains(point.level, plan_hd).then_some(PartyIcon { plan_hd, frame: frame_index })
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::party_feed::PartyMemberView;
+    use crate::play::movement::others::OthersTracker;
+    use d2_gs::d2gs::{Position, WorldEvent};
+    use d2_gs::movement::ServerMotion;
+    use d2_gs::party_roster::relation;
+
+    #[test]
+    fn live_other_icons_classify_party_hostile_neutral_and_own_corpse() {
+        let mut t = OthersTracker::default();
+        let at = |x, y| Position { x, y };
+        t.observe(&WorldEvent::PlayerAssigned { id: 1, name: b"Local".to_vec(), class: 1, position: at(100, 100) }, Some(1), true, &|_| None, 0);
+        t.observe(&WorldEvent::PlayerAssigned { id: 2, name: b"Ally".to_vec(), class: 3, position: at(110, 100) }, Some(1), true, &|_| None, 0);
+        t.observe(&WorldEvent::PlayerAssigned { id: 3, name: b"Foe".to_vec(), class: 4, position: at(120, 100) }, Some(1), true, &|_| None, 0);
+        t.observe(&WorldEvent::PlayerAssigned { id: 4, name: b"Neutral".to_vec(), class: 0, position: at(130, 100) }, Some(1), true, &|_| None, 0);
+        // Local corpses (ids 5 & 7 — multiple corpses supported!) + peer corpse (id 6)
+        t.observe(&WorldEvent::PlayerAssigned { id: 5, name: b"Local".to_vec(), class: 1, position: at(105, 105) }, Some(1), true, &|_| None, 10);
+        t.observe(&WorldEvent::Motion(ServerMotion::Corpse { player_message: true, assign: true, owner: 1, corpse: 5 }), Some(1), true, &|_| None, 10);
+        t.observe(&WorldEvent::PlayerAssigned { id: 7, name: b"Local".to_vec(), class: 1, position: at(108, 109) }, Some(1), true, &|_| None, 12);
+        t.observe(&WorldEvent::Motion(ServerMotion::Corpse { player_message: true, assign: true, owner: 1, corpse: 7 }), Some(1), true, &|_| None, 12);
+        t.observe(&WorldEvent::PlayerAssigned { id: 6, name: b"Ally".to_vec(), class: 3, position: at(115, 105) }, Some(1), true, &|_| None, 10);
+        t.observe(&WorldEvent::Motion(ServerMotion::Corpse { player_message: true, assign: true, owner: 2, corpse: 6 }), Some(1), true, &|_| None, 10);
+
+        let view = t.publish(&crate::live_items::LiveItems::new(None), true);
+        let roster = PartyView {
+            revision: 1,
+            local: 1,
+            local_party: Some(1),
+            members: vec![
+                PartyMemberView { player: 2, class: 3, name: "Ally".into(), level: 99, party: Some(1), state: None, flags: Some(0), flags_to_you: Some(0), area: None },
+                PartyMemberView { player: 3, class: 4, name: "Foe".into(), level: 99, party: None, state: None, flags: Some(relation::HOSTILE), flags_to_you: Some(0), area: None },
+                PartyMemberView { player: 4, class: 0, name: "Neutral".into(), level: 99, party: None, state: None, flags: Some(0), flags_to_you: Some(0), area: None },
+            ],
+            hardcore: Some(false),
+        };
+        assert_eq!(FRAME_CORPSE, 2, "units.sprite frame 2 is pure purple/magenta own-corpse cross");
+        let (icons, primary) = live_other_icons(&view, 20., Some(1), Some(&roster), |p| p);
+        let frames: Vec<(f32, u8)> = icons.iter().map(|i| (i.plan_hd[0], i.frame)).collect();
+        assert_eq!(frames, vec![
+            (110., FRAME_PARTY),
+            (120., FRAME_HOSTILE),
+            (130., FRAME_NEUTRAL),
+            (105., FRAME_CORPSE),
+            (108., FRAME_CORPSE),
+        ]);
+        let corpse_labels = own_corpse_plan_labels(&view, 20., Some(1), Some(&roster), "Fallback", |p| p);
+        assert_eq!(corpse_labels, vec![([105., 105.], "Local".to_owned()), ([108., 109.], "Local".to_owned())]);
+        // Persisted across 0x0A room unload (resurrect in town), cleared only on the 0x8E assign=false pickup.
+        t.observe(&WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed {
+            unit: d2_gs::monsters::UnitRef { unit_type: 0, id: d2_gs::monsters::ServerUnitId(5) },
+        }), Some(1), true, &|_| None, 25);
+        let after_unload = t.publish(&crate::live_items::LiveItems::new(None), true);
+        let labels_after_unload = own_corpse_plan_labels(&after_unload, 30., Some(1), Some(&roster), "Fallback", |p| p);
+        assert_eq!(labels_after_unload.len(), 2, "own corpse stays on automap after 0x0A room unload");
+        // Walking back reveals the old body again (0x59, then 0x74 assign 0): the marker stays.
+        t.observe(&WorldEvent::PlayerAssigned { id: 5, name: b"Local".to_vec(), class: 1, position: at(105, 105) }, Some(1), true, &|_| None, 31);
+        t.observe(&WorldEvent::Motion(ServerMotion::Corpse { player_message: true, assign: false, owner: 1, corpse: 5 }), Some(1), true, &|_| None, 32);
+        t.observe(&WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed {
+            unit: d2_gs::monsters::UnitRef { unit_type: 0, id: d2_gs::monsters::ServerUnitId(5) },
+        }), Some(1), true, &|_| None, 33);
+        let after_reveal = t.publish(&crate::live_items::LiveItems::new(None), true);
+        assert_eq!(own_corpse_plan_labels(&after_reveal, 34., Some(1), Some(&roster), "Fallback", |p| p).len(), 2,
+            "a 0x74 assign 0 body reveal is no pickup: the own corpse stays on the automap after it leaves view again");
+        t.observe(&WorldEvent::Motion(ServerMotion::Corpse { player_message: false, assign: false, owner: 1, corpse: 5 }), Some(1), true, &|_| None, 35);
+        let after_pickup = t.publish(&crate::live_items::LiveItems::new(None), true);
+        let labels_after_pickup = own_corpse_plan_labels(&after_pickup, 40., Some(1), Some(&roster), "Fallback", |p| p);
+        assert_eq!(labels_after_pickup, vec![([108., 109.], "Local".to_owned())], "picked-up corpse is removed");
+        assert_eq!(primary, vec![2, 3, 4], "corpse is not a living primary player");
+        assert!(show_from_profile(br#"{}"#), "absent AutoMap Party defaults to on");
+        assert!(!show_from_profile(br#"{"AutoMap Party": 0}"#), "explicit 0 hides party");
+        assert!(show_from_profile(br#"{"AutoMap Party": 1}"#));
+    }
+}

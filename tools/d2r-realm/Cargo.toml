@@ -1,0 +1,12 @@
+[package]
+name = "d2r-realm"
+version.workspace = true
+license = "AGPL-3.0-or-later"
+edition = "2024"
+publish = false
+description = "Realm client driver and package launcher of d2r-client"
+
+[dependencies]
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["client"] }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }

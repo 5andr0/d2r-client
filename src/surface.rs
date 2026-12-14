@@ -1,0 +1,200 @@
+//! A surface reconfiguration that survives a submit on another thread.
+//!
+//! `Surface::configure` waits for the GPU to finish its work and then requires an empty queue. A loader thread that
+//! submits in that moment (uploads, effect pipelines) makes it fail with "Failed to wait for GPU to come idle before
+//! reconfiguring the Surface". The error went to the device's uncaptured-error handler, whose events are sticky:
+//! every later world frame failed, the loading screen never ended and the frame watchdog closed the client after
+//! 120 s. A failed configuration leaves the old one in place, so retry the call.
+
+/// The text of the one error that is retried (wgpu-core `ConfigureSurfaceError::GpuWaitTimeout`).
+const RACE: &str = "come idle before reconfiguring";
+/// HOST POLICY: how long the retries may take in all before the earlier configuration is kept.
+const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Configures `surface`; true when the configuration is in place. A failure for any other reason reaches the
+/// device's error handler as before.
+pub fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
+    let begun = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(device, config);
+        match pollster::block_on(scope.pop()) {
+            None => {
+                if tries > 1 {
+                    println!("d2r-client surface: configured at try {tries} after {:.0} ms (a loader thread submitted during the earlier tries)", begun.elapsed().as_secs_f64() * 1e3);
+                }
+                return true;
+            }
+            Some(e) if e.to_string().contains(RACE) => {
+                if begun.elapsed() >= BUDGET {
+                    println!("d2r-client surface: not configured after {tries} tries in {:.1} s (loader threads keep submitting); the earlier configuration stays, the next frame asks again", begun.elapsed().as_secs_f64());
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Some(e) if retry_any_on() => {
+                // Any other configure error was made once more outside the scope and not named. wgpu-core
+                // drops the surface's earlier presentation before the platform swap chain is made (and when an
+                // acquired frame is still alive), so a failure there leaves the surface unconfigured, and the next
+                // `get_current_texture` returns `Validation`.
+                // The error is now named (first and last try) and retried within the same budget; only the last try goes
+                // outside the scope, as before. `D2R_SURFACE_RETRY_ANY=0`: the earlier single retry.
+                let text = e.to_string();
+                if tries == 1 || begun.elapsed() >= BUDGET {
+                    eprintln!("d2r-client surface pfcrash: configure try {tries} failed ({:.0} ms): {}", begun.elapsed().as_secs_f64() * 1e3, text.replace('\n', " | "));
+                }
+                if begun.elapsed() >= BUDGET {
+                    surface.configure(device, config);
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            Some(_) => {
+                // Not the submit race: made once more outside the scope, so the device's handler sees it as before.
+                surface.configure(device, config);
+                return false;
+            }
+        }
+    }
+}
+
+/// Other configure errors are named and retried (see [`configure`]); `D2R_SURFACE_RETRY_ANY=0` off.
+fn retry_any_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| retry_any_for(std::env::var("D2R_SURFACE_RETRY_ANY").ok().as_deref()))
+}
+
+fn retry_any_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+#[cfg(test)]
+mod behavior_tests {
+    #[test]
+    fn retry_any_switch() {
+        assert!(super::retry_any_for(None));
+        assert!(!super::retry_any_for(Some("0")));
+    }
+}
+
+/// Display sleep and changes in display mode, scaling or input can temporarily invalidate the surface.
+/// By default the window logs the wgpu error, skips frames and retries configuration with backoff.
+/// `D2R_SURFACE_RECOVER=0`: the error closes the window, as before.
+pub fn recover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| recover_for(std::env::var("D2R_SURFACE_RECOVER").ok().as_deref()))
+}
+
+fn recover_for(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// The acquire inside a Validation error scope (switch on), so a failed acquire is named here and does
+/// not reach the device's uncaptured-error handler (whose health mark is sticky for the world device).
+pub fn acquire_named(surface: &wgpu::Surface<'_>, device: &wgpu::Device) -> (wgpu::CurrentSurfaceTexture, Option<String>) {
+    if !recover_on() {
+        return (surface.get_current_texture(), None);
+    }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let texture = surface.get_current_texture();
+    let error = pollster::block_on(scope.pop()).map(|e| e.to_string().replace('\n', " | "));
+    (texture, error)
+}
+
+/// One scoped configuration (no retry budget: the recovery loop below paces the tries, so a sleeping
+/// display never holds the event loop). `Err` carries the wgpu error text.
+pub fn configure_once(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    match pollster::block_on(scope.pop()) {
+        None => Ok(()),
+        Some(e) => Err(e.to_string().replace('\n', " | ")),
+    }
+}
+
+/// A window surface that cannot be drawn to. Reconfiguration tries back off from 100 ms, doubling to
+/// 2 s (HOST POLICY); every distinct error text is named once (at most 8).
+#[derive(Debug)]
+pub struct SurfaceLoss {
+    since: std::time::Instant,
+    tries: u32,
+    next_try: std::time::Instant,
+    named: Vec<String>,
+}
+
+impl SurfaceLoss {
+    const FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+    const CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub fn new(now: std::time::Instant) -> Self {
+        Self { since: now, tries: 0, next_try: now, named: Vec::new() }
+    }
+    /// The wait after `tries` failed reconfigurations.
+    pub(crate) fn backoff(tries: u32) -> std::time::Duration {
+        Self::FIRST.saturating_mul(1u32 << tries.min(5)).min(Self::CAP)
+    }
+    /// A reconfiguration is due.
+    pub fn due(&self, now: std::time::Instant) -> bool {
+        now >= self.next_try
+    }
+    /// One reconfiguration was tried and the surface is still unavailable; returns the wait until the next try.
+    pub fn failed(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let wait = Self::backoff(self.tries);
+        self.tries = self.tries.saturating_add(1);
+        self.next_try = now + wait;
+        wait
+    }
+    /// The wait until the next reconfiguration (zero when due).
+    pub fn wait(&self, now: std::time::Instant) -> std::time::Duration {
+        self.next_try.saturating_duration_since(now)
+    }
+    /// True the first time `text` is seen (so it is logged once); at most 8 texts are kept.
+    pub fn first_time(&mut self, text: &str) -> bool {
+        if self.named.iter().any(|t| t == text) || self.named.len() >= 8 {
+            return false;
+        }
+        self.named.push(text.to_string());
+        true
+    }
+    pub fn tries(&self) -> u32 {
+        self.tries
+    }
+    pub fn elapsed(&self, now: std::time::Instant) -> std::time::Duration {
+        now.saturating_duration_since(self.since)
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::SurfaceLoss;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn recover_switch() {
+        assert!(super::recover_for(None));
+        assert!(super::recover_for(Some("1")));
+        assert!(!super::recover_for(Some(" 0")));
+    }
+
+    #[test]
+    fn surface_loss_backs_off_to_two_seconds_and_names_each_error_once() {
+        let t0 = Instant::now();
+        let mut loss = SurfaceLoss::new(t0);
+        assert!(loss.due(t0), "the first reconfiguration is made at once");
+        let waits: Vec<u128> = (0..8).map(|_| loss.failed(t0).as_millis()).collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000, 2000]);
+        assert_eq!(loss.tries(), 8);
+        assert!(!loss.due(t0 + Duration::from_millis(1999)));
+        assert!(loss.due(t0 + Duration::from_secs(2)));
+        assert_eq!(loss.wait(t0 + Duration::from_millis(1500)), Duration::from_millis(500));
+        assert!(loss.first_time("Surface is not configured for presentation"));
+        assert!(!loss.first_time("Surface is not configured for presentation"));
+        for i in 0..10 {
+            loss.first_time(&format!("e{i}"));
+        }
+        assert!(!loss.first_time("another"), "at most 8 distinct texts are named");
+        assert_eq!(loss.elapsed(t0 + Duration::from_secs(3)), Duration::from_secs(3));
+    }
+}

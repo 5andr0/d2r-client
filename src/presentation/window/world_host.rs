@@ -1,0 +1,2681 @@
+//! world_host (presentation-client, monster step 6; feature `world`): the engine world frame under the HUD.
+//!
+//! The window drives one `d2r_render::world_frame::WorldFrameHost` (monster owns the engine side):
+//! 1. **Open** ([`App::attach_world`]), once the snapshot carries the server's world (`Snapshot::world_identity`, the
+//!    `0x03` act load), the player's confirmed placement and level, and the confirmed difficulty. The request
+//!    is [`open_request`]; the constructor is
+//!    [`open_host`]: `WorldScene::open` plus `install_monsters` with the engine's approved kinds (monster's
+//!    body). The open is the viewer's whole start (tens of seconds). It runs on its own thread (clientload,
+//!    `WorldSlot::Opening`): the window keeps its own device, pumps its events and draws the HUD over the cleared
+//!    frame until the thread ends (`D2R_CLIENT_OPEN_THREAD=0`: the earlier blocking open after one `Due` frame).
+//!    A refused open is logged and not retried for the same world.
+//! 2. **Device.** The client's own surface and device are dropped first (one swap chain per window), then the window
+//!    is rebuilt on the host's device ([`Gfx::with_world`]): the surface from the host's instance, configured from
+//!    `display_hdr::host_present(caps, None, host.presentation(), extent)` (plus `COPY_DST` for the copy route,
+//!    perf H5), and the ui renderer on the host's device. The world and the UI share one device and one queue.
+//! 3. **Each redraw** ([`Gfx::world_frame`]), before the UI logic, continuously while the world is open (the next
+//!    redraw is requested at once, vsync-paced):
+//!    - the matching world's inbox batch is drained once and split in order (`world_view::ObjectSupply`): unit commands into
+//!      [`feed_units`], server objects into the host's `object_command` (grassref `ServerObjectHost`);
+//!    - `set_focus` from the server player's HD ground position (`world_feed::ground_hd` of the published position);
+//!    - `frame(present)` every redraw: the present callback records the finished scene texture into the swap image by
+//!      the plan's route when the sizes match (perf H5, `display_capture::FramePresenter`: a copy for the same
+//!      format, a BGRA store-order draw, or the exposure draw of a linear frame on an SDR swap); the host submits its
+//!      encoder before `frame` returns;
+//!    - residency is measured by that frame (monster hook 2): while `!resident()` the frame is not used, the UI
+//!      clears over the copy (the original load screen art is UNRESOLVED);
+//!    - then `external_bounds()` and `object_bounds()` of that frame become the window's pick candidates
+//!      (`super::super::world_view`), used only for this frame's press and hover;
+//!    - the UI is recorded into the window's own encoder with `LoadOp::Load` over the copied world, submitted after
+//!      the host's, then the window presents.
+//!
+//! # Units and server objects: one inbox, one actor set per session
+//!
+//! Play creates one `world_feed::CommandInbox` when the client is built with `world` and gives one handle to its
+//! single `world_pointer::PointerProducer` (whose `WorldFeed` holds the session's only `ActorSync`, and whose stash
+//! binding issues the object keys) and one to the window (`Config::world_units`). Each publish appends the unit
+//! commands, then the stash object's host pairs (`world_feed::UnitCommand::Object`), in one append. The window drains
+//! it once per frame while a world is open:
+//! - unit commands go to [`feed_units`] (monster: `WorldFrameHost::feed_units` through
+//!   `world_feed::host_commands`);
+//! - object pairs go unchanged to `ServerObjectHost::object_command` (grassref; `WorldScene` implements
+//!   it), right after the units and before the focus, so a removal never waits on a loading or unplaced frame;
+//! - order: the inbox drops what the window has not taken when an act load's `Reset` arrives
+//!   (`CommandInbox::append`); the host has no object reset, so at each `Reset` the window removes every object key
+//!   it gave the host (`world_view::ObjectSupply::split`). A removal of a key the host never got is not passed on;
+//! - a despawned or reused stash GUID is the old key's removal, then a new key; the frame's object boxes are kept
+//!   only for keys the host holds (`ObjectSupply::drawn`), so a stale key never becomes a candidate.
+//!
+//! Before the open the commands stay queued; after a refused open they are dropped.
+//!
+//! # Level changes (monster HOOK, level lifecycle)
+//!
+//! When the server confirms another world (`0x03` act load: a new `WorldIdentity`) while one is open, [`App::attach_world`]
+//! builds the next request with [`open_request`] at the open extent and asks `world_frame::level_change`:
+//! - `Same` (same open inputs): the world stays;
+//! - `Refused` (root, extent or backend changed, or no world opens the request): logged once, the world stays;
+//! - `Reopen` ([`App::reopen_world`]): the window's surface, renderer and device handles and the present plan's
+//!   resources go first, then `WorldFrameHost::close_world` (monster: drain, producers stopped, scene with its
+//!   held units, server objects and ground items dropped, process plan forgotten), then the window is rebuilt on its
+//!   own device (`Gfx::new`) in the loading state (`WorldSlot::Due`), and the ordinary open runs at the next redraw
+//!   with the act seed, the confirmed player level, difficulty and the process extent.
+//!
+//! The producer can queue the new world's `Reset` and assignments before the new snapshot reaches the window.
+//! `CommandInbox::drain_for_world` preserves that batch for the matching host. The new host starts with a fresh
+//! unit store and `ObjectSupply`. `FrameBounds` require the host to match the snapshot and its frame to be shown.
+//! A level d2r-map does not generate is refused by the open (`Failed`, logged), with no geometry inferred.
+//!
+//! # Not here (owners)
+//!
+//! - **Unit drawing.** Facing comes only from a walk destination; a monster that never walked is held (monster,
+//!   `UnitStage::held`, UNRESOLVED).
+//! - **Close.** `WorldFrameHost::close_world` (monster) at a level change; at exit the host is dropped with the
+//!   window.
+//! - **HDR.** No `display_hdr::host_request` is made, so the presentation is always `Sdr` (perf adds the
+//!   request before [`open_host`] when the stored HDR setting is wired).
+//!
+//! # UNRESOLVED
+//!
+//! - **Resize.** `WorldOpenOptions::extent` is fixed for the process. perf HOOK (H4): the swap chain stays at that
+//!   extent (`display_hdr::host_present`). On DX12, DXGI scales it to a resized client area, as in the viewer's live
+//!   window. A Vulkan window is fixed. The window maps its cursor into frame pixels (`world_view::frame_cursor`,
+//!   stretch scaling), so the UI, the picks and the title stay in one space after a resize. A surface the plan refuses
+//!   (no route for the formats, missing copy or render usage) shows the UI only; each frame's present re-checks
+//!   format and extent (`FramePresenter::present`: `present_route`, `present_extent_ok`). Still a stretch, not the original's resolution change (UNRESOLVED: live re-extent).
+//! - **Level changes.** A reopen is the viewer's whole start again (tens of seconds, loading state); whether the
+//!   original client keeps any world state across an act load is UNRESOLVED. A hybrid world has no close (engine).
+//! - **Adapter.** The trait gives no adapter, so the surface capabilities come from the host instance's adapter that
+//!   is compatible with the surface; it must be the world device's GPU (checked by name and backend, else an error).
+//! - **Side-panel pan.** The trait takes none; the world is drawn unpanned (`world_view` note).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use d2r_render::display_hdr;
+
+/// PNG frames of the presented world for the cast script.
+mod frame_dump;
+#[cfg(d2r_private_overlay)]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/world_host/_hook_world_host.rs"));
+/// The first reveal of an opened world on a complete frame.
+mod reveal;
+pub(super) use frame_dump::{ask as ask_frame_dump, finish_ui, record_ui}; // Hover frames with the UI
+/// The Bestiary render view on this world's scene.
+pub(super) mod bestiary;
+#[cfg(test)]
+mod terror_deadline;
+use d2r_render::ground_actors::{GroundItemInput, GroundWorldHost};
+use d2r_render::world_frame::{level_change, LevelChange, WorldFrameHost, WorldOpenOptions};
+use d2_gs::{area_state::RoomMessage, d2gs::Position};
+use winit::window::Window;
+
+use super::super::world_view::{FrameBounds, ObjectSupply};
+use super::super::npc_body_frame as diag;
+use d2r_render::map_cows::external_body::{FrameTicket, Readout};
+use d2r_render::world_frame::ExternalBodyFrame;
+use super::{err, App, Gfx, PresentationError};
+use crate::world_feed::{CommandInbox, UnitCommand, WorldIdentity};
+
+/// The client world host opens the generated scene with `WorldScene::open` and its built-in check, then the
+/// monster renderer for the engine's human-approved kinds (`APPROVED_KINDS`, the only kind list with an approval)
+/// with the engine's draw cap as the ring (`DRAW_UNITS_MAX`). Both are monster proposals; a server class ->
+/// kind mapping from the `world_feed` catalog is UNRESOLVED. A failed monster load is logged and the world still opens.
+/// The host is held with all of its traits (`GroundWorldHost` = `WorldFrameHost + ServerObjectHost +
+/// GroundItemHost`, perf HOOK).
+///
+/// `prime` (the player's act HD ground position, threaded open only) runs the host's frames on the
+/// open thread, with the frame image discarded, until its terrain is resident under that position (or
+/// `PRIME_LIMIT`). The pipelines and windows the first frames create are then made on this thread, not in
+/// window-thread frames (a first start of a new build on a PC: 6-7 s single frames on the window thread).
+/// `D2R_CLIENT_PRIME_ON_OPEN=0`: no priming here, the window's frames prime as before.
+#[cfg(windows)]
+fn open_host(open: WorldOpenOptions, prime: Option<Prime>, inputs: crate::world_pointer::ObjectInput,
+    ticket: Option<crate::realm_ui::game_lease::WorldTicket>,
+) -> Result<Box<dyn GroundWorldHost + Send>, String> {
+    use d2r_render::world_host::client::WorldScene;
+    // The confirmed hero's avatar loads beside the scene build
+    let class = prime.as_ref().and_then(|p| p.hero).map(|h| h.class);
+    // Start loading Held + Items beside Scene::new (~2.6 s earlier than priming)
+    // so dress_avatar completes before first resident terrain frame (`D2R_EQUIP_AHEAD=0` off).
+    if let Some(c) = class {
+        WorldScene::prewarm_equip_ahead(&open.root, c);
+    }
+    // The confirmed hero's point ranks the seed windows (a waypoint arrival is not the
+    // plan's first-level start; `generated::set_arrival`, `D2R_SEED_AT_ARRIVAL=0` off). None clears it.
+    d2r_render::world_host::generated::set_arrival(prime.as_ref().map(|p| p.focus));
+    let plan = open.clone(); // The plan levels for the kind preload below
+    let mut host = match (ticket, inputs.0) {
+        (Some(ticket), _) => ticket.open(open, class)?,
+        (None, Some(source)) => WorldScene::open_with_object_inputs(open, class, source)?,
+        (None, None) => WorldScene::open_with_avatar(open, class)?,
+    };
+    // The approved kinds are no longer loaded before the first world frame (8.7 s of the measured
+    // start in the Rogue Encampment, which has no monsters). The renderer is installed without kinds and loads every
+    // kind the server's units name through its on-demand path (worker threads, `poll_on_demand` each frame).
+    // `D2R_CLIENT_MONSTERS_UPFRONT=1`: every approved kind before the first frame, as before.
+    let upfront = std::env::var("D2R_CLIENT_MONSTERS_UPFRONT").is_ok_and(|v| v == "1");
+    let kinds: Vec<d2r_render::world_frame::WorldKind> = d2r_render::map_monsters::APPROVED_KINDS
+        .iter()
+        .filter(|_| upfront)
+        .map(|a| d2r_render::world_frame::WorldKind { monstats: a.monstats.into(), hd_token: a.hd_dir.into() })
+        .collect();
+    match host.install_monsters(&kinds, d2r_render::map_monsters::DRAW_UNITS_MAX as u32) {
+        Ok(m) => eprintln!("world monsters loaded {:?}, withheld {:?}, without human approval {:?}", m.loaded, m.withheld, m.unapproved),
+        Err(e) => eprintln!("world monsters not loaded: {e}"),
+    }
+    // Every monster kind of the plan levels starts loading now, off the frame thread, so the units the server
+    // announces are drawn from their first frame. Set `D2R_CLIENT_KIND_PRELOAD=0` to disable preloading.
+    if std::env::var("D2R_CLIENT_KIND_PRELOAD").map_or(true, |v| v.trim() != "0") {
+        let kinds = crate::world_feed::plan_kinds(&plan);
+        let queued = host.preload_kinds(&kinds);
+        eprintln!("world move kind preload: plan {} -> {} kinds, {queued} queued or loaded: {:?}",
+            plan.plan_level(), kinds.len(), kinds.iter().map(|k| k.0.as_str()).collect::<Vec<_>>());
+    }
+    if let Some(prime) = prime {
+        if let (Some(hero), Some((owner, _)), Some(worn)) = (prime.hero, prime.owner, &prime.worn)
+            && hero.player == owner
+        {
+            host.prewarm_local_worn(hero.class, worn);
+        }
+        prime_world(&mut host, prime);
+    }
+    // A stage recording runs the world on a fixed 1/fps frame time; None otherwise.
+    if let Some(dt) = crate::offline_stage::fixed_dt() {
+        host.set_fixed_dt(Some(dt));
+    }
+    Ok(Box::new(host))
+}
+
+/// Upper bound of the open-thread priming (`open_host`); the window's frames continue it after that.
+const PRIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the window's frames give the host (`Gfx::world_frame`): the confirmed player's act HD ground position and the
+/// local hero of this world.
+pub(super) struct Prime {
+    focus: [f32; 2],
+    hero: Option<d2r_render::world_frame::LocalHero>,
+    owner: Option<(u32, u64)>,
+    worn: Option<Vec<(String, String)>>,
+}
+
+fn prime_world(host: &mut dyn WorldFrameHost, prime: Prime) {
+    let started = std::time::Instant::now();
+    host.set_focus(prime.focus);
+    host.set_assigned_local_hero(prime.hero, prime.owner);
+    let mut frames = 0u32;
+    let mut slowest = std::time::Duration::ZERO;
+    while !host.resident() && started.elapsed() < PRIME_LIMIT {
+        let t = std::time::Instant::now();
+        if let Err(e) = host.frame(&mut |_: &wgpu::Device, _: &wgpu::Queue, _: &mut wgpu::CommandEncoder, _: &wgpu::Texture| {}) {
+            eprintln!("d2r-client world: priming frame {frames} failed: {e}; the window's frames continue");
+            return;
+        }
+        slowest = slowest.max(t.elapsed());
+        frames += 1;
+    }
+    eprintln!("d2r-client world: primed on the open thread: {frames} frames in {:.1} s (slowest {:.0} ms), resident {}",
+        started.elapsed().as_secs_f64(), slowest.as_secs_f64() * 1e3, host.resident());
+}
+
+/// The engine's local hero of a confirmed hero (`Gfx::world_frame`, open-thread priming).
+fn local_hero(hero: crate::connected_movement::ConfirmedHero) -> d2r_render::world_frame::LocalHero {
+    let Position { x, y } = hero.position;
+    d2r_render::world_frame::LocalHero { player: hero.player, class: hero.class, ground_hd: crate::world_feed::ground_hd([f32::from(x), f32::from(y)]) }
+}
+
+fn prime_on_open() -> bool {
+    std::env::var("D2R_CLIENT_PRIME_ON_OPEN").map_or(true, |v| v != "0")
+}
+
+/// `WorldScene` exists only on Windows (`cfg(all(windows, feature = "map-viewer"))`).
+#[cfg(not(windows))]
+fn open_host(open: WorldOpenOptions, _: Option<Prime>, _: crate::world_pointer::ObjectInput) -> Result<Box<dyn GroundWorldHost + Send>, String> {
+    Err(format!("no engine world host on this platform (level {} seed {:#x})", open.level, open.seed))
+}
+
+/// The output extent the process's first open fixed (`WorldScene::process_extent`);
+/// a reopen asks for it, also after a window resize. `None` before the first open: the window size is asked.
+/// clientload measurement knob: `D2R_CLIENT_WORLD_EXTENT=WxH` opens the first world at that frame extent instead
+/// of the window's (DX12 scales the swap chain to the client area, H4), e.g. a 3840x2160 frame in a smaller window.
+/// Ignored after the first open (the process extent is fixed then).
+fn world_extent() -> Option<[u32; 2]> {
+    if process_extent().is_some() {
+        return None;
+    }
+    let v = std::env::var("D2R_CLIENT_WORLD_EXTENT").ok()?;
+    let (w, h) = v.split_once(['x', 'X'])?;
+    let e = [w.trim().parse().ok()?, h.trim().parse().ok()?];
+    (e[0] > 0 && e[1] > 0).then_some(e)
+}
+
+#[cfg(windows)]
+fn process_extent() -> Option<[u32; 2]> {
+    d2r_render::world_host::client::WorldScene::process_extent()
+}
+
+#[cfg(not(windows))]
+fn process_extent() -> Option<[u32; 2]> {
+    None
+}
+
+/// Feed the session's unit commands into the engine once per frame before `set_focus` and `frame`.
+/// One `world_pointer::PointerProducer` fills one `CommandInbox`, so there is one `ActorSync` per session.
+/// Server objects are handled separately. Log refusals once.
+fn feed_units<'a>(
+    world: &mut WorldView, commands: Vec<UnitCommand>, redraw: Option<&'a diag::Redraw<'a>>,
+) -> Option<diag::FrameMovement<'a>> {
+    if commands.is_empty() {
+        return None;
+    }
+    crate::world_feed::host_enchants(&commands); // Server umods -> enchant visuals
+    let pending = redraw.map(|r| diag::PendingFeed::capture(r, &commands));
+    use d2r_render::world_frame::RevealedMissile;
+    let centre_hd = |subtile: [i32; 2]| {
+        subtile.map(|cell| (cell as f32 + 0.5) * d2r_game::units::HD_UNITS_PER_SUBTILE)
+    };
+    let now = std::time::Instant::now();
+    for command in &commands {
+        match command {
+            UnitCommand::Reset(_) | UnitCommand::RevealedMissile(None) => world.host.revealed_missile(None),
+            UnitCommand::RevealedMissile(Some(wall)) => world.host.revealed_missile(Some(RevealedMissile {
+                missile: wall.missile,
+                owner: wall.owner,
+                ground_xz: centre_hd(wall.subtile),
+                first_point_xz: wall.first_point.map(centre_hd),
+                received: wall.received,
+                expires: wall.expires,
+            })),
+            UnitCommand::Update(u) if u.mode == 0 || u.mode == 12 => {
+                // Remember dying/dead monster positions as fresh drop-arc origins.
+                let hd = crate::world_feed::ground_hd(u.subtile);
+                world.record_drop_source(hd, now);
+                // Only the dying mode is a fresh drop source; a corpse that
+                // enters the AOI already dead (mode 12) must not make the loot around it fall again.
+                if u.mode == 0 {
+                    world.record_fresh_source(hd, now);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fed = world.host.feed_units(crate::world_feed::host_commands(commands));
+    if !fed.refused.is_empty() && !world.feed_logged {
+        eprintln!("d2r-client world: unit commands refused (logged once): {:?}", fed.refused);
+        world.feed_logged = true;
+    }
+    pending.map(|feed| feed.accepted(&fed))
+}
+
+/// Each pair unchanged, oldest first, to the host's object input.
+fn feed_objects(world: &mut WorldView, objects: Vec<crate::stash_pick::HostObjectCommand>) {
+    for (key, object) in objects {
+        if let Some((_, _, ground)) = &object {
+            world.object_positions.insert(key, *ground);
+        } else {
+            world.object_positions.remove(&key);
+            world.object_modes.remove(&key);
+        }
+        world.host.object_command(key, object.as_ref().map(|(record, path, ground)| (*record, path.as_str(), *ground)));
+    }
+}
+
+/// Detect server objects transitioning to Operating (1) or Opened (2) so newly spawned
+/// chest/barrel/rack drops arc outward from the container position.
+fn record_opened_objects(world: &mut WorldView, source: &crate::world_pointer::ObjectInput) {
+    let Some(inputs) = source.0.as_ref() else { return };
+    let now = std::time::Instant::now();
+    for (key, mode, rev) in inputs.mode_snapshot() {
+        let prev = world.object_modes.insert(key, (mode, rev));
+        if matches!(mode, 1 | 2)
+            && prev.is_some_and(|(pm, pr)| pm != mode || pr != rev)
+            && let Some(&pos) = world.object_positions.get(&key)
+        {
+            world.record_drop_source(pos, now);
+            world.record_fresh_source(pos, now);
+        }
+    }
+}
+
+/// Supply the snapshot's confirmed ground items as one complete list
+/// by `GroundKey::supplier_key`, once per frame (the renderer diffs it: a missing key is removed, a reused id is a new
+/// key). An item without a code or a key is not supplied, so it stays absent. Position: `world_feed::ground_hd` of the
+/// server subtile, as units and objects. `table`: the catalog's item table (`GroundItemView::table`; `None` = the
+/// installed entity decides). `GroundItemView::fresh_drop` reflects 0x9C `AddToGround` / `DropToGround`, and
+/// `GroundItemView::arrival` tracks `LiveItems::ground_arrival`. The renderer
+/// turns their edges into the drop clip (`ground_actors::drop_start`: a new, newly fresh, moved fresh or
+/// re-dropped fresh item (a new arrival, the same subtile included) plays it from the start, a persisting flag and
+/// arrival keep it, an at-rest item is settled).
+fn feed_ground_items(world: &mut WorldView, items: Option<&[crate::ground_pick::GroundItemView]>, _focus: Option<[f32; 2]>) {
+    let now = std::time::Instant::now();
+    world.recent_drop_sources.retain(|&(_, t)| now.saturating_duration_since(t) <= std::time::Duration::from_secs(2));
+    world.fresh_sources.retain(|&(_, t)| now.saturating_duration_since(t) <= std::time::Duration::from_secs(2));
+    let items = items.unwrap_or_default();
+    // Drops and items entering view both arrive as `AddToGround` plus `OnGround`. Treat an arrival as fresh
+    // when a monster died or a container opened nearby within two seconds. Recheck for
+    // [`SERVER_DROP_DECIDE_MS`] in case the source packet trails the item.
+    let latch_on = server_drop_latch_on();
+    if latch_on {
+        world.server_drops.retain(|k, _| items.iter().any(|it| it.key.supplier_key() == Some(*k)));
+    }
+    let mut fresh_of = Vec::with_capacity(items.len());
+    for it in items {
+        let mut dropped = it.fresh_drop();
+        if latch_on
+            && !dropped
+            && it.action == d2_items::items::ItemAction::AddToGround
+            && it.mode == Some(d2_items::items::ItemMode::OnGround)
+            && let Some(key) = it.key.supplier_key()
+        {
+            let ground_hd = crate::world_feed::ground_hd([f32::from(it.subtile[0]), f32::from(it.subtile[1])]);
+            let near = world.fresh_source_near(ground_hd);
+            let entry = world.server_drops.entry(key).or_insert((it.arrival, now, false));
+            if entry.0 != it.arrival {
+                *entry = (it.arrival, now, false);
+            }
+            if !entry.2 && near && now.saturating_duration_since(entry.1) <= std::time::Duration::from_millis(SERVER_DROP_DECIDE_MS) {
+                entry.2 = true;
+                eprintln!("ground server drop {key:#x} at {:?}: AddToGround + OnGround beside a fresh drop source, drop clip", it.subtile);
+                // The drop sound follows the same verdict (item_sounds `server_item_live` holds these back).
+                crate::item_sounds::publish_fresh_server_drop(it.key.id);
+            }
+            dropped = entry.2;
+        }
+        fresh_of.push(dropped);
+    }
+    let list: Vec<(u64, GroundItemInput<'_>)> = items
+        .iter()
+        .zip(fresh_of)
+        .filter_map(|(it, dropped)| {
+            let key = it.key.supplier_key()?;
+            let code = it.code.as_deref()?;
+            let ground_hd = crate::world_feed::ground_hd([f32::from(it.subtile[0]), f32::from(it.subtile[1])]);
+            // A decoded gold amount picks the pile size asset.
+            let gold = match it.amount { crate::ground_pick::GroundAmount::Gold(a) => Some(a), _ => None };
+            // Fulminating Potion throwing-arc drop:
+            // only attach a container/corpse launch origin for fresh `AddToGround` drops; player `DropToGround`
+            // plays D2R's authentic in-place `dropped_items_*_flip_ne` clip at `ground_hd` instead of a wide
+            // horizontal throwing arc from `focus`. Rollback: `D2R_DROP_FROM_PLAYER_ARC=1`.
+            let origin_hd = if dropped {
+                match it.action {
+                    // A held drop or a full-bag re-drop (`LiveItems::replay_drop`) falls in place.
+                    d2_items::items::ItemAction::AddToGround if !it.held_drop => world.nearest_drop_source(ground_hd),
+                    d2_items::items::ItemAction::DropToGround
+                        if std::env::var_os("D2R_DROP_FROM_PLAYER_ARC").is_some_and(|v| v == "1") =>
+                    {
+                        _focus
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Some((key, GroundItemInput { code, table: it.table, ground_hd, dropped, arrival: it.arrival, gold, origin_hd }))
+        })
+        .collect();
+    world.host.ground_item_actors(&list);
+}
+
+fn world_root() -> PathBuf {
+    std::env::var_os("D2R_CLIENT_WORLD_ROOT").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+type RoomRect = (u16, [i32; 4]);
+
+fn camp_or_moor(level: u16) -> bool {
+    matches!(level, 1 | 2)
+}
+
+/// Packet origins and stock rectangles are in act tiles. Player placement is in act subtiles.
+fn confirmed_act1_room(player: Position, revealed: &[RoomMessage], rooms: &[RoomRect]) -> Option<RoomRect> {
+    const SUBTILES_PER_TILE: i32 = 5;
+    let [tx, ty] = [player.x, player.y].map(|p| i32::from(p) / SUBTILES_PER_TILE);
+    let mut matches = rooms.iter().copied().filter(|&(level, [x, y, w, h])| {
+        (x..x + w).contains(&tx) && (y..y + h).contains(&ty)
+            && revealed.iter().any(|r| r.added && u16::from(r.level) == level
+                && [i32::from(r.tile_x), i32::from(r.tile_y)] == [x, y])
+    });
+    let room = matches.next()?;
+    matches.next().is_none().then_some(room)
+}
+
+/// The player's level in a mixed Act I reveal. A Camp or Moor room that holds
+/// the player decides. A player in no Camp or Moor rectangle stands in the one other level the revealed rooms name.
+/// Near the Cold Plains waypoint, for example, the server can reveal both levels 2 and 3.
+/// The rectangles cover only the two stock plans, so they cannot place it.
+fn revealed_act1_level(player: Position, revealed: &[RoomMessage], rooms: &[RoomRect]) -> Option<u16> {
+    if let Some(room) = confirmed_act1_room(player, revealed, rooms) {
+        return Some(room.0);
+    }
+    const SUBTILES_PER_TILE: i32 = 5;
+    let [tx, ty] = [player.x, player.y].map(|p| i32::from(p) / SUBTILES_PER_TILE);
+    if rooms.is_empty() || rooms.iter().any(|&(_, [x, y, w, h])| (x..x + w).contains(&tx) && (y..y + h).contains(&ty)) {
+        return None;
+    }
+    let mut others = revealed.iter().filter(|r| r.added).map(|r| u16::from(r.level)).filter(|&l| !camp_or_moor(l));
+    let level = others.next()?;
+    others.all(|l| l == level).then_some(level)
+}
+
+#[cfg(windows)]
+struct RoomCache {
+    root: PathBuf,
+    seed: u32,
+    difficulty: usize,
+    rooms: Vec<RoomRect>,
+}
+#[cfg(windows)]
+static ACT1_ROOMS: std::sync::Mutex<Option<RoomCache>> = std::sync::Mutex::new(None);
+
+/// The walk-out target of `level` from the Act I plan rooms and whether
+/// the player stands in one of its rooms (`cast_script::plan_walk_facts`). Resolves the rooms on this thread
+/// when the window has not asked for them yet.
+#[cfg(windows)]
+pub(super) fn hand_level_target(snapshot: &crate::presentation::Snapshot, level: u16, player: [u16; 2]) -> Option<([u16; 2], bool)> {
+    let identity = snapshot.world_identity.filter(|i| i.act == 0)?;
+    let difficulty = snapshot.difficulty?;
+    let root = world_root();
+    let mut guard = ACT1_ROOMS.try_lock().ok()?;
+    if guard.as_ref().is_none_or(|c| c.seed != identity.seed || c.difficulty != difficulty || c.root != root) {
+        let rooms = d2r_render::world_host::client::connected_act1_room_rects(&root, identity.seed, difficulty).ok()?;
+        *guard = Some(RoomCache { root, seed: identity.seed, difficulty, rooms });
+    }
+    let (target, inside) = crate::cast_script::plan_walk_facts(&guard.as_ref()?.rooms, (player[0], player[1]), level)?;
+    target.map(|(x, y)| ([x, y], inside))
+}
+
+#[cfg(not(windows))]
+pub(super) fn hand_level_target(_: &crate::presentation::Snapshot, _: u16, _: [u16; 2]) -> Option<([u16; 2], bool)> {
+    None
+}
+
+#[cfg(windows)]
+pub(super) fn cached_ground_room(snapshot: &crate::presentation::Snapshot, player: Position) -> Option<(u8, [u16; 2])> {
+    let identity = snapshot.world_identity?;
+    let difficulty = snapshot.difficulty?;
+    if identity.act != 0 { return None; }
+    let guard = ACT1_ROOMS.try_lock().ok()?;
+    let cache = guard.as_ref()?;
+    if cache.seed != identity.seed || cache.difficulty != difficulty || cache.root != world_root() {
+        return None;
+    }
+    let (level, [x, y, _, _]) = confirmed_act1_room(player, &snapshot.world_rooms, &cache.rooms)?;
+    Some((level.try_into().ok()?, [x.try_into().ok()?, y.try_into().ok()?]))
+}
+
+#[cfg(not(windows))]
+pub(super) fn cached_ground_room(_: &crate::presentation::Snapshot, _: Position) -> Option<(u8, [u16; 2])> {
+    None
+}
+
+#[cfg(windows)]
+fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Position, revealed: &[RoomMessage]) -> Option<u16> {
+    type RoomJob = (PathBuf, u32, usize, std::thread::JoinHandle<Vec<RoomRect>>);
+    // The room rectangles (the installed generator's two level plans, 2-4 s) are resolved on their own
+    // thread; until they are, no level is confirmed and the window keeps drawing its loading frame.
+    // D2R_CLIENT_ROOMS_THREAD=0: resolved on the window thread, as before.
+    static JOB: std::sync::Mutex<Option<RoomJob>> = std::sync::Mutex::new(None);
+    let resolve = |root: &std::path::Path, seed: u32, difficulty: usize| {
+        use d2r_render::world_host::client::connected_act1_room_rects;
+        connected_act1_room_rects(root, seed, difficulty).unwrap_or_else(|e| {
+            eprintln!("d2r-client world: cannot resolve mixed Act I room reveals: {e}");
+            Vec::new()
+        })
+    };
+    let root = world_root();
+    let mut cache = ACT1_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|c| c.seed != identity.seed || c.difficulty != difficulty || c.root != root) {
+        if std::env::var("D2R_CLIENT_ROOMS_THREAD").is_ok_and(|v| v == "0") {
+            let rooms = resolve(&root, identity.seed, difficulty);
+            *cache = Some(RoomCache { root, seed: identity.seed, difficulty, rooms });
+        } else {
+            let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+            let same = |j: &RoomJob| j.0 == root && j.1 == identity.seed && j.2 == difficulty;
+            if job.as_ref().is_none_or(|j| !same(j)) {
+                let (r, seed) = (root.clone(), identity.seed);
+                let started = std::time::Instant::now();
+                let handle = std::thread::Builder::new()
+                    .name("act1 rooms".into())
+                    .spawn(move || {
+                        let rooms = resolve(&r, seed, difficulty);
+                        eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
+                        rooms
+                    })
+                    .ok()?;
+                *job = Some((root, identity.seed, difficulty, handle));
+                return None;
+            }
+            if !job.as_ref().is_some_and(|j| j.3.is_finished()) {
+                return None;
+            }
+            let (root, seed, difficulty, handle) = job.take()?;
+            let rooms = handle.join().unwrap_or_default();
+            *cache = Some(RoomCache { root, seed, difficulty, rooms });
+        }
+    }
+    revealed_act1_level(player, revealed, &cache.as_ref()?.rooms)
+}
+
+#[cfg(not(windows))]
+fn act1_revealed_level(_: WorldIdentity, _: usize, _: Position, _: &[RoomMessage]) -> Option<u16> {
+    None
+}
+
+/// The Act I Camp/Moor reveal [`act1_revealed_level`] places by its room rectangles.
+fn act1_mixed(identity: WorldIdentity, rooms: &[RoomMessage]) -> bool {
+    identity.act == 0 && rooms.iter().any(|r| camp_or_moor(u16::from(r.level)))
+}
+
+/// The player's level in a room set of several levels, from the
+/// level rectangles `rects` (act tiles): the one revealed level whose rectangle holds the player's tile. None when
+/// no rectangle or more than one holds it.
+fn level_of_tile(player: Position, revealed: &[RoomMessage], rects: &[RoomRect]) -> Option<u16> {
+    const SUBTILES_PER_TILE: i32 = 5;
+    let [tx, ty] = [player.x, player.y].map(|p| i32::from(p) / SUBTILES_PER_TILE);
+    let mut holds = rects.iter().filter(|&&(level, [x, y, w, h])| {
+        (x..x + w).contains(&tx) && (y..y + h).contains(&ty) && revealed.iter().any(|r| r.added && u16::from(r.level) == level)
+    });
+    let level = holds.next()?.0;
+    holds.next().is_none().then_some(level)
+}
+
+/// The distinct levels of the revealed rooms, ascending.
+fn room_levels(revealed: &[RoomMessage]) -> Vec<u16> {
+    let mut levels: Vec<u16> = revealed.iter().filter(|r| r.added).map(|r| u16::from(r.level)).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+}
+
+/// The server's rooms are of several levels, so the room feed
+/// confirms no single level (`AreaState::current_level`). A waypoint that stands at a level border (the Frigid
+/// Highlands waypoint beside the Bloody Foothills) lands the player in such a set, and without a level no world
+/// opened. The player's level is then the level whose rectangle of the installed generator holds the player's
+/// tile ([`level_of_tile`]; act creation and the link builder, some tens of ms once per room level set).
+/// `D2R_CLIENT_MIXED_LEVEL=0`: no level, as before.
+#[cfg(windows)]
+fn mixed_level(identity: WorldIdentity, difficulty: usize, player: Position, revealed: &[RoomMessage]) -> Option<u16> {
+    type Rects = (PathBuf, u32, usize, Vec<u16>, Vec<RoomRect>);
+    static RECTS: std::sync::Mutex<Option<Rects>> = std::sync::Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("D2R_CLIENT_MIXED_LEVEL").map_or(true, |v| v.trim() != "0")) {
+        return None;
+    }
+    let levels = room_levels(revealed);
+    if levels.len() < 2 {
+        return None;
+    }
+    let root = world_root();
+    let mut cache = RECTS.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|c| c.0 != root || c.1 != identity.seed || c.2 != difficulty || c.3 != levels) {
+        let started = std::time::Instant::now();
+        let rects = d2r_render::world_host::client::connected_level_rects(&root, identity.seed, difficulty, &levels).unwrap_or_else(|e| {
+            eprintln!("d2r-client world: cannot place the player in the rooms of levels {levels:?}: {e}");
+            Vec::new()
+        });
+        eprintln!(
+            "d2r-client world: the server's rooms are of levels {levels:?}; level rectangles {rects:?} (act tiles, {:.0} ms); the player at {player:?} stands in level {:?} (mixed)",
+            started.elapsed().as_secs_f64() * 1e3,
+            level_of_tile(player, revealed, &rects)
+        );
+        *cache = Some((root, identity.seed, difficulty, levels, rects));
+    }
+    level_of_tile(player, revealed, &cache.as_ref()?.4)
+}
+
+#[cfg(not(windows))]
+fn mixed_level(_: WorldIdentity, _: usize, _: Position, _: &[RoomMessage]) -> Option<u16> {
+    None
+}
+
+/// Whether the open world's plan holds a level of the revealed rooms. While it does, a room set of
+/// several levels keeps the open world, as before [`mixed_level`]: walking over a border into a level off the
+/// plan reopens once every room is of the new level, not at the border line.
+fn plan_holds_room_level(open: &WorldOpenOptions, identity: &WorldIdentity, difficulty: usize, revealed: &[RoomMessage]) -> bool {
+    let plan = open.plan_level();
+    room_levels(revealed).into_iter().any(|l| open_request(identity, l, difficulty, open.extent).plan_level() == plan)
+}
+
+fn open_target_with(
+    snapshot: &crate::presentation::Snapshot,
+    resolve: impl FnOnce(WorldIdentity, usize, Position, &[RoomMessage]) -> Option<u16>,
+    mixed: impl FnOnce(WorldIdentity, usize, Position, &[RoomMessage]) -> Option<u16>,
+) -> Option<(WorldIdentity, u16, usize)> {
+    let player = snapshot.world_pointer.as_ref()?.player?;
+    let identity = snapshot.world_identity?;
+    let difficulty = snapshot.difficulty?;
+    let level = snapshot.world_level.or_else(|| {
+        let rooms = &snapshot.world_rooms;
+        if !act1_mixed(identity, rooms) {
+            return mixed(identity, difficulty, player, rooms);
+        }
+        resolve(identity, difficulty, player, rooms)
+    })?;
+    Some((identity, level, difficulty))
+}
+
+/// The world open's server inputs as the window sees them, one line per
+/// change before the first open (the start timeline separates the server wait from the window's own start).
+fn startup_inputs(s: &crate::presentation::Snapshot) {
+    static LAST: std::sync::Mutex<Option<[bool; 4]>> = std::sync::Mutex::new(None);
+    let now = [
+        s.world_pointer.as_ref().and_then(|p| p.player).is_some(),
+        s.world_identity.is_some(),
+        s.difficulty.is_some(),
+        s.world_level.is_some() || !s.world_rooms.is_empty(),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l == now || l.iter().all(|&b| b)) {
+        return;
+    }
+    *last = Some(now);
+    eprintln!("d2r-client world: open inputs (startup): player {} act {} difficulty {} level or rooms {}", now[0], now[1], now[2], now[3]);
+}
+
+/// The scene opens from a placed player, the act seed and one confirmed level.
+fn open_target(snapshot: &crate::presentation::Snapshot) -> Option<(WorldIdentity, u16, usize)> {
+    open_target_with(snapshot, act1_revealed_level, mixed_level)
+}
+
+/// Same-act hot movement stays on the joined stock Camp/Moor plan. Other level changes
+/// use the existing act replacement path, whose inbox Reset also retires old actor state.
+/// A same-act move to another plan (a waypoint from the Camp to Cold Plains
+/// sends no `0x03`, so the identity stays) also goes to `level_change`, which reopens on the plan change.
+fn changes_scene_target(current: WorldIdentity, open: &WorldOpenOptions, incoming: WorldIdentity, next: &WorldOpenOptions) -> bool {
+    // Every confirmed level change goes to `level_change`, which keeps the open
+    // world for a level of its open-border group plan (`WorldOpenOptions::plan_level`) and reopens otherwise.
+    current != incoming || open.level != next.level
+}
+
+/// The room level selects the plan. The act-load identity supplies the seed and still tags the command inbox.
+pub(super) fn open_request(identity: &WorldIdentity, level: u16, difficulty: usize, extent: [u32; 2]) -> WorldOpenOptions {
+    WorldOpenOptions {
+        root: world_root(),
+        extent,
+        backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(),
+        seed: identity.seed,
+        level: level.to_string(),
+        difficulty: difficulty.to_string(),
+    }
+}
+
+/// An open engine world and its one-time logs.
+pub(super) struct WorldView {
+    unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
+    warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
+    unit_overlay_slots: crate::wire::unit_overlay_visual::OverlaySlots<u64>,
+    object_input: crate::world_pointer::ObjectInput,
+    /// `Send`, so a level change can close it on a thread.
+    host: Box<dyn GroundWorldHost + Send>,
+    /// The server object keys this host holds, for the in-order split of the session inbox and the frame's boxes.
+    objects: ObjectSupply,
+    /// The open extent = the scene texture size = the swap-chain size.
+    /// A committed live resize moves it (`live_resize`).
+    extent: [u32; 2],
+    /// The packet extent a settled window size asks the live resize for.
+    live_want: Option<[u32; 2]>,
+    /// The present plan refused this surface (`display_hdr::PresentRefusal`, logged at the rebuild): no world
+    /// frame is drawn or copied, the window shows the UI only and nothing in the world is picked.
+    unshowable: bool,
+    /// Records the frame into the swap image by the plan's route (copy, BGRA store order, or the
+    /// exposure of a linear frame on an SDR swap).
+    frame_presentation: d2r_render::display_capture::FramePresenter,
+    identity: WorldIdentity,
+    /// The request this world was opened with (`level_change`).
+    open: WorldOpenOptions,
+    level_logged: bool,
+    /// This world was resident with the avatar drawn once (`feed_casts`).
+    ready: bool,
+    /// The loading screen of this world ends on a complete frame (`reveal`).
+    reveal: reveal::Reveal,
+    copy_logged: bool,
+    frame_logged: bool,
+    feed_logged: bool,
+    /// The Bestiary render view, made on this host's device at the first frame with the page open
+    /// (`bestiary`); it goes with the host (a reopen makes a new one on the new device).
+    bestiary: bestiary::Slot,
+    /// The snapshot's worn colours and their render form (converted once per snapshot).
+    worn_colours: Option<(Arc<crate::worn_colour::WornColours>, Arc<std::collections::BTreeMap<u32, Vec<(String, d2r_render::equip::colour::ColourItem)>>>)>,
+    /// Tracked server object positions, last modes, and recent opened-chest/dying-monster
+    /// positions (`<= 2 s`) for smooth drop-arc origins.
+    object_positions: std::collections::HashMap<u64, [f32; 2]>,
+    object_modes: std::collections::HashMap<u64, (u8, u64)>,
+    recent_drop_sources: Vec<([f32; 2], std::time::Instant)>,
+    /// Dying monsters (mode 0) and containers that just changed to
+    /// Operating/Opened within 2 s, and the fresh-drop verdict per ground key (arrival, first seen, fresh).
+    fresh_sources: Vec<([f32; 2], std::time::Instant)>,
+    server_drops: std::collections::HashMap<u64, (u64, std::time::Instant, bool)>,
+}
+
+/// How long after an item first appears a trailing drop source can still make it
+/// a fresh drop (AUTHORED: the death or open packet arrives in the same server frame or just after).
+pub const SERVER_DROP_DECIDE_MS: u64 = 600;
+
+/// `AddToGround` + `OnGround` beside a fresh drop source plays the drop clip
+/// (`D2R_SERVER_DROP_LATCH=0` off: the Batch 21 `ItemMode::Dropping` gate alone).
+pub fn server_drop_latch_on() -> bool {
+    std::env::var_os("D2R_SERVER_DROP_LATCH").is_none_or(|v| v != "0")
+}
+
+impl WorldView {
+    fn record_drop_source(&mut self, pos: [f32; 2], now: std::time::Instant) {
+        if self.recent_drop_sources.len() >= 32 {
+            self.recent_drop_sources.remove(0);
+        }
+        self.recent_drop_sources.push((pos, now));
+    }
+
+    fn record_fresh_source(&mut self, pos: [f32; 2], now: std::time::Instant) {
+        if self.fresh_sources.len() >= 32 {
+            self.fresh_sources.remove(0);
+        }
+        self.fresh_sources.push((pos, now));
+    }
+
+    /// A fresh drop source within the drop-arc radius of `land` (the [`Self::nearest_drop_source`] one).
+    fn fresh_source_near(&self, land: [f32; 2]) -> bool {
+        self.fresh_sources.iter().any(|&(pos, _)| (pos[0] - land[0]).powi(2) + (pos[1] - land[1]).powi(2) <= 25.0 * 25.0)
+    }
+
+    fn nearest_drop_source(&self, land: [f32; 2]) -> Option<[f32; 2]> {
+        self.recent_drop_sources
+            .iter()
+            .filter_map(|&(pos, _)| {
+                let d2 = (pos[0] - land[0]).powi(2) + (pos[1] - land[1]).powi(2);
+                (d2 > 0.25 && d2 <= 25.0 * 25.0).then_some((d2, pos))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p)
+    }
+    fn publish_ground(&mut self, sample: Option<super::GroundSample>) {
+        use d2r_render::world_frame::{
+            LocalGroundAssignment, LocalGroundFrame, LocalGroundLeg, LocalGroundPoseOwner,
+        };
+        let leg = |leg: super::GroundLeg| LocalGroundLeg {
+            owner: LocalGroundAssignment { player: leg.press.player, placement_epoch: leg.press.placement_epoch,
+                assignment: leg.press.assignment },
+            press: leg.press.edge,
+            serial: leg.serial,
+        };
+        self.host.set_local_ground(sample.map(|sample| LocalGroundFrame {
+            confirmed: LocalGroundAssignment { player: sample.player, placement_epoch: sample.placement_epoch,
+                assignment: sample.assignment },
+            leg: leg(sample.accepted.leg),
+            predecessor: sample.accepted.predecessor.map(leg),
+            reached: sample.accepted.reached,
+            pose_owner: LocalGroundPoseOwner::Ordinary,
+        }));
+    }
+
+    fn hide_frame_inputs(&mut self) {
+        self.host.set_whirlwind_owner(None);
+        self.publish_ground(None);
+        self.host.hide_warcry_recipients();
+    }
+}
+
+/// The window's world state.
+pub(super) enum WorldSlot {
+    /// No world asked for yet (or `--ui-preview`). The session's unit and object commands stay queued in the inbox (an
+    /// act load trims it, `CommandInbox::append`) for the host about to open.
+    None,
+    /// Loading state: the server named this world; this frame is drawn as it is and the (long, blocking) open runs at
+    /// the next redraw, so the window shows its current frame meanwhile (monster item 5).
+    Due(WorldIdentity),
+    /// The open of this world was refused (logged); a different world is tried again. Unit and object commands are
+    /// dropped.
+    Failed(WorldIdentity, crate::world_pointer::ObjectInput),
+    /// The open runs on its own thread ([`open_thread`]); the window keeps its own device, pumps its
+    /// events and draws its frames (HUD over the cleared frame) until the thread ends.
+    Opening(Opening),
+    Open(WorldView),
+}
+
+impl WorldSlot {
+    /// The exit's world teardown, timed (`crate::exit`): the host alone (scene, producers, finishers,
+    /// world device), then the view's present plan. An open still running on its thread is left to the process end.
+    pub(super) fn release(self) {
+        match self {
+            WorldSlot::Open(view) => {
+                let WorldView { host, frame_presentation, objects, .. } = view;
+                crate::exit::mark("world host drop starts");
+                drop(host);
+                crate::exit::mark("world host dropped");
+                drop((frame_presentation, objects));
+            }
+            WorldSlot::Opening(opening) => {
+                crate::exit::mark("world open still running; its thread is left to the process end");
+                drop(opening);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A world open on its thread.
+pub(super) struct Opening {
+    object_input: crate::world_pointer::ObjectInput,
+    identity: WorldIdentity,
+    open: WorldOpenOptions,
+    started: std::time::Instant,
+    job: std::thread::JoinHandle<Result<Box<dyn GroundWorldHost + Send>, String>>,
+}
+
+/// The world open (the viewer's whole start, tens of seconds) runs off the window thread unless
+/// `D2R_CLIENT_OPEN_THREAD=0` (the earlier blocking open, for comparison).
+fn open_thread() -> bool {
+    std::env::var("D2R_CLIENT_OPEN_THREAD").map_or(true, |v| v != "0")
+}
+
+/// Keep a ready world visible when the focus moves over a waypoint with no drawn floor.
+/// Set `D2R_CLIENT_PRESENT_READY=0` to restore the former gate.
+pub(super) const PRESENT_READY_ENV: &str = "D2R_CLIENT_PRESENT_READY";
+
+/// Whether the window shows the world frame.
+/// - Before this world was ready once (`WorldView::ready`: resident, avatar drawn, spawn gate open), only a frame
+///   the host may present (drawn floor under the focus; resident while priming) is shown, as before. The loading
+///   screen covers the rest.
+/// - After that, every recorded frame is shown, also when no drawn floor lies under the focus.
+///   - Walking onto the camp waypoint can leave the focus without a drawn floor indefinitely. Requiring
+///     a floor on every frame would hide the world and waypoint menu behind the loading panel.
+///   - The original game shows no loading screen while the hero walks in a loaded level.
+///   - A travel's own screen (`castspawn::travel`) does not depend on this gate.
+/// AUTHORED host policy. The first frame of each change is logged with the focus.
+fn present_gate(may_present: bool, ready: bool, focus: Option<[f32; 2]>) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 the host's gate, 2 shown without a floor under the focus
+    let on = std::env::var(PRESENT_READY_ENV).map_or(true, |v| v.trim() != "0");
+    let show = present_gate_rule(may_present, ready, on);
+    let state = if show && !may_present { 2 } else { 1 };
+    if LAST.swap(state, Ordering::Relaxed) != state && state == 2 {
+        eprintln!("d2r-client world: no drawn floor under the focus {focus:?}; the ready world stays shown (wp2232, {PRESENT_READY_ENV}=0: the loading screen instead)");
+    }
+    show
+}
+
+/// Pure presentation rule used by [`present_gate`] and its tests.
+fn present_gate_rule(may_present: bool, ready: bool, on: bool) -> bool {
+    may_present || (on && ready)
+}
+
+// The ready-world streaming exception only applies to drawn objects.
+fn hidden_door_frame(presented: bool, resident: bool, revealed: bool, waiting: bool, refused: bool) -> bool {
+    presented && resident && revealed && !waiting && !refused
+}
+
+fn hidden_door_mode(shown: u8, before: Option<(u8, u64)>, current: Option<(u8, u64)>) -> bool {
+    before == current && current.is_some_and(|(mode, _)| mode == shown)
+}
+
+/// DX12 presents the world swap chain into the client area. A stage can therefore record
+/// the exact packet even when the decorated window was fitted to a smaller work area.
+/// Ordinary play and unsupported scene sizes retain the window-based selection.
+fn first_open_extent(configured: Option<[u32; 2]>, stage: Option<[u32; 2]>, window: [u32; 2]) -> Option<[u32; 2]> {
+    configured
+        .or_else(|| stage.filter(|&size| super::packet_extent_at_most(size) == Some(size)))
+        .or_else(|| super::packet_extent_at_most(window))
+}
+
+/// Reopening the world shows a loading frame, so it is off by default. Retail resizes live on Alt+Enter.
+/// The client resizes the swap chain and targets without a loading screen. Set this switch to `1` to reopen
+/// the world at the new extent after a lasting resize.
+const EXTENT_REOPEN_ENV: &str = "D2R_WORLD_EXTENT_REOPEN";
+/// A size must hold this long before the reopen (a window drag sends many sizes).
+const EXTENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Off switch of the live resize (`=0`). Default on: retail resizes the world live on
+/// Alt+Enter without a loading screen. Off, the opt-in reopen rule above sees the sizes instead.
+const LIVE_RESIZE_ENV: &str = "D2R_LIVE_RESIZE";
+
+fn live_resize_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var(LIVE_RESIZE_ENV).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The live resize's wanted extent after the last window size seen with the world open:
+/// unchanged until that size has held for [`EXTENT_SETTLE`] (consumed then), its packet extent when that
+/// differs from the open one, and none when the window came back to the open extent.
+fn live_want_rule(
+    seen: &mut Option<(std::time::Instant, [u32; 2])>,
+    want: Option<[u32; 2]>,
+    open: [u32; 2],
+    now: std::time::Instant,
+) -> Option<[u32; 2]> {
+    let Some((at, size)) = *seen else { return want };
+    if now.saturating_duration_since(at) < EXTENT_SETTLE {
+        return want;
+    }
+    *seen = None;
+    super::packet_extent_at_most(size).filter(|extent| *extent != open)
+}
+
+/// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
+/// controller, `map-viewer/window_resize.rs`). The host prepares the targets on a worker, reconfigures this
+/// surface through the closure on a quiet queue and swaps them; a committed extent becomes the swap-chain config
+/// and the view's extent. A failed surface reconfiguration is restored at the old config and not retried.
+fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) {
+    use d2r_render::world_frame::ResizeOutput as Out;
+    let super::Gfx { surface, config, world, window, .. } = g;
+    let WorldSlot::Open(v) = world else { return };
+    if v.unshowable {
+        return;
+    }
+    v.live_want = live_want_rule(seen, v.live_want, v.extent, now);
+    let old = config.clone();
+    let out = v.host.resize_output(v.live_want, &mut |device, extent| {
+        let mut next = old.clone();
+        (next.width, next.height) = (extent[0], extent[1]);
+        if crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next) {
+            return Ok(());
+        }
+        crate::surface::configure(surface, device, &old);
+        Err(format!("the window surface was not configured at {extent:?}"))
+    });
+    match out {
+        Out::Committed(extent) => {
+            eprintln!("d2r-client world: live resize {:?} -> {extent:?} (window {:?})", v.extent, window.inner_size());
+            (config.width, config.height) = (extent[0], extent[1]);
+            v.extent = extent;
+            v.open.extent = extent;
+            v.live_want = None;
+        }
+        Out::Pending => window.request_redraw(),
+        Out::Rejected(_) => v.live_want = None,
+        Out::Unsupported | Out::Idle => {}
+    }
+}
+
+fn extent_reopen_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(EXTENT_REOPEN_ENV).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The packet extent to reopen the world at, once the last window size seen with the world
+/// open has held for [`EXTENT_SETTLE`] and its packet extent differs from the open one. Consumes the size.
+fn extent_reopen(seen: &mut Option<(std::time::Instant, [u32; 2])>, open: [u32; 2], now: std::time::Instant) -> Option<[u32; 2]> {
+    extent_reopen_rule(seen, open, now, extent_reopen_on())
+}
+
+fn extent_reopen_rule(seen: &mut Option<(std::time::Instant, [u32; 2])>, open: [u32; 2], now: std::time::Instant, on: bool) -> Option<[u32; 2]> {
+    let (at, size) = (*seen)?;
+    if now.saturating_duration_since(at) < EXTENT_SETTLE {
+        return None;
+    }
+    *seen = None;
+    if !on {
+        return None;
+    }
+    super::packet_extent_at_most(size).filter(|extent| *extent != open)
+}
+
+impl App {
+    /// Opens the scene after the server confirms the act, the player's placement and level, and the difficulty.
+    /// Returns true when the window was rebuilt on the host's device.
+    pub(super) fn attach_world(&mut self) -> Result<bool, PresentationError> {
+        let units = self.config.world_units.clone();
+        let (Some(g), Some(ui)) = (self.gfx.as_mut(), self.ui.as_ref()) else {
+            return Ok(false);
+        };
+        // A running open is polled each frame; a server change meanwhile is handled once it is open.
+        if let WorldSlot::Opening(o) = &g.world {
+            if !o.job.is_finished() {
+                // Let presentation_deadline() poll at 60 Hz instead of spinning at 1,000 FPS.
+                if !super::pace_loadscreen_on() {
+                    g.window.request_redraw();
+                }
+                return Ok(false);
+            }
+            let WorldSlot::Opening(Opening { identity, open, started, job, object_input }) = std::mem::replace(&mut g.world, WorldSlot::None) else {
+                unreachable!("checked above")
+            };
+            let host = job.join().unwrap_or_else(|_| Err("the open thread panicked".into()));
+            eprintln!("d2r-client world: open thread ended after {:.1} s ({}, level {})", started.elapsed().as_secs_f64(), if host.is_ok() { "opened" } else { "refused" }, open.level);
+            d2r_render::frame_trace::mark(format!("open level {}", open.level)); // Trace mark (timing only)
+            if object_input != ui.snapshot.object_input || !object_input.live()
+                || open_target(&ui.snapshot).is_none_or(|(wanted, _, _)| wanted != identity)
+            {
+                host.and_then(|host| host.close_world()).map_err(PresentationError)?;
+                self.redraw();
+                return Ok(false);
+            }
+            return self.adopt_host(identity, open, host, object_input, started);
+        }
+        startup_inputs(&ui.snapshot);
+        if !ui.snapshot.object_input.live() { return Ok(false); }
+        let wanted = open_target(&ui.snapshot);
+        // A stage records a fixed sequence. A desktop resize must not change its packet mid-take.
+        if self.extent_resize.is_some() && crate::offline_stage::fixed_dt().is_some() {
+            self.extent_resize = None;
+        }
+        // The live resize of the open world's targets and swap chain (default on).
+        if live_resize_on() {
+            live_resize(g, &mut self.extent_resize, std::time::Instant::now());
+        }
+        // Alt+Enter to a 4K fullscreen (or any lasting resize) reopens the world at the
+        // window's new packet extent, through the level change's close and open (loading frame).
+        let extent_reopen = match &g.world {
+            WorldSlot::Open(v) if wanted.is_some() => {
+                extent_reopen(&mut self.extent_resize, v.extent, std::time::Instant::now()).map(|e| (e, v.extent, v.identity))
+            }
+            _ => None,
+        };
+        if let Some((extent, open, identity)) = extent_reopen {
+            eprintln!(
+                "d2r-client world: the window extent changed {open:?} -> {extent:?}; reopening {identity:?} at it (fullscreen B, opt-in {EXTENT_REOPEN_ENV}=1)",
+            );
+            self.extent_reopen = Some(extent);
+            return self.reopen_world(identity);
+        }
+        let mut reopen = None;
+        match &mut g.world {
+            WorldSlot::Open(v) => {
+                // monster HOOK (level lifecycle, module note "Level changes").
+                let Some((identity, level, difficulty)) = wanted else {
+                    return Ok(false);
+                };
+                let inputs_changed = v.object_input != ui.snapshot.object_input;
+                let next = open_request(&identity, level, difficulty, v.extent);
+                if !inputs_changed && !changes_scene_target(v.identity, &v.open, identity, &next) {
+                    return Ok(false);
+                }
+                // Do NOT suppress reopen when `world_level` is None and an old-plan room
+                // remains in `world_rooms`. On every same-act dungeon warp (e.g. Lut Gholein 40 -> Harem Level 1 50,
+                // Blood Moor 2 -> Den of Evil 8), the server keeps the `Vis`-linked room on the old side of the stairs
+                // revealed, so `world_rooms` holds both levels while `mixed_level` has already placed the hero in
+                // the destination level's DRLG rectangle. `level_change` already returns `Same` for open-border
+                // walks inside the active group plan and `Reopen` only on a true separate-plan transition.
+                match level_change(&v.open, &next) {
+                    LevelChange::Same if inputs_changed => reopen = Some(identity),
+                    LevelChange::Same => {
+                        if v.open.level != next.level {
+                            eprintln!("d2r-client world: confirmed level {} in active plan {}", next.level, next.plan_level());
+                        }
+                        v.identity = identity;
+                        v.open = next;
+                        return Ok(false);
+                    }
+                    LevelChange::Refused(e) => {
+                        if !v.level_logged {
+                            eprintln!("d2r-client world: the server loaded {identity:?}; the open world {:?} stays: {e}", v.identity);
+                            v.level_logged = true;
+                        }
+                        // The named world has no eligible host. Drop only its commands; a newer reset stays queued.
+                        if let Some(inbox) = &units {
+                            let _ = inbox.drain_scoped(&ui.snapshot.object_input, identity);
+                        }
+                        return Ok(false);
+                    }
+                    LevelChange::Reopen => reopen = Some(identity),
+                }
+            }
+            WorldSlot::Failed(f, source) if source.identity() == ui.snapshot.object_input.identity() && wanted.is_none_or(|(identity, _, _)| identity == *f) => {
+                // No host consumes this world's commands. A newer world's batch stays for its open.
+                if let Some(inbox) = &units {
+                    let _ = inbox.drain_scoped(&ui.snapshot.object_input, *f);
+                }
+                return Ok(false);
+            }
+            WorldSlot::None | WorldSlot::Due(_) | WorldSlot::Failed(..) | WorldSlot::Opening(_) => {}
+        }
+        if let Some(identity) = reopen {
+            return self.reopen_world(identity);
+        }
+        // The reopen's extent becomes the process extent before the open reads it.
+        if let Some(extent) = self.extent_reopen.take() {
+            if d2r_render::world_host::extent::rebase_extent(extent) {
+                eprintln!("d2r-client world: output extent rebased to {extent:?} for the reopen (fullscreen B)");
+            }
+        }
+        let Some((identity, level, difficulty)) = wanted else {
+            return Ok(false);
+        };
+        // When world open runs on its background thread (`open_thread()`), start it
+        // immediately on the frame world inputs become ready instead of waiting 1 full loading-screen
+        // render (~400 ms) behind `WorldSlot::Due` (`D2R_OPEN_IMMEDIATE=0`: legacy 1-frame defer).
+        let open_immediate = (self.loading_actions.is_some() || open_thread())
+            && std::env::var("D2R_OPEN_IMMEDIATE").map_or(true, |v| v.trim() != "0");
+        if !open_immediate && !matches!(&g.world, WorldSlot::Due(due) if *due == identity) {
+            eprintln!("d2r-client world: opening {identity:?} at the next frame (the window waits for the engine start)");
+            g.world = WorldSlot::Due(identity);
+            g.window.request_redraw();
+            return Ok(false);
+        }
+        // A resize before the first open may leave a non-16:9 window. The engine and swap chain
+        // use the same exact packet extent; the existing frame cursor maps window pixels to it.
+        // clientload measurement knob: D2R_CLIENT_WORLD_EXTENT=WxH for the first open.
+        let configured_extent = if self.loading_actions.is_some() {
+            process_extent().or_else(world_extent)
+        } else {
+            world_extent().or_else(process_extent)
+        };
+        #[cfg(windows)]
+        let stage = crate::offline_stage::fixed_dt().and_then(|_| super::initial_placement::native_dump_size());
+        #[cfg(not(windows))]
+        let stage = None;
+        let window = [g.config.width, g.config.height];
+        let Some(extent) = first_open_extent(configured_extent, stage, window) else {
+            return Ok(false);
+        };
+        let open = open_request(&identity, level, difficulty, extent);
+        #[cfg(windows)]
+        let ticket = if let Some(lease) = self.game_lease.as_ref() {
+            let ready = CLOSING.lock().unwrap_or_else(|p| p.into_inner())
+                .as_ref().is_none_or(WorldClose::is_finished);
+            if !ready {
+                if !super::pace_loadscreen_on() {
+                    g.window.request_redraw();
+                }
+                return Ok(false);
+            }
+            join_close_for_open().map_err(PresentationError)?;
+            Some(lease.world(&ui.snapshot.object_input).map_err(PresentationError)?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let phase = self.entry_timing.as_mut().and_then(|(_, timing)| timing.world_started());
+        // The world's renderers must not take the window device's UI cache.
+        if crate::ui::device_on() {
+            d2r_ui::gpu::retire_device(&g.device);
+        }
+        let object_input = ui.snapshot.object_input.clone();
+        if self.loading_actions.is_some() || open_thread() {
+            let thread_input = object_input.clone();
+            let request = open.clone();
+            // The confirmed player position and hero (window.rs `draw`, `Gfx::world_frame`: what the window's frames
+            // give).
+            let prime = ui.snapshot.world_pointer.as_ref().and_then(|p| p.player).filter(|_| prime_on_open()).map(|p| Prime {
+                focus: crate::world_feed::ground_hd([f32::from(p.x), f32::from(p.y)]),
+                hero: ui.snapshot.world_hero.filter(|hero| hero.world == identity).map(local_hero),
+                owner: ui.snapshot.hud.skill_owner.map(crate::world::SkillOwner::assignment),
+                worn: ui.snapshot.local_worn.clone(),
+            });
+            let job = std::thread::Builder::new()
+                .name("world open".into())
+                .spawn(move || {
+                    join_close_for_open()?; // the closed world's device and process plan go first
+                    let open = || request.check().and_then(|()| open_host(request, prime, thread_input, #[cfg(windows)] ticket));
+                    #[cfg(windows)]
+                    if let Some(phase) = phase.as_ref() {
+                        return phase.around_open(d2r_render::map_particles::castspawn::gate_generation(), open);
+                    }
+                    open()
+                })
+                .map_err(err("world open thread"))?;
+            eprintln!("d2r-client world: opening {identity:?} on its thread at extent {:?} (the window keeps drawing)", open.extent);
+            g.world = WorldSlot::Opening(Opening { object_input, identity, open, started: std::time::Instant::now(), job });
+            g.window.request_redraw();
+            return Ok(false);
+        }
+        let started = std::time::Instant::now();
+        let host = join_close_for_open().and_then(|()| {
+            let open = || open.check().and_then(|()| open_host(open.clone(), None, object_input.clone(), #[cfg(windows)] ticket));
+            #[cfg(windows)]
+            if let Some(phase) = phase.as_ref() {
+                return phase.around_open(d2r_render::map_particles::castspawn::gate_generation(), open);
+            }
+            open()
+        });
+        self.adopt_host(identity, open, host, object_input, started)
+    }
+
+    /// The opened host replaces the window's own device (module note, step 2); a refused open is logged once.
+    /// `started`: when this open began (the server's level change; wsk2-reload reload time, `reveal`).
+    fn adopt_host(&mut self, identity: WorldIdentity, open: WorldOpenOptions, host: Result<Box<dyn GroundWorldHost + Send>, String>, object_input: crate::world_pointer::ObjectInput, started: std::time::Instant) -> Result<bool, PresentationError> {
+        let Some(g) = self.gfx.as_mut() else {
+            return Ok(false);
+        };
+        let host: Box<dyn GroundWorldHost + Send> = match host {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("d2r-client world: not opened: {e}");
+                g.world = WorldSlot::Failed(identity, object_input);
+                if self.loading_actions.is_some() {
+                    return Err(PresentationError(e));
+                }
+                return Ok(false);
+            }
+        };
+        let extent = open.extent;
+        let window = g.window.clone();
+        // The client's own surface (and its swap chain) goes before the host's is made for the same window.
+        if let Some(ui) = self.ui.as_mut() {
+            ui.ui.hud.release_device_pass(); // The HUD pass goes with the window's device
+            ui.ui.release_gpu(); // clientload HOOK (device) + clientui HOOK (the loading movie's pass)
+        }
+        #[cfg(windows)]
+        let retired = if let Some(lease) = self.game_lease.as_ref() {
+            let g = self.gfx.take().expect("world adoption owns its loading surface");
+            let key = lease.surface_key(g.window.id(), g.device_epoch).map_err(PresentationError)?;
+            Some(crate::realm_ui::checked_handoff::SurfaceOwner::new(g, key).release())
+        } else {
+            None
+        };
+        self.gfx = None;
+        if let Some(inbox) = &self.config.world_units {
+            inbox.replay_live_world(&object_input, identity);
+        }
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default() };
+        match Gfx::with_world(window, world, #[cfg(windows)] self.game_lease.as_ref()) {
+            Ok(gfx) => {
+                let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
+                #[cfg(windows)]
+                if let (Some(lease), Some(retired)) = (self.game_lease.as_ref(), retired) {
+                    let fresh = lease.surface_key(gfx.window.id(), gfx.device_epoch).map_err(PresentationError)?;
+                    self.surface_replacements.push((retired, fresh));
+                }
+                self.gfx = Some(gfx);
+                if self.loading_actions.is_some() && unshowable {
+                    return Err(PresentationError("the attached world cannot present to the realm window".into()));
+                }
+                #[cfg(windows)]
+                if let Some((_, timing)) = self.entry_timing.as_mut() {
+                    timing.world_adopted();
+                }
+                Ok(true)
+            }
+            Err((error, view)) => {
+                drop(view.frame_presentation);
+                close(view.host, view.identity, self.loading_actions.is_some());
+                Err(error)
+            }
+        }
+    }
+
+    /// Closes the open world for the server's next
+    /// confirmed `identity` and rebuilds the window on its own device in the loading state; the ordinary open runs at
+    /// the next redraw. `true`: the window was rebuilt in this call.
+    fn reopen_world(&mut self, identity: WorldIdentity) -> Result<bool, PresentationError> {
+        let Some(Gfx { window, surface, device, queue, renderer, world, device_epoch: _surface_epoch, .. }) = self.gfx.take() else {
+            return Ok(false);
+        };
+        // The window's swap chain, UI renderer and device handles go before the host releases its device.
+        if let Some(ui) = self.ui.as_mut() {
+            ui.ui.hud.release_device_pass(); // The HUD pass holds objects of the world's device
+            ui.ui.release_gpu(); // clientload HOOK (device) + clientui HOOK (the loading movie's pass): movie, automap and recorder objects too
+        }
+        // The reopened window's renderer must not take the world device's UI cache
+        // (the closing host still holds it).
+        if crate::ui::device_on() {
+            let n = d2r_ui::gpu::retire_device(&device);
+            eprintln!("d2r-client world: {n} UI texture cache(s) of the closed world device retired (device)");
+        }
+        #[cfg(windows)]
+        let retired = if let Some(lease) = self.game_lease.as_ref() {
+            let key = lease.surface_key(window.id(), _surface_epoch).map_err(PresentationError)?;
+            Some(crate::realm_ui::checked_handoff::SurfaceOwner::new((renderer, surface, queue, device), key).release())
+        } else {
+            drop((renderer, surface, queue, device));
+            None
+        };
+        #[cfg(not(windows))]
+        drop((renderer, surface, queue, device));
+        if let WorldSlot::Open(WorldView { host, frame_presentation, identity: closed, .. }) = world {
+            drop(frame_presentation);
+            eprintln!("d2r-client world: the server loaded {identity:?}; closing {closed:?} and opening it at the next frame");
+            close(host, closed, self.loading_actions.is_some());
+        }
+        // Clear readiness before a cast script can start. Wait for the new world and its avatar.
+        if let Some(feed) = self.config.world_casts.as_ref() {
+            feed.set_ready(false);
+        }
+        #[cfg(windows)]
+        let mut g = if let Some(lease) = self.game_lease.as_ref() {
+            Gfx::new_leased(window, lease)?
+        } else {
+            Gfx::new(window)?
+        };
+        #[cfg(not(windows))]
+        let mut g = Gfx::new(window)?;
+        #[cfg(windows)]
+        if let (Some(lease), Some(retired)) = (self.game_lease.as_ref(), retired) {
+            let fresh = lease.surface_key(g.window.id(), g.device_epoch).map_err(PresentationError)?;
+            self.surface_replacements.push((retired, fresh));
+        }
+        g.world = WorldSlot::Due(identity);
+        g.window.request_redraw();
+        self.gfx = Some(g);
+        Ok(true)
+    }
+}
+
+/// The close of the world a level change left, while it runs on its thread.
+static CLOSING: std::sync::Mutex<Option<WorldClose>> = std::sync::Mutex::new(None);
+
+pub(super) enum WorldClose {
+    Running(std::thread::JoinHandle<Result<(), String>>),
+    Finished(Result<(), String>),
+}
+
+impl WorldClose {
+    fn start(name: &str, work: impl FnOnce() -> Result<(), String> + Send + 'static) -> Self {
+        // Retain the work when the OS refuses to create the worker.
+        let retained = Arc::new(std::sync::Mutex::new(Some(work)));
+        let on_thread = retained.clone();
+        let take = |slot: &std::sync::Mutex<Option<_>>| {
+            slot.lock().unwrap_or_else(|p| p.into_inner()).take().expect("world close owns its work")
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(move || {
+            let work = take(&on_thread);
+            work()
+        }) {
+            Ok(job) => Self::Running(job),
+            Err(e) => {
+                eprintln!("d2r-client world: close thread unavailable, closing on the owner: {e}");
+                let work = take(&retained);
+                Self::Finished(work())
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn is_finished(&self) -> bool {
+        match self {
+            Self::Running(job) => job.is_finished(),
+            Self::Finished(_) => true,
+        }
+    }
+
+    pub(super) fn join(self) -> Result<(), String> {
+        match self {
+            Self::Running(job) => job.join().unwrap_or_else(|_| Err("world close thread panicked".into())),
+            Self::Finished(result) => result,
+        }
+    }
+}
+
+/// Closes a world at a level change. The close (drain, producers stopped, scene and
+/// device dropped, process plan forgotten: 1-2 s on the test host) runs on its own thread, so the window keeps
+/// drawing its loading frame; the next open joins it first ([`join_close`]). `D2R_CLIENT_CLOSE_THREAD=0`:
+/// closed on the window thread, as before.
+fn close(host: Box<dyn GroundWorldHost + Send>, closed: WorldIdentity, attached: bool) {
+    let t0 = std::time::Instant::now();
+    let previous = CLOSING.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let close = move || {
+        let prior = previous.map_or(Ok(()), WorldClose::join);
+        let result = host.close_world();
+        eprintln!("d2r-client world: closed {closed:?} in {:.0} ms (close)", t0.elapsed().as_secs_f64() * 1e3);
+        prior.and(result)
+    };
+    let job = if !attached && std::env::var("D2R_CLIENT_CLOSE_THREAD").is_ok_and(|v| v.trim() == "0") {
+        WorldClose::Finished(close())
+    } else {
+        WorldClose::start("world close", close)
+    };
+    *CLOSING.lock().unwrap_or_else(|p| p.into_inner()) = Some(job);
+}
+
+/// Waits for a level change's close, if one runs.
+fn join_close() -> Result<(), String> {
+    let job = CLOSING.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(job) = job {
+        let t0 = std::time::Instant::now();
+        let result = job.join();
+        eprintln!("d2r-client world: waited {:.0} ms for the closed world (close)", t0.elapsed().as_secs_f64() * 1e3);
+        result
+    } else {
+        Ok(())
+    }
+}
+
+/// Join the previous world's close before opening the next one. Log close errors and continue, since a failure
+/// in the old world would otherwise block travel indefinitely. `D2R_CLIENT_CLOSE_REFUSES=1` restores
+/// the previous behavior of refusing to open on close errors.
+fn join_close_for_open() -> Result<(), String> {
+    match join_close() {
+        Err(e) if !close_refuses(std::env::var("D2R_CLIENT_CLOSE_REFUSES").ok().as_deref()) => {
+            eprintln!("d2r-client world: the closed world reported: {e}; the next world opens anyway (D2R_CLIENT_CLOSE_REFUSES=1: refused)");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// bug 2: `D2R_CLIENT_CLOSE_REFUSES=1` keeps the former refusal; anything else opens anyway.
+fn close_refuses(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// PERF.initial-load-shutdown: a native close of the realm window ends the process. The attached drain joined a
+/// world open still running on its thread, so a close during the initial load waited for the whole load (tens of
+/// seconds) before the window session could quit. After [`leave_open_to_exit`] the drain stops waiting for that
+/// open and leaves its thread to the process end, as the standalone route does ([`WorldSlot::release`]). An open
+/// that has already finished is still joined and closed. `D2R_EXIT_LEAVES_OPEN=0` keeps waiting (former
+/// behaviour).
+#[cfg_attr(not(windows), allow(dead_code))]
+static EXIT_LEAVES_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often a drain checks a running open and the native close.
+#[cfg_attr(not(windows), allow(dead_code))]
+const OPENER_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The native close ends the process: a drain no longer waits for a running world open.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn leave_open_to_exit() {
+    if leaves_open_on(std::env::var("D2R_EXIT_LEAVES_OPEN").ok().as_deref()) {
+        EXIT_LEAVES_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn leaves_open_on(value: Option<&str>) -> bool {
+    value.map_or(true, |v| v.trim() != "0")
+}
+
+/// Joins an open thread once it has finished. When `abandon` turns true first, the still-running open is handed
+/// back unjoined (`Err`); dropping it detaches the thread.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reap_opener<T>(
+    job: std::thread::JoinHandle<T>, abandon: impl Fn() -> bool, poll: std::time::Duration,
+) -> Result<std::thread::Result<T>, std::thread::JoinHandle<T>> {
+    loop {
+        if job.is_finished() {
+            return Ok(job.join());
+        }
+        if abandon() {
+            return Err(job);
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn attached_scene_idle() -> bool {
+    CLOSING.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+        && !d2r_render::world_host::generated::plan_open()
+}
+
+impl WorldSlot {
+    #[cfg(windows)]
+    pub(super) fn closing_scope(&self) -> Option<crate::realm_ui::game_lease::WorldScope> {
+        use crate::realm_ui::game_lease::WorldScope;
+        match self {
+            Self::Open(world) => Some(WorldScope { identity: world.identity, source: world.object_input.clone() }),
+            Self::Opening(world) => Some(WorldScope { identity: world.identity, source: world.object_input.clone() }),
+            _ => None,
+        }
+    }
+
+    /// Only the thread-safe host or the owned opener crosses onto the drain worker.
+    #[cfg(windows)]
+    pub(super) fn drain_attachment(self) -> WorldClose {
+        let (host, opener) = match self {
+            Self::Open(WorldView { host, frame_presentation, .. }) => {
+                drop(frame_presentation);
+                (Some(host), None)
+            }
+            Self::Opening(Opening { job, .. }) => (None, Some(job)),
+            _ => (None, None),
+        };
+        WorldClose::start("world attached drain", move || {
+            // An opener joins the earlier close itself before it opens a plan. Reap it first.
+            let host = match opener {
+                Some(job) => match reap_opener(job, || EXIT_LEAVES_OPEN.load(std::sync::atomic::Ordering::SeqCst), OPENER_POLL) {
+                    Ok(joined) => joined.unwrap_or_else(|_| Err("world open thread panicked".into())).map(Some),
+                    Err(_running) => {
+                        // PERF.initial-load-shutdown: the process ends; the open's thread goes with it.
+                        crate::exit::mark("attached drain: the native close leaves the running world open to the process end");
+                        return Ok(());
+                    }
+                },
+                None => Ok(host),
+            };
+            let earlier = join_close();
+            let closed = host.and_then(|host| host.map_or(Ok(()), |host| host.close_world()));
+            let idle = attached_scene_idle().then_some(()).ok_or_else(|| "world plan still open after attachment drain".to_owned());
+            earlier.and(closed).and(idle)
+        })
+    }
+}
+
+/// clientload measurement knob: `D2R_CLIENT_PRESENT_MODE=immediate|mailbox|novsync` presents the world window
+/// without the vsync cap (when the surface offers it), for frame-cost measurements; unset: `AutoVsync`, as before.
+fn present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    let wanted = match std::env::var("D2R_CLIENT_PRESENT_MODE").ok().as_deref() {
+        Some("immediate") => wgpu::PresentMode::Immediate,
+        Some("mailbox") => wgpu::PresentMode::Mailbox,
+        Some("novsync") => wgpu::PresentMode::AutoNoVsync,
+        _ => return wgpu::PresentMode::AutoVsync,
+    };
+    if wanted == wgpu::PresentMode::AutoNoVsync || caps.present_modes.contains(&wanted) {
+        eprintln!("d2r-client world: present mode {wanted:?} (D2R_CLIENT_PRESENT_MODE)");
+        wanted
+    } else {
+        eprintln!("d2r-client world: present mode {wanted:?} not offered ({:?}); AutoVsync", caps.present_modes);
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
+pub(super) struct CopiedScene {
+    pub frame: u64,
+    pub sample: u64,
+    pub body_owner: Option<(u32, u64)>,
+    pub npc_ticket_and_source: Option<(u64, u64)>,
+    pub world: WorldIdentity,
+    pub confirmed_hero: Option<(u32, [u16; 2])>,
+    pub source: crate::world_pointer::ObjectInput,
+    pub surface_image: u64,
+}
+
+/// Checked, process-local serials for observed copied images and returned presentations.
+pub(super) fn diagnostic_ordinal(next: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+}
+
+pub(super) struct WorldDraw {
+    pub copied_scene: Option<CopiedScene>,
+    pub settlement_sample: Option<(u64, u64, bool)>,
+    pub bounds: Option<FrameBounds>,
+    pub body_frame: Option<diag::CopiedFrame>,
+    pub war_cry_travel: Option<crate::casts::WarCryTravel>,
+    #[cfg(windows)]
+    pub entry_ready: Option<(u64, bool)>,
+    /// The loading screen may end on this frame (`reveal`): the world was revealed on a complete frame.
+    pub revealed: bool,
+}
+
+impl Gfx {
+    pub(super) fn player_busy(&self) -> bool {
+        matches!(&self.world, WorldSlot::Open(world) if world.host.player_busy())
+    }
+
+    pub(super) fn attached_world_ready(&self) -> bool {
+        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready())
+            && !crate::ui::spawn_waiting()
+    }
+
+    pub(super) fn ground_cast_target(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Position> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        let [x, y] = world.host.ground_target(pixel, extent)?;
+        Some(Position { x, y })
+    }
+
+    pub(super) fn external_cursor_hits(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Vec<crate::monster_view::ActorKey>> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        Some(world.host.external_cursor_hits(pixel, extent)?
+            .into_iter().filter_map(super::super::world_view::actor_of_supplier).collect())
+    }
+
+    pub(super) fn read_npc_body(
+        &self, identity: Option<WorldIdentity>, source: &crate::world_pointer::ObjectInput, q: diag::Query,
+    ) -> Option<(FrameTicket, Readout)> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        if identity != Some(world.identity) || source != &world.object_input || !source.live() {
+            return None;
+        }
+        let diag::NativeFrame { ticket, frame, extent, vp } = q.native;
+        world.host.external_body_at(
+            ExternalBodyFrame { ticket, frame, extent, vp }, q.supplier, q.owner.id.0, q.owner.spawn, q.pixel,
+        )
+    }
+
+    pub(super) fn ground_walk_target(&self, pixel: [f32; 2], extent: [u32; 2], press: Option<super::ground_query::QueryPress>) -> Option<Position> {
+        let WorldSlot::Open(world) = &self.world else {
+            if let Some(p) = press { p.skipped("world-slot-not-open"); }
+            return None;
+        };
+        let [x, y] = super::ground_query::query(press, || world.host.walk_target(pixel, extent))?;
+        Some(Position { x, y })
+    }
+
+    /// The host's answer for a human click
+    /// (`WorldFrameHost::click_end`): Some(Some(end)) send the local path's end, Some(None) send nothing, None
+    /// send the cursor point.
+    pub(super) fn click_end(&self, from: Position, click: Position) -> Option<Option<Position>> {
+        let WorldSlot::Open(world) = &self.world else {
+            return None;
+        };
+        Some(world.host.click_end([from.x, from.y], [click.x, click.y])?.map(|[x, y]| Position { x, y }))
+    }
+
+    /// The host's walk route (`WorldFrameHost::walk_route`).
+    pub(super) fn hand_route(&self, from: [u16; 2], to: [u16; 2]) -> Option<Vec<[u16; 2]>> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        world.host.walk_route(from, to)
+    }
+
+    /// The host's plan collision for Play's movement lane (`WorldFrameHost::walk_planner`).
+    pub(super) fn walk_planner(&self) -> Option<d2r_game::click_path::WalkPlanner> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        world.host.walk_planner()
+    }
+
+    /// The cursor's sub-tile on the plane at the hero's floor height
+    /// (`WorldFrameHost::walk_plane_target`), for a held walk without frame bounds or off the terrain.
+    pub(super) fn walk_plane_target(&self, pixel: [f32; 2], extent: [u32; 2], hero: Position) -> Option<Position> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        let [x, y] = world.host.walk_plane_target(pixel, extent, [hero.x, hero.y])?;
+        Some(Position { x, y })
+    }
+
+    /// Play's plan collision with the server's objects (`WorldFrameHost::set_walk_objects`).
+    pub(super) fn set_walk_objects(&self, stamped: Option<d2r_game::click_path::WalkPlanner>) {
+        if let WorldSlot::Open(world) = &self.world {
+            world.host.set_walk_objects(stamped);
+        }
+    }
+
+    /// Keep the route planner's completion result through act-coordinate conversion.
+    pub(super) fn click_ground_route(&self, from: Position, click: Position) -> Option<Option<super::move_input::GroundEndpoint>> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        Some(world.host.click_route([from.x, from.y], [click.x, click.y])?.map(|plan| {
+            let [x, y] = plan.end;
+            super::move_input::GroundEndpoint { end: Position { x, y }, reached: plan.reached, detour: plan.detour }
+        }))
+    }
+
+    /// The window on the world host's device (module note, step 2).
+    fn with_world(window: Arc<Window>, mut world: WorldView,
+        #[cfg(windows)] lease: Option<&crate::realm_ui::game_lease::GameLease>,
+    ) -> Result<Self, (PresentationError, WorldView)> {
+        let surface_parts = (|| -> Result<_, PresentationError> {
+            let (instance, device, queue) = world.host.device();
+            let (instance, device, queue) = (instance.clone(), device.clone(), queue.clone());
+            let surface = instance.create_surface(window.clone()).map_err(err("world surface"))?;
+            let standalone_adapter = || pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            }))
+            .map_err(err("world surface adapter"));
+            #[cfg(windows)]
+            let adapter = if let Some(lease) = lease {
+                let gpu = lease.gpu();
+                gpu.check_health().map_err(PresentationError)?;
+                if device != *gpu.device() || queue != *gpu.queue() {
+                    return Err(PresentationError("adopted world did not use the authorized app device and queue".into()));
+                }
+                gpu.adapter().clone()
+            } else {
+                standalone_adapter()?
+            };
+            #[cfg(not(windows))]
+            let adapter = standalone_adapter()?;
+            let (shown, drawn) = (adapter.get_info(), device.adapter_info());
+            if shown.name != drawn.name || shown.backend != drawn.backend {
+                return Err(PresentationError(format!(
+                    "world: the surface adapter {} ({:?}) is not the world device's {} ({:?})",
+                    shown.name, shown.backend, drawn.name, drawn.backend
+                )));
+            }
+            // Format and extent from the plan. The swap chain is at the open extent, not the current
+            // window size, so a resize between open and here cannot break the copy.
+            let caps = surface.get_capabilities(&adapter);
+            let plan = display_hdr::host_present(&caps, None, world.host.presentation(), world.extent);
+            if let Some(refusal) = plan.refusal {
+                eprintln!("d2r-client world: the world frame cannot be shown on this surface: {refusal:?} (UI only)");
+                world.unshowable = true;
+            }
+            let mut config = surface
+                .get_default_config(&adapter, plan.extent[0], plan.extent[1])
+                .ok_or_else(|| PresentationError("the window surface does not support the world adapter".into()))?;
+            config.format = plan.choice.format;
+            config.color_space = plan.choice.color_space;
+            if drawn.backend != wgpu::Backend::Dx12 {
+                window.set_resizable(false); // a Vulkan swap chain must match the window (viewer fixed_frame)
+            }
+            // The copy route needs COPY_DST; the draw routes render into the swap image (default usage).
+            if plan.route == Some(display_hdr::PresentRoute::Copy) {
+                config.usage |= wgpu::TextureUsages::COPY_DST;
+            }
+            config.present_mode = present_mode(&caps);
+            // Preserve COPY_SRC on the world surface for the recorder and scripted UI frames.
+            config.usage |= crate::ui::recorder::SURFACE_USAGE & caps.usages;
+            // The world's loader threads still submit when its first surface is configured; the
+            // plain call failed in 1 launch of 5 and left the device's health marked for the whole run (surface).
+            if !crate::surface::configure(&surface, &device, &config) && !crate::surface::configure(&surface, &device, &config) {
+                return Err(PresentationError("the world surface was not configured: loader threads kept the GPU queue busy".into()));
+            }
+            let device_epoch = crate::ui::hud::next_device_epoch(); // Also the UI texture cache's key
+            let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, device_epoch);
+            Ok((surface, device, queue, config, renderer, device_epoch))
+        })();
+        match surface_parts {
+            Ok((surface, device, queue, config, renderer, device_epoch)) => {
+                Ok(Self { window, surface, device, queue, config, renderer, device_epoch, world: WorldSlot::Open(world) })
+            }
+            Err(error) => Err((error, world)),
+        }
+    }
+
+    /// The local player's confirmed class (the host loads its avatar once) and the casts play sent
+    /// since the last frame (`crate::casts::CastFeed`), each at its target's HD ground (`world_feed::ground_hd`).
+    /// A cast the host refuses (no avatar yet, another class) is logged.
+    /// The local hero's walk / run / neutral mode and clip rate of this frame
+    /// (`play::movement::MovementView::locomotion_at`); drawing only, the server owns the position.
+    pub(super) fn set_motion(&mut self, motion: Option<d2r_render::locomotion::HeroMotion>) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.host.set_local_motion(motion);
+        }
+    }
+    /// The local player's worn items (`play::movement::others::worn_of`; drawing only).
+    pub(super) fn set_local_worn(&mut self, worn: Option<Vec<(String, String)>>) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.host.set_local_worn(worn);
+        }
+    }
+    /// The drawn players' worn colour inputs (`crate::worn_colour`; drawing only). The
+    /// world gets a new map only when the snapshot's changed.
+    pub(super) fn set_worn_colours(&mut self, colours: Option<&std::sync::Arc<crate::worn_colour::WornColours>>) {
+        use d2r_render::equip::colour::{ColourItem, Quality};
+        let (Some(colours), WorldSlot::Open(world)) = (colours, &mut self.world) else { return };
+        if world.worn_colours.as_ref().is_none_or(|(k, _)| !std::sync::Arc::ptr_eq(k, colours)) {
+            let map: std::collections::BTreeMap<u32, Vec<(String, ColourItem)>> = colours.iter().map(|(id, worn)| (*id, worn.iter().map(|(loc, c)| (loc.clone(), ColourItem {
+                code: c.code.clone(), quality: c.quality.and_then(Quality::from_wire), quality_row: c.quality_row,
+                prefixes: c.prefixes.clone(), suffixes: c.suffixes.clone(), auto_affix: c.auto_affix, first_socket: c.first_socket.clone(),
+                unit_states: c.unit_states.clone(), // The holder's colour states
+                ethereal: c.ethereal, // Ethereal weapons and shields drawn see-through
+            })).collect())).collect();
+            let map = std::sync::Arc::new(map);
+            world.worn_colours = Some((colours.clone(), map.clone()));
+            world.host.set_worn_colours(map);
+        }
+    }
+    /// The local player's life when not alive (`MovementView::life`; drawing only).
+    pub(super) fn set_local_down(&mut self, life: Option<crate::play::movement::LifeState>) {
+        use crate::play::movement::LifeState;
+        use d2r_render::world_frame::OtherPlayerPose;
+        let down = match life {
+            Some(LifeState::Dying) => Some(OtherPlayerPose::Death),
+            Some(LifeState::Dead | LifeState::Resurrecting) => Some(OtherPlayerPose::Dead),
+            Some(LifeState::Alive) | None => None,
+        };
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.host.set_local_down(down);
+        }
+    }
+    /// Every other player unit of this frame (`play::movement::others`; drawing only).
+    pub(super) fn set_others(&mut self, players: Vec<d2r_render::world_frame::OtherPlayer>) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.host.set_other_players(players);
+        }
+    }
+    pub(super) fn fitted_whirlwind(&self) -> Option<d2r_render::world_frame::whirlwind::Resident> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        world.host.fitted_whirlwind()
+    }
+
+    pub(super) fn feed_casts(
+        &mut self,
+        feed: Option<&crate::casts::CastFeed>,
+        hero: Option<crate::connected_movement::ConfirmedHero>,
+        owner: Option<crate::world::SkillOwner>,
+        alive: bool,
+        placement: Option<u64>,
+    ) {
+        let Some(feed) = feed else { return };
+        // No open world (closed for a reopen, failed, loading): the cast script waits; nothing is presented.
+        let WorldSlot::Open(world) = &mut self.world else {
+            feed.set_ready(false);
+            // A cast sent meanwhile would play late in the next world: dropped (as `cast` drops casts sent
+            // before the avatar is resident).
+            feed.publish_fitted(None);
+            let (_, dropped) = feed.take();
+            for c in dropped {
+                eprintln!("d2r-client world: cast {} not presented (no open world)", c.skill);
+            }
+            feed.take_state_ends();
+            feed.take_hydra();
+            feed.take_skill_events();
+            feed.take_druid(None);
+            return;
+        };
+        // Publish membership before any cast. A request or a pose never starts a
+        // connected ticker. The offline effect stage has no server state feed.
+        if crate::offline_stage::fixed_dt().is_none() {
+            let local = hero.filter(|h| alive && h.world == world.identity)
+                .and_then(|h| Some((h.player, owner?.generation_for(h.player)?)));
+            world.host.set_druid_states(feed.take_druid(local));
+        }
+        let local_war_cry_owner = hero.filter(|hero| alive && hero.class == 4 && hero.world == world.identity)
+            .and_then(|hero| Some(d2r_render::world_frame::LocalWarCryOwner {
+                player: hero.player,
+                assignment: owner?.generation_for(hero.player)?,
+            }));
+        world.host.set_local_war_cry_owner(local_war_cry_owner);
+        use crate::casts::CastEvent;
+        let (class, scope, events) = feed.take_ordered();
+        let world_key = u64::from(world.identity.seed) << 24 | u64::from(world.identity.area) << 8 | u64::from(world.identity.act);
+        let live = |s: &d2r_render::world_frame::whirlwind::Assignment|
+            local_war_cry_owner.is_some_and(|o| o.player == s.player)
+                && world_key == s.world && placement == Some(s.placement);
+        let mut scope = scope.filter(live);
+        world.host.set_whirlwind_owner(scope);
+        if let Some(class) = class {
+            world.host.player_class(class);
+        }
+        for event in events {
+            let (c, spin) = match event {
+                CastEvent::Cast(c, Some((write, original))) => {
+                    if Some(write.owner) != scope || original.is_some() && original != world.host.fitted_whirlwind() {
+                        continue;
+                    }
+                    (c, original.map(|r| (write, r)))
+                }
+                CastEvent::Cast(c, None) => (c, None),
+                CastEvent::Scope(next) => {
+                    scope = next.filter(live);
+                    world.host.set_whirlwind_owner(scope);
+                    continue;
+                }
+                CastEvent::Pose(edge) => {
+                    world.host.whirlwind_receipt(edge);
+                    continue;
+                }
+            };
+            let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
+            let war_cry = c.local_war_cry
+                .filter(|cast| cast.world == world.identity && Some(cast.owner) == owner)
+                .and(local_war_cry_owner);
+            if let Err(e) = world.host.player_cast_with_owner(cast, c.faster_cast_rate, c.held_fire_bolt, war_cry, spin) {
+                eprintln!("d2r-client world: cast not presented ({e})");
+            }
+        }
+        // The held repeat cast (`casts` step 5): the host's channel goes on while the button is held.
+        let held = feed.held().map(|h| d2r_render::world_frame::PlayerHeld { skill: h.skill, aim_xz: crate::world_feed::ground_hd(h.target_subtile) });
+        world.host.player_held(held);
+        // The server's hydra units (`crate::hydra`): the host binds them to its heads and fires their attacks.
+        for fact in feed.take_hydra() {
+            use crate::hydra::HydraFact as F;
+            use d2r_render::world_frame::HydraEvent as E;
+            let event = match fact {
+                F::Spawn { id, species, at } => E::Spawn { id, species, at_xz: crate::world_feed::ground_hd(at) },
+                F::Attack { id, aim } => E::Attack { id, aim_xz: aim.map(crate::world_feed::ground_hd) },
+                F::End { id, death } => E::End { id, death },
+            };
+            if let Some(line) = world.host.hydra(event) {
+                eprintln!("d2r-client world: {line}");
+            }
+        }
+        // The local player's server skill events (0xA3, Thunder Storm strikes & Assassin MA releases): the host draws them.
+        for fact in feed.take_skill_events() {
+            let event = d2r_render::world_frame::SkillEvent { skill: fact.skill, param: fact.param, target: fact.target, at_xz: fact.at.map(crate::world_feed::ground_hd) };
+            if let Some(line) = world.host.skill_event(event) {
+                eprintln!("d2r-client world: {line}");
+            }
+        }
+        // The server ended a state: its state overlay ends (`crate::state_fx`).
+        for skill in feed.take_state_ends() {
+            match world.host.player_state_end(skill) {
+                Some(line) => eprintln!("d2r-client world: {line}"),
+                None => eprintln!("d2r-client world: state of skill {skill} ended; no overlay of it runs"),
+            }
+        }
+        // The cast script's walk-out route (`crate::cast_script`, test driver) over the host's plan collision.
+        // loadperf dynfix (test driver roof tour, `D2R_CLIENT_CAST_SCRIPT_ROOF_TOUR`): the loaded roof
+        // fade INSIDE boxes as act subtiles for the script.
+        if crate::cast_script::roof_tour_on() {
+            let boxes = world.host.roof_boxes().into_iter().map(|(id, [x, z], inside)| (id, (x, z), inside)).collect();
+            feed.set_roof_boxes(boxes);
+        }
+        if let Some((from, to)) = feed.take_route_ask() {
+            let route = world.host.walk_route(from, to).unwrap_or_default();
+            eprintln!("d2r-client world: walk route from {from:?} toward {to:?}: {} points, ending at {:?}", route.len(), route.last());
+            feed.set_route(to, route);
+        }
+        // The cast script (`crate::cast_script`) starts once the world is resident and the avatar is drawn.
+        // Latched per open world. `resident` is false while an on-screen window is
+        // still streaming in, so walking in town flipped the flag; a reopen (new `WorldView`) starts unready again.
+        // Ready once the loading screen has ended (the hero's skill effects built).
+        world.ready |= world.host.resident() && world.host.player_ready() && !crate::ui::spawn_waiting() && world.reveal.revealed();
+        // bug 2: every 5 s of an unready world, the gate that holds the loading screen.
+        if !world.ready {
+            static GATE_LOG: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let mut last = GATE_LOG.lock().unwrap_or_else(|p| p.into_inner());
+            if last.is_none_or(|t| t.elapsed().as_secs_f64() >= 5.0) {
+                *last = Some(std::time::Instant::now());
+                use d2r_render::map_particles::castspawn as s;
+                eprintln!(
+                    "d2r-client loadscreen gate: level {} resident {} player_ready {} spawn_waiting {} (wait {:?}, travelling {}, armed {:?} s)",
+                    world.open.level,
+                    world.host.resident(),
+                    world.host.player_ready(),
+                    crate::ui::spawn_waiting(),
+                    s::wait(),
+                    s::travelling(),
+                    s::armed_s().map(|t| t.round()),
+                );
+            }
+        }
+        feed.set_ready(world.ready);
+        // The level this ready world took in (a waypoint arrival names it).
+        feed.set_ready_level(world.ready.then(|| world.open.level.parse().ok()).flatten());
+        frame_dump::ask(feed.take_dumps());
+        // The stage clock steps with the world frames; a recording dumps each of them.
+        if let Some(path) = crate::offline_stage::window_frame(world.ready) {
+            #[cfg(d2r_private_overlay)]
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/world_host/_hook_world_host_stmt.rs"));
+            frame_dump::ask(vec![path]);
+        }
+    }
+
+
+
+    pub(super) fn clear_ground_sample(&mut self) {
+        if let WorldSlot::Open(world) = &mut self.world { world.publish_ground(None); }
+    }
+
+    pub(super) fn pause_unit_overlays(&mut self) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.unit_overlay_lease = None;
+            world.hide_frame_inputs();
+        }
+    }
+
+    /// The world frame into `swap` (module note, step 3). `focus`: the server player's HD ground (x, z); `None`
+    /// before the player is placed. A shown frame can omit interaction bounds while more terrain streams in.
+    /// With no usable image the UI clears the frame as without a host.
+    /// `units`: the session inbox (`Config::world_units`), drained once per frame into the engine: unit commands to the
+    /// unit store, server objects to the object input, in order (module note).
+    /// `ground`: the snapshot's confirmed ground items (`Snapshot::ground_items`), perf HOOK.
+    pub(super) fn world_frame(
+        &mut self,
+        snapshot_world: Option<WorldIdentity>,
+        source: &crate::world_pointer::ObjectInput,
+        unit_overlay_world: Option<crate::world_feed::UnitOverlayWorld>,
+        overlay_assignment: Option<crate::world::SkillOwner>,
+        warcries: &crate::wire::warcry_recipients::Snapshot,
+        overhead_rows: &[(crate::wire::unit_overlay_visual::OverlayRecipient, crate::wire::chat_view::Overhead)],
+        peers_current: bool,
+        focus: Option<[f32; 2]>,
+        hero: Option<crate::connected_movement::ConfirmedHero>,
+        ground_sample: Option<super::GroundSample>,
+        predicted_hero: Option<[f32; 2]>,
+        swap: &wgpu::Texture,
+        units: Option<&CommandInbox>,
+        ground: Option<&[crate::ground_pick::GroundItemView]>,
+        #[cfg(windows)] pillars: &[u64],
+        #[cfg(windows)] glow_arrivals: &[u64],
+        terrorized: bool,
+        #[cfg(windows)] entry_observing: bool,
+    ) -> Option<WorldDraw> {
+        let WorldSlot::Open(world) = &mut self.world else {
+            return None;
+        };
+        if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
+            world.unit_overlay_lease = None;
+            world.hide_frame_inputs();
+            return None;
+        }
+        let redraw = diag::enabled().then(|| diag::Redraw { world: world.identity, source });
+        let mut motion = None;
+        let overlay_commands = if let Some(inbox) = units {
+            let Some((commands, overlays)) = inbox.drain_scoped_overlay_frame(
+                source, world.identity, unit_overlay_world, !world.unshowable && focus.is_some(), &mut world.unit_overlay_lease,
+            ) else {
+                world.hide_frame_inputs();
+                return None;
+            };
+            let (units, objects) = world.objects.split(commands);
+            motion = feed_units(world, units, redraw.as_ref());
+            feed_objects(world, objects);
+            overlays
+        } else {
+            world.unit_overlay_lease = None;
+            Vec::new()
+        };
+        record_opened_objects(world, source);
+        #[cfg(windows)]
+        {
+            world.host.loot_pillars(pillars);
+            world.host.loot_arrivals(if focus.is_some() && !world.unshowable { glow_arrivals } else { &[] });
+        }
+        world.host.set_terrorized(terrorized);
+        feed_ground_items(world, ground, focus);
+        // A surface the present plan refused shows no world frame at all (format or copy usage); per-frame extent and
+        // format are checked again in the present callback.
+        let Some(focus) = focus.filter(|_| !world.unshowable) else {
+            world.hide_frame_inputs();
+            return None;
+        };
+        world.host.set_focus(focus);
+        // Drawn at the movement lane's predicted subtile (the camera's focus), else the confirmed
+        // server position; presentation only, the server owns the position.
+        let drawn_hero = hero.filter(|hero| hero.world == world.identity).map(|hero| {
+            let mut drawn = local_hero(hero);
+            if let Some(at) = predicted_hero {
+                drawn.ground_hd = crate::world_feed::ground_hd(at);
+            }
+            drawn
+        });
+        world.host.set_assigned_local_hero(drawn_hero, overlay_assignment.map(crate::world::SkillOwner::assignment));
+        // Casts, local placement, equipment and life were delivered before this sample.
+        // The body sampler owns the final fitted-row, shape and action-channel checks.
+        let ordinary = source.identity() != 0 && !world.host.player_busy();
+        let ground_sample = ground_sample.filter(|sample| ordinary && hero.is_some_and(|h|
+            h.world == world.identity && h.player == sample.player));
+        world.publish_ground(ground_sample);
+        let (swap_format, swap_size) = (swap.format(), swap.size());
+        let (mut copied, mut refused) = (false, None);
+        let mut copy_route = None;
+        let frame_presentation = &mut world.frame_presentation;
+        let mut overlay_commands = Some(overlay_commands);
+        let slots = &mut world.unit_overlay_slots;
+        let mut overhead_roots = Vec::new();
+        let mut update = |draw: &mut dyn d2r_render::world_frame::unit_overlay::StagedOverlays| {
+            if let Some(commands) = overlay_commands.take() {
+                // Other same-row producers are skill-test simulation paths in the pinned connected host.
+                slots.render_overlays(commands, draw, overlay_assignment, &|_, _| false);
+                overhead_roots = super::overhead::staged_roots(overhead_rows, overlay_assignment, |owner| {
+                    draw.overlay_pose(owner).map(|pose| pose.at)
+                });
+            }
+        };
+        let overlays_active = world.unit_overlay_lease.is_some();
+        let warcry = overlays_active.then(|| {
+            if world.warcry_world != unit_overlay_world {
+                world.host.reset_warcry_recipients();
+                world.warcry_world = unit_overlay_world;
+            }
+            let local = warcries.local.filter(|owner| {
+                Some(*owner) == overlay_assignment.map(crate::world::SkillOwner::assignment)
+            });
+            d2r_render::world_frame::warcry_recipients::Frame {
+                active: &warcries.active,
+                warlock: warcries.warlock_commands(),
+                local,
+                peers_current,
+            }
+        });
+        let mut travel = None;
+        let result = world.host.frame_with_warcry_recipients(&mut |device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture| {
+            // Same extent and a route for the formats, else nothing is recorded. The frame size
+            // stays the open extent, so the cursor mapping, hover and click contracts are unchanged.
+            if let Some(route) = frame_presentation.present(device, queue, encoder, texture, swap) {
+                copy_route = Some(route);
+                copied = true;
+            } else {
+                refused = Some((texture.format(), texture.size()));
+            }
+            frame_dump::record(device, encoder, texture); // Cast script frames
+        }, overlays_active.then_some(&mut update), warcry, overlays_active.then_some(&mut travel));
+        frame_dump::finish();
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(e) => {
+                if !world.frame_logged {
+                    eprintln!("d2r-client world: frame failed (logged once): {e}");
+                    world.frame_logged = true;
+                }
+                // loadperf dynfix: a sticky device health error fails every later frame; show it on the
+                // loading screen and say so in the log instead of leaving a silent, endless loading screen.
+                let text = e.to_string();
+                if text.contains("sticky device health") && crate::loadscreen::world_failed(&text) {
+                    eprintln!("d2r-client world: FATAL rendering stopped (sticky device health); the loading screen shows the error. Restart the client. First error above.");
+                }
+                world.unit_overlay_lease = None;
+                world.hide_frame_inputs();
+                return None;
+            }
+        };
+        if let Some((format, size)) = refused
+            && !world.copy_logged
+        {
+            eprintln!("d2r-client world: scene {format:?} {size:?} not copied into the swap image {swap_format:?} {swap_size:?} (resize UNRESOLVED; logged once)");
+            world.copy_logged = true;
+        }
+        if !copied || !present_gate(world.host.may_present(), world.ready, Some(focus)) {
+            world.unit_overlay_lease = None;
+            world.hide_frame_inputs();
+            return None;
+        }
+        let sample = reveal::Sample { resident: world.host.resident(), avatar: world.host.player_ready(), view: world.host.view_pending() };
+        let revealed = world.reveal.frame(&world.open.level, !crate::ui::spawn_waiting(), sample, std::time::Instant::now());
+        use d2r_render::world_frame::monster_admission;
+        let resident = world.host.resident();
+        // Once the world has passed its first ready frame
+        // (`world.ready`), keep publishing this frame's actual drawn object/unit bounds even while adjacent
+        // tiles stream (`resident == false`), so clicks on the visible waypoint/stash/NPCs never drop for ~10 s.
+        // `D2R_WAYPOINT_JOIN=0` restores the `resident`-only bounds gate.
+        static WAYPOINT_JOIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bounds_ready = resident
+            || (world.ready
+                && *WAYPOINT_JOIN.get_or_init(|| std::env::var("D2R_WAYPOINT_JOIN").map_or(true, |v| v.trim() != "0")));
+        let trace = monster_admission::enabled();
+        let drawn_units = if bounds_ready || trace { world.host.external_bounds() } else { Vec::new() };
+        let name_anchors = if bounds_ready { world.host.external_name_anchors() } else { Vec::new() };
+        if trace {
+            monster_admission::image(frame.frame, [swap_size.width, swap_size.height], focus, resident, &drawn_units);
+        }
+        let body_frame = redraw.as_ref().filter(|_| resident).and_then(|r| {
+            let stamp = world.host.body_frame_stamp()?;
+            let native = diag::NativeFrame { ticket: stamp.ticket, frame: stamp.frame, extent: stamp.extent, vp: stamp.vp };
+            diag::CopiedFrame::admit(Some(native), frame, copied, resident, r, [swap_size.width, swap_size.height],
+                &drawn_units, motion)
+        });
+        let bounds = bounds_ready.then(|| {
+            let objects = world.objects.drawn(world.host.object_bounds());
+            let hidden_doors = if hidden_door_frame(frame.presented, resident, revealed,
+                crate::ui::spawn_waiting(), refused.is_some())
+                && snapshot_world == Some(world.identity) && source == &world.object_input && source.live()
+                && let Some(inputs) = source.0.as_ref()
+            {
+                let mut rows = world.objects.hidden_doors(world.host.hidden_door_bounds());
+                // The producer can advance or remove the object while this frame is being recorded.
+                rows.retain(|&(key, _, mode, _)| hidden_door_mode(mode, world.object_modes.get(&key).copied(), inputs.mode(key)));
+                rows
+            } else {
+                Vec::new()
+            };
+            let object_roots: Vec<(u64, [f32; 2])> = world.host.object_root_pixels().iter().copied()
+                .filter(|(key, _)| objects.iter().any(|(drawn, _)| drawn == key))
+                .collect();
+            let stash_root = world.host.stash_root_pixels()
+                .filter(|(key, _)| objects.iter().any(|(drawn, _)| drawn == key));
+            let players = world.host.other_bounds();
+            let overhead_points = if frame.presented && source.live() && !overhead_roots.is_empty() {
+                super::overhead::frame_points(&overhead_roots, &drawn_units, &players, &object_roots, &world.host.view_projection(),
+                    [swap_size.width, swap_size.height])
+            } else {
+                Vec::new()
+            };
+            FrameBounds {
+                waypoint_frame: (frame.presented && world.open.level == "109").then_some(frame.frame),
+                overhead_points,
+                units: drawn_units,
+                name_anchors,
+                objects,
+                hidden_doors,
+                object_roots,
+                stash_root,
+                items: world.host.ground_item_bounds(),
+                item_flights: world.host.ground_item_flights(),
+                players, // The other player pick
+            }
+        });
+        #[cfg(windows)]
+        let entry_ready = entry_observing.then(|| {
+            let confirmed = hero.filter(|hero| hero.world == world.identity).map(local_hero);
+            world.host.entry_frame(frame.frame, confirmed)
+        });
+        let war_cry_travel = travel.zip(unit_overlay_world).zip(overlay_assignment).and_then(|((cue, world), owner)| {
+            (owner.assignment() == (cue.owner.player, cue.owner.assignment)).then_some(crate::casts::WarCryTravel {
+                world,
+                owner,
+                sound: cue.sound,
+                ground_hd: [cue.world_hd[0], cue.world_hd[2]],
+            })
+        });
+        let settlement_sample = frame.settlement_sample.map(|id| (frame.frame, id, resident));
+        let copied_scene = frame.harrogath_scene.and_then(|scene| {
+            let d2r_render::world_frame::HarrogathScene { sample, body_owner } = scene;
+            if !frame.presented || !resident || refused.is_some() || !source.live()
+                || (world.identity.act, world.identity.area) != (4, 109) { return None; }
+            static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let surface_image = diagnostic_ordinal(&COPIES)?;
+            let npc_ticket_and_source = body_frame.as_ref().and_then(diag::CopiedFrame::copied_ticket);
+            let confirmed_hero = hero.filter(|h| h.world == world.identity)
+                .map(|h| (h.player, [h.position.x, h.position.y]));
+            use std::io::Write;
+            let row = serde_json::json!({"sample":sample,"frame":frame.frame,"surface_image":surface_image,
+                "copy_route":format!("{:?}", copy_route?), "extent":[swap_size.width,swap_size.height],
+                "body_owner":body_owner,"npc_ticket_and_source":npc_ticket_and_source});
+            let _ = writeln!(std::io::stderr().lock(), "harrogath copied-v1 {row}");
+            Some(CopiedScene { frame: frame.frame, sample, body_owner, npc_ticket_and_source,
+                world: world.identity, confirmed_hero, surface_image, source: source.clone() })
+        });
+        Some(WorldDraw { copied_scene, settlement_sample, bounds, body_frame, war_cry_travel, #[cfg(windows)] entry_ready, revealed })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monster_view::ActorKey;
+    use crate::npc_pick::TownNpcList;
+    use crate::presentation::Snapshot;
+    use crate::presentation::world_view::frame_picks;
+    use crate::stash_pick::{StashBinding, WorldPick};
+    use crate::world::ClientWorld;
+    use crate::world_pointer::{PointerProducer, PointerUnit, hover};
+    use d2_gs::d2gs::{decode_world, Position};
+    use d2_gs::monsters::ServerUnitId;
+
+    /// PERF.initial-load-shutdown: once the native close ends the process, a drain stops waiting for an open that is
+    /// still loading and hands it back running; a finished open is still joined, and without the close the drain
+    /// waits for the open to end (former behaviour).
+    #[test]
+    fn a_native_close_leaves_a_running_open_to_the_process_end() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+        use std::time::{Duration, Instant};
+        let poll = Duration::from_millis(1);
+        let done = std::thread::spawn(|| 7);
+        while !done.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(matches!(reap_opener(done, || true, poll), Ok(Ok(7))), "a finished open is joined");
+
+        let (release, held) = mpsc::channel::<()>();
+        let loading = std::thread::spawn(move || {
+            let _ = held.recv();
+            9
+        });
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let running = reap_opener(loading, || closed.load(Ordering::SeqCst), poll).expect_err("the loading open is left");
+        assert!(t0.elapsed() >= Duration::from_millis(40), "the drain waited until the close");
+        assert!(!running.is_finished(), "the open is still loading");
+        closer.join().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(running.join().unwrap(), 9);
+
+        let (release, held) = mpsc::channel::<()>();
+        let loading = std::thread::spawn(move || {
+            let _ = held.recv();
+            11
+        });
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            release.send(()).unwrap();
+        });
+        assert!(matches!(reap_opener(loading, || false, poll), Ok(Ok(11))), "no close: the drain waits for the open");
+        releaser.join().unwrap();
+    }
+
+    /// PERF.initial-load-shutdown: `D2R_EXIT_LEAVES_OPEN=0` keeps the drain waiting for the open.
+    #[test]
+    fn exit_leaves_open_switch() {
+        assert!(leaves_open_on(None));
+        assert!(leaves_open_on(Some("1")));
+        assert!(!leaves_open_on(Some("0")));
+        assert!(!leaves_open_on(Some(" 0 ")));
+    }
+
+    #[test]
+    fn stage_keeps_native_4k_in_a_fitted_window() {
+        let fitted = [1680, 945];
+        let scene = Some([3840, 2160]);
+        assert_eq!(first_open_extent(None, scene, fitted), scene);
+        assert_eq!(first_open_extent(None, None, fitted), Some(fitted));
+        assert_eq!(first_open_extent(Some([1920, 1080]), scene, fitted), Some([1920, 1080]));
+        assert_eq!(first_open_extent(None, Some([7680, 4320]), fitted), Some(fitted));
+        assert_eq!(first_open_extent(None, Some([1920, 1200]), fitted), Some(fitted));
+    }
+
+    #[test]
+    fn hidden_door_frame_requires_a_presented_resident_uncovered_scene() {
+        assert!(hidden_door_frame(true, true, true, false, false));
+        assert!(!hidden_door_frame(false, true, true, false, false));
+        assert!(!hidden_door_frame(true, false, true, false, false));
+        assert!(!hidden_door_frame(true, true, false, false, false));
+        assert!(!hidden_door_frame(true, true, true, true, false));
+        assert!(!hidden_door_frame(true, true, true, false, true));
+    }
+
+    #[test]
+    fn hidden_door_mode_rejects_removal_and_state_changes_during_rendering() {
+        let opened = Some((2, 1));
+        assert!(hidden_door_mode(2, opened, opened));
+        assert!(!hidden_door_mode(5, opened, opened));
+        assert!(!hidden_door_mode(2, opened, None));
+        assert!(!hidden_door_mode(2, None, None));
+        assert!(!hidden_door_mode(2, opened, Some((2, 3))));
+    }
+
+    /// Alt+Enter from a 1680x945 window to a 3840x2160 fullscreen reopens at 3840x2160 once
+    /// the size held 500 ms; a drag's passing size, the same packet extent, or a size too small waits or stays.
+    #[test]
+    fn a_lasting_resize_to_4k_reopens_the_world_at_the_native_extent() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let mut seen = Some((t0, [3840, 2160]));
+        assert_eq!(extent_reopen_rule(&mut seen, [1680, 945], ms(200), true), None, "still settling");
+        assert!(seen.is_some(), "kept while settling");
+        assert_eq!(extent_reopen_rule(&mut seen, [1680, 945], ms(500), true), Some([3840, 2160]));
+        assert!(seen.is_none(), "consumed");
+        assert_eq!(extent_reopen_rule(&mut seen, [1680, 945], ms(900), true), None, "nothing new");
+        let mut same = Some((t0, [1692, 952]));
+        assert_eq!(extent_reopen_rule(&mut same, [1680, 945], ms(600), true), None, "same packet extent");
+        let mut back = Some((t0, [1920, 1017]));
+        assert_eq!(extent_reopen_rule(&mut back, [3840, 2160], ms(600), true), Some([1808, 1017]), "back to the window");
+        let mut tiny = Some((t0, [10, 10]));
+        assert_eq!(extent_reopen_rule(&mut tiny, [1680, 945], ms(600), true), None, "no packet extent");
+        let mut gated = Some((t0, [3840, 2160]));
+        assert_eq!(extent_reopen_rule(&mut gated, [1680, 945], ms(600), false), None, "off by default (D2R_WORLD_EXTENT_REOPEN)");
+    }
+
+    #[test]
+    fn alt_enter_to_4k_asks_the_live_resize_for_the_native_extent_once_settled() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        let mut seen = Some((t0, [3840, 2160]));
+        assert_eq!(live_want_rule(&mut seen, None, [1680, 945], ms(200)), None, "still settling");
+        assert!(seen.is_some(), "kept while settling");
+        assert_eq!(live_want_rule(&mut seen, None, [1680, 945], ms(500)), Some([3840, 2160]), "native 4K");
+        assert!(seen.is_none(), "consumed");
+        assert_eq!(live_want_rule(&mut seen, Some([3840, 2160]), [1680, 945], ms(900)), Some([3840, 2160]), "kept while pending");
+        let mut back = Some((ms(1000), [1680, 945]));
+        assert_eq!(live_want_rule(&mut back, Some([3840, 2160]), [1680, 945], ms(1600)), None, "back to the open extent cancels");
+        let mut drag = Some((ms(1000), [2560, 1440]));
+        assert_eq!(live_want_rule(&mut drag, Some([3840, 2160]), [1680, 945], ms(1100)), Some([3840, 2160]), "a new size settles first");
+        assert_eq!(live_want_rule(&mut drag, Some([3840, 2160]), [1680, 945], ms(1500)), Some([2560, 1440]), "the latest size wins");
+        let mut tiny = Some((t0, [10, 10]));
+        assert_eq!(live_want_rule(&mut tiny, Some([3840, 2160]), [1680, 945], ms(600)), None, "no packet extent");
+    }
+
+    /// bug 2: a closed world's failure (live: `monster kind tyrael2` withheld on demand in Act IV)
+    /// no longer refuses the next world's open; `D2R_CLIENT_CLOSE_REFUSES=1` keeps the former refusal.
+    #[test]
+    fn a_closed_worlds_failure_does_not_refuse_the_next_open() {
+        assert!(!close_refuses(None) && !close_refuses(Some("0")) && close_refuses(Some("1")));
+        if std::env::var_os("D2R_CLIENT_CLOSE_REFUSES").is_some() {
+            return;
+        }
+        let failed = "monster kind tyrael2: walk: Source animation not found: walk".to_owned();
+        *CLOSING.lock().unwrap_or_else(|p| p.into_inner()) = Some(WorldClose::Finished(Err(failed)));
+        assert_eq!(join_close_for_open(), Ok(()), "the open goes on");
+        assert!(CLOSING.lock().unwrap_or_else(|p| p.into_inner()).is_none(), "the close was joined");
+        assert_eq!(join_close_for_open(), Ok(()), "no close running");
+    }
+
+    #[test]
+    fn mixed_reveals_follow_the_confirmed_player_through_the_live_camp_moor_seam() {
+        let mut area = d2_gs::area_state::AreaState::new();
+        let on_room = |bytes: &[u8]| RoomMessage::parse(bytes).unwrap();
+        let camp = on_room(&[0x07, 0x80, 0x03, 0x60, 0x04, 1]); // [896, 1120]
+        let camp_gate = on_room(&[0x07, 0x80, 0x03, 0x68, 0x04, 1]); // [896, 1128]
+        let moor = on_room(&[0x07, 0x88, 0x03, 0x68, 0x04, 2]); // [904, 1128]
+        for room in [camp, camp_gate, moor] {
+            area.on_room(&room);
+        }
+        let same_origin_neighbour = RoomMessage { level: 3, ..moor };
+        area.on_room(&same_origin_neighbour);
+        area.on_room(&RoomMessage { added: false, ..same_origin_neighbour });
+        assert_eq!(area.revealed_rooms().collect::<Vec<_>>(), [camp, camp_gate, moor]);
+
+        // Matching stock generated rectangles for the recorded live act seed. The 0x07 for Moor
+        // arrives while the player still stands in Camp.
+        let rooms = [(1, [896, 1120, 8, 8]), (1, [896, 1128, 8, 8]), (2, [904, 1128, 8, 8])];
+        let id = WorldIdentity { act: 0, area: 1, seed: 179_150_518 };
+        let resolve = |seed: WorldIdentity, difficulty, player, revealed: &[RoomMessage]| {
+            assert_eq!((seed, difficulty), (id, 0));
+            confirmed_act1_room(player, revealed, &rooms).map(|r| r.0)
+        };
+        let mut snapshot = Snapshot {
+            difficulty: Some(0),
+            world_identity: Some(id),
+            world_level: area.current_level().map(u16::from),
+            world_rooms: area.revealed_rooms().collect(),
+            ..Default::default()
+        };
+        let place = |snapshot: &mut Snapshot, x, y| {
+            snapshot.world_pointer = Some(Arc::new(crate::world_pointer::PointerSnapshot {
+                player: Some(Position { x, y }),
+                ..Default::default()
+            }));
+        };
+        place(&mut snapshot, 4480, 5635);
+        assert_eq!(open_target_with(&snapshot, resolve, |_, _, _, _| None), Some((id, 1, 0)));
+        place(&mut snapshot, 4519, 5656);
+        assert_eq!(open_target_with(&snapshot, resolve, |_, _, _, _| None), Some((id, 1, 0)));
+        place(&mut snapshot, 4520, 5656);
+        assert_eq!(open_target_with(&snapshot, resolve, |_, _, _, _| None), Some((id, 2, 0)));
+        place(&mut snapshot, 4536, 5656);
+        assert_eq!(open_target_with(&snapshot, resolve, |_, _, _, _| None), Some((id, 2, 0)));
+        assert_eq!(confirmed_act1_room(Position { x: 4536, y: 5656 }, &[camp, camp_gate], &rooms), None);
+
+        // A waypoint at a level border. AUTHORED rectangles and
+        // rooms (not installed data); the player position is the server's of the live run (3778, 5108).
+        let border = [(110u16, [760, 1000, 240, 40]), (111, [520, 1000, 240, 40])];
+        let (foothills, highlands) = (on_room(&[0x07, 0xF8, 0x02, 0xFC, 0x03, 110]), on_room(&[0x07, 0xF0, 0x02, 0xFC, 0x03, 111]));
+        let act5 = WorldIdentity { act: 4, area: 109, seed: 7 };
+        let mut landed = Snapshot {
+            difficulty: Some(0),
+            world_identity: Some(act5),
+            world_level: None,
+            world_rooms: vec![foothills, highlands],
+            ..Default::default()
+        };
+        place(&mut landed, 3778, 5108);
+        let never = |_: WorldIdentity, _: usize, _: Position, _: &[RoomMessage]| -> Option<u16> { panic!("not an Act I Camp/Moor reveal") };
+        let by_rect = |identity: WorldIdentity, difficulty, player, revealed: &[RoomMessage]| {
+            assert_eq!((identity, difficulty), (act5, 0));
+            level_of_tile(player, revealed, &border)
+        };
+        assert_eq!(open_target_with(&landed, never, |_, _, _, _| None), None, "as before: rooms of two levels name no level");
+        assert_eq!(open_target_with(&landed, never, by_rect), Some((act5, 111, 0)), "the level whose rectangle holds the player");
+        place(&mut landed, 3800, 5108);
+        assert_eq!(open_target_with(&landed, never, by_rect), Some((act5, 110, 0)), "one tile east: the Bloody Foothills");
+        assert_eq!(room_levels(&landed.world_rooms), [110, 111]);
+        let at = Position { x: 3778, y: 5108 };
+        assert_eq!(level_of_tile(at, &[foothills], &border), None, "a level with no revealed room is not chosen");
+        assert_eq!(level_of_tile(at, &[foothills, highlands], &[border[0], (111, [520, 1000, 240, 40]), (112, [700, 1000, 60, 40])]), Some(111), "an unrevealed level's rectangle does not count");
+        let overlap = [(110u16, [700, 1000, 300, 40]), (111, [520, 1000, 240, 40])];
+        assert_eq!(level_of_tile(at, &[foothills, highlands], &overlap), None, "two rectangles hold the tile: unknown");
+        assert_eq!(level_of_tile(at, &[foothills, highlands], &[]), None, "no rectangles: unknown");
+        assert!(!act1_mixed(act5, &landed.world_rooms));
+        assert!(act1_mixed(WorldIdentity { act: 0, area: 1, seed: 7 }, &[moor]));
+        assert_eq!(confirmed_act1_room(Position { x: 4536, y: 5656 }, &[moor], &[(1, [904, 1128, 8, 8])]), None);
+
+        // A player beyond the Camp and Moor rectangles stands in the one other revealed level (live run
+        // 16, Cold Plains by the Moor seam); inside a stock rectangle that is not confirmed, or with two others, none.
+        let plains = RoomMessage { level: 3, tile_x: 920, tile_y: 1100, added: true };
+        let far = Position { x: 4610, y: 5510 };
+        assert_eq!(revealed_act1_level(far, &[moor, plains], &rooms), Some(3));
+        assert_eq!(revealed_act1_level(Position { x: 4536, y: 5656 }, &[moor, plains], &rooms), Some(2));
+        assert_eq!(revealed_act1_level(Position { x: 4536, y: 5656 }, &[camp, plains], &rooms), None);
+        assert_eq!(revealed_act1_level(far, &[moor, plains, RoomMessage { level: 4, ..plains }], &rooms), None);
+        assert_eq!(revealed_act1_level(far, &[moor, plains], &[]), None);
+
+        let camp = open_request(&id, 1, 0, [1280, 720]);
+        let moor = open_request(&id, 2, 0, [1280, 720]);
+        assert!(changes_scene_target(id, &camp, id, &moor));
+        assert_eq!(level_change(&camp, &moor), LevelChange::Same);
+        let after_warp = WorldIdentity { act: 1, area: 40, seed: id.seed };
+        assert!(changes_scene_target(id, &moor, after_warp, &open_request(&after_warp, 40, 0, [1280, 720])));
+        // A same-act waypoint to Cold Plains (no act load) reopens on the plan change.
+        let cold_plains = open_request(&id, 3, 0, [1280, 720]);
+        assert!(changes_scene_target(id, &camp, id, &cold_plains));
+        // Same when Cold Plains is in the Camp's open-border group plan (installed
+        // tables), Reopen when the group is not computed (no installed data) or off.
+        let same_plan = camp.plan_level() == cold_plains.plan_level();
+        assert_eq!(level_change(&camp, &cold_plains), if same_plan { LevelChange::Same } else { LevelChange::Reopen });
+        assert!(!changes_scene_target(id, &cold_plains, id, &cold_plains.clone()));
+
+        // Same-act dungeon warp (Lut Gholein 40 -> Harem Level 1 50) keeps a Vis-linked
+        // level-40 room in `world_rooms`; once the hero tile is inside level 50's DRLG rectangle, `open_target_with`
+        // resolves 50 and `level_change` reopens instead of staying on the Lut Gholein plan in a black void.
+        let act2 = WorldIdentity { act: 1, area: 40, seed: 938539311 };
+        let lut_room = RoomMessage { level: 40, tile_x: 1000, tile_y: 1024, added: true };
+        let harem_room = RoomMessage { level: 50, tile_x: 2000, tile_y: 1008, added: true };
+        let rects = [(40u16, [980, 990, 80, 80]), (50u16, [1980, 990, 60, 60])];
+        let mut warped = Snapshot::default();
+        warped.world_identity = Some(act2);
+        warped.difficulty = Some(0);
+        warped.world_rooms = vec![lut_room, harem_room];
+        place(&mut warped, 10005, 5043);
+        let target = open_target_with(&warped, never, |_, _, p, r| level_of_tile(p, r, &rects));
+        assert_eq!(target, Some((act2, 50, 0)));
+        let open40 = open_request(&act2, 40, 0, [1280, 720]);
+        let open50 = open_request(&act2, 50, 0, [1280, 720]);
+        assert!(changes_scene_target(act2, &open40, act2, &open50));
+        assert_eq!(level_change(&open40, &open50), LevelChange::Reopen);
+    }
+
+    /// A ready world stays visible when the focus has no drawn floor (for example, on the camp waypoint).
+    /// The host gate decides before the first ready frame and when the switch is off.
+    #[test]
+    fn ready_world_stays_visible_without_a_floor_at_the_waypoint() {
+        assert!(present_gate_rule(true, false, true), "the host's gate shows a frame before ready");
+        assert!(!present_gate_rule(false, false, true), "before ready the loading screen covers a refused frame");
+        assert!(present_gate_rule(false, true, true), "a ready world stays shown");
+        assert!(!present_gate_rule(false, true, false), "switch off: the former gate");
+        assert!(present_gate_rule(true, true, false));
+    }
+
+    #[test]
+    fn harrogath_entry_samples_the_current_local_server_placement() {
+        use crate::connected_movement::ConfirmedHero;
+        use crate::play::movement::MovementLane;
+        use std::time::{Duration, Instant};
+
+        let mut world = ClientWorld::new("Sage");
+        let town = Arc::new(TownNpcList::default());
+        let mut pointer = PointerProducer::new(Default::default(), StashBinding::new(None), None);
+        let mut movement = MovementLane::new(None, true, false);
+        let start = Instant::now();
+        let mut tick = 0u64;
+        let mut publish = |packet: &[u8]| {
+            tick += 1;
+            let (event, used) = decode_world(packet).unwrap().unwrap();
+            assert_eq!(used, packet.len());
+            world.apply(&event);
+            pointer.on_event(&event, &world);
+            movement.observe(&event, world.position, world.player_id, tick);
+            let hero = ConfirmedHero::read(&world, pointer.identity());
+            let snapshot = Snapshot {
+                difficulty: Some(2),
+                world_identity: pointer.identity(),
+                world_level: world.current_level(),
+                world_pointer: Some(pointer.publish(&world, &town, tick)),
+                ..Default::default()
+            };
+            let view = movement.view(start);
+            let focus = view.focus(start + Duration::from_millis(tick));
+            (
+                open_target(&snapshot).map(|(_, level, _)| level),
+                snapshot.world_pointer.as_ref().unwrap().player,
+                hero.map(local_hero).map(|h| h.ground_hd),
+                focus.map(crate::world_feed::ground_hd),
+                view.placement_epoch,
+            )
+        };
+
+        // Authored first assignment and later reassignment. The first point is deliberately distinct.
+        let act = [0x03, 4, 17, 0, 0, 0, 109, 0, 8, 0, 0, 0];
+        let room = [0x07, 0xe8, 3, 0xe8, 3, 109];
+        let mut own = [0u8; 26];
+        own[..6].copy_from_slice(&[0x59, 7, 0, 0, 0, 4]);
+        own[6..10].copy_from_slice(b"Sage");
+        own[22..24].copy_from_slice(&5061u16.to_le_bytes());
+        own[24..26].copy_from_slice(&5082u16.to_le_bytes());
+        let mut place = [0x15, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1];
+        place[6..8].copy_from_slice(&5098u16.to_le_bytes());
+        place[8..10].copy_from_slice(&5023u16.to_le_bytes());
+        let mut peer = place;
+        peer[2] = 9;
+        let mut npc = place;
+        npc[1] = 1;
+
+        let epoch = publish(&act).4;
+        let empty = (None, None, None, None, epoch);
+        assert_eq!(publish(&room), empty);
+        let early = publish(&own);
+        let early_hd = Some([10122.0, 10164.0]);
+        assert_eq!(early, (Some(109), Some(Position { x: 5061, y: 5082 }), early_hd, early_hd, epoch));
+        assert_eq!(publish(&peer), early);
+        assert_eq!(publish(&npc), early);
+        let later = publish(&place);
+        let later_hd = Some([10196.0, 10046.0]);
+        assert_eq!(later, (Some(109), Some(Position { x: 5098, y: 5023 }), later_hd, later_hd, epoch));
+        assert_ne!(early.2, later.2); // An already captured open-thread prime could still hold the first value.
+        let retired = publish(&[0x05]);
+        assert!(retired.4 > epoch);
+        assert_eq!(retired, (None, None, None, None, retired.4));
+        let next_epoch = publish(&act).4;
+        assert!(next_epoch > retired.4);
+        assert_eq!(publish(&room), (None, None, None, None, next_epoch));
+        assert_eq!(publish(&peer), (None, None, None, None, next_epoch));
+        assert_eq!(publish(&place), (later.0, later.1, later.2, later.3, next_epoch));
+    }
+
+    #[test]
+    fn act_replacement_waits_for_a_fresh_player_and_the_players_level() {
+        let inbox = CommandInbox::default();
+        let npcs = Arc::new(TownNpcList::default());
+        let mut pointer = PointerProducer::new(Default::default(), StashBinding::new(None), Some(inbox.clone()));
+        let mut world = ClientWorld::new("Sage");
+        let mut now_ms = 0;
+        let mut publish = |packets: &[&[u8]]| {
+            for bytes in packets {
+                let (event, used) = decode_world(bytes).unwrap().unwrap();
+                assert_eq!(used, bytes.len());
+                world.apply(&event);
+                pointer.on_event(&event, &world);
+            }
+            now_ms += 1;
+            let snapshot = Snapshot {
+                difficulty: Some(0),
+                world_identity: pointer.identity(),
+                world_level: world.current_level(),
+                world_pointer: Some(pointer.publish(&world, &npcs, now_ms)),
+                ..Default::default()
+            };
+            (snapshot, world.player_id)
+        };
+
+        let mut player = [0; 26];
+        player[..6].copy_from_slice(&[0x59, 7, 0, 0, 0, 1]);
+        player[6..10].copy_from_slice(b"Sage");
+        player[22..26].copy_from_slice(&[0x88, 0x13, 0xEC, 0x13]);
+        let act_i = [0x03, 0, 7, 0, 0, 0, 1, 0, 8, 0, 0, 0];
+        let act_ii = [0x03, 1, 7, 0, 0, 0, 40, 0, 8, 0, 0, 0];
+        let room_i = [0x07, 100, 0, 200, 0, 1];
+        let room_ii_town = [0x07, 110, 0, 210, 0, 40];
+        let room_ii_other = [0x07, 120, 0, 220, 0, 41];
+        let remove_town = [0x08, 110, 0, 210, 0, 40];
+        let other_player = [0x15, 0, 8, 0, 0, 0, 0x98, 0x13, 0xFC, 0x13, 1];
+        let local_player = [0x15, 0, 7, 0, 0, 0, 0x98, 0x13, 0xFC, 0x13, 1];
+
+        let (mut first, id) = publish(&[&act_i, &room_i, &player]);
+        assert_eq!(id, Some(7));
+        let (old, level, difficulty) = open_target(&first).unwrap();
+        assert_eq!((old.act, level, difficulty), (0, 1, 0));
+        let old_actor = ActorKey { id: ServerUnitId(12), spawn: 1 };
+        Arc::make_mut(first.world_pointer.as_mut().unwrap()).units.push(PointerUnit {
+            key: old_actor, depth: 1., hoverable: true,  corpse: false, allied_pet: false, owned_pet_assignment: None, pet: false, interact: false, title: None,
+        });
+        let old_bounds = FrameBounds {
+            units: vec![((1u64 << 32) | 12, [100., 100., 40., 40.])],
+            ..Default::default()
+        };
+        let picks = |snapshot: &Snapshot| frame_picks(snapshot.world_pointer.as_deref(), Some(&old_bounds), [1280., 720.]);
+        assert_eq!(hover(&picks(&first).unwrap(), [120., 120.], &[]), Some(WorldPick::Monster(old_actor)));
+        let extent = [1280, 720];
+        let first = open_request(&old, level, difficulty, extent);
+
+        let (unloaded, id) = publish(&[&[0x05]]);
+        assert_eq!(id, Some(7));
+        assert_eq!(unloaded.world_level, None);
+        assert_eq!(unloaded.world_pointer.as_ref().unwrap().player, None);
+        assert!(open_target(&unloaded).is_none());
+        assert!(picks(&unloaded).is_none());
+
+        let (loading, _) = publish(&[&act_ii]);
+        let next = loading.world_identity.unwrap();
+        assert_eq!((next.act, next.area, next.seed), (1, 40, old.seed));
+        assert!(open_target(&loading).is_none());
+        assert!(inbox.drain_for_world(old).is_none(), "the old host cannot consume the next reset");
+
+        let (room_only, _) = publish(&[&room_ii_other, &other_player]);
+        assert_eq!(room_only.world_level, Some(41));
+        assert!(open_target(&room_only).is_none(), "another player's position cannot place us");
+        let (ambiguous, _) = publish(&[&room_ii_town, &local_player]);
+        assert_eq!(ambiguous.world_pointer.as_ref().unwrap().player, Some(Position { x: 5016, y: 5116 }));
+        assert!(open_target(&ambiguous).is_none(), "mixed rooms cannot select a level");
+
+        let (ready, _) = publish(&[&remove_town]);
+        let (identity, level, difficulty) = open_target(&ready).unwrap();
+        assert_eq!((identity, level), (next, 41));
+        let replacement = open_request(&identity, level, difficulty, extent);
+        assert_eq!((replacement.level.as_str(), replacement.seed, replacement.extent), ("41", old.seed, extent));
+        assert!(hover(&picks(&ready).unwrap(), [120., 120.], &[]).is_none(),
+                "the old actor cannot be joined to its old bounds after the act reset");
+        assert_eq!(level_change(&first, &replacement), LevelChange::Reopen);
+        assert!(frame_picks(ready.world_pointer.as_deref(), None, [1280., 720.]).is_none(),
+                "the replacement exposes no picks before its own ready frame");
+        assert!(matches!(inbox.drain_for_world(next).unwrap().as_slice(),
+            [UnitCommand::Reset(Some(identity))] if *identity == next));
+
+        // A fresh 0x03 also clears placement if a stream has no preceding 0x05.
+        let (direct, _) = publish(&[&act_i, &room_i]);
+        assert_eq!(direct.world_level, Some(1));
+        assert!(open_target(&direct).is_none());
+    }
+}

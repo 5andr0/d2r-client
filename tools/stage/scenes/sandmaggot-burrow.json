@@ -1,0 +1,19 @@
+{
+  "stage": 1,
+  "name": "sandmaggot-burrow",
+  "title": "Sand Maggot burrow (MagottDown 162, SQ)",
+  "level": 43,
+  "act": 1,
+  "duration_ms": 6000,
+  "hero": {"class": "paladin", "at": [-4, 3]},
+  "units": [
+    {"id": "maggot", "monster": 68, "at": [3, -1], "# class": "monstats sandmaggot1"}
+  ],
+  "timeline": [
+    {"at_ms": 1500, "unit": "maggot", "skill": 162, "# skill": "MagottDown: monstats Sk2mode seq_maggotdown, drawn as skill2 in SQ"}
+  ],
+  "labels": [
+    {"text": "Sand Maggot (monstats 68) in the Far Oasis - offline effect stage"},
+    {"from_ms": 1500, "to_ms": 6000, "text": "0x4D skill 162 MagottDown at 1.5 s (SQ, burrow)"}
+  ]
+}

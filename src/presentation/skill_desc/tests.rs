@@ -1,0 +1,283 @@
+use super::*;
+use crate::presentation::skill_hover_damage::{SkillHoverDamageTable, SkillHoverInputs};
+use d2r_ui::assets::GameReader;
+use d2_gs::skill_packets::{LocalSkills, SkillEntry, SkillPacket};
+
+fn installed() -> (GameReader, SkillDescTable) {
+    d2r_assets::gamefiles::require();
+    let reader = GameReader::new().unwrap_or_else(|e| panic!("the installed game files: {e}"));
+    let table = SkillDescTable::load(&reader).expect("installed skill description tables");
+    (reader, table)
+}
+
+/// Sorceress with Blizzard base 20 (+2), Ice Bolt 20, Ice Blast 20 and Glacial Spike 19.
+fn ref_sorceress() -> LocalSkills {
+    let mut skills = LocalSkills::new();
+    skills.set_player(7, 1);
+    let hard = [(59u16, 20u8), (39, 20), (45, 20), (55, 19), (40, 1), (50, 1), (65, 1)];
+    skills.on_packet(&SkillPacket::List {
+        unit_id: 7,
+        entries: hard.iter().map(|&(skill, hard)| SkillEntry { skill, hard }).collect(),
+    });
+    for (skill, hard) in hard {
+        skills.on_packet(&SkillPacket::Update { unit_type: 0, unit_id: 7, skill, hard, bonus: 2, remove: false });
+    }
+    skills
+}
+
+fn texts(lines: &[TipLine]) -> Vec<&str> {
+    lines.iter().map(|l| l.text.as_str()).collect()
+}
+
+#[test]
+fn fill_formats_like_the_captures() {
+    assert_eq!(fill("Casting Delay: %d seconds", &[Arg::Num(45.0 / 25.0)]), "Casting Delay: 1.8 seconds");
+    assert_eq!(fill("Mana Cost: %d", &[Arg::Num(44.0)]), "Mana Cost: 44");
+    assert_eq!(fill("%s: %+d%% Cold Damage per Level", &[Arg::Text("Ice Bolt"), Arg::Num(5.0)]), "Ice Bolt: +5% Cold Damage per Level");
+    assert_eq!(fill("Cold Damage: %d-%d", &[Arg::Num(2607.0), Arg::Num(2808.0)]), "Cold Damage: 2607-2808");
+    assert_eq!(fill("%d", &[Arg::Num(-2.0)]), "-2");
+    assert_eq!(fill("%d", &[Arg::Num(3.0 / 9.0)]), "0.3");
+}
+
+#[test]
+fn level_bands_apply_each_increment_at_its_threshold() {
+    let lev = [1, 2, 3, 4, 5];
+    assert_eq!(bonus_by_level(1, &lev), 0);
+    assert_eq!(bonus_by_level(8, &lev), 7);
+    assert_eq!(bonus_by_level(16, &lev), 7 + 16);
+    assert_eq!(bonus_by_level(22, &lev), 7 + 16 + 18);
+    assert_eq!(bonus_by_level(28, &lev), 7 + 16 + 18 + 24);
+    assert_eq!(bonus_by_level(30, &lev), 7 + 16 + 6 * 7 + 10);
+    assert_eq!(diminishing(1, 10, 80), 10 + 70 * (110 / 7) / 100);
+    assert_eq!(diminishing(200, 10, 80), 80);
+}
+
+#[test]
+fn blizzard_tree_tooltip_matches_ref_26() {
+    let (_, table) = installed();
+    let inputs = SkillDescInputs::confirmed(&ref_sorceress(), [Some(0); 4], Some(99)).unwrap();
+    assert_eq!(inputs.ranks[&59], DescRank { hard: Some(20), effective: Some(22) });
+    let lines = table.lines(&inputs, 59, TipKind::Tree).unwrap();
+    assert_eq!(texts(&lines), [
+        "Blizzard",
+        "summons massive shards of ice to destroy your enemies",
+        "Maximum Level Reached",
+        "",
+        "Casting Delay: 1.8 seconds",
+        "Duration: 4 seconds",
+        "",
+        "Current Skill Level: 22 (Base: 20)",
+        "Cold Damage: 2607-2808",
+        "Mana Cost: 44",
+        "",
+        "Blizzard Receives Bonuses From:",
+        "Ice Bolt: +5% Cold Damage per Level",
+        "Ice Blast: +5% Cold Damage per Level",
+        "Glacial Spike: +5% Cold Damage per Level",
+    ]);
+    assert_eq!(lines[0].tint, Tint::Set);
+    assert_eq!(lines[1].tint, Tint::Red);
+    assert_eq!(lines[11].tint, Tint::Set, "function 40 colour 2 (green)");
+    assert_eq!(lines[12].tint, Tint::Red);
+}
+
+/// The server reports a skill's effective rank (0x21) only after it changes, so the
+/// synergy skills often have a hard rank only. `skill('X'.blvl)` reads the hard rank and still resolves.
+#[test]
+fn synergies_need_only_the_hard_rank() {
+    let (_, table) = installed();
+    let mut inputs = SkillDescInputs::confirmed(&ref_sorceress(), [Some(0); 4], Some(99)).unwrap();
+    for id in [39u16, 45, 55] {
+        inputs.ranks.get_mut(&id).unwrap().effective = None;
+    }
+    let lines = table.lines(&inputs, 59, TipKind::Tree).unwrap();
+    assert!(texts(&lines).contains(&"Cold Damage: 2607-2808"), "{:?}", texts(&lines));
+}
+
+#[test]
+fn blizzard_bar_tooltip_matches_ref_27() {
+    let (_, table) = installed();
+    let inputs = SkillDescInputs::confirmed(&ref_sorceress(), [Some(0); 4], Some(99)).unwrap();
+    let lines = table.lines(&inputs, 59, TipKind::Bar).unwrap();
+    assert_eq!(texts(&lines), [
+        "Blizzard",
+        "",
+        "summons massive shards of ice to destroy your enemies",
+        "",
+        "Current Skill Level: 22",
+        "Casting Delay: 1.8 seconds",
+        "Duration: 4 seconds",
+        "Cold Damage: 2607-2808",
+        "Mana Cost: 44",
+    ]);
+    assert!(lines.iter().all(|l| l.tint == Tint::Default));
+}
+
+#[test]
+fn tome_of_identify_matches_ref_28() {
+    let (_, table) = installed();
+    let inputs = SkillDescInputs::default();
+    let lines = table.lines(&inputs, 218, TipKind::Item { rank: None, quantity: Some(2) }).unwrap();
+    assert_eq!(texts(&lines), [
+        "Tome of Identify",
+        "",
+        "identify a magic item's properties",
+        "",
+        "Quantity: 2 of 20",
+    ]);
+}
+
+#[test]
+fn unlearned_skill_shows_required_level_and_next_level() {
+    let (_, table) = installed();
+    let inputs = SkillDescInputs::confirmed(&ref_sorceress(), [Some(0); 4], Some(99)).unwrap();
+    // Frozen Orb (64): absent from the complete list = rank 0.
+    let lines = table.lines(&inputs, 64, TipKind::Tree).unwrap();
+    let text = texts(&lines);
+    assert!(text.contains(&"Required Level: 30"), "{text:?}");
+    assert!(!text.iter().any(|t| t.starts_with("Current Skill Level")), "{text:?}");
+    let next = text.iter().position(|t| *t == "Next Level").expect("next level block");
+    assert!(text[next + 1..].iter().any(|t| t.starts_with("Cold Damage: ")), "{text:?}");
+    assert!(lines.iter().skip(1).all(|l| l.tint != Tint::Red), "learnable at level 99: white body");
+}
+
+#[test]
+fn fire_wall_uses_hard_synergies_before_mastery_and_dps_conversion() {
+    let (reader, table) = installed();
+    let skills = Tsv::parse(&reader.read(SKILLS).unwrap());
+    let desc = Tsv::parse(&reader.read(SKILLDESC).unwrap());
+    let fallback = SkillHoverDamageTable::parse(&skills, &desc);
+    let mut hero = LocalSkills::new();
+    hero.set_player(7, 1);
+    hero.on_packet(&SkillPacket::List {
+        unit_id: 7,
+        entries: [(FIRE_WALL, 1), (37, 5), (41, 7)].map(|(skill, hard)| SkillEntry { skill, hard }).to_vec(),
+    });
+    hero.on_packet(&SkillPacket::Update { unit_type: 0, unit_id: 7, skill: FIRE_WALL, hard: 1, bonus: 0, remove: false });
+    for (mastery, bounds, next) in [(0, [89, 118], [142, 172]), (37, [121, 162], [195, 236])] {
+        let inputs = SkillDescInputs::confirmed(&hero, [Some(mastery); 4], None).unwrap();
+        let hover = SkillHoverInputs::confirmed(&hero, || [Some(mastery); 3]).unwrap();
+        assert_eq!(fallback.row(FIRE_WALL, &hover).unwrap().bounds, bounds);
+        let rate = |[min, max]: [u32; 2]| format!("Average Fire Damage: {min}-{max} per second");
+        for (kind, expected) in [(TipKind::Tree, vec![rate(bounds), rate(next)]), (TipKind::Bar, vec![rate(bounds)])] {
+            let lines = table.lines(&inputs, FIRE_WALL, kind).unwrap();
+            let actual: Vec<_> = texts(&lines).into_iter().filter(|s| s.starts_with("Average Fire Damage:")).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn elemental_ranges_agree_with_the_sorceress_hover_table() {
+    let (reader, table) = installed();
+    let skills_txt = reader.read(SKILLS).unwrap();
+    let desc_txt = reader.read(SKILLDESC).unwrap();
+    let hover = SkillHoverDamageTable::parse(&Tsv::parse(&skills_txt), &Tsv::parse(&desc_txt));
+    let mut skills = LocalSkills::new();
+    skills.set_player(7, 1);
+    let ids: Vec<u16> = (36..=65).collect();
+    skills.on_packet(&SkillPacket::List {
+        unit_id: 7,
+        entries: ids.iter().map(|&skill| SkillEntry { skill, hard: (skill % 20 + 1) as u8 }).collect(),
+    });
+    for &skill in &ids {
+        skills.on_packet(&SkillPacket::Update { unit_type: 0, unit_id: 7, skill, hard: (skill % 20 + 1) as u8, bonus: 3, remove: false });
+    }
+    let mastery = [Some(25), Some(40), Some(15)];
+    let hover_inputs = SkillHoverInputs::confirmed(&skills, || mastery).unwrap();
+    let inputs = SkillDescInputs::confirmed(&skills, [mastery[0], mastery[1], mastery[2], Some(0)], Some(99)).unwrap();
+    let mut compared = 0;
+    let mut rate_skills = Vec::new();
+    for id in ids {
+        let Some(row) = hover.row(id, &hover_inputs) else { continue };
+        let level = i64::from(inputs.ranks[&id].effective.unwrap());
+        let expected = if matches!(id, 41 | FIRE_WALL) {
+            let skill = table.by_id[&id];
+            let description = &table.descs[table.skills[skill].desc.unwrap()];
+            let line = description.desc.iter().find(|line| {
+                line.func == 75 && line.texta.eq_ignore_ascii_case(row.key)
+            }).expect("installed per-second description row");
+            let eval = Eval { t: &table, inputs: &inputs, depth: 0 };
+            rate_skills.push(id);
+            [line.calca.as_ref().unwrap(), line.calcb.as_ref().unwrap()]
+                .map(|operand| eval.expr(operand, skill, level).unwrap())
+        } else {
+            ["enma", "exma"].map(|operand| table.eval_text(&inputs, id, level, operand).unwrap())
+        };
+        assert_eq!(expected, row.bounds.map(i64::from), "skill {id}");
+        compared += 1;
+    }
+    assert_eq!(rate_skills, [41, FIRE_WALL]);
+    assert!(compared >= 15, "{compared}");
+}
+
+#[test]
+fn every_installed_description_line_resolves_or_is_listed() {
+    let (_, table) = installed();
+    // A level 30 character with every skill at 10: count the lines each function drops.
+    let inputs = SkillDescInputs {
+        ranks: table.skills.iter().map(|s| (s.id, DescRank { hard: Some(10), effective: Some(10) })).collect(),
+        mastery: [Some(0); 4],
+        level: Some(30),
+    };
+    let eval = Eval { t: &table, inputs: &inputs, depth: 0 };
+    let (mut shown, mut dropped) = (0, Vec::new());
+    for (i, skill) in table.skills.iter().enumerate() {
+        let Some(d) = skill.desc else { continue };
+        let desc = &table.descs[d];
+        for line in desc.desc.iter().chain(&desc.dsc2).chain(&desc.dsc3) {
+            if line.func == 56 {
+                continue;
+            }
+            match table.line(&eval, i, 10, line, Tint::Default) {
+                Some(_) => shown += 1,
+                None => dropped.push((skill.id, line.func)),
+            }
+        }
+    }
+    let unexpected: Vec<_> = dropped.iter().filter(|(_, f)| [18, 36, 40, 74, 75, 76, 77].contains(f)).collect();
+    let mut by_func = std::collections::BTreeMap::new();
+    for (_, f) in &dropped {
+        *by_func.entry(*f).or_insert(0) += 1;
+    }
+    eprintln!("coverage: {shown} shown, {} dropped by function {by_func:?}, unexpected {unexpected:?}", dropped.len());
+    // Supported functions may still drop a line on an UNRESOLVED input (module doc): the missile code `rad`, `mair`,
+    // `m1nm` / `m1xm`, `ln43`, the fractional literal `-6.25`, the two unbalanced installed formulas. 3.3 tables
+    // (2026-11-28): 1484 shown, 12 such lines.
+    assert!(shown >= 1484, "{shown}");
+    assert!(unexpected.len() <= 12, "{} of {shown} supported lines unresolved: {unexpected:?}", unexpected.len());
+}
+
+
+
+/// sorc-skills2 (CL1.skill-37 / 61 / 63 / 65): the Sorceress passives' tree tooltips resolve from the installed
+/// tables. Their one skilldesc line (descline 74, desccalca `ln12`) is the skills.txt passive value
+/// `Param1 + (lvl - 1) * Param2` (installed rows: Warmth `manarecoverybonus` 30/12, Fire Mastery
+/// `passive_fire_mastery` 30/7, Lightning Mastery `passive_ltng_mastery` 50/12, Cold Mastery `passive_cold_pierce`
+/// 20/5), at the current rank (19) and at the next one (20). Nothing to draw in the world: these skills have no cast.
+#[test]
+fn sorceress_passive_tooltips_use_the_installed_ln12_values() {
+    let (_, table) = installed();
+    let mut skills = LocalSkills::new();
+    skills.set_player(7, 1);
+    // At hard rank 20, "Maximum Level Reached" replaces the Next Level block. Use rank 19 here.
+    let hard = [(36u16, 20u8), (37, 19), (61, 19), (63, 19), (65, 19)];
+    skills.on_packet(&SkillPacket::List { unit_id: 7, entries: hard.iter().map(|&(skill, hard)| SkillEntry { skill, hard }).collect() });
+    for (skill, hard) in hard {
+        skills.on_packet(&SkillPacket::Update { unit_type: 0, unit_id: 7, skill, hard, bonus: 0, remove: false });
+    }
+    let inputs = SkillDescInputs::confirmed(&skills, [Some(0); 4], Some(99)).unwrap();
+    // (skill, Param1, Param2) from the installed skills.txt rows named above.
+    for (skill, p1, p2) in [(37u16, 30, 12), (61, 30, 7), (63, 50, 12), (65, 20, 5)] {
+        let lines = table.lines(&inputs, skill, TipKind::Tree).unwrap_or_else(|| panic!("skill {skill}: no tooltip"));
+        let text = texts(&lines);
+        eprintln!("passive {skill} tree tooltip: {text:?}");
+        assert!(text.contains(&"Current Skill Level: 19"), "{skill}: {text:?}");
+        let (now, next) = (p1 + 18 * p2, p1 + 19 * p2);
+        let at = text.iter().position(|t| *t == "Current Skill Level: 19").unwrap();
+        let has = |from: usize, v: i32| text[from..].iter().any(|t| t.contains(&v.to_string()));
+        assert!(has(at + 1, now), "{skill}: rank 19 value {now} missing: {text:?}");
+        let n = text.iter().position(|t| *t == "Next Level").unwrap_or_else(|| panic!("{skill}: no Next Level: {text:?}"));
+        assert!(has(n + 1, next), "{skill}: rank 20 value {next} missing: {text:?}");
+    }
+}

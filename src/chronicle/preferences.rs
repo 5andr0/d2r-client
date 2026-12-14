@@ -1,0 +1,476 @@
+//! Client-wide reward switches. Discovery progress belongs to the server.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+const NAME: &str = "chronicle-preferences.json";
+const KEYS: [&str; 3] = ["Uniques Reward", "Sets Reward", "Runewords Reward"];
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const REPARSE_POINT: u32 = 0x400;
+
+#[cfg(not(test))]
+fn directory() -> io::Result<PathBuf> {
+    let dir = d2r_ui::options::store::file::settings_dir()
+        .ok_or_else(|| io::Error::other("No client settings directory"))?;
+    std::path::absolute(dir)
+}
+
+// Test processes never resolve the user's settings directory. The opt-in
+// fixture runs both sessions on one thread and owns a fresh scratch folder.
+#[cfg(test)]
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn directory() -> io::Result<PathBuf> {
+    SCRATCH.with_borrow(Clone::clone).ok_or_else(|| io::Error::other("No synthetic settings"))
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_active() -> bool {
+    SCRATCH.with_borrow(Option::is_some)
+}
+
+#[cfg(test)]
+pub(crate) fn with_synthetic_preferences(dir: PathBuf, run: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCRATCH.set(None);
+        }
+    }
+    assert!(dir.is_absolute() && !dir.try_exists().unwrap());
+    assert!(SCRATCH.with_borrow(Option::is_none));
+    fs::create_dir(&dir).unwrap();
+    SCRATCH.set(Some(dir));
+    let _reset = Reset;
+    run();
+}
+
+pub(super) fn read() -> [bool; 3] {
+    directory().and_then(|dir| read_in(&dir)).unwrap_or_default()
+}
+
+pub(super) fn update(index: usize, enabled: bool) -> io::Result<[bool; 3]> {
+    update_in(&directory()?, index, enabled)
+}
+
+// Serialize the entire read/modify/rename across clients. Lock a stable
+// sibling because the settings file itself is atomically replaced.
+fn writer(dir: &Path) -> io::Result<File> {
+    let path = dir.join("chronicle-preferences.lock");
+    for attempt in 0..=10 {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&path)
+        {
+            Err(error) if error.raw_os_error() == Some(32) && attempt < 10 => {
+                // ERROR_SHARING_VIOLATION. Bound contention on the play thread.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(io::Error::other("Unsafe Chronicle preferences lock"));
+                }
+                return Ok(file);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn update_in(dir: &Path, index: usize, enabled: bool) -> io::Result<[bool; 3]> {
+    let _guards = pin(dir, true)?;
+    let _writer = writer(dir)?;
+    let path = dir.join(NAME);
+    let mut fields = load(&path)?;
+    fields.insert(KEYS[index].into(), Value::Bool(enabled));
+    discard_stale_staging(dir)?;
+    save(dir, &path, &fields)?;
+    Ok(switches(&fields))
+}
+
+fn staging(dir: &Path) -> PathBuf {
+    dir.join(format!("{NAME}.{}.tmp", std::process::id()))
+}
+
+// Only call this while holding the writer lock. No other writer can own our
+// staging name then, so an existing file is left by a process that crashed or
+// lost power before its rename under a now reused process ID. Remove the entry
+// itself (never a link target); exclusive creation still refuses anything else.
+fn discard_stale_staging(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(staging(dir)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// Walk from the root, holding each component against replacement until the
+// operation completes. Never create a missing directory on a read.
+fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+    let mut guards = Vec::new();
+    for path in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let open = || {
+            OpenOptions::new()
+                .access_mode(0x80) // FILE_READ_ATTRIBUTES
+                .share_mode(1 | 2) // read and write, deny delete
+                .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+                .open(path)
+        };
+        let handle = match open() {
+            Err(e) if create && e.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(path) {
+                    Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+                    _ => open()?,
+                }
+            }
+            result => result?,
+        };
+        let meta = handle.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(io::Error::other("Unsafe Chronicle preferences directory"));
+        }
+        guards.push(handle);
+    }
+    Ok(guards)
+}
+
+fn load(path: &Path) -> io::Result<Map<String, Value>> {
+    let file = match OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::Error::other("Unsafe Chronicle preferences file"));
+    }
+    // Fail closed on damaged documents so an update cannot discard unknown keys.
+    match serde_json::from_reader(io::BufReader::new(file)) {
+        Ok(Value::Object(fields)) => Ok(fields),
+        Ok(_) => Err(io::Error::new(ErrorKind::InvalidData, "Expected a preferences object")),
+        Err(e) => Err(io::Error::new(ErrorKind::InvalidData, e)),
+    }
+}
+
+fn read_in(dir: &Path) -> io::Result<[bool; 3]> {
+    let _guards = pin(dir, false)?;
+    let fields = load(&dir.join(NAME))?;
+    Ok(switches(&fields))
+}
+
+fn switches(fields: &Map<String, Value>) -> [bool; 3] {
+    KEYS.map(|key| fields.get(key).and_then(Value::as_bool).unwrap_or(false))
+}
+
+#[cfg(test)]
+fn write_in(dir: &Path, enabled: [bool; 3]) -> io::Result<()> {
+    let _guards = pin(dir, true)?;
+    let path = dir.join(NAME);
+    let mut fields = load(&path)?;
+    for (key, value) in KEYS.into_iter().zip(enabled) {
+        fields.insert(key.into(), Value::Bool(value));
+    }
+
+    save(dir, &path, &fields)
+}
+
+fn save(dir: &Path, path: &Path, fields: &Map<String, Value>) -> io::Result<()> {
+    // Exclusive creation avoids following or truncating an existing staging file.
+    let tmp = staging(dir);
+    let mut file = File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec_pretty(fields)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "chronicle-prefs-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn lost_preferences_do_not_override_confirmed_rewards_or_restore_after_reset() {
+        use crate::chronicle::{Cache, ChronicleView, Kind, Progress};
+        use d2_gs::stash::{BACKLIGHT, FOOTPRINTS, PORTAL};
+
+        let root = Scratch::new();
+        let dir = root.0.join("settings");
+        with_synthetic_preferences(dir.clone(), || {
+            for (kind, bit) in [
+                (Kind::Unique, BACKLIGHT),
+                (Kind::Set, FOOTPRINTS),
+                (Kind::Runeword, PORTAL),
+            ] {
+                let fresh = || Cache {
+                    local: Some(5),
+                    unlocked: Some([true; 3]),
+                    ..Default::default()
+                };
+                let mut cache = fresh();
+                let mut view = ChronicleView {
+                    generation: 1,
+                    pending: false,
+                    progress: Progress::default(),
+                };
+                let mut one = [false; 3];
+                one[kind.index()] = true;
+                let enable = cache.plan(&view, Some((1, kind, true))).unwrap();
+                cache.sent(enable);
+                cache.rewards(5, bit);
+                assert_eq!(cache.enabled(), [false; 3]);
+                assert_eq!(read(), [false; 3]);
+                cache.finish(true);
+                assert_eq!(cache.enabled(), one);
+                assert_eq!(read(), one);
+
+                // Lose only the synthetic file while the server mask is live.
+                fs::remove_file(dir.join(NAME)).unwrap();
+                assert_eq!(read(), [false; 3]);
+                assert_eq!(cache.enabled(), one);
+                view.progress.enabled = cache.enabled();
+                let disable = cache.plan(&view, Some((1, kind, false))).unwrap();
+                cache.sent(disable);
+                cache.finish(false);
+                assert_eq!(cache.enabled(), one);
+                assert!(!dir.join(NAME).exists());
+
+                let mut next = fresh();
+                view.progress.enabled = next.enabled();
+                assert_eq!(view.progress.enabled, [false; 3]);
+                assert!(next.plan(&view, None).is_none());
+                next.rewards(5, bit);
+                assert_eq!(next.enabled(), one);
+                next.rewards(5, 0);
+                assert_eq!(next.enabled(), [false; 3]);
+                assert!(!dir.join(NAME).exists());
+            }
+        });
+    }
+
+    #[test]
+    fn paired_refusal_preserves_confirmed_preference_but_not_a_live_mask_on_reopen() {
+        use crate::chronicle::{Cache, ChronicleView, Kind, Progress};
+        use d2_gs::stash::PORTAL;
+
+        let root = Scratch::new();
+        let dir = root.0.join("settings");
+        with_synthetic_preferences(dir.clone(), || {
+            let path = dir.join(NAME);
+            let fresh = || Cache {
+                local: Some(31),
+                unlocked: Some([true; 3]),
+                ..Default::default()
+            };
+            let off = ChronicleView {
+                generation: 1,
+                pending: false,
+                progress: Progress::default(),
+            };
+            let portal = [false, false, true];
+            // Two independent sessions read the same initial client settings.
+            let (mut a, mut b) = (fresh(), fresh());
+            assert!(a.plan(&off, None).is_none());
+            assert!(b.plan(&off, None).is_none());
+            let unique = a.plan(&off, Some((1, Kind::Unique, true))).unwrap();
+            let word = b.plan(&off, Some((1, Kind::Runeword, true))).unwrap();
+            a.sent(unique);
+            b.sent(word);
+            b.rewards(31, PORTAL);
+            assert_eq!(b.enabled(), [false; 3]);
+            assert!(!path.try_exists().unwrap());
+            b.finish(true);
+            assert_eq!(b.enabled(), portal);
+            assert_eq!(read_in(&dir).unwrap(), portal);
+            let saved = fs::read(&path).unwrap();
+            // The late refusal must not write A's stale settings over B's edit.
+            a.finish(false);
+            assert_eq!(a.enabled(), [false; 3]);
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            drop((a, b));
+
+            // Recreate both caches. Read preferences through plan, never seed masks.
+            let (mut a, mut b) = (fresh(), fresh());
+            for cache in [&mut a, &mut b] {
+                assert_eq!(cache.enabled(), [false; 3]);
+                let restore = cache.plan(&off, None).unwrap();
+                assert_eq!(cache.desired, Some(portal));
+                assert_eq!(restore.kind, Kind::Runeword);
+                assert!(restore.enabled && !restore.user);
+                cache.sent(restore);
+            }
+            a.finish(false);
+            assert!(a.plan(&off, None).is_none());
+            b.finish(true);
+            assert_eq!(b.enabled(), [false; 3]);
+            b.rewards(31, PORTAL);
+            assert_eq!(b.enabled(), portal);
+            assert_eq!(a.enabled(), [false; 3]);
+            assert_eq!(fs::read(&path).unwrap(), saved);
+
+            // Refusal suppresses retries for this session only.
+            let mut next = fresh();
+            assert_eq!(next.enabled(), [false; 3]);
+            assert_eq!(next.plan(&off, None).unwrap().kind, Kind::Runeword);
+        });
+    }
+
+    #[test]
+    fn synthetic_settings_are_scoped_and_reloaded_from_disk() {
+        let root = Scratch::new();
+        let dir = root.0.join("settings");
+        assert!(!synthetic_active());
+        with_synthetic_preferences(dir.clone(), || {
+            assert_eq!(read(), [false; 3]);
+            update(0, true).unwrap();
+            assert_eq!(read(), [true, false, false]);
+            write_in(&dir, [false, true, true]).unwrap();
+            assert_eq!(read(), [false, true, true]);
+        });
+        assert!(!synthetic_active());
+        assert_eq!(read(), [false; 3]);
+    }
+
+    #[test]
+    fn concurrent_clients_merge_only_the_confirmed_switch() {
+        let root = Scratch::new();
+        let dir = &root.0;
+        let path = dir.join(NAME);
+        fs::write(&path, br#"{"other":17}"#).unwrap();
+        let first = writer(dir).unwrap();
+        assert_eq!(update_in(dir, 1, true).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(load(&path).unwrap().len(), 1);
+        drop(first);
+        assert_eq!(update_in(dir, 0, true).unwrap(), [true, false, false]);
+        assert_eq!(update_in(dir, 1, true).unwrap(), [true, true, false]);
+        assert_eq!(update_in(dir, 0, false).unwrap(), [false, true, false]);
+        assert_eq!(read_in(dir).unwrap(), [false, true, false]);
+        assert_eq!(load(&path).unwrap()["other"], 17);
+    }
+
+    #[test]
+    fn defaults_order_and_unknown_fields() {
+        let root = Scratch::new();
+        let dir = root.0.join("settings");
+        assert_eq!(read_in(&dir).unwrap_or_default(), [false; 3]);
+        assert!(!dir.exists());
+        write_in(&dir, [true, false, false]).unwrap();
+        let path = dir.join(NAME);
+        assert_eq!(load(&path).unwrap()["Uniques Reward"], true);
+        fs::write(&path, br#"{"Sets Reward":true,"Uniques Reward":"bad","other":{"a":[1,2]}}"#).unwrap();
+        assert_eq!(read_in(&dir).unwrap(), [false, true, false]);
+        write_in(&dir, [false, false, true]).unwrap();
+        assert_eq!(read_in(&dir).unwrap(), [false, false, true]);
+        let fields = load(&path).unwrap();
+        assert_eq!(fields["Runewords Reward"], true);
+        assert_eq!(fields["other"], serde_json::json!({"a":[1,2]}));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_updates_leave_existing_files_intact() {
+        let root = Scratch::new();
+        let path = root.0.join(NAME);
+        for invalid in ["{", "[]", "null"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(write_in(&root.0, [true; 3]).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::write(&path, "{}").unwrap();
+        let tmp = root.0.join(format!("{NAME}.{}.tmp", std::process::id()));
+        fs::write(&tmp, "occupied").unwrap();
+        assert!(write_in(&root.0, [true; 3]).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(tmp).unwrap(), "occupied");
+    }
+
+    #[test]
+    fn stale_staging_from_a_reused_process_id_does_not_block_confirmed_switches() {
+        // A crash or power loss between staging and rename leaves the file. A
+        // later client that reuses the process ID must still save confirmations.
+        let root = Scratch::new();
+        let dir = &root.0;
+        let path = dir.join(NAME);
+        fs::write(&path, br#"{"Sets Reward":true,"other":17}"#).unwrap();
+        let tmp = staging(dir);
+        fs::write(&tmp, "left by a lost process").unwrap();
+        assert_eq!(update_in(dir, 2, true).unwrap(), [false, true, true]);
+        assert!(!tmp.try_exists().unwrap());
+        let fields = load(&path).unwrap();
+        assert_eq!((fields["Runewords Reward"].as_bool(), fields["other"].as_u64()), (Some(true), Some(17)));
+        assert_eq!(update_in(dir, 1, false).unwrap(), [false, false, true]);
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["chronicle-preferences.json", "chronicle-preferences.lock"]);
+
+        // Never remove a directory at the staging name, and keep the settings.
+        fs::create_dir(&tmp).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(update_in(dir, 0, true).is_err());
+        assert!(tmp.is_dir());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_dir(&tmp).unwrap();
+
+        // A held writer still refuses before touching another client's staging.
+        fs::write(&tmp, "staged by the lock owner").unwrap();
+        let held = writer(dir).unwrap();
+        assert_eq!(update_in(dir, 0, true).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "staged by the lock owner");
+        drop(held);
+        assert_eq!(update_in(dir, 0, true).unwrap(), [true, false, true]);
+        assert!(!tmp.try_exists().unwrap());
+    }
+
+    #[test]
+    fn rejects_junction_ancestors() {
+        let root = Scratch::new();
+        let target = root.0.join("target");
+        let link = root.0.join("link");
+        fs::create_dir(&target).unwrap();
+        crate::open_game::test_junction::create(&link, &target);
+        let dir = link.join("settings");
+        assert!(read_in(&dir).is_err());
+        assert!(write_in(&dir, [true; 3]).is_err());
+        assert!(!target.join("settings").exists());
+        fs::remove_dir(link).unwrap();
+    }
+}

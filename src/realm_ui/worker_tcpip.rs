@@ -1,0 +1,1200 @@
+//! tcpip-ui: the worker of the TCP/IP game (no realm). It answers the same [`Cmd`]s and [`Reply`]s as the
+//! realm worker for the commands the TCP/IP character select sends: [`Cmd::HostTcpip`] (Play or Host),
+//! [`Cmd::JoinTcpip`] (Join), [`Cmd::GameEnded`] and [`Cmd::Quit`].
+//!
+//! - Host: a `host` command on the client's warm d2-server ([`crate::realm_ui::tcpip::server`], `serve-control`,
+//!   started with the worker, so the data is read before the first click); the window joins it on loopback. Private
+//!   Play has one seat, so the game ends when the player leaves; the process stays warm for the next game.
+//!   tcpip-warm-server 1212: the game's end waits for the client's last save (0x06), then for the server's `player
+//!   left` of the character (its leave save went out), then ends the game gently (`stop-host` for a public game).
+//! - Join: the typed address is probed in the selected mode. The game negotiates again on its own connection.
+//! - Both: the character's local save goes up with the join and every save the server returns is written over the
+//!   local file (`crate::open_game`). After the game the roster is read again from the files.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use d2_bnet::session::GameTicket;
+use d2_gs::open_game::{D2R_UPLOAD_LIMIT, OPEN_GAME_ID, UPLOAD_LIMIT};
+
+use super::game_return::{Game, GameReturns};
+use super::{Cmd, GameGeneration, JoinedGame, Reply, ReturnTo, ReturnedGame, Worker};
+use crate::open_game::{self as open, OpenGame, SaveSink, SinkReport};
+use crate::realm_ui::offline_roster::{self, LocalCharacter};
+use crate::realm_ui::refusals;
+use crate::realm_ui::tcpip::control::{GameSpec, NativeCreator};
+use crate::realm_ui::tcpip::{self as tcpip, HostChoice};
+use crate::realm_ui::tcpip::server::{self, HostSpec, ServerConfig, Spawner, StopOutcome, StopPlan, Waiting, Warm};
+
+/// How long the worker waits for the leave save after the game ended (the network thread drains for 10 s).
+const SAVE_WAIT: Duration = Duration::from_secs(15);
+/// Then for the server's `player left` of the character (its leave save was handed to the connection before it).
+const DEPART_WAIT: Duration = Duration::from_secs(10);
+/// The client's end: `shutdown`, then `bye` and the exit.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(25);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where the roster comes from (the tests give a folder).
+#[derive(Clone, Debug)]
+pub(in crate::realm_ui) enum Saves {
+    Nearby,
+    #[cfg_attr(not(test), allow(dead_code))]
+    In(Vec<PathBuf>),
+}
+
+impl Saves {
+    // The initial classic listing and unchanged peers on a clean return can
+    // use verified snapshots. The selected hero still requires a Leave receipt.
+    pub(in crate::realm_ui) fn entry(&self) -> (Vec<LocalCharacter>, Vec<super::Look>) {
+        #[cfg(all(windows, feature = "world"))]
+        if !crate::ruleset::d2r() {
+            let dirs = match self {
+                Self::Nearby => None,
+                Self::In(dirs) => Some(dirs.as_slice()),
+            };
+            return offline_roster::classic_entry(dirs)
+                .into_iter()
+                .map(|(save, head)| {
+                    let preview = match head {
+                        Some(head) => looks::entry_look(&save, &head),
+                        None => looks::look(&save),
+                    };
+                    (save, preview)
+                })
+                .unzip();
+        }
+        let saves = self.read();
+        let looks = local_looks(&saves);
+        (saves, looks)
+    }
+
+    fn read(&self) -> Vec<LocalCharacter> {
+        match self {
+            Self::Nearby => offline_roster::nearby_saves(),
+            Self::In(dirs) => offline_roster::saves_in(dirs.clone()),
+        }
+    }
+}
+
+impl Worker {
+    /// tcpip-ui: the TCP/IP game's worker. It sends the local roster at once.
+    pub(in crate::realm_ui) fn tcpip(config: ServerConfig, saves: Saves) -> Self {
+        let (commands, cmd_rx) = mpsc::channel();
+        let (reply_tx, replies) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("tcpip worker".into())
+            .spawn(move || {
+                let warm = Warm::new(Spawner(config.clone()), config.ready_timeout);
+                run(Tcpip { warm, saves, listed: Vec::new(), returns: GameReturns::default(), game: None }, cmd_rx, reply_tx)
+            })
+            .ok();
+        Self { commands, replies, thread }
+    }
+}
+
+/// A game on the warm server: its id, how it stops and the character that plays it.
+struct HostedRun {
+    id: String,
+    plan: StopPlan,
+    character: String,
+}
+
+/// The game handed to the window: its save sink and, when hosted, its game on the warm server.
+struct OpenRun {
+    sink: Arc<SaveSink>,
+    selected: LocalCharacter,
+    hosted: Option<HostedRun>,
+}
+
+struct Tcpip<L: server::Launch = Spawner> {
+    warm: Warm<L>,
+    saves: Saves,
+    // The UI sends only a name. Keep the exact rows it was given across Host and Join rescans.
+    listed: Vec<LocalCharacter>,
+    returns: GameReturns,
+    game: Option<OpenRun>,
+}
+
+#[path = "worker_tcpip/create.rs"]
+mod create;
+
+#[path = "worker_tcpip/looks.rs"]
+mod looks;
+
+/// One stage hero for every listed save, in row order, including empty equipment previews.
+pub(in crate::realm_ui) fn local_looks(saves: &[LocalCharacter]) -> Vec<super::Look> {
+    saves.iter().map(looks::look).collect()
+}
+
+// Never attach a checkpoint, a partial transfer or a failed join to a roster.
+// Check after host accounting, which can add a missing-save error.
+fn final_save(started: bool, report: &SinkReport) -> bool {
+    started
+        && report.ended
+        && report.after_leave > 0
+        && report.written >= report.after_leave
+        && report.join_failed.is_none()
+        && report.errors.is_empty()
+}
+
+fn same_character(selected: &LocalCharacter, listed: &LocalCharacter) -> bool {
+    !selected.path.as_os_str().is_empty()
+        && selected.path == listed.path
+        && selected.row.name == listed.row.name
+        && selected.row.class == listed.row.class
+        && selected.native_edition == listed.native_edition
+        && selected.row.expansion == listed.row.expansion
+        && selected.row.hardcore == listed.row.hardcore
+        && selected.row.ladder == listed.row.ladder
+}
+
+fn returned_looks(saves: &[LocalCharacter], finished: Option<&OpenRun>) -> Vec<super::Look> {
+    saves
+        .iter()
+        .map(
+            |save| match finished.filter(|run| same_character(&run.selected, save)) {
+                Some(run) => looks::returned_look(save, &run.sink),
+                None => looks::look(save),
+            },
+        )
+        .collect()
+}
+
+/// The rows of the roster with the highest difficulty each may enter.
+fn rows(saves: &[LocalCharacter]) -> Vec<(d2r_ui::frontend::CharacterRow, u8)> {
+    saves.iter().map(|c| (c.row.clone(), c.max_difficulty())).collect()
+}
+
+/// An authored English failure (no installed key names it) as the window's notice.
+fn failure(text: impl Into<String>) -> Reply {
+    Reply::Error(text.into())
+}
+
+/// A native handshake refusal has no classic localization key. Keep the specific reason visible.
+fn connection_notice(d2r: bool, detail: &str) -> String {
+    if d2r {
+        format!("Could not join the 3.4 TCP/IP game. {detail}")
+    } else {
+        refusals::encode("strcantconnectserver", &[], detail)
+    }
+}
+
+fn check_upload_size(d2r: bool, name: &str, size: usize) -> Result<(), String> {
+    let limit = if d2r { D2R_UPLOAD_LIMIT as usize } else { UPLOAD_LIMIT as usize };
+    if size >= limit {
+        return Err(format!("{name}'s save has {size} bytes; an open game takes saves below {limit} bytes."));
+    }
+    Ok(())
+}
+
+/// The native TCP/IP host admits edition 3 across all classes. Save version,
+/// expansion status and negotiated capabilities alone cannot identify that edition.
+/// Keep other v105 editions visible for inspection and check the rescan first.
+fn check_roster_admission(listed: &[LocalCharacter], c: &LocalCharacter) -> Result<(), String> {
+    use d2_save::d2r::game_version::WARLOCK;
+
+    let Some(edition) = c.native_edition else { return Ok(()) };
+    const CHANGED: &str = "The selected 3.4 character or edition changed. Refresh the character list.";
+    let folded = c.row.name.to_lowercase();
+    let mut matching = listed.iter().filter(|old| old.row.name.to_lowercase() == folded);
+    let old = matching.next().ok_or(CHANGED)?;
+    // The display scan retains a single winner without a birth on conflicts.
+    // The strict creation scan can instead supply all competing rows.
+    if c.native_birth.is_none() || old.native_birth.is_none() || matching.next().is_some() {
+        return Err("Duplicate offline character names. Resolve the duplicates and refresh the list.".into());
+    }
+    if old.path != c.path
+        || old.row.name != c.row.name
+        || old.row.class != c.row.class
+        || old.native_edition != c.native_edition
+        || old.native_birth != c.native_birth
+        || old.row.hardcore != c.row.hardcore
+        || old.row.ladder != c.row.ladder
+    {
+        return Err(CHANGED.into());
+    }
+    if edition != WARLOCK {
+        return Err(format!(
+            "3.4 TCP/IP requires a Reign of the Warlock save (edition {WARLOCK}). This save is edition {edition}."
+        ));
+    }
+    Ok(())
+}
+
+fn check_playable(c: &LocalCharacter, name: &str, difficulty: Option<u8>) -> Result<(), String> {
+    if c.row.hardcore && c.row.dead {
+        // the server would refuse the join with 0xB4 0x15 (a dead hardcore character): its classic text, at once
+        let key = d2_gs::system_error::system_error_key(d2_gs::system_error::code::DEAD_HARDCORE, c.row.expansion);
+        return Err(refusals::encode(key, &[], &format!("{name} is a dead hardcore character")));
+    }
+    if difficulty.is_some_and(|d| d > c.max_difficulty()) {
+        return Err("That difficulty is unavailable for the selected character.".into());
+    }
+    Ok(())
+}
+
+fn recheck_native(saves: &[LocalCharacter], c: &LocalCharacter, bytes: &[u8], difficulty: Option<u8>) -> Result<LocalCharacter, String> {
+    // The complete upload was validated against the name, class and edition.
+    // Reconcile birth, mode and current eligibility on those very same bytes.
+    let actual = LocalCharacter::native(c.path.clone(), bytes).ok_or("Invalid 3.4 save header.")?;
+    check_roster_admission(saves, &actual)?;
+    check_playable(&actual, &c.row.name, difficulty)?;
+    Ok(actual)
+}
+
+/// Recheck the file against the selected mode after reading it from the roster path.
+fn choose(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+    let c = saves.iter().find(|c| c.row.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("{name} has no save file here any more."))?;
+    check_roster_admission(listed, c)?;
+    check_playable(c, name, difficulty)?;
+    // A vanished executable-side slot must not silently select a namesake
+    // from the working directory. The player can accept it by refreshing.
+    if c.native_edition.is_none() && !listed.iter().any(|old| same_character(old, c)) {
+        return Err("The selected local character changed. Refresh the character list.".into());
+    }
+    open::check_write_back_ready(&c.path)?;
+    let bytes = offline_roster::create_scan::read_selected(&c.path)?;
+    check_upload_size(crate::ruleset::d2r(), &c.row.name, bytes.len())?;
+    open::validate_upload(&bytes, &c.row.name, c.row.class, c.native_edition)?;
+    let selected = if c.native_edition.is_some() {
+        recheck_native(saves, c, &bytes, difficulty)?
+    } else {
+        c.clone()
+    };
+    Ok((selected, bytes))
+}
+
+/// Recheck against the validated upload selected by choose(). The server makes
+/// the final decision. A change to the roster can never turn an opt-out on.
+fn host_spec(c: &LocalCharacter, difficulty: u8, choice: HostChoice, requested: bool) -> HostSpec {
+    let native_creator = c.native_edition.map(|_| NativeCreator {
+        name: c.row.name.clone(),
+        terror_zones: requested && c.terror_difficulties().is_some_and(|d| d.get(usize::from(difficulty)) == Some(&true)),
+    });
+    HostSpec {
+        bind: tcpip::bind(choice),
+        seats: if choice.public { 8 } else { 1 },
+        game: GameSpec {
+            name: server::game_name(&c.row.name),
+            difficulty,
+            hardcore: c.row.hardcore,
+            classic: !c.row.expansion,
+            native_creator,
+        },
+    }
+}
+
+impl<L: server::Launch> Tcpip<L> {
+    fn characters(&mut self, tx: &Sender<Reply>) {
+        let (listed, looks) = self.saves.entry();
+        self.publish_characters(listed, looks, tx);
+    }
+
+    fn publish_characters(&mut self, listed: Vec<LocalCharacter>, looks: Vec<super::Look>, tx: &Sender<Reply>) {
+        self.listed = listed;
+        let _ = tx.send(Reply::Looks(looks));
+        let _ = tx.send(Reply::Characters(rows(&self.listed)));
+    }
+
+    /// Hands the open game at `address` to the window.
+    fn hand_over(&mut self, game: Game, c: &LocalCharacter, save: Vec<u8>, address: std::net::SocketAddrV4, hosted: Option<HostedRun>) -> Reply {
+        let sink = SaveSink::for_upload(c.path.clone(), &save);
+        let name = c.row.name.clone();
+        open::offer(OpenGame { address: *address.ip(), port: address.port(), character: name.clone(), save: Arc::new(save), sink: sink.clone() });
+        let generation = self.returns.handoff(game);
+        self.game = Some(OpenRun { sink, selected: c.clone(), hosted });
+        let ticket = GameTicket {
+            address: *address.ip(),
+            port: address.port(),
+            game_hash: 0,
+            game_token: OPEN_GAME_ID,
+            game_name: String::new(),
+            character: Some((name, c.row.class)),
+        };
+        Reply::Joined(JoinedGame { generation, destination: ReturnTo::CharacterSelect, ticket, timing: None,
+            #[cfg(all(windows, feature = "world"))]
+            direct_named_join: false,
+        })
+    }
+
+    fn host(&mut self, character: &str, difficulty: u8, choice: HostChoice, terror_zones: bool, tx: &Sender<Reply>) -> Reply {
+        let (c, save) = match choose(&self.listed, &self.saves.read(), character, Some(difficulty)) {
+            Ok(x) => x,
+            Err(e) => return failure(e),
+        };
+        let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
+        let spec = host_spec(&c, difficulty, choice, terror_zones);
+        let mut status = |w: Waiting| {
+            let text = match w {
+                Waiting::Loading(t) => format!("The game server is loading its data ({} s)", t.as_secs()),
+                Waiting::Hosting if choice.public => format!("Starting the game on port {}", choice.port),
+                Waiting::Hosting => "Starting the local game".into(),
+            };
+            let _ = tx.send(Reply::Status(text));
+        };
+        let started = std::time::Instant::now();
+        let hosted = match self.warm.host(&spec, &mut status) {
+            Ok(h) => h,
+            Err(e) => return failure(e.message()),
+        };
+        let Some(port) = hosted.addr.parse::<std::net::SocketAddrV4>().ok().map(|a| a.port()) else {
+            self.warm.stop_host(&hosted.id, StopPlan::PUBLIC);
+            return failure(format!("The game server listens on {}, not an IPv4 address.", hosted.addr));
+        };
+        eprintln!("tcpip-ui: game {} listening on {} after {} ms", hosted.id, hosted.addr, started.elapsed().as_millis());
+        let plan = if choice.public { StopPlan::PUBLIC } else { StopPlan::PRIVATE };
+        let local = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+        let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
+        self.hand_over(game, &c, save, local, Some(run))
+    }
+
+    fn join(&mut self, character: &str, address: &str) -> Reply {
+        let target = match tcpip::parse_address(address) {
+            Ok(a) => a,
+            Err(e) => return failure(e.message()),
+        };
+        let (c, save) = match choose(&self.listed, &self.saves.read(), character, None) {
+            Ok(x) => x,
+            Err(e) => return failure(e),
+        };
+        let resolved = match target.resolve() {
+            Ok(a) => a,
+            // the layout's own text: "Unable to connect to the server" (`@strcantconnectserver`)
+            Err(e) => return failure(refusals::encode("strcantconnectserver", &[], &format!("{} was not found: {e}", target.host))),
+        };
+        let address = std::net::SocketAddr::V4(resolved);
+        let d2r = crate::ruleset::d2r();
+        // This is a separate socket. Only the subsequent game logon can publish capabilities.
+        let probe = if d2r {
+            d2_gs::d2gs::probe_open_d2r(address, PROBE_TIMEOUT, crate::ruleset::game_profile())
+        } else {
+            d2_gs::d2gs::probe_open(address, PROBE_TIMEOUT)
+        };
+        if let Err(e) = probe {
+            eprintln!("tcpip-ui: probe of {resolved} failed: {e}");
+            let detail = if d2r { e.to_string() } else { format!("No game server answered at {resolved}: {e}") };
+            return failure(connection_notice(d2r, &detail));
+        }
+        let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
+        self.hand_over(game, &c, save, resolved, None)
+    }
+
+    /// The window's game ended: the leave save, the server's stop, the fresh roster, then any failure.
+    fn game_ended(&mut self, generation: GameGeneration, tx: &Sender<Reply>) {
+        let Some(game) = self.returns.take(generation) else { return };
+        // The generation check above consumes the one handoff owning this sink.
+        // Its evidence travels only inside the matching fenced return.
+        let (notices, finished) = self.finish();
+        let scan = looks::ReturnScan::new(&self.saves, finished.as_ref());
+        if let Ok((restored, rows)) = game.restored(Ok::<_, ()>(Some(rows(scan.saves())))) {
+            let (saves, looks) = scan.resolve(&self.listed);
+            self.listed = saves;
+            let _ = tx.send(Reply::GameReturned(ReturnedGame { restored, looks, rows }));
+        }
+        for n in notices {
+            let _ = tx.send(Reply::Error(n));
+        }
+    }
+
+    /// Ends the open game: waits for its save (the client's 0x06, then the server's `player left`), retires its sink
+    /// and ends the hosted game gently; the warm server stays. Only a clean leave
+    /// keeps the retired sink long enough to verify the selected row on rescan.
+    fn finish(&mut self) -> (Vec<String>, Option<OpenRun>) {
+        let Some(mut run) = self.game.take() else { return (Vec::new(), None) };
+        // a game the window never started has no save to wait for and no player in its server
+        let started = !open::is_pending(&run.sink);
+        let mut report = if started { run.sink.wait_ended(SAVE_WAIT) } else { run.sink.report() };
+        open::retire(&run.sink);
+        eprintln!("tcpip-ui: game over: {} saves written ({} after the leave), ended {}, errors {:?}", report.written, report.after_leave, report.ended, report.errors);
+        let mut host_ok = true;
+        if let Some(h) = run.hosted.take() {
+            let joined = started && report.join_failed.is_none();
+            if joined {
+                let departure = self.warm.wait_departed(&h.id, &h.character, DEPART_WAIT);
+                eprintln!("tcpip-ui: game {}: the server saw {} leave: {departure:?}", h.id, h.character);
+            }
+            let plan = if joined { h.plan } else { StopPlan { natural: Duration::ZERO, ..h.plan } };
+            let outcome = self.warm.stop_host(&h.id, plan);
+            eprintln!("tcpip-ui: game {} end: {outcome:?}", h.id);
+            host_ok = matches!(outcome, StopOutcome::Ended(_) | StopOutcome::Stopped(_));
+            if outcome == StopOutcome::Killed {
+                eprintln!("tcpip-ui: the game did not end after stop-host; the server was killed (players still in it lose what they did since their last save) and starts again");
+            }
+            // The public listener can save a guest with the same name even
+            // when our own ticket never joined. Only compare local sessions.
+            if joined && let Some(g) = self.warm.game().filter(|g| g.id == h.id) {
+                let sent = g.local_sends(&h.character, report.written as usize);
+                eprintln!("tcpip-ui: game {}: the server sent {} {sent} saves {:?}, the client wrote {}", h.id, h.character, g.saves, report.written);
+                if sent > report.written as usize && report.errors.is_empty() {
+                    report.errors.push(format!("The server sent {sent} saves for {} and the client wrote {}.", h.character, report.written));
+                }
+            }
+        }
+        let notices = notices(&report, run.selected.row.expansion);
+        (notices, (host_ok && final_save(started, &report)).then_some(run))
+    }
+}
+
+/// The failures of an ended game in the user's words: a refused join in the classic game text of its 0xB4 code.
+fn notices(report: &SinkReport, expansion: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    match &report.join_failed {
+        Some((Some(code), text)) => out.push(refusals::encode(d2_gs::system_error::system_error_key(*code, expansion), &[], text)),
+        Some((None, text)) => out.push(connection_notice(crate::ruleset::d2r(), text)),
+        None => {}
+    }
+    if !report.errors.is_empty() {
+        out.push(format!("The character's save was not fully written back: {}", report.errors.join("; ")));
+    }
+    out
+}
+
+/// The game process of a build without the embedded game (`d2r-client play`) cannot upload the save: only the
+/// embedded game plays an open game.
+const EMBEDDED: bool = cfg!(all(windows, feature = "world"));
+
+fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
+    if matches!(&t.saves, Saves::Nearby) {
+        offline_roster::create_scan::prepare_nearby();
+    }
+    t.characters(&tx);
+    if EMBEDDED {
+        // tcpip-warm-server: the data load starts with the window, before the first Play or Host
+        t.warm.start();
+    }
+    let mut creator = create::Creator::default();
+    creator.ready(&t, &tx);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => t.warm.tick(),
+            Ok(Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. }) if !EMBEDDED => {
+                let _ = tx.send(failure("This build has no embedded game; a TCP/IP game needs it."));
+            }
+            Ok(Cmd::HostTcpip { character, difficulty, public, port, terror_zones }) => {
+                let reply = t.host(&character, difficulty, HostChoice { public, port }, terror_zones, &tx);
+                if matches!(reply, Reply::Joined(_)) {
+                    creator.invalidate();
+                }
+                let _ = tx.send(reply);
+            }
+            Ok(Cmd::JoinTcpip { character, address }) => {
+                let reply = t.join(&character, &address);
+                if matches!(reply, Reply::Joined(_)) {
+                    creator.invalidate();
+                }
+                let _ = tx.send(reply);
+            }
+            Ok(Cmd::GameEnded { generation, .. }) => {
+                let active = t.returns.active();
+                t.game_ended(generation, &tx);
+                if active && !t.returns.active() {
+                    creator.ready(&t, &tx);
+                }
+            }
+            // the TCP/IP character select sends nothing else; a stray command must not leave the screen busy
+            Ok(Cmd::CancelCreate | Cmd::ListGames | Cmd::GameDetails(_) | Cmd::Chat(_) | Cmd::JoinChannel(_) | Cmd::Friends | Cmd::Ladder { .. } | Cmd::Lobby(_) | Cmd::Email(_)) => {}
+            Ok(Cmd::BackToCharacters) => {
+                // A refresh in the live worker must never promote a checkpoint
+                // or an unsuccessful Leave into an independent startup image.
+                let listed = t.saves.read();
+                let looks = local_looks(&listed);
+                t.publish_characters(listed, looks, &tx);
+                creator.ready(&t, &tx);
+            }
+            Ok(Cmd::RefreshWarlocks { generation }) => creator.refresh(&mut t, generation, &tx),
+            Ok(Cmd::CreateWarlock { generation, profile, name, class, edition }) => {
+                creator.submit(&mut t, generation, profile, name, class, edition, &tx);
+            }
+            Ok(other) => {
+                eprintln!("tcpip-ui: {other:?} has no TCP/IP meaning");
+                let _ = tx.send(failure("Not available in a TCP/IP game."));
+            }
+        }
+    }
+    // the window closed with a game running: its save and the game's stop, then the warm server's shutdown
+    for n in t.finish().0 {
+        eprintln!("tcpip-ui: {n}");
+    }
+    let outcome = t.warm.shutdown(SHUTDOWN_WAIT);
+    eprintln!("tcpip-ui: game server shutdown: {outcome:?}");
+}
+
+#[cfg(d2r_private_overlay)]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/_hook_worker_tcpip.rs"));
+
+#[cfg(all(test, windows, feature = "world"))]
+#[path = "worker_tcpip/nearby_tests.rs"]
+mod nearby_tests;
+
+#[cfg(all(test, windows, feature = "world"))]
+#[path = "worker_tcpip/admission_tests.rs"]
+mod admission_tests;
+
+#[cfg(all(test, windows, feature = "world"))]
+#[path = "worker_tcpip/guest_short.rs"]
+mod guest_short;
+
+#[cfg(test)]
+#[path = "worker_tcpip_live.rs"]
+mod live;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2r_ui::frontend::CharacterRow;
+
+    fn character(name: &str, path: PathBuf, progression: u8) -> LocalCharacter {
+        LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
+    }
+
+    #[test]
+    fn terror_choice_host_spec_rechecks_the_upload_and_omits_classic() {
+        let mut c = character("Skaël", PathBuf::new(), 15);
+        for public in [false, true] {
+            let choice = HostChoice { public, port: 4000 };
+            c.native_edition = None;
+            assert_eq!(host_spec(&c, 1, choice, true).game.native_creator, None);
+            c.native_edition = Some(d2_save::d2r::game_version::WARLOCK);
+            c.native_birth = Some(0);
+            c.baal = [true, false, true];
+            assert_eq!(looks::look(&c).native_terror, Some(c.baal));
+            for (difficulty, requested, expected) in [(0, true, true), (0, false, false), (1, true, false), (2, true, true)] {
+                let spec = host_spec(&c, difficulty, choice, requested);
+                assert_eq!(spec.game.name, "Skal");
+                let creator = spec.game.native_creator.unwrap();
+                assert_eq!(creator.name, "Skaël");
+                assert_eq!(creator.terror_zones, expected);
+                assert_eq!(spec.seats, if public { 8 } else { 1 });
+                assert_eq!(spec.bind, tcpip::bind(choice));
+            }
+            c.baal[2] = false;
+            assert!(!host_spec(&c, 2, choice, true).game.native_creator.unwrap().terror_zones);
+        }
+    }
+
+    #[test]
+    fn only_a_clean_post_leave_report_can_supply_equipment() {
+        let ok = || SinkReport { ended: true, written: 2, after_leave: 1, ..Default::default() };
+        assert!(final_save(true, &ok()));
+        assert!(!final_save(false, &ok()));
+        for report in [
+            SinkReport { ended: false, ..ok() },
+            SinkReport { after_leave: 0, ..ok() },
+            SinkReport { written: 0, ..ok() },
+            SinkReport { join_failed: Some((None, "refused".into())), ..ok() },
+            SinkReport { errors: vec!["missing save".into()], ..ok() },
+        ] {
+            assert!(!final_save(true, &report));
+        }
+    }
+
+    #[test]
+    fn returned_equipment_follows_exact_identity_across_progress() {
+        let selected = character("Hero", "one/Hero.d2s".into(), 0);
+        let mut current = selected.clone();
+        current.progression += 1;
+        current.row.level += 1;
+        assert!(same_character(&selected, &current));
+        for field in 0..7 {
+            let mut other = current.clone();
+            match field {
+                0 => other.path = "two/Hero.d2s".into(),
+                1 => other.row.name = "hero".into(),
+                2 => other.row.class += 1,
+                3 => other.native_edition = Some(3),
+                4 => other.row.expansion = !other.row.expansion,
+                5 => other.row.hardcore = !other.row.hardcore,
+                _ => other.row.ladder = !other.row.ladder,
+            }
+            assert!(!same_character(&selected, &other));
+        }
+        let synthetic = character("Hero", PathBuf::new(), 0);
+        assert!(!same_character(&synthetic, &synthetic));
+    }
+
+    #[test]
+    fn the_save_must_exist_live_fit_and_allow_the_difficulty() {
+        let dir = std::env::temp_dir().join(format!("tcpip-ui-choose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("Small.d2s");
+        std::fs::write(&small, vec![1u8; 900]).unwrap();
+        let large = dir.join("Large.d2s");
+        std::fs::write(&large, vec![1u8; UPLOAD_LIMIT as usize]).unwrap();
+        let mut dead = character("Dead", small.clone(), 0);
+        dead.row.hardcore = true;
+        dead.row.dead = true;
+        let saves = [character("Small", small.clone(), 5), character("Large", large, 0), dead];
+        let (c, bytes) = choose(&saves, &saves, "small", Some(1)).unwrap();
+        assert_eq!((c.row.name.as_str(), bytes.len()), ("Small", 900));
+        assert!(choose(&saves, &saves, "Small", Some(2)).unwrap_err().contains("difficulty"));
+        assert!(choose(&saves, &saves, "Large", None).unwrap_err().contains("below 8192"));
+        assert!(choose(&saves, &saves, "Dead", None).unwrap_err().contains(d2_gs::system_error::system_error_key(d2_gs::system_error::code::DEAD_HARDCORE, saves[2].row.expansion)));
+        assert!(choose(&saves, &saves, "Nobody", None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_crash_leftover_stage_file_refuses_host_and_join_before_the_upload() {
+        let dir = std::env::temp_dir().join(format!("tcpip-ui-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Small.d2s");
+        std::fs::write(&path, vec![1u8; 900]).unwrap();
+        let saves = [character("Small", path.clone(), 5)];
+        let bak = open::sibling(&path, "bak");
+        for leftover in [open::sibling(&path, "tmp"), open::sibling(&bak, "tmp"), open::sibling(&bak, "prev")] {
+            std::fs::write(&leftover, b"interrupted").unwrap();
+            // Host passes a difficulty and join does not. Both refuse before reading the upload.
+            for difficulty in [Some(0), None] {
+                let error = choose(&saves, &saves, "Small", difficulty).unwrap_err();
+                assert!(error.contains("interrupted save"), "{error}");
+            }
+            assert_eq!(std::fs::read(&leftover).unwrap(), b"interrupted");
+            std::fs::remove_file(&leftover).unwrap();
+        }
+        let (c, bytes) = choose(&saves, &saves, "Small", Some(0)).unwrap();
+        assert_eq!((c.row.name.as_str(), bytes.len()), ("Small", 900));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn native_host_and_join_refuse_substitution_during_the_rescan() {
+        use d2_save::d2r::game_version::{EXPANSION, WARLOCK};
+
+        let mut selected = character("Scout", "slot.d2s".into(), 5);
+        selected.native_edition = Some(EXPANSION);
+        selected.native_birth = Some(123);
+        let mut other_edition = selected.clone();
+        other_edition.native_edition = Some(WARLOCK);
+        let mut other_slot = selected.clone();
+        other_slot.path = "other.d2s".into();
+        let mut other_case = selected.clone();
+        other_case.row.name = "scout".into();
+        for replacement in [other_edition, other_slot, other_case] {
+            for difficulty in [None, Some(0)] {
+                let err = choose(std::slice::from_ref(&selected), std::slice::from_ref(&replacement), "Scout", difficulty).unwrap_err();
+                assert!(err.contains("edition changed"), "{err}");
+            }
+        }
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[test]
+    fn native_upload_binds_birth_and_mode_but_uses_current_progress() {
+        offline_roster::create_scan::Roots::with_test_snapshot(true, |root, _, _| {
+            let listed = root.read().unwrap();
+            let c = &listed[0];
+            let bytes = std::fs::read(&c.path).unwrap();
+            assert_eq!(c.native_birth, Some(0));
+            let changed = |offset: usize, value: u8| {
+                let mut image = bytes.clone();
+                image[offset] = value;
+                let checksum = d2_save::save_header::checksum(&image);
+                image[12..16].copy_from_slice(&checksum.to_le_bytes());
+                image
+            };
+            let mut peer = c.clone();
+            peer.row.name = c.row.name.to_uppercase();
+            peer.path.set_file_name("other.d2s");
+            let duplicates = [c.clone(), peer];
+            let mut hardcore = c.clone();
+            hardcore.row.hardcore = true;
+            for route in [None, Some(0)] {
+                assert_eq!(&recheck_native(&listed, c, &bytes, route).unwrap(), c);
+                for image in [changed(0x1c, 1), changed(0x14, 4), changed(0x14, 0x40)] {
+                    assert!(recheck_native(&listed, c, &image, route).is_err());
+                }
+                assert!(recheck_native(&duplicates, c, &bytes, route).is_err());
+                assert!(recheck_native(std::slice::from_ref(&hardcore), &hardcore, &changed(0x14, 0x0c), route).is_err());
+            }
+            assert!(recheck_native(&listed, c, &bytes, Some(1)).is_err());
+            let progressed = recheck_native(&listed, c, &changed(0x15, 5), Some(1)).unwrap();
+            assert_eq!(progressed.max_difficulty(), 1);
+            assert_eq!(recheck_native(&listed, c, &changed(0x1b, 2), None).unwrap().row.level, 2);
+            assert_eq!(std::fs::read(&c.path).unwrap(), bytes);
+        });
+    }
+
+    #[test]
+    fn native_edition_admit_host_and_join_require_edition_three_before_upload() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+
+        // Same class, name, path and expansion flag for both expansion editions.
+        // Empty paths make an accidental attempt to read an upload fail the test.
+        let mut selected = character("Scout", PathBuf::new(), 0);
+        selected.native_edition = Some(WARLOCK);
+        selected.native_birth = Some(123);
+        for edition in [CLASSIC, EXPANSION] {
+            let mut other = selected.clone();
+            other.native_edition = Some(edition);
+            other.row.expansion = edition != CLASSIC;
+            let current = std::slice::from_ref(&other);
+            for difficulty in [None, Some(0)] {
+                let err = choose(current, current, "Scout", difficulty).unwrap_err();
+                assert!(err.contains("3.4 TCP/IP requires a Reign of the Warlock save (edition 3)"), "{err}");
+                assert!(err.contains(&format!("is edition {edition}")), "{err}");
+                let changed = choose(std::slice::from_ref(&selected), current, "Scout", difficulty).unwrap_err();
+                assert!(changed.contains("edition changed"), "{changed}");
+            }
+        }
+        // Edition 3 also admits an Amazon. The class number is not the edition.
+        for class in [0, 7] {
+            selected.row.class = class;
+            check_roster_admission(std::slice::from_ref(&selected), &selected).unwrap();
+        }
+        let classic = character("Scout", PathBuf::new(), 0);
+        check_roster_admission(&[], &classic).unwrap();
+    }
+
+    #[test]
+    fn native_edition_admit_rescan_preserves_mode_but_allows_progress() {
+        let mut selected = character("Scout", PathBuf::new(), 0);
+        selected.native_edition = Some(d2_save::d2r::game_version::WARLOCK);
+        selected.native_birth = Some(123);
+        let listed = std::slice::from_ref(&selected);
+        let mut current = selected.clone();
+        current.progression = 5;
+        current.row.level += 1;
+        check_roster_admission(listed, &current).unwrap();
+        current.row.hardcore = true;
+        assert!(check_roster_admission(listed, &current).is_err());
+        current.row.hardcore = false;
+        current.row.ladder = true;
+        assert!(check_roster_admission(listed, &current).is_err());
+    }
+
+    #[test]
+    fn open_game_upload_limits_are_exclusive_and_mode_specific() {
+        for (d2r, limit) in [(false, 8192), (true, 1_048_576)] {
+            assert!(check_upload_size(d2r, "Scout", limit - 1).is_ok());
+            let refusal = check_upload_size(d2r, "Scout", limit).unwrap_err();
+            assert!(refusal.contains(&format!("below {limit}")), "{refusal}");
+            assert!(check_upload_size(d2r, "Scout", usize::MAX).is_err());
+        }
+        assert!(check_upload_size(true, "Scout", 8192).is_ok());
+    }
+
+    #[test]
+    fn split_saves_classic_host_and_join_require_refresh_after_a_slot_change() {
+        let dir = std::env::temp_dir().join(format!("tcpip-classic-split-{}", std::process::id()));
+        let dirs = ["bin", "work"].map(|part| dir.join(part).join("1.14d-saves"));
+        let image = live::v96_save("Scout", 0);
+        for folder in &dirs {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("Scout.d2s"), &image).unwrap();
+        }
+        let saves = Saves::In(dirs.to_vec());
+        let listed = saves.read();
+        assert_eq!(listed[0].path, dirs[0].join("Scout.d2s"));
+        std::fs::remove_file(&listed[0].path).unwrap();
+        let fresh = saves.read();
+        assert_eq!(fresh[0].path, dirs[1].join("Scout.d2s"));
+        for route in [None, Some(0)] {
+            assert!(choose(&listed, &fresh, "Scout", route).unwrap_err().contains("Refresh"));
+            assert_eq!(choose(&fresh, &fresh, "Scout", route).unwrap().1, image);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classic_selection_rechecks_the_file_before_host_or_join() {
+        let dir = std::env::temp_dir().join(format!("tcpip-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Scout.d2s");
+        let roster = [character("Scout", path.clone(), 0)];
+        let original = live::v96_save("Scout", 0);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(choose(&roster, &roster, "Scout", None).unwrap().1, original);
+
+        // A replacement's magic and native version already rule out a classic upload.
+        let mut header = original[..8].to_vec();
+        header[4..8].copy_from_slice(&crate::ruleset::D2R_SAVE_VERSION.to_le_bytes());
+        std::fs::write(&path, header).unwrap();
+        for difficulty in [None, Some(0)] {
+            let error = choose(&roster, &roster, "Scout", difficulty).unwrap_err();
+            assert!(error.contains("3.4") && error.contains("1.14d"), "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn native_handshake_errors_keep_the_mismatch_visible() {
+        let detail = "D2RX build mismatch";
+        let notice = connection_notice(true, detail);
+        assert!(notice.contains(detail) && notice.contains("3.4 TCP/IP"));
+        assert_eq!(connection_notice(false, detail), refusals::encode("strcantconnectserver", &[], detail));
+    }
+
+    #[test]
+    fn a_refused_join_shows_the_classic_text_of_its_code() {
+        let refused = SinkReport { join_failed: Some((Some(4), "D2GS refused the join with code 4".into())), ..Default::default() };
+        let n = notices(&refused, false);
+        assert_eq!(n.len(), 1);
+        assert!(n[0].contains("strgamefailbadcharstats") && n[0].contains("code 4"), "{n:?}");
+        let lost = SinkReport { join_failed: Some((None, "timed out".into())), errors: vec!["disk full".into()], ..Default::default() };
+        let n = notices(&lost, true);
+        assert!(n[0].contains("strcantconnectserver") && n[1].contains("disk full"), "{n:?}");
+        assert!(notices(&SinkReport::default(), true).is_empty());
+        // The server refuses a dead hardcore character’s rejoin with 0x15.
+        let dead = SinkReport { join_failed: Some((Some(0x15), "D2GS refused the join with code 21".into())), ..Default::default() };
+        let key = d2_gs::system_error::system_error_key(0x15, true);
+        assert!(notices(&dead, true)[0].contains(key), "{key}");
+    }
+
+    #[test]
+    fn the_worker_sends_the_local_roster_and_refuses_a_join_nobody_answers() {
+        let dir = std::env::temp_dir().join(format!("tcpip-ui-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.is_empty()));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.is_empty()));
+        let expect = |embedded: &str| if EMBEDDED { embedded.to_string() } else { "no embedded game".into() };
+        w.send(Cmd::JoinTcpip { character: "Nobody".into(), address: "not an address".into() });
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Error(e)) if e.contains(&expect("not an address"))));
+        w.send(Cmd::HostTcpip { character: "Nobody".into(), difficulty: 0, public: false, port: 4000, terror_zones: false });
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Error(e)) if e.contains(&expect("no save file"))));
+        drop(w);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows, feature = "world"))]
+mod hosted_accounting_tests {
+    use super::*;
+    use crate::realm_ui::tcpip::control::{Event, PROTOCOL};
+    use d2_gs::d2gs_messages::ServerMessage;
+    use server::{Launch, Output, Process, ShutdownOutcome};
+    use std::{fs, io};
+
+    // A simulated control pipe lets Warm track the real command IDs,
+    // handles the stop and keeps the save events for the worker's final comparison.
+    #[derive(Clone, Copy)]
+    struct Script {
+        player: &'static str,
+        sends: usize,
+        save_on_stop: bool,
+        reuse: bool,
+    }
+
+    struct Pipe {
+        script: Script,
+        out: Sender<Output>,
+        active: Option<String>,
+        done: bool,
+    }
+
+    impl Launch for Script {
+        type P = Pipe;
+
+        fn launch(&mut self) -> Result<(Pipe, Receiver<Output>), String> {
+            let (out, rx) = mpsc::channel();
+            out.send(Output::Event(Event::Ready {
+                protocol: PROTOCOL,
+                server: "fixture".into(),
+                data: "d2r".into(),
+                data_build: None,
+                load_ms: 0,
+            }))
+            .unwrap();
+            Ok((
+                Pipe {
+                    script: *self,
+                    out,
+                    active: None,
+                    done: false,
+                },
+                rx,
+            ))
+        }
+    }
+
+    impl Process for Pipe {
+        fn send(&mut self, line: &str) -> io::Result<()> {
+            let command: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = command["id"].as_str().map(str::to_owned);
+            let emit = |event| self.out.send(Output::Event(event)).unwrap();
+            match command["cmd"].as_str().unwrap() {
+                "host" => {
+                    assert!(id.is_some() && self.active.is_none());
+                    self.active = id.clone();
+                    emit(Event::Listening {
+                        id: id.clone(),
+                        addr: "127.0.0.1:4123".into(),
+                    });
+                    let name = self.script.player.to_owned();
+                    if self.script.reuse {
+                        // This other player keeps the public game alive across both visits.
+                        emit(Event::Joined {
+                            id: id.clone(),
+                            seat: 0,
+                            name: "Keeper".into(),
+                            class: "Amazon".into(),
+                        });
+                    }
+                    for visit in 0..=usize::from(self.script.reuse) {
+                        emit(Event::Joined {
+                            id: id.clone(),
+                            seat: 1,
+                            name: name.clone(),
+                            class: "Warlock".into(),
+                        });
+                        if self.script.save_on_stop {
+                            return Ok(());
+                        }
+                        if self.script.reuse && visit == 1 {
+                            // Late output from a different host cannot alter the new visit.
+                            emit(Event::Save {
+                                id: Some("old".into()),
+                                name: name.clone(),
+                                bytes: 1000,
+                                reason: "leave".into(),
+                            });
+                        }
+                        for part in 0..self.script.sends {
+                            emit(Event::Save {
+                                id: id.clone(),
+                                name: name.clone(),
+                                bytes: 1000,
+                                reason: (if part + 1 == self.script.sends { "leave" } else { "checkpoint" }).into(),
+                            });
+                        }
+                        emit(Event::Left {
+                            id: id.clone(),
+                            seat: 1,
+                            name: name.clone(),
+                            cause: (if self.script.reuse && visit == 0 { "dropped" } else { "left" }).into(),
+                        });
+                    }
+                }
+                "stop-host" => {
+                    assert_eq!(self.active.take(), id);
+                    if self.script.save_on_stop {
+                        // The guest is still seated when the refused host stops the game.
+                        let name = self.script.player.to_owned();
+                        emit(Event::Save {
+                            id: id.clone(),
+                            name: name.clone(),
+                            bytes: 1000,
+                            reason: "end".into(),
+                        });
+                        emit(Event::Left {
+                            id: id.clone(),
+                            seat: 1,
+                            name,
+                            cause: "ended".into(),
+                        });
+                    }
+                    if self.script.reuse {
+                        emit(Event::Save {
+                            id: id.clone(),
+                            name: "Keeper".into(),
+                            bytes: 900,
+                            reason: "end".into(),
+                        });
+                        emit(Event::Left {
+                            id: id.clone(),
+                            seat: 0,
+                            name: "Keeper".into(),
+                            cause: "ended".into(),
+                        });
+                    }
+                    emit(Event::HostEnded {
+                        id,
+                        reason: "stopped".into(),
+                    });
+                }
+                "shutdown" => {
+                    self.done = true;
+                    emit(Event::Bye);
+                }
+                _ => panic!("unexpected host command"),
+            }
+            Ok(())
+        }
+
+        fn close_stdin(&mut self) {}
+        fn try_wait(&mut self) -> io::Result<Option<i32>> {
+            Ok(self.done.then_some(0))
+        }
+        fn kill(&mut self) -> io::Result<()> {
+            panic!("host should have stopped cleanly")
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Local {
+        Changed,
+        Joined,
+        Reused,
+        ReusedMissing,
+        IllegalJoin,
+        BadFile,
+    }
+
+    fn check_return(player: &'static str, local: Local) {
+        let reuse = matches!(local, Local::Reused | Local::ReusedMissing);
+        let joined = reuse || matches!(local, Local::Joined);
+        let save_on_stop = matches!(local, Local::IllegalJoin | Local::BadFile);
+        offline_roster::create_scan::Roots::with_test_snapshot(false, |root, _, _| {
+            let slot = root.directory().join("slot.d2s");
+            drop(root);
+            let game = OpenGame::synthetic_ticket(slot.clone());
+            let selected = LocalCharacter::native(slot.clone(), game.save.as_slice()).unwrap();
+            fs::write(&slot, game.save.as_slice()).unwrap();
+            let sends = if matches!(local, Local::Joined | Local::ReusedMissing) { 2 } else { 1 };
+            let mut worker = Tcpip {
+                warm: Warm::new(
+                    Script {
+                        player,
+                        sends,
+                        save_on_stop,
+                        reuse,
+                    },
+                    Duration::from_secs(2),
+                ),
+                saves: Saves::In(vec![]),
+                listed: vec![],
+                returns: GameReturns::default(),
+                game: None,
+            };
+            let spec = HostSpec {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                seats: 8,
+                game: GameSpec {
+                    name: "Test".into(),
+                    difficulty: 0,
+                    hardcore: true,
+                    classic: false,
+                    native_creator: None,
+                },
+            };
+            let hosted = worker.warm.host(&spec, &mut |_| {}).unwrap();
+            if reuse {
+                // Both visits are queued. A stale departure would report "dropped".
+                assert_eq!(
+                    worker.warm.wait_departed(&hosted.id, player, Duration::ZERO),
+                    server::Departure::Left("left".into())
+                );
+            }
+            let reservation = worker.returns.reserve(ReturnTo::CharacterSelect).unwrap();
+            let generation = worker.returns.handoff(reservation);
+            worker.game = Some(OpenRun {
+                sink: game.sink.clone(),
+                selected,
+                hosted: Some(HostedRun {
+                    id: hosted.id.clone(),
+                    plan: StopPlan::PUBLIC,
+                    character: game.character.clone(),
+                }),
+            });
+
+            let mut updated = game.save.as_ref().clone();
+            updated[0x15] = 5;
+            let checksum = d2_save::save_header::checksum(&updated);
+            updated[12..16].copy_from_slice(&checksum.to_le_bytes());
+            let expected = if joined {
+                game.sink.left();
+                for part in d2_gs::open_game::return_parts(&updated) {
+                    game.sink.frame(&ServerMessage::SavePart(part).encode());
+                }
+                game.sink.frame(&[open::GAME_EXIT]);
+                assert!(final_save(true, &game.sink.report()));
+                (!matches!(local, Local::Reused)).then(|| {
+                    "The character's save was not fully written back: The server sent 2 saves for Hero and the client wrote 1.".to_owned()
+                })
+            } else if save_on_stop {
+                use d2_gs::d2gs_messages::s2c;
+                use d2_gs::system_error::code;
+
+                let (expected_code, key) = if matches!(local, Local::IllegalJoin) {
+                    game.assert_bootstrap_refusal();
+                    (code::ILLEGAL_JOIN, "strgamefailillegaljoin")
+                } else {
+                    let error = s2c::SystemError { error_code: code::BAD_FILE };
+                    game.sink.frame(&ServerMessage::SystemError(error).encode());
+                    (code::BAD_FILE, "strgamefailbadfile")
+                };
+                let end = game.sink.wait_ended(Duration::ZERO);
+                assert!(end.ended && end.errors.is_empty());
+                assert_eq!((end.written, end.after_leave), (0, 0));
+                let (code, detail) = end.join_failed.unwrap();
+                assert_eq!(code, Some(expected_code));
+                Some(refusals::encode(key, &[], &detail))
+            } else {
+                // A different current primary rejects the host's own ticket before its socket opens.
+                fs::write(&slot, &updated).unwrap();
+                game.assert_local_refusal();
+                let (code, detail) = game.sink.report().join_failed.unwrap();
+                assert_eq!(code, None);
+                assert!(detail.contains("selected 3.4 save changed"));
+                assert!(connection_notice(true, &detail).ends_with(&detail));
+                Some(connection_notice(crate::ruleset::d2r(), &detail))
+            };
+
+            let (tx, rx) = mpsc::channel();
+            worker.game_ended(generation, &tx);
+            worker.game_ended(generation, &tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Reply::GameReturned(r)) if r.key() == (generation, ReturnTo::CharacterSelect))
+            );
+            if let Some(expected) = expected {
+                assert!(matches!(rx.try_recv(), Ok(Reply::Error(e)) if e == expected));
+            }
+            assert!(rx.try_recv().is_err(), "another notice would replace the first");
+            let log = worker.warm.game().unwrap();
+            assert_eq!(log.id, hosted.id);
+            if reuse {
+                assert_eq!(log.local_sends(player, 1), sends);
+                assert_eq!(log.saves_of("Keeper"), 1);
+            }
+            let sends = if reuse { sends * 2 } else { sends };
+            assert_eq!(log.saves_of(player), sends);
+            assert_eq!(log.saves_of("Hero"), if player == "Other" { 0 } else { sends });
+            assert_eq!(log.ended.as_deref(), Some("stopped"));
+            assert!(worker.game.is_none() && worker.returns.reserve(ReturnTo::CharacterSelect).is_some());
+            let primary = if save_on_stop { game.save.as_slice() } else { updated.as_slice() };
+            assert_eq!(fs::read(&slot).unwrap(), primary);
+            let backup = open::sibling(&slot, "bak");
+            if joined {
+                assert_eq!(fs::read(backup).unwrap(), *game.save);
+            } else {
+                assert!(!backup.exists());
+            }
+            assert_eq!(
+                worker.warm.shutdown(Duration::from_secs(2)),
+                ShutdownOutcome::Bye(Some(0))
+            );
+        });
+    }
+
+    #[test]
+    fn guest_saves_cannot_replace_the_local_refusal() {
+        check_return("hERO", Local::Changed);
+        check_return("Other", Local::Changed);
+    }
+
+    #[test]
+    fn guest_save_during_stop_preserves_both_server_refusal_paths() {
+        check_return("Hero", Local::IllegalJoin);
+        check_return("hERO", Local::BadFile);
+    }
+
+    #[test]
+    fn joined_local_undercount_still_reports_the_missing_write() {
+        check_return("Hero", Local::Joined);
+    }
+
+    #[test]
+    fn sequential_occupants_do_not_add_a_guest_save_to_the_local_return() {
+        check_return("Hero", Local::Reused);
+    }
+
+    #[test]
+    fn every_possible_occupant_sent_more_than_the_local_sink_wrote() {
+        check_return("Hero", Local::ReusedMissing);
+    }
+}

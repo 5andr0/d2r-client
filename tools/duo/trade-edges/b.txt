@@ -1,0 +1,59 @@
+# Role B: joins A's game. Pairs with a.txt.
+case meet
+300000 Partner
+20000 Near 4
+case squelch_hides_overhead
+30000 AwaitRelation from squelch on
+1000 Wait
+100 Overhead squelchtest
+30000 AwaitRelation from squelch off
+1000 Wait
+100 Overhead visibletest
+3000 Wait
+100 Overhead visibletest
+case own_scroll_offer
+100 Mark
+60000 AwaitTrade 2
+100 TradeAgree
+10000 AwaitTrade 3
+10000 AwaitPartnerName
+100 TradeOffer isc
+10000 AwaitOurItem
+3000 Shot own-scroll
+30000 AwaitClosed cancel
+10000 Kept
+case hostile_keeps_overhead
+30000 AwaitRelation from hostile on
+1000 Wait
+100 Overhead hostiletest
+3000 Wait
+100 Overhead hostiletest
+case hostile_off
+30000 AwaitRelation from hostile off
+case accept_reset
+100 Mark
+60000 AwaitTrade 2
+100 TradeAgree
+10000 AwaitTrade 3
+10000 AwaitPartnerName
+30000 AwaitTheirItem
+30000 AwaitPartnerAccepted
+100 TradeOffer tsc
+1500 Wait
+30000 AwaitUnlocked
+1500 Wait
+100 TradeAccept
+30000 AwaitClosed done
+10000 Received
+10000 Gave
+case partner_departure
+60000 AwaitTrade 2
+100 TradeAgree
+10000 AwaitTrade 3
+10000 AwaitPartnerName
+30000 AwaitPartnerAccepted
+1000 Wait
+100 Leave
+case end
+3000 Wait
+100 Leave

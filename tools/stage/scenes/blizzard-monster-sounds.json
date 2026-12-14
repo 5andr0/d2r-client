@@ -1,0 +1,161 @@
+{
+  "stage": 1,
+  "name": "sn2-blizzard-monster-sounds",
+  "title": "Blizzard with monster sounds",
+  "# row": "SN2 (P1): Check whether monster sounds cut off the Blizzard (59) loop as nearby monsters attack, take hits and die.",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 12000,
+  "hero": {
+    "class": "sorceress",
+    "at": [
+      -4,
+      3
+    ]
+  },
+  "units": [
+    {
+      "id": "f1",
+      "monster": 19,
+      "at": [
+        3,
+        -2
+      ],
+      "dir": 8
+    },
+    {
+      "id": "f2",
+      "monster": 19,
+      "at": [
+        5,
+        0
+      ],
+      "dir": 8
+    },
+    {
+      "id": "f3",
+      "monster": 19,
+      "at": [
+        2,
+        1
+      ],
+      "dir": 8
+    },
+    {
+      "id": "z1",
+      "monster": "zombie1",
+      "at": [
+        4,
+        -4
+      ],
+      "dir": 8
+    }
+  ],
+  "timeline": [
+    {
+      "at_ms": 1000,
+      "unit": "hero",
+      "skill": 59,
+      "level": 20,
+      "point": [
+        4,
+        -1
+      ]
+    },
+    {
+      "at_ms": 1600,
+      "unit": "f1",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 2000,
+      "unit": "f2",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 2400,
+      "unit": "z1",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 2800,
+      "unit": "f3",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 3200,
+      "unit": "f1",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 3600,
+      "unit": "f2",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 4000,
+      "unit": "z1",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 4500,
+      "unit": "f3",
+      "mode": "DT"
+    },
+    {
+      "at_ms": 5000,
+      "unit": "hero",
+      "skill": 59,
+      "level": 20,
+      "point": [
+        4,
+        -1
+      ]
+    },
+    {
+      "at_ms": 5600,
+      "unit": "f1",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 6000,
+      "unit": "f2",
+      "mode": "GH"
+    },
+    {
+      "at_ms": 6400,
+      "unit": "z1",
+      "mode": "A1"
+    },
+    {
+      "at_ms": 7000,
+      "unit": "f1",
+      "mode": "DT"
+    },
+    {
+      "at_ms": 7600,
+      "unit": "f2",
+      "mode": "DT"
+    },
+    {
+      "at_ms": 8400,
+      "unit": "z1",
+      "mode": "DT"
+    }
+  ],
+  "labels": [
+    {
+      "text": "Blizzard (59) with Fallen and Zombie sounds - offline effect stage; listen for the Blizzard loop"
+    },
+    {
+      "from_ms": 1000,
+      "to_ms": 5000,
+      "text": "Blizzard 1.0 s; attacks, get-hits and a death around it"
+    },
+    {
+      "from_ms": 5000,
+      "to_ms": 12000,
+      "text": "Blizzard 5.0 s; attacks and deaths"
+    }
+  ]
+}

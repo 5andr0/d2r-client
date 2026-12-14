@@ -1,0 +1,57 @@
+{
+  "stage": 1,
+  "name": "tp-look",
+  "title": "Town Portal opening, height and inside",
+  "# row": "tp-look (P1): check for a portal cut off by the ground or transparent inside. In retail it hovers higher and is dark inside. 1.14d creates the portal in OP (1) with its destination in the interaction byte, then 0x82 owner",
+  "level": 1,
+  "act": 0,
+  "ui": true,
+  "duration_ms": 8000,
+  "hero": {
+    "class": "sorceress",
+    "at": [
+      -3,
+      3
+    ]
+  },
+  "units": [
+    {
+      "id": "portal",
+      "object": 59,
+      "at": [
+        2,
+        -1
+      ],
+      "mode": "OP",
+      "spawn_ms": 1000,
+      "interact": 2
+    }
+  ],
+  "timeline": [
+    {
+      "at_ms": 1000,
+      "unit": "portal",
+      "portal_owner": true
+    },
+    {
+      "at_ms": 5000,
+      "unit": "portal",
+      "hover": true
+    }
+  ],
+  "labels": [
+    {
+      "text": "Town Portal (objects.txt 59) in the Rogue Encampment - offline effect stage"
+    },
+    {
+      "from_ms": 1000,
+      "to_ms": 5000,
+      "text": "0x51 in mode OP at 1.0 s, then 0x82 owner (the opening)"
+    },
+    {
+      "from_ms": 5000,
+      "to_ms": 8000,
+      "text": "pointer hover at 5.0 s (label)"
+    }
+  ]
+}

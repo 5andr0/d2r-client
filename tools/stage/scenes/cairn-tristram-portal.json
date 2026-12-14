@@ -1,0 +1,41 @@
+{
+  "stage": 1,
+  "name": "cairn-tristram-portal",
+  "title": "Cairn Stones and the Tristram portal",
+  "# what": "F1: the five Cairn Stones of the Stony Field in OP then ON, then the red permanent portal (objects.txt PortalPermanent, interaction byte = Tristram, level 38) in OP then ON, with hovers. Which stone mode carries the quest-complete blue glow is UNRESOLVED; both are shown.",
+  "level": 4,
+  "act": 0,
+  "ui": true,
+  "# ui": "frames after the UI pass: the hover labels are drawn by the UI layer",
+  "duration_ms": 11000,
+  "hero": {"class": "paladin", "at": [0, 7]},
+  "units": [
+    {"id": "alpha", "object": "StoneAlpha", "at": [0, -6]},
+    {"id": "beta", "object": "StoneBeta", "at": [5, -2]},
+    {"id": "gamma", "object": "StoneGamma", "at": [3, 4]},
+    {"id": "delta", "object": "StoneDelta", "at": [-3, 4]},
+    {"id": "lambda", "object": "StoneLambda", "at": [-5, -2]},
+    {"id": "portal", "object": "PortalPermanent", "at": [0, -1], "mode": "OP", "interact": 38, "spawn_ms": 6000}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "alpha", "hover": true},
+    {"at_ms": 2000, "unit": "alpha", "object_mode": "OP"},
+    {"at_ms": 2300, "unit": "beta", "object_mode": "OP"},
+    {"at_ms": 2600, "unit": "gamma", "object_mode": "OP"},
+    {"at_ms": 2900, "unit": "delta", "object_mode": "OP"},
+    {"at_ms": 3200, "unit": "lambda", "object_mode": "OP"},
+    {"at_ms": 4500, "unit": "alpha", "object_mode": "ON"},
+    {"at_ms": 4500, "unit": "beta", "object_mode": "ON"},
+    {"at_ms": 4500, "unit": "gamma", "object_mode": "ON"},
+    {"at_ms": 4500, "unit": "delta", "object_mode": "ON"},
+    {"at_ms": 4500, "unit": "lambda", "object_mode": "ON"},
+    {"at_ms": 7000, "unit": "portal", "object_mode": "ON"},
+    {"at_ms": 8500, "unit": "portal", "hover": true}
+  ],
+  "labels": [
+    {"text": "Stony Field Cairn Stones and the red portal to Tristram - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 4500, "text": "Stones: hover Alpha 1.0 s; OP from 2.0 s, one every 0.3 s"},
+    {"from_ms": 4500, "to_ms": 6000, "text": "Stones: ON at 4.5 s"},
+    {"from_ms": 6000, "to_ms": 11000, "text": "Red portal (PortalPermanent, to level 38): OP 6.0 s, ON 7.0 s, hover 8.5 s"}
+  ]
+}

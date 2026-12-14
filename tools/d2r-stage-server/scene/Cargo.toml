@@ -1,0 +1,13 @@
+[package]
+name = "d2r-stage-scene"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "The offline effect stage's scene format, table names and control channel (shared by d2r-client and d2r-stage-server)"
+
+[lib]
+doctest = false
+
+[dependencies]
+serde_json = "=1.0.154"

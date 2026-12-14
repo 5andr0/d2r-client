@@ -1,0 +1,88 @@
+# To support the planned move to MIT, linked crates must use MIT-compatible licences
+# except for the specific crate and licence pairs listed below.
+#
+#     cargo deny --workspace --locked check licenses
+#
+# Run builds only on the VPS. Use the prebuilt cargo-deny 0.22.3 musl binary for this check.
+
+[graph]
+# The shipped programs are Windows x64 builds.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[licenses]
+# MIT-compatible (permissive) licences.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.93
+# The allow list is the project policy, shared by the three repositories; not every licence occurs in every graph.
+unused-allowed-license = "allow"
+
+exceptions = [
+    # The AGPL-3.0-or-later exception applies only to the named project crates until the move to MIT.
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-client" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-realm" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-bestiary-view" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-stage-scene" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-animation" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-assets" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-audio" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-bestiary" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-cinema" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-game" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-map" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-modules" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-motion" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-options" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-particles" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-quality" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-actor" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-core" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-display" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-map" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-scene" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-render-skills" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-shader" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-shader-client" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-ui" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-xr" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-xr-rig" },
+    # The pinned d2-proto crates also use AGPL-3.0-or-later.
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-bits" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-gs" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-items" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-mpq" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-tables" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-bnet" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-compat" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-save" },
+    # The client and engine audio library link unmodified Symphonia crates from crates.io for FLAC and WAV
+    # decoding. MPL-2.0 applies copyleft at the file level. The project lead must review this exception
+    # or replace these crates with permissively licensed decoders.
+    { allow = ["MPL-2.0"], crate = "symphonia" },
+    { allow = ["MPL-2.0"], crate = "symphonia-bundle-flac" },
+    { allow = ["MPL-2.0"], crate = "symphonia-codec-pcm" },
+    { allow = ["MPL-2.0"], crate = "symphonia-core" },
+    { allow = ["MPL-2.0"], crate = "symphonia-format-riff" },
+    { allow = ["MPL-2.0"], crate = "symphonia-metadata" },
+    { allow = ["MPL-2.0"], crate = "symphonia-utils-xiph" },
+]
+
+[licenses.private]
+# Our unpublished workspace crates are covered by the explicit exceptions above.
+ignore = false

@@ -1,0 +1,76 @@
+# Keep target flags separate from host build scripts and procedural macros.
+# Cargo resolves this to the actual host, including Apple Silicon macOS.
+[build]
+target = "host-tuple"
+
+# The official prebuilt rusty_v8 Windows archive uses the static MSVC runtime.
+# Other targets keep their native runtime defaults.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+rustdocflags = ["-C", "target-feature=+crt-static"]
+
+# d2/ layout: build the sibling d2r-engine checkout instead of the pinned git revision. Cargo.lock is
+# resolved this way, so this repository needs ../d2r-engine. One line per d2r-engine workspace crate.
+# (Kept here, not in d2/.cargo/config.toml: a [patch] there reaches every workspace below d2/.)
+[patch."https://github.com/5andr0/d2r-engine"]
+d2r-assets = { path = "../d2r-engine/crates/d2r-assets" }
+d2r-animation = { path = "../d2r-engine/crates/d2r-animation" }
+d2r-motion = { path = "../d2r-engine/crates/d2r-motion" }
+d2r-particles = { path = "../d2r-engine/crates/d2r-particles" }
+d2r-shader = { path = "../d2r-engine/crates/d2r-shader" }
+d2r-map = { path = "../d2r-engine/crates/d2r-map" }
+d2r-game = { path = "../d2r-engine/crates/d2r-game" }
+d2r-audio = { path = "../d2r-engine/crates/d2r-audio" }
+d2r-render = { path = "../d2r-engine/crates/d2r-render" }
+d2r-ngx-nr = { path = "../d2r-engine/crates/d2r-ngx-nr" }
+d2r-ngx-sr = { path = "../d2r-engine/crates/d2r-ngx-sr" }
+d2r-shader-client = { path = "../d2r-engine/crates/d2r-shader-client" }
+dxbc-shader-translator = { path = "../d2r-engine/crates/dxbc-shader-translator" }
+d2r-ui = { path = "../d2r-engine/crates/d2r-ui" }
+d2r-options = { path = "../d2r-engine/crates/d2r-options" }
+d2r-bestiary = { path = "../d2r-engine/crates/d2r-bestiary" }
+d2r-classes = { path = "../d2r-engine/crates/d2r-classes" }
+d2r-quality = { path = "../d2r-engine/crates/d2r-quality" }
+d2r-cinema = { path = "../d2r-engine/crates/d2r-cinema" }
+d2r-modules = { path = "../d2r-engine/crates/d2r-modules" }
+
+# d2/ layout: the sibling d2-proto checkout instead of the pinned git revision, like d2r-engine above.
+[patch."https://github.com/5andr0/d2-proto"]
+d2-bnet = { path = "../d2-proto/crates/d2-bnet" }
+d2-compat = { path = "../d2-proto/crates/d2-compat" }
+d2-gs = { path = "../d2-proto/crates/d2-gs" }
+d2-items = { path = "../d2-proto/crates/d2-items" }
+d2-save = { path = "../d2-proto/crates/d2-save" }
+d2-tables = { path = "../d2-proto/crates/d2-tables" }
+
+# d2/ layout: the sibling casc-reader-rs checkout (github.com/5andr0/casc-reader-rs, MIT; the installed CASC storage
+# reader d2r-engine's d2r-assets pins by git rev) instead of the pinned revision, like d2r-engine above. Its HEAD
+# must be the engine's pin for a release build (tools/d2layout.py sources()).
+[patch."https://github.com/5andr0/casc-reader-rs"]
+casc-reader = { path = "../casc-reader-rs" }
+
+# Only while editing a fork (checkouts in d2/forks/). Paths are relative to this repository.
+# A [patch.crates-io] entry here overrides the git pins in the manifest's [patch.crates-io] block.
+# Uncomment the whole group of one fork: a fork's crates depend on each other by path, so mixing a
+# local and a git-pinned crate of the same fork builds two copies of the shared crates.
+# Cargo warns about entries this workspace does not use (rusty_alloc in d2r-engine, the iridia crates
+# in d2r-client and d2r-es); the warnings are harmless.
+# After editing: commit and push to the fork's d2r branch (head commit message with [skip ci]),
+# bump the rev in d2r-engine, d2r-client and d2r-es, and comment these lines again.
+#
+# [patch.crates-io]
+# # 5andr0/wgpu
+# naga = { path = "../forks/wgpu/naga" }
+# naga-types = { path = "../forks/wgpu/naga-types" }  # d2r-engine only
+# wgpu = { path = "../forks/wgpu/wgpu" }
+# wgpu-core = { path = "../forks/wgpu/wgpu-core" }
+# wgpu-hal = { path = "../forks/wgpu/wgpu-hal" }
+# wgpu-types = { path = "../forks/wgpu/wgpu-types" }
+# # 5andr0/iridia
+# iridia = { path = "../forks/iridia/iridia" }
+# iridia-dxbc = { path = "../forks/iridia/iridia-dxbc" }
+# iridia-ir = { path = "../forks/iridia/iridia-ir" }
+# # 5andr0/primase-naga
+# primase-naga = { path = "../forks/primase-naga" }
+# # 5andr0/rusty_alloc
+# rusty_alloc = { path = "../forks/rusty_alloc/crates/rusty_alloc" }

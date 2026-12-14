@@ -1,0 +1,29 @@
+/target/
+__pycache__/
+*.py[cod]
+
+# Local build, release and capture outputs.
+/dist/
+/companions/
+/vps-out/
+/out/
+/dumps/
+/frames/
+*.log
+*.dmp
+
+# Editor, merge and operating system leftovers.
+*.bak
+*.orig
+*.rej
+*.tmp
+*.swp
+*~
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local working files, never committed.
+/.workspace/

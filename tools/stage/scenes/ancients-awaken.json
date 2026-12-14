@@ -1,0 +1,33 @@
+{
+  "stage": 1,
+  "name": "ancients-awaken",
+  "title": "Ancients awakening (statues 474-476, Ancients 540-542)",
+  "# wire": "the 1.14d awakening: 0x0E statues mode 3 (S1), then mode 4 (S2), then the Ancients spawn",
+  "level": 120,
+  "act": 4,
+  "duration_ms": 9000,
+  "hero": {"class": "barbarian", "at": [0, 6]},
+  "units": [
+    {"id": "korlic-statue", "object": 474, "at": [-6, -2]},
+    {"id": "talic-statue", "object": 475, "at": [0, -5]},
+    {"id": "madawc-statue", "object": 476, "at": [6, -2]},
+    {"id": "korlic", "monster": 540, "at": [-6, -2], "spawn_ms": 4000},
+    {"id": "talic", "monster": 541, "at": [0, -5], "spawn_ms": 4000},
+    {"id": "madawc", "monster": 542, "at": [6, -2], "spawn_ms": 4000}
+  ],
+  "timeline": [
+    {"at_ms": 1500, "unit": "korlic-statue", "object_mode": "S1"},
+    {"at_ms": 1500, "unit": "talic-statue", "object_mode": "S1"},
+    {"at_ms": 1500, "unit": "madawc-statue", "object_mode": "S1"},
+    {"at_ms": 3800, "unit": "korlic-statue", "object_mode": "S2"},
+    {"at_ms": 3800, "unit": "talic-statue", "object_mode": "S2"},
+    {"at_ms": 3800, "unit": "madawc-statue", "object_mode": "S2"}
+  ],
+  "labels": [
+    {"text": "Ancients awakening on the Arreat Summit - offline effect stage"},
+    {"from_ms": 0, "to_ms": 1500, "text": "statues (objects 474-476) in NU"},
+    {"from_ms": 1500, "to_ms": 3800, "text": "0x0E statues mode 3 (S1)"},
+    {"from_ms": 3800, "to_ms": 4000, "text": "0x0E statues mode 4 (S2)"},
+    {"from_ms": 4000, "to_ms": 9000, "text": "0xAC Ancients 540-542 spawn"}
+  ]
+}

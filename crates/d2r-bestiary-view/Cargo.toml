@@ -1,0 +1,46 @@
+[package]
+name = "d2r-bestiary-view"
+version.workspace = true
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# cinema: the d2r-es viewer's Bestiary render view (`bestiary_view` and its modules, copies of the viewer
+# sources taken at the repository split) hosted for the world client. Same dependency set as d2r-es-viewer.
+# The lib test target builds the sound only (lib.rs: the view modules are #[cfg(not(test))]; their copied test
+# modules need the viewer's binary root and run in d2r-es-viewer). Run it with --features map-audio.
+[lib]
+doctest = false
+
+[dependencies]
+d2r-animation = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-bestiary = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-particles = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["map-viewer"] }
+d2r-shader = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["gpu"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+sha2 = "=0.10.9"
+glam = { version = "=0.33.12", features = ["bytemuck"] }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+png = "=0.18.1"
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", optional = true }
+# audio-followups: the music streams its FLAC from the engine's media cache (`d2r_cinema::source::locate`).
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", optional = true }
+wgpu.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, features = ["metal", "vulkan"] }
+
+[features]
+vulkan = ["wgpu/vulkan", "d2r-render/vulkan"]
+# The viewer's optional feature names, declared so the viewer sources' gates resolve. The client turns on
+# map-audio only: the viewer's sound (`audio`), hosted on the client's mixer (`audio::host`).
+map-audio = ["dep:d2r-audio", "d2r-audio/device", "d2r-audio/steam-audio", "dep:d2r-cinema"]
+dlss-nr = []
+map-scene = []
+map-record = []

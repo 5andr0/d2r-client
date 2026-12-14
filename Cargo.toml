@@ -1,0 +1,158 @@
+[package]
+name = "d2r-client"
+version.workspace = true
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# crates/client-split (2026-12-10): the library target holds the modules under the hot edit loop (src/core_lib.rs);
+# the bin (src/main.rs) keeps play.rs and most play submodules, presentation::window, realm_ui, the release gate
+# drivers and the join bench. Same package, so the features, the test filters and the registry package names stay.
+[lib]
+name = "d2r_client_core"
+path = "src/core_lib.rs"
+doctest = false
+
+[workspace]
+resolver = "3"
+members = ["crates/d2r-bestiary-view", "tools/d2r-realm"]
+# The offline stage's stand-in server is its own workspace: it needs d2-gs's server direction, which a shared build
+# with this package would unify into the client (tools/d2r-stage-server/Cargo.toml).
+exclude = ["tools/d2r-stage-server"]
+
+[workspace.package]
+version = "0.1.0"
+
+[workspace.dependencies]
+# Both client and Bestiary use DX12 alone on Windows unless Vulkan is requested explicitly.
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+
+[dependencies]
+# d2-proto: the client direction only (C->S encoders, S->C decoders). The server direction (S->C encoders, C->S
+# decoders, `d2gs_send`) is for tests only, through [dev-dependencies]; the release exe never carries it.
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", default-features = false, features = ["client"] }
+# gambling prices: the 1.14d gameplay values of the item tables (the legacy server prices by them)
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37" }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" }
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["device"] }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["gpu"] }
+# cinema: the Cinematics menu with VP8 movie playback and the Credits roll
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["gpu", "device"] }
+d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c" } # The client module root (Bestiary catalogue)
+wgpu.workspace = true
+winit = "=0.30.13"
+pollster = "=0.4.0"
+serde = { version = "=1.0.229", features = ["derive"], optional = true }
+serde_json = "=1.0.154"
+# fx-stage: the stage's scene format, table names and control channel, shared with the dev tool d2r-stage-server
+# (serde_json only; the server direction stays in that tool).
+d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
+# monsters step 6: the engine world frame host (`WorldScene`, Windows), only with the feature `world`.
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", features = ["map-viewer"], optional = true }
+# client UI: the viewer's automap tables and reveal (`ui::automap`), world only (d2r-render already builds it).
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c", optional = true }
+# sorceress: PNG frames of the presented world for the unattended cast run (`cast_script`), world only.
+png = { version = "=0.18.1", optional = true }
+# cinema: the Bestiary render view (the d2r-es viewer's `bestiary_view`) on the world host's scene, world only.
+d2r-bestiary-view = { path = "crates/d2r-bestiary-view", optional = true }
+# client UI: the viewer automap / recorder sources compiled in by `#[path]` use it (world, map-record).
+bytemuck = { version = "=1.25.2", features = ["derive"], optional = true }
+# loading: the process allocator of the world client (`allocator`; D2R_ALLOC=system keeps the system heap).
+# rusty_alloc, a pure-Rust remake of mimalloc (MIT, RUSTY_ALLOC-LICENSE), replaces the mimalloc C library.
+rusty_alloc-api = { version = "=2.7.0", optional = true }
+# mem-footprint: the census (`memcensus`) asks the segment map which read-write memory is rusty_alloc's.
+rusty_alloc = { version = "=2.7.0", optional = true }
+
+[dev-dependencies]
+# tests: both directions (round trips, S->C test frames) and the recorded frame fixtures
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "01992c5a5855b657fc6d92cd20f0ac282c3d9b37", features = ["client", "server", "fixtures"] }
+# The crate under rusty_alloc-api (already in the graph, same version and patch), for the allocator tests
+# that look at its heap registry (`rusty_alloc::init`): a heap left behind by an ended thread stays registered.
+rusty_alloc = "=2.7.0"
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, features = ["metal", "vulkan"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); ownership_check: Win32_System_Registry (ACCOUNT_TS); sorceress: Win32_UI_Input_KeyboardAndMouse
+
+[features]
+vulkan = ["wgpu/vulkan", "d2r-render?/vulkan", "d2r-bestiary-view?/vulkan"]
+private-whirlwind-owner-fixture = []
+# monsters step 6 (presentation-client): the engine world frame under the HUD (`presentation/window/world_host.rs`)
+# and the session's unit inbox (play.rs). Off by default: the default build compiles no d2r-render and `--ui-preview`
+# is unchanged. Check: cargo check --manifest-path d2r-client/Cargo.toml --features world
+world = ["dep:serde", "dep:d2r-render", "dep:png", "dep:d2r-bestiary-view", "d2r-bestiary-view/map-audio", "dep:d2r-map", "dep:bytemuck", "map-record", "dep:rusty_alloc-api", "dep:rusty_alloc"]
+# wire console: the wire console's `send <hex>` (D2R_WIRE_CONSOLE=1) checks a raw frame with d2-gs's C->S
+# decoder, the server direction. Never in a release build (release_gate.py / the VPS gate do not enable it).
+wire-raw-send = ["d2-gs/server"]
+# client UI: the viewer's recorder (`ui::recorder`, K), part of the world host build; it needs d2r-render's capture.
+map-record = ["dep:d2r-render", "dep:bytemuck", "d2r-render/map-record"]
+
+[patch.crates-io]
+naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+# The engine workspace's other patched crates, reached through d2r-render (feature world).
+iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
+# rusty_alloc 2.7.0 with the thread-exit fix (rusty_alloc-2.7.0.edits.json): a heap a thread creates
+# after rusty_alloc's FLS exit hook ran (std >= 1.98 runs thread_local! destructors from a later FLS slot) is torn down by
+# a second, final hook in .CRT$XLY instead of staying with the dead thread.
+# The edit is now the src/init.rs of the upstream fix commit (fork branch fix/thread-exit-heap-leak).
+rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
+
+# Profiles: Cargo reads them only from the root of the workspace being built, so client builds use these and not
+# the engine workspace's. Release is Cargo's default (opt-level 3, 16 codegen units, crate-local ThinLTO) and stays
+# the profile of ZIPs, release gates and GPU gates.
+#
+# iter: the edit/build/test loop (as in d2r-engine's Cargo.toml; measurements in d2r-engine docs/BUILD-PROFILES.md).
+# Release with incremental compilation and 256 codegen units for this workspace's crates and for the engine crates
+# that change most, and without crate-local ThinLTO. opt-level 3, no debug assertions, no overflow checks, the same
+# features: the code behaves as release and runs slightly slower. Not for ZIPs, gates or timing runs.
+# In the d2/ layout the engine crates are path dependencies (.cargo/config.toml), so Cargo builds them
+# incrementally, but they are not members of this workspace and `package."*"` would give them 16 codegen units:
+# hence the named overrides. Registry and git dependencies keep 16 codegen units and stay sccache-cacheable (Cargo
+# never builds them incrementally). A builder that sets CARGO_INCREMENTAL=0 must lift it for this profile.
+[profile.iter]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
+
+[profile.iter.package."*"]
+codegen-units = 16
+
+[profile.iter.package.d2r-render]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-core]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-map]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-display]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-actor]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-scene]
+codegen-units = 256
+
+[profile.iter.package.d2r-render-skills]
+codegen-units = 256
+
+[profile.iter.package.d2r-map]
+codegen-units = 256

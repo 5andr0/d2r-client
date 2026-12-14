@@ -1,0 +1,83 @@
+# Role A: creates the game. Pairs with b.txt. The live counterparts of the trade and squelch edge cases
+# (src/wire/player_trade_edges.rs, src/wire/chat_view.rs) on a 1.14d realm; tools/duo_run.py runs both roles.
+# Items: A carries a chipped gem (gcv) and a buckler (buc) in the bag; B carries a Scroll of Town Portal (tsc) and
+# a Scroll of Identify (isc), as a fresh character does. Every offer waits for 0x78: the client enters state 3 when
+# it sends its agree, before the server opens the window. After a trade window closes the server refuses a new
+# request between the two players for a short time ("You must wait a short time to trade with that player."),
+# so trades stand apart.
+case meet
+300000 Partner
+20000 Near 4
+3000 Shot meet
+# A squelched player's overhead text stays hidden; after the squelch ends it shows again.
+case squelch_hides_overhead
+3000 Wait
+100 Squelch on
+10000 AwaitRelation to squelch on
+15000 NoOverhead squelchtest
+100 Squelch off
+10000 AwaitRelation to squelch off
+30000 AwaitOverhead visibletest
+3000 Shot overhead-visible
+# The partner offers a scroll; its own grid shows it (B's check). A closes the window and the scroll goes back.
+case own_scroll_offer
+3000 Wait
+100 Mark
+10000 Near 4
+100 TradeRequest
+60000 AwaitTrade 3
+10000 AwaitPartnerName
+30000 AwaitTheirItem
+3000 Shot partner-scroll
+12000 Wait
+100 TradeClose
+30000 AwaitClosed cancel
+# Hostility does not hide the partner's overhead text (the 1.14d filter is the local squelch only).
+case hostile_keeps_overhead
+3000 Wait
+100 Hostile on
+10000 AwaitRelation to hostile on
+30000 AwaitOverhead hostiletest
+case hostile_off
+100 Hostile off
+20000 AwaitRelation to hostile off
+# An item added after our accept resets both accepts (0x79 zeros, 0x77 06); both accept again and the trade
+# completes.
+case accept_reset
+20000 Wait
+100 Mark
+10000 Near 4
+100 TradeRequest
+60000 AwaitTrade 3
+10000 AwaitPartnerName
+100 TradeOffer gcv
+10000 AwaitOurItem
+1500 Wait
+100 TradeAccept
+30000 AwaitTheirItem
+3000 Shot accept-reset
+30000 AwaitUnlocked
+1500 Wait
+100 TradeAccept
+30000 AwaitClosed done
+10000 Received
+10000 Gave
+# The partner leaves the game during an open trade: the window closes with 0x77 0x0C and the offer comes back.
+case partner_departure
+30000 Wait
+100 Mark
+10000 Near 4
+100 TradeRequest
+60000 AwaitTrade 3
+10000 AwaitPartnerName
+100 TradeOffer buc
+10000 AwaitOurItem
+100 TradeAccept
+60000 AwaitClosed cancel
+10000 Kept
+100 Panel inventory
+3000 Shot inventory-after-cancel
+100 Panel inventory
+case end
+3000 Wait
+100 Leave

@@ -1,0 +1,188 @@
+# release gate route (scripts/release_gate.py build_route); one step per line: <name> <delay_ms> <Step> [args]
+# leg a
+start.report 0 Report
+start.shot 800 Shot
+rogue.wpnav 200 BossNav 0 6
+rogue.wppress 400 WaypointPress
+rogue.wpmenu 300 AwaitWaypointMenu
+rogue.travel 100 WaypointTravel 1
+rogue.arrive 300 AwaitLevel 1
+rogue.wpclose 100 WaypointClose
+rogue.arrived 1200 Shot
+rogue.bank-go 300 StashWalk -2 2
+rogue.bank-press 2500 StashPress
+rogue.bank-shot 1300 Shot
+rogue.bank-close 200 StashClose
+rogue.drop 600 BossNav 0 7
+rogue.drop-f1 120 Shot
+rogue.drop-f2 120 Shot
+rogue.drop-f3 200 Shot
+rogue.drop-check 600 DropCheck
+rogue.map-on 900 Automap
+rogue.map-shot 900 Shot
+rogue.map-off 200 Automap
+rogue.walk1 200 Walk 9 0
+rogue.panel-char 500 Panel 1
+rogue.panel-char-shot 500 Shot
+rogue.stand1 3000 Report
+rogue.stand1b 2500 Report
+rogue.walk2 200 Walk 0 9
+rogue.panel-inv 500 Panel 3
+rogue.panel-inv-shot 500 Shot
+rogue.stand2 3000 Report
+rogue.stand2b 2500 Report
+rogue.walk3 200 Walk -9 0
+rogue.panel-skills 500 Panel 6
+rogue.panel-skills-shot 500 Shot
+rogue.stand3 3000 Report
+rogue.stand3b 2500 Report
+rogue.walk4 200 Walk 0 -9
+rogue.stand4 4500 Report
+rogue.stand4b 2500 Report
+rogue.panel-close 300 Panel 4
+rogue.roof1 200 Roof 700
+rogue.roof1-shot 1500 Shot
+rogue.roof1-stand 1500 Report
+rogue.depth-behind 200 RoofWalk -7 -7
+rogue.depth-behind-shot 1200 Shot
+rogue.depth-front 200 RoofWalk 7 7
+rogue.depth-front-shot 1200 Shot
+rogue.roof2 200 Roof 700
+rogue.roof2-shot 1500 Shot
+rogue.depth2-behind 200 RoofWalk -7 -7
+rogue.depth2-behind-shot 1200 Shot
+rogue.depth2-front 200 RoofWalk 7 7
+rogue.depth2-front-shot 1200 Shot
+rogue.home 200 RoofHome
+pandemonium.wpnav 200 BossNav 0 6
+pandemonium.wppress 400 WaypointPress
+pandemonium.wpmenu 300 AwaitWaypointMenu
+pandemonium.travel 100 WaypointTravel 103
+pandemonium.arrive 300 AwaitLevel 103
+pandemonium.wpclose 100 WaypointClose
+pandemonium.arrived 1200 Shot
+pandemonium.walk1 200 Walk 9 0
+pandemonium.stand1 4500 Report
+pandemonium.stand1b 2500 Report
+pandemonium.walk2 200 Walk 0 9
+pandemonium.stand2 4500 Report
+pandemonium.stand2b 2500 Report
+pandemonium.walk3 200 Walk -9 0
+pandemonium.stand3 4500 Report
+pandemonium.stand3b 2500 Report
+pandemonium.walk4 200 Walk 0 -9
+pandemonium.stand4 4500 Report
+pandemonium.stand4b 2500 Report
+pandemonium.depth-gargoyle 200 WalkTo 5048 5043
+pandemonium.depth-gargoyle-shot 1500 Shot
+pandemonium.depth-gargoyle2 200 WalkTo 5046 5044
+pandemonium.depth-gargoyle2-shot 1500 Shot
+river.wpnav 200 BossNav 0 6
+river.wppress 400 WaypointPress
+river.wpmenu 300 AwaitWaypointMenu
+river.travel 100 WaypointTravel 107
+river.arrive 300 AwaitLevel 107
+river.wpclose 100 WaypointClose
+river.arrived 1200 Shot
+river.walk1 200 Walk 6 6
+river.stand1 2500 Shot
+chaos.tp 100 SelectRight 54
+chaos.enter 200 BossNav 108 5
+chaos.arrive 300 AwaitLevel 108
+chaos.arrived 1500 Shot
+end.leave 400 Leave
+# leg b
+start.report 0 Report
+start.shot 800 Shot
+harrogath.wpnav 200 BossNav 0 6
+harrogath.wppress 400 WaypointPress
+harrogath.wpmenu 300 AwaitWaypointMenu
+harrogath.travel 100 WaypointTravel 109
+harrogath.arrive 300 AwaitLevel 109
+harrogath.wpclose 100 WaypointClose
+harrogath.arrived 1200 Shot
+harrogath.walk1 200 Walk 9 0
+harrogath.panel-char 500 Panel 1
+harrogath.panel-char-shot 500 Shot
+harrogath.stand1 3000 Report
+harrogath.stand1b 2500 Report
+harrogath.walk2 200 Walk 0 9
+harrogath.panel-inv 500 Panel 3
+harrogath.panel-inv-shot 500 Shot
+harrogath.stand2 3000 Report
+harrogath.stand2b 2500 Report
+harrogath.walk3 200 Walk -9 0
+harrogath.panel-skills 500 Panel 6
+harrogath.panel-skills-shot 500 Shot
+harrogath.stand3 3000 Report
+harrogath.stand3b 2500 Report
+harrogath.walk4 200 Walk 0 -9
+harrogath.stand4 4500 Report
+harrogath.stand4b 2500 Report
+harrogath.panel-close 300 Panel 4
+harrogath.hut-in 200 BossNav 109 5
+harrogath.hut-inside 1200 Shot
+harrogath.hut-stand 2000 Report
+harrogath.hut-out 200 BossNav 0 6
+harrogath.hut-outside 600 Shot
+frigid.wppress 400 WaypointPress
+frigid.wpmenu 300 AwaitWaypointMenu
+frigid.travel 100 WaypointTravel 111
+frigid.arrive 300 AwaitLevel 111
+frigid.wpclose 100 WaypointClose
+frigid.arrived 1200 Shot
+frigid.player-shot 1500 Shot
+frigid.chest 200 Chest
+frigid.chest-shot 1200 Shot
+frigid.chest-check 300 ChestCheck
+wsk.wpnav 200 BossNav 0 6
+wsk.wppress 400 WaypointPress
+wsk.wpmenu 300 AwaitWaypointMenu
+wsk.travel 100 WaypointTravel 129
+wsk.arrive 300 AwaitLevel 129
+wsk.wpclose 100 WaypointClose
+wsk.arrived 1200 Shot
+wsk.chest 200 Chest
+wsk.chest-shot 1200 Shot
+wsk.chest-check 300 ChestCheck
+lut.wpnav 200 BossNav 0 6
+lut.wppress 400 WaypointPress
+lut.wpmenu 300 AwaitWaypointMenu
+lut.travel 100 WaypointTravel 40
+lut.arrive 300 AwaitLevel 40
+lut.wpclose 100 WaypointClose
+lut.arrived 1200 Shot
+lut.walk1 200 Walk 9 0
+lut.stand1 4500 Report
+lut.stand1b 2500 Report
+lut.walk2 200 Walk 0 9
+lut.stand2 4500 Report
+lut.stand2b 2500 Report
+lut.walk3 200 Walk -9 0
+lut.stand3 4500 Report
+lut.stand3b 2500 Report
+lut.walk4 200 Walk 0 -9
+lut.stand4 4500 Report
+lut.stand4b 2500 Report
+lut.roof1 200 Roof
+lut.roof1-shot 1500 Shot
+kurast.wpnav 200 BossNav 0 6
+kurast.wppress 400 WaypointPress
+kurast.wpmenu 300 AwaitWaypointMenu
+kurast.travel 100 WaypointTravel 75
+kurast.arrive 300 AwaitLevel 75
+kurast.wpclose 100 WaypointClose
+kurast.arrived 1200 Shot
+kurast.walk1 200 Walk 9 0
+kurast.stand1 4500 Report
+kurast.stand1b 2500 Report
+kurast.walk2 200 Walk 0 9
+kurast.stand2 4500 Report
+kurast.stand2b 2500 Report
+kurast.walk3 200 Walk -9 0
+kurast.stand3 4500 Report
+kurast.stand3b 2500 Report
+kurast.walk4 200 Walk 0 -9
+kurast.stand4 4500 Report
+kurast.stand4b 2500 Report
+end.leave 400 Leave

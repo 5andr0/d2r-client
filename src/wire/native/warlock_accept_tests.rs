@@ -1,0 +1,162 @@
+//! The direct success is consumed before any later roster or room packet.
+//! Use per-test capabilities and sound rows so parallel classic sessions stay classic.
+use super::{WarlockSuccess, Wire};
+use crate::cast_sounds::{CastSounds, SKILLS_TXT, WarlockStartSounds, other_cast_sounds_from_rows};
+use crate::world::ClientWorld;
+use d2_gs::d2gs::{WorldEvent, decode_world_typed};
+use d2_gs::d2r::{self, ALL_CAPABILITIES};
+
+const ENGORGE: [u8; 15] = [0xe2, 8, 0, 0, 0, 0x7b, 1, 1, 0, 0, 0, 21, 0, 0, 0];
+const CONSUME: [u8; 15] = [0xe2, 8, 0, 0, 0, 0x7d, 1, 4, 0, 0, 0, 22, 0, 0, 0];
+const BIND: [u8; 15] = [0xe2, 9, 0, 0, 0, 0x7e, 1, 5, 0, 0, 0, 23, 0, 0, 0];
+const ROSTER: [u8; 16] = [0xe1, 9, 0, 0, 0, 1, 23, 0, 0, 0, 19, 0, 0x7e, 1, 3, 1];
+
+fn receive(wire: &mut Wire, world: &mut ClientWorld, raw: &[u8]) -> Option<WarlockSuccess> {
+    let event = match raw[0] {
+        0xe1 | 0xe2 => {
+            assert_eq!(d2r::frame_len(raw).unwrap(), Some(raw.len()));
+            WorldEvent::Other(raw[0])
+        }
+        _ => {
+            let (event, used) = decode_world_typed(raw).unwrap().unwrap();
+            assert_eq!(used, raw.len());
+            event
+        }
+    };
+    world.apply(&event);
+    wire.observe_native(&event, raw, ALL_CAPABILITIES, &world.monsters, |_| panic!());
+    let live = wire.take_warlock_success();
+    assert_eq!(wire.take_warlock_success(), None);
+    live
+}
+
+#[test]
+fn warlock_accept_direct_success_selects_the_installed_start_once() {
+    let files = d2r_assets::gamefiles::require();
+    let skills = d2r_audio::tables::Tsv::parse(&files.read(SKILLS_TXT).unwrap());
+    let mut rows = CastSounds::installed().unwrap().clone();
+    let mut starts = WarlockStartSounds::default();
+    let mut world = ClientWorld::new("Ash");
+    let mut wire = Wire::new();
+
+    let empty = [0xe1, 9, 0, 0, 0, 0];
+    assert_eq!(receive(&mut wire, &mut world, &empty), None);
+    for (frame, owner, skill, serial, target) in [
+        (ENGORGE, 8, 379u16, 1, 21),
+        (CONSUME, 8, 381, 4, 22),
+        (BIND, 9, 382, 5, 23),
+    ] {
+        for cut in 0..frame.len() {
+            assert_eq!(d2r::frame_len(&frame[..cut]).unwrap(), None);
+        }
+        let success = receive(&mut wire, &mut world, &frame).unwrap();
+        assert_eq!(
+            (success.owner_id, success.skill_id, success.serial, success.target_id),
+            (owner, skill, serial, target)
+        );
+        // Missing target graphics must not silence an accepted spell.
+        assert_eq!(success.target_spawn, None);
+        let id = skill.to_string();
+        let row = skills
+            .rows
+            .iter()
+            .find(|r| skills.get(r, "*Id").trim() == id.as_str())
+            .unwrap();
+        let cue = skills.get(row, "stsound").trim();
+        assert!(!cue.is_empty());
+        assert_eq!(
+            starts.take_native_start_for_test(&mut rows, ALL_CAPABILITIES, success),
+            Some(cue)
+        );
+        assert!(rows.at_send(Some(7), skill.into(), None).play.is_empty());
+        assert!(other_cast_sounds_from_rows(&rows, &world.items, Some(7), owner, skill.into()).is_empty());
+        let refresh: &[u8] = if skill == 382 { &ROSTER } else { &empty };
+        assert_eq!(receive(&mut wire, &mut world, refresh), None);
+        assert_eq!(receive(&mut wire, &mut world, &frame), None);
+        let cached = *wire.publish_current().native.warlock_successes.back().unwrap();
+        assert_eq!(
+            starts.take_native_start_for_test(&mut rows, ALL_CAPABILITIES, cached),
+            None
+        );
+    }
+    assert_eq!(wire.publish_current().native.warlock_successes.len(), 3);
+    let mut joined = Wire::new();
+    assert_eq!(receive(&mut joined, &mut world, &ROSTER), None);
+    assert!(joined.publish_current().native.warlock_successes.is_empty());
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn warlock_accept_pet_updates_precede_success_and_roster_follows() {
+    use crate::world_feed::warlock::Feed;
+    use d2_gs::d2gs::Position;
+    use d2_gs::monsters::ServerUnitId;
+    use d2_gs::unit_states::StateMessage;
+    use d2r_render::world_frame::{
+        server_key,
+        warcry_recipients::{Recipient, WarlockAction},
+    };
+
+    let mut world = ClientWorld::new("Ash");
+    let mut wire = Wire::new();
+    let mut feed = Feed::default();
+    let me = Recipient::Local { id: 8, assignment: 1 };
+    let peer = Recipient::OtherPlayer { id: 9, generation: 1 };
+    feed.success(receive(&mut wire, &mut world, &ENGORGE).unwrap(), Some(me));
+    assert!(feed.is_empty());
+
+    // Consume can send repeated pet removals before E2. Only a separate player
+    // state application starts the layer, even when the target has left view.
+    let summon = [0xe1, 8, 0, 0, 0, 1, 22, 0, 0, 0, 0xe6, 2, 0x75, 1, 3, 0];
+    let lost = [0x7a, 0, 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0];
+    assert_eq!(receive(&mut wire, &mut world, &summon), None);
+    assert!(wire.publish_current().native.warlock_state.contains_key(&8));
+    for _ in 0..3 {
+        assert_eq!(receive(&mut wire, &mut world, &lost), None);
+    }
+    assert!(!wire.publish_current().native.warlock_state.contains_key(&8));
+    let consumed = receive(&mut wire, &mut world, &CONSUME).unwrap();
+    assert_eq!((consumed.target_id, consumed.target_spawn), (22, None));
+    feed.success(consumed, Some(me));
+    assert!(feed.is_empty());
+    let state = StateMessage::On {
+        unit_type: 0,
+        unit_id: 8,
+        state: 208,
+    };
+    feed.state(&state, me, &world);
+    let active = feed.snapshot(|_| true);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].action, WarlockAction::ConsumeApplied);
+    assert!(active[0].take());
+
+    // Bind converts the live monster in place. The owner update can arrive
+    // before E2 and a full roster in the very same read can arrive after it.
+    let assign = [0xac, 23, 0, 0, 0, 19, 0, 121, 0, 133, 0, 128, 14, 1];
+    let gained = [0x7a, 1, 21, 19, 0, 9, 0, 0, 0, 23, 0, 0, 0];
+    assert_eq!(receive(&mut wire, &mut world, &assign), None);
+    let spawn = world.monsters.get(ServerUnitId(23)).unwrap().spawn;
+    assert_eq!(receive(&mut wire, &mut world, &gained), None);
+    assert!(world.pets.assignment(23).is_some());
+    let bytes = [BIND.as_slice(), ROSTER.as_slice()].concat();
+    let boundary = d2r::frame_len(&bytes).unwrap().unwrap();
+    let bound = receive(&mut wire, &mut world, &bytes[..boundary]).unwrap();
+    assert_eq!(bound.target_spawn, Some(spawn));
+    assert_eq!(bound.target_position, Some(Position { x: 121, y: 133 }));
+    feed.success(bound, Some(peer));
+    assert_eq!(receive(&mut wire, &mut world, &bytes[boundary..]), None);
+    assert!(wire.publish_current().native.warlock_state[&9].minions[0].bound);
+    assert_eq!(receive(&mut wire, &mut world, &BIND), None);
+    let claims = feed.snapshot(|_| true);
+    assert_eq!(claims.len(), 2);
+    assert!(!claims[0].take());
+    assert_eq!(claims[1].owner, peer);
+    assert_eq!(
+        claims[1].action,
+        WarlockAction::BindOpened {
+            target: server_key(spawn, 23).unwrap()
+        }
+    );
+    assert!(claims[1].take());
+    assert!(!feed.snapshot(|_| true)[1].take());
+}

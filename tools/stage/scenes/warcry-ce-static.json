@@ -1,0 +1,29 @@
+{
+  "stage": 1,
+  "name": "warcry-ce-static",
+  "title": "Battle Orders, Corpse Explosion, Static Field",
+  "# casters": "three other players cast; the client presents the local hero's casts only from its own input, never the server's echo of them (see README limits)",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 9000,
+  "hero": {"class": "amazon", "at": [-2, 6]},
+  "units": [
+    {"id": "barb", "player": "barbarian", "name": "Barb", "at": [0, 0]},
+    {"id": "necro", "player": "necromancer", "name": "Necro", "at": [-5, 3]},
+    {"id": "sorc", "player": "sorceress", "name": "Sorc", "at": [5, 3]},
+    {"id": "corpse", "monster": 19, "at": [3, -3], "mode": "DD", "# class": "monstats fallen1, a corpse"},
+    {"id": "fallen-a", "monster": 19, "at": [7, -1]},
+    {"id": "fallen-b", "monster": 19, "at": [8, 2]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "barb", "skill": 149, "level": 20},
+    {"at_ms": 3500, "unit": "necro", "skill": 74, "level": 20, "target": "corpse"},
+    {"at_ms": 6000, "unit": "sorc", "skill": 42, "level": 20}
+  ],
+  "labels": [
+    {"text": "Warcry, Corpse Explosion, Static Field in the Blood Moor - offline effect stage"},
+    {"from_ms": 1000, "to_ms": 3500, "text": "Barb: Battle Orders (149) at 1.0 s"},
+    {"from_ms": 3500, "to_ms": 6000, "text": "Necro: Corpse Explosion (74) on a Fallen corpse at 3.5 s"},
+    {"from_ms": 6000, "to_ms": 9000, "text": "Sorc: Static Field (42) at 6.0 s"}
+  ]
+}

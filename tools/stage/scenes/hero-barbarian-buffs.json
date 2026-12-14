@@ -1,0 +1,70 @@
+{
+  "stage": 1,
+  "name": "hero-barbarian-buffs",
+  "title": "Barbarian warcries on two players",
+  "# controls": "Both Barbarians cast in separate passes. State cues are independent of cast success. The stage supplies no party membership or buff stats.",
+  "# timing": "Start with the empty hero state snapshot. Set each state on the caster at +400 ms and the other player at +800 ms. These are test intervals.",
+  "level": 2,
+  "act": 0,
+  "duration_ms": 24000,
+  "hero": {"class": "barbarian", "name": "Hero", "at": [0, 0]},
+  "units": [
+    {"id": "ally", "player": "barbarian", "name": "Ally", "at": [-5, 3]}
+  ],
+  "timeline": [
+    {"at_ms": 1000, "unit": "hero", "skill": 138, "level": 20},
+    {"at_ms": 1400, "unit": "hero", "state": 26},
+    {"at_ms": 1800, "unit": "ally", "state": 26},
+    {"at_ms": 2800, "unit": "hero", "skill": 149, "level": 20},
+    {"at_ms": 3200, "unit": "hero", "state": 32},
+    {"at_ms": 3600, "unit": "ally", "state": 32},
+    {"at_ms": 4600, "unit": "hero", "skill": 155, "level": 20},
+    {"at_ms": 5000, "unit": "hero", "state": 51},
+    {"at_ms": 5400, "unit": "ally", "state": 51},
+
+    {"at_ms": 6600, "unit": "hero", "run": [4, 4]},
+    {"at_ms": 7200, "unit": "ally", "walk": [-1, 7]},
+    {"at_ms": 9200, "unit": "hero", "teleport": [4, 4]},
+
+    {"at_ms": 12000, "unit": "hero", "state": 32, "on": false},
+    {"at_ms": 12600, "unit": "ally", "state": 26, "on": false},
+    {"at_ms": 13200, "unit": "hero", "state": 26, "on": false},
+    {"at_ms": 13800, "unit": "ally", "state": 51, "on": false},
+    {"at_ms": 14400, "unit": "hero", "state": 51, "on": false},
+    {"at_ms": 15000, "unit": "ally", "state": 32, "on": false},
+
+    {"at_ms": 16000, "unit": "ally", "skill": 149, "level": 20},
+    {"at_ms": 16400, "unit": "ally", "state": 32},
+    {"at_ms": 16800, "unit": "hero", "state": 32},
+    {"at_ms": 17800, "unit": "ally", "skill": 155, "level": 20},
+    {"at_ms": 18200, "unit": "ally", "state": 51},
+    {"at_ms": 18600, "unit": "hero", "state": 51},
+    {"at_ms": 19600, "unit": "ally", "skill": 138, "level": 20},
+    {"at_ms": 20000, "unit": "ally", "state": 26},
+    {"at_ms": 20400, "unit": "hero", "state": 26},
+
+    {"at_ms": 21400, "unit": "hero", "state": 26, "on": false},
+    {"at_ms": 21700, "unit": "ally", "state": 26, "on": false},
+    {"at_ms": 22000, "unit": "ally", "state": 32, "on": false},
+    {"at_ms": 22300, "unit": "hero", "state": 51, "on": false},
+    {"at_ms": 22600, "unit": "ally", "state": 51, "on": false},
+    {"at_ms": 22900, "unit": "hero", "state": 32, "on": false}
+  ],
+  "labels": [
+    {"text": "Hero (1) at camera center | Ally (2) offset | Scripted states reach the caster first"},
+    {"to_ms": 1000, "text": "No buffs"},
+    {"from_ms": 1000, "to_ms": 2800, "text": "Hero casts Shout (138) | Add 26"},
+    {"from_ms": 2800, "to_ms": 4600, "text": "Hero casts Battle Orders (149) | Add 32"},
+    {"from_ms": 4600, "to_ms": 5400, "text": "Hero casts Battle Command (155) | Add 51"},
+    {"from_ms": 5400, "to_ms": 12000, "text": "Both hold 26, 32 and 51 | Hero runs at 6.6 s, Ally walks at 7.2 s, Hero is reassigned at 9.2 s"},
+    {"from_ms": 12000, "to_ms": 13800, "text": "Clear 32 on Hero, then 26 on Ally, then 26 on Hero"},
+    {"from_ms": 13800, "to_ms": 14400, "text": "Clear 51 on Ally | Hero holds only 51, Ally only 32"},
+    {"from_ms": 14400, "to_ms": 15000, "text": "Clear 51 on Hero | Ally still holds 32"},
+    {"from_ms": 15000, "to_ms": 16000, "text": "Clear 32 on Ally | Both clear"},
+    {"from_ms": 16000, "to_ms": 17800, "text": "Ally casts Battle Orders (149) | Restore 32"},
+    {"from_ms": 17800, "to_ms": 19600, "text": "Ally casts Battle Command (155) | Restore 51"},
+    {"from_ms": 19600, "to_ms": 21400, "text": "Ally casts Shout (138) | Restore 26"},
+    {"from_ms": 21400, "to_ms": 22900, "text": "Clear each state separately | Hero keeps 32 last, Ally keeps 51 last"},
+    {"from_ms": 22900, "text": "Both clear"}
+  ]
+}

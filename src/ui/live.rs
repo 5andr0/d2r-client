@@ -1,0 +1,495 @@
+//! The client applies changes to display, rendering and frame pacing options while it runs.
+//!
+//! Every row follows the viewer's live-row rule (`map-viewer/ui.rs` `sync_int` / `bool_step`): a store change
+//! (the row, Default, Discard, Reload Config) calls the owner's setter at the next frame; the first frame applies the
+//! stored value unless this run's own environment variable set the start value (the variable wins for the run until
+//! the row changes, the viewer's HOST POLICY).
+//!
+//! - **Store rows** ([`Live::store_rows`], every window frame from `hud_pass`; world host builds only, d2r-render):
+//!   - Shadow Quality -> `map_shadows::set_shadow_quality` (the next frame's receiver rows);
+//!   - Sharpening -> `map_display::set_sharpening`, Brightness / Color Blind Mode / Strength ->
+//!     `display_calibration`; the world host's display writes both on its next frame
+//!     (`MapDisplay::sync_sharpening`, clientui HOOK in `world_host/scene.rs`);
+//!   - Framerate Cap -> `framecap::viewer::set` (the original pacer, [`after_present`]);
+//!   - Camera Shake -> `camera::shake::set_option` (read at the next shake start).
+//! - **Window rows** ([`Live::window_rows`], every frame before the swap image is acquired):
+//!   - Vertical Sync -> the surface's present mode (`AutoVsync` / `AutoNoVsync`), reconciled on the current surface;
+//!     `D2R_CLIENT_PRESENT_MODE` (clientload's knob) wins when set;
+//!   - Display Mode -> the window's borderless fullscreen, live on a DX12 world device or while the window is
+//!     resizable (no world on Vulkan); on a Vulkan world (the swap chain is held at the open extent) the row
+//!     applies at the next start ([`start_fullscreen`]);
+//!   - the VRAM Usage bar, while the options window is open (`vram_tracking`, the viewer's numbers: the process's local use
+//!     over the adapter's budget, HOST POLICY).
+//! - **Frame pacing** ([`pacing`], the window's redraw timer): with VSync on the client keeps its refresh-rate redraws;
+//!   with VSync off it redraws at once and the Framerate Cap paces (0 = uncapped). `D2R_CLIENT_FRAME_PACING=0`
+//!   still turns the timer off.
+//!
+//! Off switch: [`LIVE_ENV`] (`D2R_CLIENT_LIVE_OPTIONS=0`): none of the above; the window presents with AutoVsync
+//! and paces to the refresh rate as before.
+use std::time::Duration;
+
+use d2r_ui::options::store;
+use d2r_ui::overlay::{Overlay, Screen};
+
+/// The rows of this module (module note).
+pub const LIVE_ENV: &str = "D2R_CLIENT_LIVE_OPTIONS";
+
+pub fn enabled() -> bool {
+    super::switch_on(LIVE_ENV) && super::switch_on(super::OPTIONS_ENV)
+}
+
+/// The (stored, live) pair of one row at its last sync.
+type Seen = Option<(i64, i64)>;
+
+/// What a row does this frame ([`step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// call the owner's setter with the stored value
+    Set(i64),
+    /// the owner changed by itself: write its value to the store in RAM (saved only by Apply)
+    Store(i64),
+    Keep,
+}
+
+/// The viewer's live-row rule (module note). `env_start`: this run's own variable set the start value.
+pub fn step(last: Seen, stored: i64, live: i64, env_start: bool) -> Step {
+    match last {
+        None if stored != live && !env_start => Step::Set(stored),
+        Some((st, _)) if st != stored => Step::Set(stored),
+        Some((_, lv)) if lv != live && live != stored => Step::Store(live),
+        _ => Step::Keep,
+    }
+}
+
+/// The per-window state of the live rows.
+#[derive(Default)]
+#[cfg_attr(not(feature = "world"), allow(dead_code))] // the world rows and the VRAM bar need the world host
+pub struct Live {
+    rows: [Seen; ROWS],
+    vsync: Option<bool>,
+    window: Option<bool>,
+    /// Cached DX12 backend check so `device.adapter_info()` is not queried every frame.
+    dx12_backend: Option<bool>,
+    frames: u64,
+    vram_logged: Option<u32>,
+}
+
+/// Store rows ([`Live::store_rows`]): Shadow Quality, Sharpening, Brightness, Color Blind Mode, Color Blind
+/// Strength, Framerate Cap, Camera Shake.
+const ROWS: usize = 7;
+
+/// One store row: its store value, its owner's value, the owner's setter, and the store write for an owner change.
+#[cfg(feature = "world")]
+struct Row {
+    label: &'static str,
+    env: &'static str,
+    read: fn(&store::Store) -> i64,
+    write: fn(&mut store::Store, i64),
+    live: fn() -> i64,
+    set: fn(i64),
+}
+
+#[cfg(feature = "world")]
+fn rows() -> [Row; ROWS] {
+    use d2r_render::{camera::shake, display_calibration as cal, framecap, map_display, map_shadows};
+    use store::{gameplay, video};
+    [
+        Row {
+            label: "Shadow Quality",
+            env: "D2R_SHADOW_QUALITY",
+            read: |s| s.get(video::ids::SHADOW_QUALITY).as_str().and_then(video::shadow_level).unwrap_or(map_shadows::SHADOW_QUALITY_DEFAULT) as i64,
+            write: |s, l| {
+                if let Some(w) = video::shadow_word(l as u32) {
+                    s.set(video::ids::SHADOW_QUALITY, w.into());
+                }
+            },
+            live: || map_shadows::shadow_quality() as i64,
+            set: |l| {
+                if let Err(e) = map_shadows::set_shadow_quality(l as u32) {
+                    eprintln!("d2r-client options: Shadow Quality {l} refused: {e}");
+                }
+            },
+        },
+        Row {
+            label: "Sharpening",
+            env: "D2R_SHARPENING",
+            read: |s| s.get_i64(video::ids::SHARPENING),
+            write: |s, v| {
+                s.set(video::ids::SHARPENING, v.into());
+            },
+            live: || map_display::sharpening_setting() as i64,
+            set: |v| map_display::set_sharpening(v.clamp(0, 100) as u32),
+        },
+        Row {
+            label: "Brightness (GammaHD)",
+            env: "D2R_GAMMA_HD",
+            read: |s| s.get_i64(video::ids::GAMMA_HD),
+            write: |s, v| {
+                s.set(video::ids::GAMMA_HD, v.into());
+            },
+            live: || cal::current().gamma_hd as i64,
+            set: |v| cal::set_gamma_hd(v as i32),
+        },
+        Row {
+            label: "Color Blind Mode",
+            env: "D2R_COLOR_BLIND_MODE",
+            read: |s| s.get(gameplay::ids::COLOR_BLIND_MODE).as_str().and_then(|w| gameplay::COLOR_BLIND_MODE.iter().position(|m| *m == w)).unwrap_or(0) as i64,
+            write: |s, v| {
+                if let Some(w) = gameplay::COLOR_BLIND_MODE.get(v.max(0) as usize) {
+                    s.set(gameplay::ids::COLOR_BLIND_MODE, (*w).into());
+                }
+            },
+            live: || cal::current().mode as i64,
+            set: |v| cal::set_mode(v.clamp(0, cal::MODE_MAX as i64) as u8),
+        },
+        Row {
+            label: "Color Blind Strength",
+            env: "D2R_COLOR_BLIND_STRENGTH",
+            read: |s| s.get_i64(gameplay::ids::COLOR_BLIND_STRENGTH),
+            write: |s, v| {
+                s.set(gameplay::ids::COLOR_BLIND_STRENGTH, v.into());
+            },
+            live: || cal::current().strength as i64,
+            set: |v| cal::set_strength(v as i32),
+        },
+        Row {
+            label: "Framerate Cap",
+            env: "D2R_FRAMECAP",
+            read: |s| s.get_i64(video::ids::FRAMERATE_CAP),
+            write: |s, v| {
+                s.set(video::ids::FRAMERATE_CAP, v.into());
+            },
+            live: || framecap::viewer::value() as i64,
+            set: |v| framecap::viewer::set(v as i32),
+        },
+        Row {
+            label: "Camera Shake",
+            env: "",
+            read: |s| s.get_bool(gameplay::ids::CAMERA_SHAKE) as i64,
+            write: |s, v| {
+                s.set(gameplay::ids::CAMERA_SHAKE, (v != 0).into());
+            },
+            live: || shake::option() as i64,
+            set: |v| shake::set_option(v != 0),
+        },
+    ]
+}
+
+impl Live {
+    /// The window presents without vertical sync (the HUD's frame line).
+    pub fn vsync_off(&self) -> bool {
+        self.vsync == Some(false)
+    }
+
+    /// The store rows (module note), every window frame.
+    #[cfg(feature = "world")]
+    pub fn store_rows(&mut self, s: &store::Shared) {
+        if !enabled() {
+            return;
+        }
+        let Ok(mut s) = s.write() else { return };
+        static ROW_ENV_START: std::sync::OnceLock<[bool; ROWS]> = std::sync::OnceLock::new();
+        let env_starts = *ROW_ENV_START.get_or_init(|| {
+            let mut flags = [false; ROWS];
+            for (i, row) in rows().iter().enumerate() {
+                flags[i] = !row.env.is_empty() && std::env::var_os(row.env).is_some_and(|_| !exported(row.env));
+            }
+            flags
+        });
+        for (i, row) in rows().iter().enumerate() {
+            let (stored, live) = ((row.read)(&s), (row.live)());
+            let env_start = env_starts[i];
+            let live = match step(self.rows[i], stored, live, env_start) {
+                Step::Set(v) => {
+                    (row.set)(v);
+                    println!("d2r-client options: {} {v} (live)", row.label);
+                    v
+                }
+                Step::Store(v) => {
+                    (row.write)(&mut s, v);
+                    v
+                }
+                Step::Keep => live,
+            };
+            self.rows[i] = Some(((row.read)(&s), live));
+        }
+    }
+
+    #[cfg(not(feature = "world"))]
+    pub fn store_rows(&mut self, _: &store::Shared) {}
+
+    /// The window rows (module note), before the frame's swap image is acquired. Returns whether the surface was
+    /// reconfigured.
+    pub fn window_rows(&mut self, o: &mut Overlay, window: &winit::window::Window, surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &mut wgpu::SurfaceConfiguration) -> bool {
+        self.frames += 1;
+        if !enabled() {
+            return false;
+        }
+        let (vsync, fullscreen) = {
+            let s = o.options.store.read().unwrap_or_else(|e| e.into_inner());
+            (s.get_bool(store::video::ids::VSYNC), s.get(store::video::ids::WINDOW_MODE).as_str() == Some("fullscreen"))
+        };
+        let reconfigured = sync_vsync(
+            &mut self.vsync,
+            vsync,
+            present_mode_overridden(),
+            config.present_mode,
+            |mode| {
+                config.present_mode = mode;
+                crate::surface::configure(surface, device, config);
+            },
+        );
+        let dx12 = *self.dx12_backend.get_or_insert_with(|| device.adapter_info().backend == wgpu::Backend::Dx12);
+        let live_ok = dx12 || window.is_resizable();
+        store::video::set_window_live(live_ok);
+        let shown = window.fullscreen().is_some();
+        if self.window != Some(fullscreen) {
+            if live_ok && shown != fullscreen {
+                window.set_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+                println!("d2r-client options: Display Mode {} (live)", if fullscreen { "fullscreen" } else { "windowed" });
+            } else if shown != fullscreen {
+                println!("d2r-client options: Display Mode {} applies at the next start (the world's swap chain keeps its extent on this backend)", if fullscreen { "fullscreen" } else { "windowed" });
+            }
+            self.window = Some(fullscreen);
+        }
+        self.vram(o, device);
+        reconfigured
+    }
+
+    /// The VRAM Usage bar while the options window is open: every 30 frames (the query is cached by vram_tracking).
+    #[cfg(feature = "world")]
+    fn vram(&mut self, o: &mut Overlay, device: &wgpu::Device) {
+        if o.screen != Screen::Options || (o.options.vram.is_some() && self.frames % 30 != 1) {
+            return;
+        }
+        use d2r_render::vram_tracking;
+        let bar = vram_tracking::query_bar_for(vram_tracking::adapter_key(device, &device.adapter_info()));
+        o.options.vram = bar.map(|b| d2r_ui::options::VramBar { used: b.usage, total: b.total, budget: b.budget });
+        let pct = (d2r_ui::options::vram_fill(o.options.vram).0 * 100.).round() as u32;
+        if let Some(b) = bar.filter(|_| self.vram_logged != Some(pct)) {
+            let gb = |x: u64| x as f64 / (1u64 << 30) as f64;
+            println!("d2r-client options: VRAM Usage row {:.1} / {:.1} GB = {pct}%, budget {:.1} GB (vram900 process local use, HOST POLICY)", gb(b.usage), gb(b.total), gb(b.budget));
+            self.vram_logged = Some(pct);
+        }
+    }
+
+    #[cfg(not(feature = "world"))]
+    fn vram(&mut self, _: &mut Overlay, _: &wgpu::Device) {
+        let _ = Screen::Options;
+    }
+}
+
+/// A variable the client exported from the store at its start (`boot::early_exports`) is not the run's own.
+#[cfg(feature = "world")]
+fn exported(var: &str) -> bool {
+    super::boot::exported_vars().iter().any(|v| v == var)
+}
+
+/// The present mode of the Vertical Sync row.
+pub fn present_mode(vsync: bool) -> wgpu::PresentMode {
+    if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync }
+}
+
+fn sync_vsync(
+    last_vsync: &mut Option<bool>,
+    vsync: bool,
+    present_mode_overridden: bool,
+    current_mode: wgpu::PresentMode,
+    configure: impl FnOnce(wgpu::PresentMode),
+) -> bool {
+    if present_mode_overridden {
+        return false;
+    }
+
+    // The UI can outlive a surface. Reconcile against the current configuration before acquire.
+    let mode = present_mode(vsync);
+    let reconfigured = current_mode != mode;
+    if reconfigured {
+        configure(mode);
+    }
+
+    if *last_vsync != Some(vsync) {
+        if last_vsync.is_some() || !vsync {
+            println!(
+                "d2r-client options: Vertical Sync {} (present mode {mode:?}, live)",
+                if vsync { "on" } else { "off" }
+            );
+        }
+        *last_vsync = Some(vsync);
+    }
+    reconfigured
+}
+
+/// Redraw immediately when VSync is off or a non-VSync `D2R_CLIENT_PRESENT_MODE`
+/// (`immediate` / `mailbox` / `novsync`) is selected, instead of sleeping for `self.frame_period`
+/// on every `RedrawRequested` (`D2R_UNCAPPED_REDRAW=0`: former pacing).
+pub fn uncapped_redraw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_UNCAPPED_REDRAW").map_or(true, |v| v.trim() != "0"))
+}
+
+fn present_mode_env() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| std::env::var("D2R_CLIENT_PRESENT_MODE").ok()).as_deref()
+}
+
+fn present_mode_overridden() -> bool {
+    present_mode_env().is_some()
+}
+
+/// The window's redraw period (module note): `refresh` with VSync on (or this module off, or a build without the
+/// framerate pacer), else zero (the Framerate Cap paces after the present).
+pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
+    if uncapped_redraw_on()
+        && matches!(
+            present_mode_env(),
+            Some("immediate" | "mailbox" | "novsync")
+        )
+    {
+        return Duration::ZERO;
+    }
+    if !enabled() || !cfg!(feature = "world") || present_mode_overridden() {
+        return refresh;
+    }
+    let vsync = s.read().map_or(true, |s| s.get_bool(store::video::ids::VSYNC));
+    if vsync { refresh } else { Duration::ZERO }
+}
+
+/// After the window's present: the Framerate Cap's original pacer (`framecap::viewer::after_present`; off with
+/// `D2R_FRAMECAP=0`).
+pub fn after_present() {
+    #[cfg(feature = "world")]
+    if enabled() {
+        d2r_render::framecap::viewer::after_present();
+    }
+}
+
+/// The window's start state of Display Mode (`presentation::window` window attributes, clientui HOOK): the
+/// stored mode as a borderless fullscreen window.
+pub fn start_fullscreen() -> Option<winit::window::Fullscreen> {
+    if !enabled() {
+        return None;
+    }
+    let s = store::Store::load(Box::new(store::file::FileBackend::user()), |k| std::env::var(k).ok());
+    (s.get(store::video::ids::WINDOW_MODE).as_str() == Some("fullscreen")).then(|| {
+        println!("d2r-client options file: Display Mode fullscreen (borderless) at the start");
+        winit::window::Fullscreen::Borderless(None)
+    })
+}
+
+/// Camera Zoom (`F`) projection sync & rejoin reset (`D2R_ZOOM_POLISH=0` disables).
+pub fn zoom_polish_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_ZOOM_POLISH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Current live camera zoom scale (`1.0` when unzoomed or disabled, up to `2.25` when zoomed in).
+pub fn camera_zoom_scale() -> f32 {
+    #[cfg(feature = "world")]
+    {
+        if enabled() && zoom_polish_on() {
+            return d2r_render::camera::zoom::viewer::zoom().max(1.0);
+        }
+    }
+    1.0
+}
+
+/// Reset live camera zoom cleanly to `1.0x` on Save & Exit / rejoin.
+pub fn reset_zoom() {
+    #[cfg(feature = "world")]
+    if zoom_polish_on() {
+        d2r_render::camera::zoom::viewer::reset();
+    }
+}
+
+/// The game's Zoom command (`zoom`, game key `Cfgzoom`) on the world host's camera (`camera::zoom`): a press
+/// toggles the zoom (a tap, the original key's short press). Returns whether it ran.
+pub fn zoom_command() -> bool {
+    #[cfg(feature = "world")]
+    {
+        if !enabled() {
+            return false;
+        }
+        d2r_render::camera::zoom::viewer::press();
+        d2r_render::camera::zoom::viewer::release();
+        true
+    }
+    #[cfg(not(feature = "world"))]
+    false
+}
+
+/// True when `Show Clock` is enabled and no overlay menu covers the HUD.
+pub fn clock_enabled(o: &Overlay) -> bool {
+    super::switch_on(super::OPTIONS_ENV)
+        && o.screen == Screen::Closed
+        && o.options.store.read().is_ok_and(|s| s.get_bool(store::gameplay::ids::SHOW_CLOCK))
+}
+
+/// Show Clock while no screen is open: the overlay's own clock (`d2r_ui::hud::clock`, the HUD Warnings place),
+/// drawn over the game HUD (`presentation::window` draw, clientui HOOK).
+pub fn clock(o: &mut Overlay, dt: f32, w: u32, h: u32) -> Option<d2r_ui::overlay::FrameOut> {
+    if !clock_enabled(o) {
+        return None;
+    }
+    let idle = d2r_ui::ui::Input { cursor: [-1., -1.], down: false, pressed: false, released: false, wheel: 0, dt };
+    Some(o.frame(&idle, w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{store, sync_vsync};
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Immediate, Mailbox};
+
+    #[test]
+    fn vsync_reconciles_replaced_surfaces_and_respects_override() {
+        let id = store::video::ids::VSYNC;
+        let mut options = store::Store::memory();
+        assert!(!options.get_bool(id));
+        let applied = options.snapshot();
+        let mut last_vsync = None;
+        let mut check = |label,
+                         options: &store::Store,
+                         mut current,
+                         overridden,
+                         expected: (wgpu::PresentMode, bool, Option<bool>)| {
+            let (expected_mode, expected_configure, expected_vsync) = expected;
+            let mut configured = None;
+            let reconfigured = sync_vsync(&mut last_vsync, options.get_bool(id), overridden, current, |mode| {
+                current = mode;
+                configured = Some(mode);
+            });
+            assert_eq!(reconfigured, expected_configure, "{label}");
+            assert_eq!(configured, expected_configure.then_some(expected_mode), "{label}");
+            assert_eq!((current, last_vsync), (expected_mode, expected_vsync), "{label}");
+            current
+        };
+
+        let apply_off = (AutoNoVsync, true, Some(false));
+        let keep_off = (AutoNoVsync, false, Some(false));
+        check("override at startup", &options, Mailbox, true, (Mailbox, false, None));
+        let loading = check("first loading frame", &options, AutoVsync, false, apply_off);
+        check("steady loading frame", &options, loading, false, keep_off);
+
+        let mut world = loading;
+        for transition in [
+            "world adoption",
+            "loading surface on reopen",
+            "world adoption after reopen",
+        ] {
+            world = check(transition, &options, AutoVsync, false, apply_off);
+            check("steady after replacement", &options, world, false, keep_off);
+        }
+
+        options.set(id, true.into());
+        check("preview On", &options, world, false, (AutoVsync, true, Some(true)));
+        let keep_on = (AutoVsync, false, Some(true));
+        let replacement = check("already-correct replacement", &options, AutoVsync, false, keep_on);
+        options.restore(&applied);
+        let replacement = check("discard to Off", &options, replacement, false, apply_off);
+        check("steady after discard", &options, replacement, false, keep_off);
+
+        options.set(id, true.into());
+        let keep_override = (Immediate, false, Some(false));
+        check("override across a store edit", &options, Immediate, true, keep_override);
+    }
+}
