@@ -900,7 +900,7 @@ impl Eval<'_> {
             },
             "mana" => mana() >> 8,
             "usmc" => mana(),
-            "mps" => if l > 0 { (((25 * row.mana + (l - 1) * row.lvlmana) / 2) << row.manashift) >> 8 } else { 0 },
+            "mps" => if l > 0 { ((25 * (row.mana + (l - 1) * row.lvlmana) / 2) << row.manashift) >> 8 } else { 0 },
             "mair" => {
                 // Levitate's skilldesc requests Item Requirements Mastery at the displayed rank.
                 let formula = row.passives.iter()
