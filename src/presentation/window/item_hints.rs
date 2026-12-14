@@ -300,8 +300,14 @@ impl StashEquip {
                 return None;
             }
             // A restore can replace the cursor snapshot before the window reads it.
-            // A new arrival of this same item distinguishes that from waiting for Unequip.
-            let arrival = |s: &Snapshot| s.hand_arrivals.into_iter().flatten().find(|&(id, _)| id == item.id);
+            // A new arrival of this same item in any equipped slot distinguishes that from waiting for Unequip.
+            let arrival = |s: &Snapshot| {
+                s.equip_arrivals
+                    .into_iter()
+                    .flatten()
+                    .find(|&(id, _)| id == item.id)
+                    .or_else(|| s.hand_arrivals.into_iter().flatten().find(|&(id, _)| id == item.id))
+            };
             if arrival(previous).zip(arrival(next)).is_some_and(|(a, b)| a != b) {
                 return None;
             }
@@ -944,5 +950,30 @@ mod tests {
         q.start(Some(Follow::BeltDrop { item_id: 40 }), t0);
         assert_eq!(q.poll(None, Some(&bare), t0 + FOLLOW_TIMEOUT + Duration::from_millis(1)), None);
         assert_eq!(q.follow, None);
+    }
+
+    #[test]
+    fn stash_equip_helmet_retires_after_coalesced_restore() {
+        let mut tables = Tables::default();
+        tables.insert_equip_body_locs_for_test("cap", vec![body_loc::HEAD]);
+        let worn = item(20, [2, 2], Location::Equipment(body_loc::HEAD), "cap");
+        let stashed = item(21, [2, 2], Location::Bag { column: 0, row: 0 }, "cap");
+        let full_bag = InventoryView { size: [2, 2], items: vec![worn.clone(), item(50, [2, 2], Location::Bag { column: 0, row: 0 }, "rin")] };
+        let stash = StashView { size: [4, 4], items: vec![stashed.clone()], opened: 7, ..Default::default() };
+        let plan = shift_equip_from_stash(&stashed, &stash, &full_bag, &tables, false).unwrap();
+        let mut before = Snapshot { stash: Some(stash.clone().into()), ..frame(full_bag.clone(), None) };
+        before.equip_arrivals[usize::from(body_loc::HEAD - 1)] = Some((20, 1));
+        let mut restored = before.clone();
+        restored.equip_arrivals[usize::from(body_loc::HEAD - 1)] = Some((20, 2));
+
+        let mut quick = Quick::default();
+        let now = Instant::now();
+        quick.start(plan.follow, now);
+        // Unchanged arrival while waiting for Unequip keeps the follow-up alive.
+        assert_eq!(update(&mut quick, &before, &before, now), None);
+        assert!(quick.follow.is_some());
+        // Coalesced restore bumps the Head slot arrival and immediately retires the follow-up so Shift retry works.
+        assert_eq!(update(&mut quick, &before, &restored, now), None);
+        assert!(quick.follow.is_none());
     }
 }

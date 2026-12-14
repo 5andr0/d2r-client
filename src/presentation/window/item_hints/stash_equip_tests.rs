@@ -118,6 +118,7 @@ impl Game {
         let cursor = self.guard.cursor();
         Snapshot {
             hand_arrivals: inventory.hand_arrivals(&self.items),
+            equip_arrivals: inventory.equip_arrivals(&self.items),
             stash_unequip_refusal: self.guard.stash_unequip_refusal(),
             inventory: Some(inventory), stash: Some(stash.into()), stash_clicks: Some(offers),
             bag_move_births: Some(births), bag_belt_cursor_empty: cursor == Cursor::Empty,

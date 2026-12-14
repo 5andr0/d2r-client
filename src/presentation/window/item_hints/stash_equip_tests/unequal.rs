@@ -299,3 +299,67 @@ fn installed_full_bag_retries_after_coalesced_restore_but_waits_before_receipt()
     assert_shield(&equipped, NEW, TOWER, ARM);
     assert_quiet(&mut g, equipped);
 }
+
+#[test]
+#[ignore = "requires installed English item tables and panel layouts"]
+fn installed_full_bag_helmet_retries_after_coalesced_restore() {
+    const HEAD_LOC: Location = Location::Equipment(body_loc::HEAD);
+    const HEAD: StashPlace = StashPlace::Inventory(HEAD_LOC);
+    let head_equipped = |id: u32| {
+        packet(
+            id,
+            b"cap ",
+            ItemAction::Equip,
+            ItemMode::Equip,
+            ItemLocation::Stored { body_loc: WireLoc::Head, x: 0, y: 0, page: None },
+        )
+    };
+    let mut g = Game::with_pair(head_equipped(WORN), put(NEW, b"cap ", 0, 0, InvPage::Stash));
+    let before = g.snapshot();
+    assert_eq!(bag_cell_for(before.inventory.as_deref().unwrap(), [1, 1], &[], None), None);
+    assert_eq!(stash_cell_for(before.stash.as_deref().unwrap(), BUCKLER), Some([2, 4]));
+    g.hover(&before, true);
+
+    let first = stash_move(WORN, HEAD, SPACE);
+    let unequip = ItemCommand::UnequipToCursor { loc: BodyLoc::Head };
+    let lift = || packet(WORN, b"cap ", ItemAction::Unequip, ItemMode::OnCursor, stored(0, 0, None));
+    let place = ItemCommand::PlaceCursorItem { item: ItemGuid(WORN), cell: GridCell { x: 2, y: 4 }, page: StoragePage::Stash };
+    let original = g.items.equip_arrival(WORN).unwrap();
+
+    let press = g.shift_click(&[first]);
+    let pending = g.app.ui.as_ref().unwrap().quick.follow.unwrap();
+    assert_eq!(g.dispatch(press[0]), unequip);
+
+    // Coalesced restore on the Head slot: cursor lift + refusal + restore back onto Head before window reads snapshot.
+    let lifted = g.receive(lift());
+    assert_eq!((lifted.send, lifted.report), (Some(place), None));
+    assert_eq!(g.items.equip_arrival(WORN), None);
+    let held = g.snapshot();
+    g.publisher.publish(held);
+    let refused = g.guard.on_event_message(EVENT_CANT_DO_THAT, &g.items, 1);
+    let restore = ItemCommand::EquipCursorItem { item: ItemGuid(WORN), loc: BodyLoc::Head };
+    assert_eq!((refused.send, refused.report), (Some(restore), None));
+    let done = finish_move(&mut g, head_equipped(WORN), first);
+    assert!(g.items.equip_arrival(WORN).unwrap() > original);
+    g.publisher.publish(done);
+    g.app.read_snapshot();
+    assert!(g.app.ui.as_ref().unwrap().quick.follow.is_none(), "restored helmet must retire follow-up before polling");
+    assert_eq!(g.draw(), []);
+    assert!(pending.1.elapsed() < FOLLOW_TIMEOUT);
+
+    // Immediate Shift retry must emit MoveStashItem for the helmet from Equipment(1) to stash (2, 4) and finish the swap.
+    let retry = g.shift_click(&[first]);
+    assert_eq!(g.dispatch(retry[0]), unequip);
+    assert_eq!(g.receive(lift()).send, Some(place));
+    let placed = finish_move(&mut g, put(WORN, b"cap ", 2, 4, InvPage::Stash), first);
+    g.accept(placed);
+    let second = stash_move(NEW, SOURCE, HEAD);
+    assert_eq!(g.draw(), [second]);
+    assert_eq!(g.dispatch(second), ItemCommand::PickUpStoredItem { item: ItemGuid(NEW) });
+    let picked = g.receive(packet(NEW, b"cap ", ItemAction::RemoveFromContainer, ItemMode::OnCursor, stored(0, 0, Some(InvPage::Stash))));
+    assert_eq!(picked.send, Some(ItemCommand::EquipCursorItem { item: ItemGuid(NEW), loc: BodyLoc::Head }));
+    let swapped = finish_move(&mut g, head_equipped(NEW), second);
+    assert!(swapped.inventory.as_ref().unwrap().items.iter().any(|i| i.id == NEW && i.location == HEAD_LOC));
+    assert!(swapped.stash.as_ref().unwrap().items.iter().any(|i| i.id == WORN && i.location == (Location::Bag { column: 2, row: 4 })));
+    assert_quiet(&mut g, swapped);
+}

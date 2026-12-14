@@ -116,6 +116,8 @@ pub struct Snapshot {
     pub inventory: Option<Arc<InventoryView>>,
     /// Item ID and arrival in each occupied hand, retained across coalesced window updates.
     pub hand_arrivals: [Option<(u32, u64)>; 2],
+    /// Item ID and arrival in each occupied body location (1..=10), retained across coalesced window updates.
+    pub equip_arrivals: [Option<(u32, u64)>; 10],
     /// Latest rejected stash unequip, even when both panels are unchanged.
     pub stash_unequip_refusal: Option<(u64, u32, d2r_ui::stash_panel::StashMove)>,
     /// Births of the locally owned bag items in this connected frame.
@@ -789,6 +791,18 @@ impl InventoryView {
             .filter(|i| matches!(i.location, Location::Equipment(body_loc::RIGHT_ARM | body_loc::LEFT_ARM)))
             .filter_map(|i| items.hand_arrival(i.id).map(|arrival| (i.id, arrival)));
         [hands.next(), hands.next()]
+    }
+
+    pub fn equip_arrivals(&self, items: &crate::live_items::LiveItems) -> [Option<(u32, u64)>; 10] {
+        let mut slots = [None; 10];
+        for item in &self.items {
+            if let Location::Equipment(loc @ 1..=10) = item.location
+                && let Some(arrival) = items.equip_arrival(item.id)
+            {
+                slots[(loc - 1) as usize] = Some((item.id, arrival));
+            }
+        }
+        slots
     }
 }
 
@@ -1938,6 +1952,7 @@ pub fn offline_snapshot() -> Snapshot {
         stat_point_offers: [None; 4],
         inventory: Some(Arc::new(InventoryView { size: [10, 4], items })),
         hand_arrivals: [None; 2],
+        equip_arrivals: [None; 10],
         stash_unequip_refusal: None,
         bag_belt_cursor_empty: false,
         bag_move_births: None,

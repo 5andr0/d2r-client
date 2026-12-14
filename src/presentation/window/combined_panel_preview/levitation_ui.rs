@@ -299,6 +299,7 @@ fn levitation_card_and_equip(build: u32) {
             expansion: Some(true),
             belt: Some(belt),
             hand_arrivals: inventory.hand_arrivals(&world.items),
+            equip_arrivals: inventory.equip_arrivals(&world.items),
             inventory: Some(inventory),
             item_requirements: Some(requirements),
             bag_move_births: Some(Arc::from([birth])),

@@ -711,6 +711,8 @@ pub struct LiveItems {
     /// When each item entered a hand (right or left arm) of its holder, from the same counter as
     /// `arrival_seq`; [`LiveItems::hand_arrival`].
     hand_arrivals: HashMap<u32, u64>,
+    /// When each item entered any equipped body location (1..=10), from `arrival_seq`; [`LiveItems::equip_arrival`].
+    equip_arrivals: HashMap<u32, u64>,
     view: Option<(u64, Arc<InventoryView>)>,
     belt_view: Option<(u64, Arc<BeltView>)>,
     ignored: u64,
@@ -779,6 +781,7 @@ impl LiveItems {
             own_gold_drops: Vec::new(),
             arrival_seq: 0,
             hand_arrivals: HashMap::new(),
+            equip_arrivals: HashMap::new(),
             view: None,
             belt_view: None,
             ignored: 0,
@@ -897,6 +900,11 @@ impl LiveItems {
         self.hand_arrivals.get(&id).copied()
     }
 
+    /// Session sequence number for the item's arrival in its current body location (1..=10), or `None` when not worn.
+    pub fn equip_arrival(&self, id: u32) -> Option<u64> {
+        self.equip_arrivals.get(&id).copied()
+    }
+
     /// The retail refusal of a ground pickup with no bag room. The item
     /// plays its drop clip again where it lies (a new ground arrival marked as a held drop, so
     /// [`crate::ground_pick::GroundItemView::fresh_drop`] replays the fall and its label waits for the landing).
@@ -958,10 +966,16 @@ impl LiveItems {
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, item: LiveItem) {
         // In insertion order, like a packet.
-        if matches!(item.place, Place::Equipped(4 | 5)) {
+        if let Place::Equipped(loc @ 1..=10) = item.place {
             self.arrival_seq += 1;
-            self.hand_arrivals.insert(item.id, self.arrival_seq);
+            self.equip_arrivals.insert(item.id, self.arrival_seq);
+            if matches!(loc, 4 | 5) {
+                self.hand_arrivals.insert(item.id, self.arrival_seq);
+            } else {
+                self.hand_arrivals.remove(&item.id);
+            }
         } else {
+            self.equip_arrivals.remove(&item.id);
             self.hand_arrivals.remove(&item.id);
         }
         self.items.insert(item.id, item);
@@ -1435,15 +1449,25 @@ impl LiveItems {
             self.ground_arrivals.remove(&id);
             self.held_drops.remove(&id);
         }
-        // The hand arrival order ([`Self::hand_arrival`]). An item that enters a hand, or is
-        // equipped again where an `Unequip` left it, gets a new number; one that leaves the hands loses it.
+        // The equip and hand arrival order ([`Self::equip_arrival`], [`Self::hand_arrival`]). An item that enters
+        // an equipped slot, or is equipped again where an `Unequip` left it, gets a new number; leaving clears it.
         let unequip = |a: ItemAction| matches!(a, ItemAction::Unequip | ItemAction::AutoUnequip);
-        if matches!(place, Place::Equipped(4 | 5)) && !unequip(packet.action) {
-            if from != Some(place) || previous.as_ref().is_some_and(|p| unequip(p.last_action)) || !self.hand_arrivals.contains_key(&id) {
+        if let Place::Equipped(loc @ 1..=10) = place && !unequip(packet.action) {
+            let reentered = from != Some(place) || previous.as_ref().is_some_and(|p| unequip(p.last_action));
+            if reentered || !self.equip_arrivals.contains_key(&id) {
+                self.arrival_seq += 1;
+                self.equip_arrivals.insert(id, self.arrival_seq);
+                if matches!(loc, 4 | 5) {
+                    self.hand_arrivals.insert(id, self.arrival_seq);
+                } else {
+                    self.hand_arrivals.remove(&id);
+                }
+            } else if matches!(loc, 4 | 5) && !self.hand_arrivals.contains_key(&id) {
                 self.arrival_seq += 1;
                 self.hand_arrivals.insert(id, self.arrival_seq);
             }
         } else {
+            self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
         }
         if matches!(place, Place::Ground { .. }) && std::env::var_os("D2R_GROUND_9C_LOG").is_some_and(|v| v == "1") {
@@ -1498,6 +1522,7 @@ impl LiveItems {
             for d in displaced {
                 let Some(moved) = self.items.get_mut(&d) else { continue };
                 moved.place = Place::Cursor;
+                self.equip_arrivals.remove(&d);
                 self.hand_arrivals.remove(&d);
                 moved.last_action = packet.action;
                 let (spawn, code) = (moved.spawn, moved.code.clone());
@@ -1591,6 +1616,7 @@ impl LiveItems {
             self.absolute_item_stats.remove(&id);
             self.ground_arrivals.remove(&id);
             self.held_drops.remove(&id);
+            self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
             self.transitions.push(ItemTransition {
                 id,
@@ -1722,6 +1748,7 @@ impl LiveItems {
         self.absolute_item_stats.clear();
         self.ground_arrivals.clear();
         self.held_drops.clear();
+        self.equip_arrivals.clear();
         self.hand_arrivals.clear();
         self.spilled.clear();
         self.bag_removals.clear();
@@ -1780,10 +1807,16 @@ impl LiveItems {
             last_mode: None,
         });
         // In insertion order, like a packet.
-        if matches!(body, 4 | 5) && !matches!(last_action, ItemAction::Unequip | ItemAction::AutoUnequip) {
+        if (1..=10).contains(&body) && !matches!(last_action, ItemAction::Unequip | ItemAction::AutoUnequip) {
             self.arrival_seq += 1;
-            self.hand_arrivals.insert(id, self.arrival_seq);
+            self.equip_arrivals.insert(id, self.arrival_seq);
+            if matches!(body, 4 | 5) {
+                self.hand_arrivals.insert(id, self.arrival_seq);
+            } else {
+                self.hand_arrivals.remove(&id);
+            }
         } else {
+            self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
         }
         self.revision += 1;

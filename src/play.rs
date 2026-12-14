@@ -9937,6 +9937,7 @@ impl PlayNetwork {
                         hud,
                         stat_point_offers,
                         hand_arrivals: inventory.hand_arrivals(&world.items),
+                        equip_arrivals: inventory.equip_arrivals(&world.items),
                         stash_unequip_refusal,
                         inventory: Some(inventory),
                         bag_belt_cursor_empty: confirmed_cursor == d2_gs::item_commands::Cursor::Empty,

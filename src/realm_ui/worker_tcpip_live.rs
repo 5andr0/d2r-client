@@ -762,6 +762,419 @@ fn live_warm_server_hosts_five_games_in_a_row() {
     assert_eq!(warm.shutdown(Duration::from_secs(30)), server::ShutdownOutcome::Bye(Some(0)));
 }
 
+#[derive(Default)]
+struct SaveBitWriter {
+    bytes: Vec<u8>,
+    bits: usize,
+}
+
+impl SaveBitWriter {
+    fn write(&mut self, value: u32, width: u32) {
+        for bit in 0..width {
+            if self.bits % 8 == 0 {
+                self.bytes.push(0);
+            }
+            if (value >> bit) & 1 != 0 {
+                *self.bytes.last_mut().expect("byte") |= 1 << (self.bits % 8);
+            }
+            self.bits += 1;
+        }
+    }
+}
+
+/// Plain identified normal Cap (`cap `) stored in bag `(x, y)` in v96 format (101).
+fn v96_cap_item(x: u8, y: u8, just_saved: bool) -> Vec<u8> {
+    let mut w = SaveBitWriter::default();
+    let flags = 0x10u32 | if just_saved { 0x0080_0000 } else { 0 };
+    w.write(0x4D4A, 16); // "JM"
+    w.write(flags, 32);
+    w.write(101, 10); // format 101
+    w.write(0, 3); // CONTAINER
+    w.write(0, 4); // body_loc
+    w.write(u32::from(x), 4);
+    w.write(u32::from(y), 4);
+    w.write(1, 3); // PAGE_INVENTORY (0) + 1
+    w.write(u32::from_le_bytes(*b"cap "), 32);
+    w.write(0, 3); // sockets_filled
+    w.write(0x1357_2468, 32); // init_seed
+    w.write(12, 7); // item_level
+    w.write(2, 4); // quality NORMAL
+    w.write(0, 1); // var_inv_gfx
+    w.write(0, 1); // auto_magic
+    w.write(0, 1); // realm
+    w.write(15, 11); // armorclass = 5 + SaveAdd(10)
+    w.write(12, 8); // maxdurability = 12 (SaveBits=8)
+    w.write(12, 9); // durability = 12 (SaveBits=9)
+    w.write(0x1FF, 9); // stat list terminator
+    w.bytes
+}
+
+/// Compact identified Minor Healing Potion (`hp1 `) stored in bag `(x, y)` in v96 format (101).
+fn v96_potion_item(x: u8, y: u8, just_saved: bool) -> Vec<u8> {
+    let mut w = SaveBitWriter::default();
+    let flags = 0x10u32 | 0x0020_0000 | if just_saved { 0x0080_0000 } else { 0 };
+    w.write(0x4D4A, 16); // "JM"
+    w.write(flags, 32);
+    w.write(101, 10);
+    w.write(0, 3);
+    w.write(0, 4);
+    w.write(u32::from(x), 4);
+    w.write(u32::from(y), 4);
+    w.write(1, 3);
+    w.write(u32::from_le_bytes(*b"hp1 "), 32);
+    w.write(0, 1); // realm
+    w.bytes
+}
+
+/// Expansion softcore v96 save in `act` (0 = Act I, 4 = Act V) with custom Normal quest words and carried bag items.
+fn v96_service_save(name: &str, class: u8, act: u8, quest_words: &[(usize, u16)], items: &[Vec<u8>]) -> Vec<u8> {
+    const STATS_OFFSET: usize = 765;
+    const SKILL_COUNT: usize = 30;
+    const LEVEL: u8 = 12;
+    let mut b = vec![0u8; STATS_OFFSET];
+    b[335..345].copy_from_slice(b"Woo!\x06\0\0\0\x2a\x01");
+    for &(word, value) in quest_words {
+        let off = 345 + word * 2;
+        b[off..off + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    b[633..641].copy_from_slice(b"WS\x01\0\0\0\x50\0");
+    for o in [641, 665, 689] {
+        b[o..o + 2].copy_from_slice(&0x0102u16.to_le_bytes());
+    }
+    b[713..717].copy_from_slice(&[0x01, 0x77, 0x34, 0x00]);
+    b.extend_from_slice(b"gf");
+    let mut stats = SaveBitWriter::default();
+    stats.write(6, 9);
+    stats.write(40 << 8, 21);
+    stats.write(7, 9);
+    stats.write(40 << 8, 21);
+    stats.write(12, 9);
+    stats.write(u32::from(LEVEL), 7);
+    stats.write(511, 9);
+    b.extend_from_slice(&stats.bytes);
+    b.extend_from_slice(b"if");
+    b.extend_from_slice(&[0; SKILL_COUNT]);
+    b.extend_from_slice(b"JM");
+    b.extend_from_slice(&(items.len() as u16).to_le_bytes());
+    for item in items {
+        b.extend_from_slice(item);
+    }
+    b.extend_from_slice(b"JM\0\0jfkf\0");
+    b[0..4].copy_from_slice(&[0x55, 0xaa, 0x55, 0xaa]);
+    b[4..8].copy_from_slice(&96u32.to_le_bytes());
+    b[20..20 + name.len()].copy_from_slice(name.as_bytes());
+    b[36] = 0x20;
+    b[40] = class;
+    b[0x2a] = SKILL_COUNT as u8;
+    b[0x2b] = LEVEL;
+    b[0x30..0x34].copy_from_slice(&946_684_800u32.to_le_bytes());
+    b[0xa8] = 0x80 | act;
+    let size = b.len() as u32;
+    b[8..12].copy_from_slice(&size.to_le_bytes());
+    let mut sum = 0u32;
+    for (i, &x) in b.iter().enumerate() {
+        let x = if (12..16).contains(&i) { 0 } else { x };
+        sum = sum.rotate_left(1).wrapping_add(x as u32);
+    }
+    b[12..16].copy_from_slice(&sum.to_le_bytes());
+    b
+}
+
+#[test]
+fn v96_service_save_encodes_just_saved_cap_and_untouched_potion() {
+    let cap = v96_cap_item(0, 0, true);
+    let pot = v96_potion_item(4, 2, true);
+    assert_eq!(&cap[0..2], b"JM");
+    assert_eq!(u32::from_le_bytes(cap[2..6].try_into().unwrap()), 0x0080_0010);
+    assert_eq!(&pot[0..2], b"JM");
+    assert_eq!(u32::from_le_bytes(pot[2..6].try_into().unwrap()), 0x00A0_0010);
+    let save = v96_service_save("ServiceCap", 3, 4, &[(35, 0x8022)], &[cap, pot]);
+    assert_eq!(save[0xa8], 0x84);
+    assert_eq!(u16::from_le_bytes(save[345 + 35 * 2..345 + 35 * 2 + 2].try_into().unwrap()), 0x8022);
+}
+
+/// Connected live verification against `d2-server.exe` across Charsi Imbue, Larzuk AddSockets,
+/// and Anya Personalize on one warm server process:
+/// 1. Confirms a save omitting `JUSTSAVED` (0x00800000) drops initial items on join (reproducing the
+///    synthetic fixture defect).
+/// 2. Confirms valid `JUSTSAVED` saves deliver both initial bag items (`cap ` at (0,0) and untouched
+///    `hp1 ` at (4,2)) on join, execute each NPC service via `ClientWorld` + `Wire` (`0x19`, `0x38`,
+///    `0x58` action 6, `0x30`), return the reworked item (Rare / Socketed / Personalized), preserve
+///    the untouched bag item, and write back the updated save on leave.
+#[test]
+#[ignore = "live: needs D2R_TCPIP_LIVE_SERVER (d2-server.exe) and the installed D2R data"]
+fn live_town_services_preserve_initial_inventory_across_charsi_larzuk_anya() {
+    use crate::live_items::Place;
+    use crate::wire::Wire;
+    use crate::wire::commands::{Refusal, WireCommand};
+    use crate::wire::item_slot::SlotState;
+    use crate::world::ClientWorld;
+    use d2_gs::item_commands::{ItemCommand, ItemGuid};
+    use d2_gs::npc_menu::MenuEntry;
+    use d2_items::items::{ItemFlags, ItemQuality};
+
+    crate::realm_ui::prepare_classic_itemstatcost();
+    let files = d2r_assets::gamefiles::require();
+    let catalog = std::sync::Arc::new(d2r_assets::item_catalog::ItemCatalog::load(
+        &crate::classic_tables::ClassicFiles::new(files),
+        "enUS",
+    ));
+    let mut warm = Warm::new(Spawner(live_config()), LOAD);
+    warm.start();
+    let dir = temp_dir("town-services");
+
+    // Helper to step a connected client and apply every world event to ClientWorld + Wire.
+    let pump = |p: &mut Player, world: &mut ClientWorld, wire: &mut Wire, now_ms: u64, until: &mut dyn FnMut(&ClientWorld, &Wire) -> bool, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if until(world, wire) {
+                return true;
+            }
+            if let Some((event, raw)) = p.poll() {
+                world.apply(&event);
+                if let WorldEvent::Message(ServerMessage::ClearCursor(m)) = &event
+                    && m.unit_type == 0
+                    && Some(m.unit_id) == world.player_id
+                {
+                    world.items.clear_cursor();
+                }
+                wire.session_step(world, &event, &raw, now_ms);
+                if until(world, wire) {
+                    return true;
+                }
+            }
+        }
+        until(world, wire)
+    };
+
+    // 1. Negative control: save missing JUSTSAVED loses initial bag items on join.
+    {
+        let save = v96_service_save("NoSavedBit", 3, 0, &[(3, 0x8006)], &[v96_cap_item(0, 0, false)]);
+        let spec = HostSpec {
+            bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            seats: 1,
+            game: GameSpec { name: "NoSavedBit".into(), difficulty: 0, hardcore: false, classic: false, native_creator: None },
+        };
+        let hosted = warm.host(&spec, &mut |_| {}).expect("host negative control");
+        let address: SocketAddrV4 = hosted.addr.parse().unwrap();
+        let mut p = Player::join(address, "NoSavedBit", 3, &save).expect("join negative control");
+        let mut world = ClientWorld::new("NoSavedBit");
+        world.items = crate::live_items::LiveItems::new(Some(catalog.clone()));
+        let mut wire = Wire::new();
+        let mut loaded = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !loaded {
+            if let Some((event, raw)) = p.poll() {
+                if matches!(event, WorldEvent::LoadComplete) {
+                    loaded = true;
+                }
+                world.apply(&event);
+                wire.session_step(&mut world, &event, &raw, 0);
+            }
+        }
+        assert!(loaded, "negative control reached LoadComplete");
+        assert!(world.items.items().next().is_none(), "save omitting JUSTSAVED loses initial items on join");
+        let _ = p.session.send(Command::Leave);
+        let drain_until = Instant::now() + Duration::from_secs(5);
+        while !p.closed && Instant::now() < drain_until {
+            if let Some((_, raw)) = p.poll() && raw.first() == Some(&0x06) {
+                break;
+            }
+        }
+        assert_eq!(warm.stop_host(&hosted.id, StopPlan::PUBLIC), StopOutcome::Stopped("stopped".into()));
+    }
+
+    // 2. Positive connected verification for Charsi (Act I), Larzuk (Act V), and Anya (Act V).
+    let cases = [
+        ("CharsiCap", 0u8, 154u16, MenuEntry::Imbue, vec![(3usize, 0x8006u16)]),
+        ("LarzukCap", 4u8, 511u16, MenuEntry::AddSockets, vec![(7, 1), (15, 1), (23, 1), (26, 1), (28, 1), (35, 0x8022)]),
+        ("AnyaCap", 4u8, 512u16, MenuEntry::Personalize, vec![(7, 1), (15, 1), (23, 1), (26, 1), (28, 1), (35, 1), (36, 1), (37, 1), (38, 0x8012)]),
+    ];
+
+    for (char_name, act, npc_class, entry, quests) in cases {
+        let save = v96_service_save(
+            char_name,
+            3,
+            act,
+            &quests,
+            &[v96_cap_item(0, 0, true), v96_potion_item(4, 2, true)],
+        );
+        let save_path = dir.join(format!("{char_name}.d2s"));
+        std::fs::write(&save_path, &save).unwrap();
+
+        let spec = HostSpec {
+            bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            seats: 1,
+            game: GameSpec { name: char_name.into(), difficulty: 0, hardcore: false, classic: false, native_creator: None },
+        };
+        let hosted = warm.host(&spec, &mut |_| {}).unwrap_or_else(|e| panic!("host {char_name}: {}", e.message()));
+        let address: SocketAddrV4 = hosted.addr.parse().unwrap();
+        let mut p = Player::join(address, char_name, 3, &save).unwrap_or_else(|e| panic!("join {char_name}: {e}"));
+        let mut world = ClientWorld::new(char_name);
+        world.items = crate::live_items::LiveItems::new(Some(catalog.clone()));
+        let mut wire = Wire::new();
+        wire.item_slot.expansion = true;
+
+        // Wait until LoadComplete (and initial visible NPC for non-Anya cases).
+        let mut loaded = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if loaded && (npc_class == 512 || world.monsters.units().any(|m| m.class.class.0 == npc_class)) {
+                break;
+            }
+            if let Some((event, raw)) = p.poll() {
+                if matches!(event, WorldEvent::LoadComplete) {
+                    loaded = true;
+                }
+                world.apply(&event);
+                wire.session_step(&mut world, &event, &raw, 1000);
+            }
+        }
+        assert!(loaded, "{char_name}: reached LoadComplete");
+
+        // Verify initial inventory survived join intact before any NPC interaction.
+        let cap_id = world
+            .items
+            .items()
+            .find(|i| i.place == Place::Bag { x: 0, y: 0 } && i.code.as_ref().is_some_and(|c| c.as_str().trim() == "cap"))
+            .unwrap_or_else(|| panic!("{char_name}: initial cap missing at bag (0,0)"))
+            .id;
+        let pot_id = world
+            .items
+            .items()
+            .find(|i| i.place == Place::Bag { x: 4, y: 2 } && i.code.as_ref().is_some_and(|c| c.as_str().trim() == "hp1"))
+            .unwrap_or_else(|| panic!("{char_name}: untouched hp1 missing at bag (4,2)"))
+            .id;
+
+        fn run_to(p: &mut Player, world: &mut ClientWorld, wire: &mut Wire, target: d2_gs::d2gs::Position, tol: i32, attempts: usize, step_ms: u64) {
+            for _ in 0..attempts {
+                let Some(pos) = world.position else { break };
+                let dx = i32::from(target.x) - i32::from(pos.x);
+                let dy = i32::from(target.y) - i32::from(pos.y);
+                if dx.abs() <= tol && dy.abs() <= tol {
+                    break;
+                }
+                p.session.send_move(&MoveCommand::Run(target)).expect("run toward target");
+                let wait_until = Instant::now() + Duration::from_millis(step_ms);
+                while Instant::now() < wait_until {
+                    if let Some((event, raw)) = p.poll() {
+                        world.apply(&event);
+                        wire.session_step(world, &event, &raw, 1200);
+                    }
+                    if let Some(cur) = world.position
+                        && (i32::from(target.x) - i32::from(cur.x)).abs() <= tol
+                        && (i32::from(target.y) - i32::from(cur.y)).abs() <= tol
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if npc_class == 512 {
+            // Anya stands in Harrogath's southwest terrace past initial spawn sight range;
+            // step along the open Harrogath walkway past the stair railing, letting each leg settle for 0x96 WalkVerify.
+            for wp in [(5107u16, 5048u16), (5110, 5065), (5110, 5082)] {
+                run_to(&mut p, &mut world, &mut wire, d2_gs::d2gs::Position { x: wp.0, y: wp.1 }, 6, 2, 2600);
+            }
+            let wait_anya = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_anya && !world.monsters.units().any(|m| m.class.class.0 == npc_class) {
+                if let Some((event, raw)) = p.poll() {
+                    world.apply(&event);
+                    wire.session_step(&mut world, &event, &raw, 1250);
+                }
+            }
+        }
+
+        // Locate NPC and run to within 50-subtile menu range if needed (server enforces MENU_RANGE on 0x38).
+        let (npc_id, npc_pos) = world
+            .monsters
+            .units()
+            .find(|m| m.class.class.0 == npc_class)
+            .map(|m| (m.id.0, m.position))
+            .unwrap_or_else(|| panic!("{char_name}: town NPC class {npc_class} not visible"));
+        run_to(&mut p, &mut world, &mut wire, npc_pos, 40, 3, 2400);
+
+        // Lift Cap to cursor via 0x19 and confirm server cursor placement.
+        p.session.send_item(&ItemCommand::PickUpStoredItem { item: ItemGuid(cap_id) }).expect("lift cap");
+        assert!(
+            pump(&mut p, &mut world, &mut wire, 1500, &mut |w, _| w.items.cursor().is_some_and(|c| c.id == cap_id), Duration::from_secs(5)),
+            "{char_name}: cap did not reach server cursor"
+        );
+
+        // Open item service slot through Wire, place Cap, and submit 0x38.
+        wire.on_world(&WorldEvent::Other(0), &[], &crate::wire::Facts { world: &world, now_ms: 1500 });
+        assert!(wire.open_item_service(npc_id, entry), "{char_name}: open_item_service");
+        wire.on_world(&WorldEvent::Other(0), &[], &crate::wire::Facts { world: &world, now_ms: 2000 });
+        assert_eq!(wire.command(&WireCommand::SlotClick, &world), Err(Refusal::Local));
+        assert_eq!(wire.item_slot.view.state, SlotState::Placed);
+        let submit = wire.command(&WireCommand::SlotAccept, &world).unwrap_or_else(|e| panic!("{char_name}: SlotAccept refused: {e:?}"));
+        assert_eq!(wire.item_slot.view.state, SlotState::Waiting);
+        p.session.send_message(&submit).expect("send 0x38 item service");
+
+        // Wait for 0x58 action 6 to close the slot AND the reworked Cap to land back in inventory.
+        assert!(
+            pump(
+                &mut p,
+                &mut world,
+                &mut wire,
+                2200,
+                &mut |w, wr| {
+                    wr.item_slot.view.state == SlotState::Closed
+                        && w.items.cursor().is_none()
+                        && w.items.items().any(|i| {
+                            i.id != cap_id
+                                && matches!(i.place, Place::Bag { .. })
+                                && i.code.as_ref().is_some_and(|c| c.as_str().trim() == "cap")
+                        })
+                },
+                Duration::from_secs(8),
+            ),
+            "{char_name}: service did not return reworked cap and close slot (slot={:?}, cursor={:?}, items={:?})",
+            wire.item_slot.view.state,
+            world.items.cursor().map(|c| c.id),
+            world.items.items().map(|i| (i.id, i.place, i.code.as_ref(), i.quality, i.flags)).collect::<Vec<_>>()
+        );
+        assert_eq!(wire.item_slot.take_npc_close(), Some(npc_id), "{char_name}: 0x30 close owed once");
+        let _ = p.session.send_npc_close(npc_id);
+
+        // Verify the reworked Cap carries the service result and untouched hp1 stayed at (4, 2).
+        let reworked = world
+            .items
+            .items()
+            .find(|i| i.id != cap_id && matches!(i.place, Place::Bag { .. }) && i.code.as_ref().is_some_and(|c| c.as_str().trim() == "cap"))
+            .expect("reworked cap in bag");
+        match entry {
+            MenuEntry::Imbue => assert_eq!(reworked.quality, Some(ItemQuality::Rare), "{char_name}: Charsi must imbue to Rare"),
+            MenuEntry::AddSockets => assert!(reworked.flags.is_some_and(|f| f.has(ItemFlags::SOCKETED)), "{char_name}: Larzuk must add sockets"),
+            MenuEntry::Personalize => assert!(reworked.flags.is_some_and(|f| f.has(ItemFlags::PERSONALIZED)), "{char_name}: Anya must personalize"),
+            _ => unreachable!(),
+        }
+        assert!(
+            world.items.get(pot_id).is_some_and(|i| i.place == Place::Bag { x: 4, y: 2 }),
+            "{char_name}: untouched initial bag item must remain at (4,2)"
+        );
+
+        // Clean leave and verify server returns an updated save image.
+        let sink = open_game::SaveSink::new(save_path.clone());
+        p.session.send(Command::Leave).expect("leave");
+        let drain_until = Instant::now() + Duration::from_secs(10);
+        while !p.closed && Instant::now() < drain_until {
+            let Some((_, raw)) = p.poll() else { continue };
+            sink.frame(&raw);
+            if raw.first() == Some(&0x06) {
+                break;
+            }
+        }
+        sink.end();
+        let report = sink.report();
+        assert!(report.written >= 1 && report.errors.is_empty(), "{char_name}: save writeback {report:?}");
+        assert_eq!(warm.stop_host(&hosted.id, StopPlan::PUBLIC), StopOutcome::Stopped("stopped".into()));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(warm.shutdown(Duration::from_secs(30)), server::ShutdownOutcome::Bye(Some(0)));
+}
+
 #[cfg(all(test, windows, feature = "world"))]
 #[path = "guest_compare.rs"]
 mod guest_compare;

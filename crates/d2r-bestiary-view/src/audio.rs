@@ -6980,15 +6980,14 @@ pub(crate) mod monster_tests {
     }
 
     #[test]
-    #[ignore = "requires original installed Paladin character and sounds"]
+    #[ignore = "requires installed Paladin character and sounds (D2R_GAME_FILES)"]
     fn paladin_aura_installed_onsets() {
         use d2r_render::{classes::{hero_classes, load_hero}, classfx};
 
         let _guard = serial();
-        let game = std::path::PathBuf::from(std::env::var_os("D2R_PALADIN_GAME_FILES").unwrap());
-        d2r_assets::gamefiles::init(game.parent().unwrap()).unwrap();
+        let game = d2r_assets::gamefiles::require();
         let mut audio = Audio::open(Kind::Pull).unwrap();
-        let mut source = d2r_assets::source::ExtractedFolder::new(&game).unwrap();
+        let mut source = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
         let paladin = hero_classes(&mut source).unwrap().into_iter().find(|c| c.code == "pal").unwrap();
         let mut hero = load_hero(&mut source, &paladin).unwrap();
         let mut avatars = Avatars::load(&mut source).unwrap();
@@ -9350,7 +9349,7 @@ sorceress {sorc:?}");
     /// of `D2R_EMIT_SEED` (3101) for the levels in `D2R_EMIT_LEVELS` (`1,2`): the object emitters and the pieces whose
     /// lvlprest file names a river or a bridge, in plan HD units (the walk targets of a recorded hold).
     #[test]
-    #[ignore]
+    #[ignore = "diagnostic seed-plan emitter dump driven by D2R_EMIT_SEED and D2R_EMIT_LEVELS"]
     fn emitters_plan_positions() {
         use d2r_map::generation::seed_world::{level_ref, PlanOptions, SeedGenerator};
         let root = emit_root();
