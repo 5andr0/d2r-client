@@ -154,7 +154,7 @@ impl Realm {
         let mut held = BTreeSet::new();
         let mut rank = None;
         while rank.is_none() && (held.len() as u32) < RANK_LIMIT {
-            let (_, lists) = self.mcp.ladder(ladder_type, held.len() as u16)?;
+            let (_, lists) = self.mcp_mut()?.ladder(ladder_type, held.len() as u16)?;
             let rows = ladder_rows(&lists);
             rank = rows.iter().find(|r| r.name.eq_ignore_ascii_case(&m.character)).map(|r| r.rank);
             let before = held.len();

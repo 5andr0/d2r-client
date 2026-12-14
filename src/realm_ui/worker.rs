@@ -51,6 +51,12 @@ pub const LIST_CAPACITY: u32 = 16;
 const IDLE: Duration = Duration::from_millis(250);
 /// Send BNCS SID_NULL (0x00) every 180 seconds on the chat connection.
 const KEEP_ALIVE: Duration = Duration::from_secs(180);
+/// Delay between `SID_LOGONREALMEX` retries when the realm reports `UNAVAILABLE` (`0x80000001`).
+const REALM_LOGON_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Retry window on post-game return and character reselect while previous game departure commits.
+const REALM_LOGON_RETURN_RETRY_BUDGET: Duration = Duration::from_secs(6);
+/// Retry window on initial sign-in when a prior game seat is still retiring.
+const REALM_LOGON_CONNECT_RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 /// Whether the next SID_NULL is due (`since` = time since the last one). Off: `D2R_REALM_KEEPALIVE=0`.
 fn keep_alive_due(since: Duration) -> bool {
@@ -72,6 +78,80 @@ fn game_unavailable(error: &RealmError) -> bool {
     } | RealmError::Refused {
         step: "game info", code: ms::GAME_INFO_NONE | ms::GAME_LIST_END, ..
     })
+}
+
+fn realm_logon_busy(error: &RealmError) -> bool {
+    matches!(error, RealmError::Refused { step: "realm logon", code: bs::realm_logon::UNAVAILABLE, .. })
+}
+
+/// Wait `delay` before retrying `SID_LOGONREALMEX`, aborting immediately on `Cmd::Quit` or disconnect.
+fn wait_realm_logon_retry(
+    rx: &Receiver<Cmd>,
+    mut later: Option<&mut Vec<Cmd>>,
+    delay: Duration,
+) -> RealmResult<()> {
+    let wake = std::time::Instant::now() + delay;
+    loop {
+        let remaining = wake.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(queue) = later.as_deref_mut() {
+                    queue.clear();
+                    queue.push(Cmd::Quit);
+                }
+                return Err(RealmError::Closed);
+            }
+            Ok(other) => {
+                if let Some(queue) = later.as_deref_mut() {
+                    queue.push(other);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => return Ok(()),
+        }
+    }
+}
+
+/// Retry transient `SID_LOGONREALMEX` `UNAVAILABLE` (`0x80000001`) up to `budget` while pumping BNCS.
+fn retry_realm_logon<S, T>(
+    state: &mut S,
+    rx: &Receiver<Cmd>,
+    mut later: Option<&mut Vec<Cmd>>,
+    budget: Duration,
+    interval: Duration,
+    mut attempt: impl FnMut(&mut S) -> RealmResult<T>,
+    mut pump: impl FnMut(&mut S, Duration) -> RealmResult<()>,
+) -> RealmResult<T> {
+    let deadline = std::time::Instant::now() + budget;
+    let mut retries = 0u32;
+    loop {
+        match attempt(state) {
+            Ok(value) => {
+                if retries > 0 {
+                    eprintln!("realm: realm logon succeeded after {retries} retry attempt(s)");
+                }
+                return Ok(value);
+            }
+            Err(error) if realm_logon_busy(&error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                if retries == 0 {
+                    eprintln!(
+                        "realm: realm logon temporarily unavailable (0x{:08x}); retrying",
+                        bs::realm_logon::UNAVAILABLE
+                    );
+                }
+                retries += 1;
+                wait_realm_logon_retry(rx, later.as_deref_mut(), interval.min(remaining))?;
+                pump(state, Duration::from_millis(10))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -634,7 +714,7 @@ fn at_character_select(state: McpState, opted_in: bool, chosen: bool) -> bool {
 struct Realm {
     config: Config,
     bncs: BncsSession,
-    mcp: McpSession,
+    mcp: Option<McpSession>,
     roster: Vec<Character>,
     zones: Vec<(String, u8)>,
     chosen: Option<(String, u8)>,
@@ -654,6 +734,14 @@ struct Realm {
 }
 
 impl Realm {
+    fn mcp(&self) -> RealmResult<&McpSession> {
+        self.mcp.as_ref().ok_or(RealmError::Closed)
+    }
+
+    fn mcp_mut(&mut self) -> RealmResult<&mut McpSession> {
+        self.mcp.as_mut().ok_or(RealmError::Closed)
+    }
+
     fn connect(server: &str, account: &str, password: String, create_account: bool, classic: ClassicAuth, rx: &Receiver<Cmd>, tx: &Sender<Reply>) -> RealmResult<Self> { // Rx
         let mut config = Config::resolve(server)?;
         config.classic = classic;
@@ -670,44 +758,89 @@ impl Realm {
         // empty; the sign-in goes on.
         let motd = bncs.news(0).ok().and_then(|n| n.entries.into_iter().find(|e| e.timestamp == 0)).map(|e| e.text).unwrap_or_default();
         let _ = tx.send(Reply::Motd(motd));
-        let (mcp, realm, endpoint) = Self::realm_logon(&mut bncs, &config)?;
+        let (mcp, realm, endpoint) = Self::realm_logon(
+            &mut bncs,
+            &config,
+            rx,
+            None,
+            REALM_LOGON_CONNECT_RETRY_BUDGET,
+            REALM_LOGON_RETRY_INTERVAL,
+        )?;
         let preview_acts = RosterActs::new(realm.clone(), endpoint);
-        Ok(Self { config, bncs, mcp, roster: Vec::new(), zones: Vec::new(), chosen: None, game_returns: Default::default(), realm, preview_acts, channel: None, users: Vec::new(), friends_watch: false, lobby: Default::default(), mcp_dropped: false }) // Lobby
+        Ok(Self { config, bncs, mcp: Some(mcp), roster: Vec::new(), zones: Vec::new(), chosen: None, game_returns: Default::default(), realm, preview_acts, channel: None, users: Vec::new(), friends_watch: false, lobby: Default::default(), mcp_dropped: false }) // Lobby
     }
 
-    fn realm_logon(bncs: &mut BncsSession, config: &Config) -> RealmResult<(McpSession, String, SocketAddr)> {
+    fn realm_logon(
+        bncs: &mut BncsSession,
+        config: &Config,
+        rx: &Receiver<Cmd>,
+        later: Option<&mut Vec<Cmd>>,
+        retry_budget: Duration,
+        retry_interval: Duration,
+    ) -> RealmResult<(McpSession, String, SocketAddr)> {
         // the launcher's rule: the first realm the server lists, else realmd's name
         let realm = bncs.query_realms().ok().and_then(|r| r.first().map(|r| r.title.clone())).unwrap_or_else(|| "Local D2".into());
-        let ticket = bncs.logon_realm(&realm)?;
+        let ticket = retry_realm_logon(
+            bncs,
+            rx,
+            later,
+            retry_budget,
+            retry_interval,
+            |bncs| bncs.logon_realm(&realm),
+            |bncs, wait| bncs.pump(wait),
+        )?;
         #[cfg(d2r_private_overlay)]
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker_stmt.rs"));
         Ok((McpSession::connect(&ticket, config)?, realm, ticket.address))
     }
 
-    fn select_again(&mut self) -> RealmResult<Reply> {
-        self.reselect_roster().map(Reply::Characters)
+    fn select_again(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<Reply> {
+        self.reselect_roster(rx, later).map(Reply::Characters)
     }
 
-    fn reselect_roster(&mut self) -> RealmResult<CharacterRows> {
+    fn reselect_roster(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<CharacterRows> {
         if !crate::ruleset::realm_terror_zones() || self.mcp_needs_reopen()? {
-            self.relogon_realm()?;
+            self.relogon_realm(rx, later)?;
         }
         self.chosen = None;
         self.refresh_roster()
     }
 
     /// SID_LOGONREALMEX and a new MCP connection (MCP_STARTUP) on the signed-in Battle.net session.
-    fn relogon_realm(&mut self) -> RealmResult<()> {
+    fn relogon_realm(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<()> {
+        self.relogon_realm_with(rx, later, REALM_LOGON_RETURN_RETRY_BUDGET, REALM_LOGON_RETRY_INTERVAL)
+    }
+
+    fn relogon_realm_with(
+        &mut self,
+        rx: &Receiver<Cmd>,
+        later: &mut Vec<Cmd>,
+        retry_budget: Duration,
+        retry_interval: Duration,
+    ) -> RealmResult<()> {
         self.zones.clear();
-        let (mcp, realm, endpoint) = Self::realm_logon(&mut self.bncs, &self.config)?;
+        // Drop the previous MCP connection before requesting a new realm ticket so a gateway that
+        // allows only one active MCP lease per account can release it before SID_LOGONREALMEX.
+        self.mcp = None;
+        self.mcp_dropped = true;
+        let (mcp, realm, endpoint) = Self::realm_logon(
+            &mut self.bncs,
+            &self.config,
+            rx,
+            Some(later),
+            retry_budget,
+            retry_interval,
+        )?;
         self.preview_acts.reopen(&realm, endpoint);
-        (self.mcp, self.realm) = (mcp, realm);
+        self.mcp = Some(mcp);
+        self.realm = realm;
         self.mcp_dropped = false;
         Ok(())
     }
 
     fn mcp_needs_reopen(&mut self) -> RealmResult<bool> {
-        needs_reopen(self.mcp_dropped, || self.mcp.pump(Duration::from_millis(1)))
+        let dropped = self.mcp_dropped || self.mcp.is_none();
+        needs_reopen(dropped, || self.mcp_mut()?.pump(Duration::from_millis(1)))
     }
 
     /// The realm connection after a game, before the lobby. A PvPGN realm (MadWars, z54b) closed
@@ -716,14 +849,14 @@ impl Realm {
     /// server accepts it and, after the game, queries the realms and logs on to the realm again. HYPOTHESIS: the
     /// 1.14d client does this after every game; this client keeps a live MCP connection (realmd keeps it) and logs
     /// on again only when it was closed: SID_LOGONREALMEX, MCP_STARTUP, then MCP_CHARLOGON of the game's character.
-    fn mcp_after_game(&mut self) -> RealmResult<()> {
+    fn mcp_after_game(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<()> {
         if !self.mcp_needs_reopen()? {
             return Ok(());
         }
         let (hero, _) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("the realm logon after a game requires the game's character".into()))?;
         eprintln!("realm: logging on to the realm again after the game (SID_LOGONREALMEX, MCP_STARTUP, MCP_CHARLOGON {hero})");
-        self.relogon_realm()?;
-        self.mcp.char_logon(&hero)
+        self.relogon_realm(rx, later)?;
+        self.mcp_mut()?.char_logon(&hero)
     }
 
     /// One idle step of the worker: Battle.net and MCP traffic. realm-classic: an MCP close while a game is
@@ -733,9 +866,11 @@ impl Realm {
         if self.mcp_dropped {
             return Ok(());
         }
-        match self.mcp.pump(Duration::from_millis(1)) {
+        let result = self.mcp_mut()?.pump(Duration::from_millis(1));
+        match result {
             Err(e) if session_lost(&e) && self.game_returns.active() => {
                 eprintln!("realm: the realm closed the MCP connection during the game ({e}); the realm logon follows after the game");
+                self.mcp = None;
                 self.mcp_dropped = true;
                 Ok(())
             }
@@ -785,7 +920,7 @@ impl Realm {
         if std::env::var("D2R_REALM_MOTD").is_ok_and(|v| v.trim() == "0") {
             return Ok(());
         }
-        match self.mcp.motd() {
+        match self.mcp_mut()?.motd() {
             Ok(text) => {
                 let _ = tx.send(Reply::RealmMotd(text));
             }
@@ -910,7 +1045,7 @@ impl Realm {
     /// are dropped: PvPGN d2dbs pads each ladder of its ladder file with zeroed entries (`d2ladder_writetofile`
     /// `emptydata`) and its own readers skip an empty `charname` (open-source server code); d2cs sends them as they are.
     fn ladder(&mut self, ladder: LadderChoice, start: u16) -> RealmResult<Reply> {
-        let (_, lists) = self.mcp.ladder(super::mcp_ladder_type(ladder), start)?;
+        let (_, lists) = self.mcp_mut()?.ladder(super::mcp_ladder_type(ladder), start)?;
         Ok(Reply::Ladder { ladder, rows: ladder_rows(&lists) })
     }
 
@@ -920,9 +1055,10 @@ impl Realm {
 
     fn refresh_roster(&mut self) -> RealmResult<CharacterRows> {
         self.zones.clear();
-        let roster = self.mcp.char_list2(LIST_CAPACITY)?;
+        let mcp = self.mcp.as_mut().ok_or(RealmError::Closed)?;
+        let roster = mcp.char_list2(LIST_CAPACITY)?;
         // char_list2 may retry for a larger account. Resolve the final roster before publishing Looks.
-        self.preview_acts.refresh(&roster, crate::ruleset::rust_gateway(), || self.mcp.character_acts())?;
+        self.preview_acts.refresh(&roster, crate::ruleset::rust_gateway(), || mcp.character_acts())?;
         self.roster = roster;
         if crate::ruleset::realm_terror_zones() {
             match self.request_zones() {
@@ -943,7 +1079,7 @@ impl Realm {
     }
 
     fn request_zones(&mut self) -> RealmResult<Vec<ms::TerrorCharacter>> {
-        let nonce = self.mcp.begin_terror_eligibility()?;
+        let nonce = self.mcp_mut()?.begin_terror_eligibility()?;
         let deadline = std::time::Instant::now() + self.config.timeout;
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -952,7 +1088,7 @@ impl Realm {
                     step: "terror zone eligibility",
                 });
             }
-            if let Some(rows) = self.mcp.poll_terror_eligibility(nonce, IDLE.min(remaining))? {
+            if let Some(rows) = self.mcp_mut()?.poll_terror_eligibility(nonce, IDLE.min(remaining))? {
                 return Ok(rows);
             }
             self.bncs.pump(Duration::from_millis(20))?;
@@ -983,18 +1119,22 @@ impl Realm {
     }
 
     fn games(&mut self) -> RealmResult<Reply> {
-        let list = self.mcp.game_list_filtered(lobby_worker::filter_word(self.lobby.difficulty), &self.lobby.search)?; // The Join filter
+        let filter = lobby_worker::filter_word(self.lobby.difficulty);
+        let search = self.lobby.search.clone();
+        let list = self.mcp_mut()?.game_list_filtered(filter, &search)?; // The Join filter
         Ok(Reply::Games(list.into_iter().filter_map(|g| Some(GameRow { name: g.game_name?, players: g.players })).collect()))
     }
 
     fn join_game(&mut self, name: &str, password: &str, destination: ReturnTo, timing: Option<Commit>) -> RealmResult<Reply> {
         let (character, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("game join requires a selected character".into()))?;
         let game = self.game_returns.reserve(destination).ok_or_else(|| RealmError::Protocol("game handoff is unavailable".into()))?;
-        let mut ticket = self.mcp.join_game(name, password)?;
+        let mut ticket = self.mcp_mut()?.join_game(name, password)?;
         let timing = timing.map(Commit::mcp_accepted);
         // HYPOTHESIS: the client leaves chat before SID_NOTIFYJOIN and enters it again after the game
         if let Err(e) = self.leave_chat().and_then(|()| self.bncs.notify_join(name, password)) {
-            self.mcp.left_game();
+            if let Some(mcp) = self.mcp.as_mut() {
+                mcp.left_game();
+            }
             return Err(e);
         }
         if destination == ReturnTo::CharacterSelect {
@@ -1008,7 +1148,14 @@ impl Realm {
         }))
     }
 
-    fn game_ended(&mut self, generation: GameGeneration, confirmed_act: Option<ConfirmedAct>, tx: &Sender<Reply>) -> Option<Reply> {
+    fn game_ended(
+        &mut self,
+        generation: GameGeneration,
+        confirmed_act: Option<ConfirmedAct>,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+        later: &mut Vec<Cmd>,
+    ) -> Option<Reply> {
         let game = self.game_returns.take(generation)?;
         // The worker still owns the character selected for this handoff. A private return
         // may reopen on a different MCP endpoint, which clears these observations.
@@ -1017,33 +1164,36 @@ impl Realm {
         {
             self.preview_acts.remember(character, *class, act);
         }
-        self.mcp.left_game();
+        if let Some(mcp) = self.mcp.as_mut() {
+            mcp.left_game();
+        }
         self.clear_presence(tx);
         let restored = self.bncs.leave_game().and_then(|()| match game.destination {
             ReturnTo::Lobby => {
                 let rows = if crate::ruleset::realm_terror_zones() {
                     // Refresh eligibility and validate the hero even on a surviving MCP.
                     let (name, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("missing lobby character".into()))?;
-                    let rows = self.reselect_roster()?;
-                    let hero = self.roster.iter().find(|c| listed_as(c, &name, class))
+                    let rows = self.reselect_roster(rx, later)?;
+                    let hero_name = self.roster.iter().find(|c| listed_as(c, &name, class))
+                        .map(|c| c.name.clone())
                         .ok_or_else(|| RealmError::Protocol("the lobby character changed during the game".into()))?;
                     // left_game retains CharacterChosen. Only a new MCP needs CHARLOGON.
-                    if self.mcp.state() == McpState::Started {
-                        self.mcp.char_logon(&hero.name)?;
+                    if self.mcp()?.state() == McpState::Started {
+                        self.mcp_mut()?.char_logon(&hero_name)?;
                     }
-                    self.chosen = Some((hero.name.clone(), class));
+                    self.chosen = Some((hero_name, class));
                     Some(rows)
                 } else {
-                    self.mcp_after_game()?;
+                    self.mcp_after_game(rx, later)?;
                     None
                 };
                 self.enter_chat(tx, true)?;
                 // Detect an MCP EOF here even when the optional MOTD request is disabled.
-                self.mcp.pump(Duration::from_millis(1))?;
-                let _ = self.mcp.take_unsolicited();
+                self.mcp_mut()?.pump(Duration::from_millis(1))?;
+                let _ = self.mcp_mut()?.take_unsolicited();
                 Ok(rows)
             }
-            ReturnTo::CharacterSelect => self.reselect_roster().map(Some),
+            ReturnTo::CharacterSelect => self.reselect_roster(rx, later).map(Some),
         });
         Some(match game.restored(restored) {
             Ok((restored, rows)) => Reply::GameReturned(ReturnedGame { restored, looks: self.looks(), rows }),
@@ -1053,7 +1203,7 @@ impl Realm {
 
     fn play_private(&mut self, character: &str, difficulty: u8, timing: Option<Commit>, zones: Option<bool>, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Reply> {
         if self.game_returns.active()
-            || !at_character_select(self.mcp.state(), crate::ruleset::realm_terror_zones(), self.chosen.is_some())
+            || !at_character_select(self.mcp()?.state(), crate::ruleset::realm_terror_zones(), self.chosen.is_some())
         {
             return Err(RealmError::Protocol("private Play requires character select".into()));
         }
@@ -1062,7 +1212,7 @@ impl Realm {
         if !matches!(create_input(rx, later), CreateInput::Continue) {
             return Ok(Reply::CreateCancelled);
         }
-        let attempt = self.mcp.char_logon(&hero.0).and_then(|()| {
+        let attempt = self.mcp_mut()?.char_logon(&hero.0).and_then(|()| {
             self.chosen = Some(hero);
             let game = private_game(wire, random_u32);
             if self.create(&game, zones, rx, tx, later)?.is_none() {
@@ -1078,7 +1228,7 @@ impl Realm {
         };
         // On refusal, timeout or cancellation the old MCP session may still have the
         // character selected. Restore select over the signed-in BNCS connection.
-        match self.select_again() {
+        match self.select_again(rx, later) {
             Ok(r) => self.send(tx, r),
             Err(e) => return Ok(closed(&e, &Default::default())),
         }
@@ -1097,7 +1247,7 @@ impl Realm {
         if let Some(enabled) = zones {
             return self.create_zones(new, enabled, rx, tx, later);
         }
-        let request_id = self.mcp.begin_create_game(new)?;
+        let request_id = self.mcp_mut()?.begin_create_game(new)?;
         let _ = tx.send(Reply::Queued(None));
         let deadline = std::time::Instant::now() + self.config.timeout;
         let mut shown = None;
@@ -1105,20 +1255,22 @@ impl Realm {
             match create_input(rx, later) {
                 CreateInput::Continue => {}
                 CreateInput::Cancel => {
-                    self.mcp.cancel_create()?;
+                    self.mcp_mut()?.cancel_create()?;
                     return Ok(None);
                 }
                 CreateInput::Quit => {
-                    let _ = self.mcp.cancel_create();
+                    if let Some(mcp) = self.mcp.as_mut() {
+                        let _ = mcp.cancel_create();
+                    }
                     return Ok(None);
                 }
             }
-            if self.mcp.poll_create_game(request_id, IDLE)?.is_some() {
+            if self.mcp_mut()?.poll_create_game(request_id, IDLE)?.is_some() {
                 // The realm may accept creation while Esc is in flight. Once creation
                 // has completed, cancellation suppresses the join without cancelling it again.
                 return Ok(matches!(create_input(rx, later), CreateInput::Continue).then_some(()));
             }
-            let position = self.mcp.queue_position();
+            let position = self.mcp()?.queue_position();
             if position != shown {
                 shown = position;
                 let _ = tx.send(Reply::Queued(position));
@@ -1140,11 +1292,11 @@ impl Realm {
         tx: &Sender<Reply>,
         later: &mut Vec<Cmd>,
     ) -> RealmResult<Option<()>> {
-        let nonce = self.mcp.begin_create_game_with_terror_zones(new, enabled)?;
+        let nonce = self.mcp_mut()?.begin_create_game_with_terror_zones(new, enabled)?;
         let _ = tx.send(Reply::Queued(None));
         let mut cancelled = false;
         let outcome = wait_for_zone_create(rx, later, self.config.timeout, &mut cancelled, |wait| {
-            let reply = self.mcp.poll_create_game_with_terror_zones(nonce, wait)?;
+            let reply = self.mcp_mut()?.poll_create_game_with_terror_zones(nonce, wait)?;
             if reply.is_none() {
                 self.bncs.pump(Duration::from_millis(20))?;
             }
@@ -1173,7 +1325,7 @@ impl Realm {
         let zones = match choice {
             Some((character, enabled)) => {
                 let (hero, _, _) = private_play_choice(&self.roster, &character, g.difficulty)?;
-                if self.game_returns.active() || self.mcp.state() != McpState::CharacterChosen || self.chosen.as_ref() != Some(&hero) {
+                if self.game_returns.active() || self.mcp()?.state() != McpState::CharacterChosen || self.chosen.as_ref() != Some(&hero) {
                     return Err(RealmError::Protocol("the selected lobby character changed".into()));
                 }
                 validate_zones(opted_in, &self.zones, &hero, &character, g.difficulty, Some(enabled))?;
@@ -1236,24 +1388,24 @@ impl Realm {
                 if c.ladder {
                     flags |= mc::char_flags::LADDER;
                 }
-                self.mcp.char_create(u32::from(c.class), flags, &c.name)?;
+                self.mcp_mut()?.char_create(u32::from(c.class), flags, &c.name)?;
                 self.preview_acts.forget(&c.name);
                 self.characters()?
             }
             Cmd::DeleteCharacter(name) => {
-                self.mcp.char_delete(&name)?;
+                self.mcp_mut()?.char_delete(&name)?;
                 self.preview_acts.forget(&name);
                 self.characters()?
             }
             Cmd::ConvertCharacter(name) => {
-                self.mcp.char_upgrade(&name)?;
+                self.mcp_mut()?.char_upgrade(&name)?;
                 self.characters()?
             }
             Cmd::ChooseCharacter(_) | Cmd::BackToCharacters if self.game_returns.active() => {
                 return Err(RealmError::Protocol("character selection requires the current game to return".into()));
             }
             Cmd::ChooseCharacter(name) => {
-                self.mcp.char_logon(&name)?;
+                self.mcp_mut()?.char_logon(&name)?;
                 let class = self.roster.iter().find(|c| c.name == name).and_then(|c| c.summary.as_ref()).map_or(0, |s| s.class);
                 self.chosen = Some((name.clone(), class));
                 self.channel = None;
@@ -1267,7 +1419,10 @@ impl Realm {
             Cmd::BackToCharacters => {
                 self.leave_chat()?;
                 self.clear_presence(tx);
-                self.select_again()?
+                match self.select_again(rx, later) {
+                    Ok(r) => r,
+                    Err(e) => closed(&e, &Default::default()),
+                }
             }
             Cmd::Chat(text) => {
                 self.bncs.send_chat(&text)?;
@@ -1298,7 +1453,7 @@ impl Realm {
             Cmd::Lobby(c) => self.lobby_cmd(c)?,
             Cmd::ListGames => self.games()?,
             Cmd::GameDetails(name) => {
-                let info = self.mcp.game_info(&name)?;
+                let info = self.mcp_mut()?.game_info(&name)?;
                 let Some(details) = info.details else {
                     return Err(RealmError::Refused { step: "game info", code: info.status, info: None });
                 };
@@ -1318,7 +1473,7 @@ impl Realm {
                 };
                 reply
             }
-            Cmd::GameEnded { generation, confirmed_act } => return Ok(self.game_ended(generation, confirmed_act, tx)),
+            Cmd::GameEnded { generation, confirmed_act } => return Ok(self.game_ended(generation, confirmed_act, rx, tx, later)),
             Cmd::Email(_) => return Ok(None), // Only the sign-in reads it
             // Only the TCP/IP worker hosts or joins an open game
             Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. } => return Err(RealmError::Protocol("a TCP/IP game needs the TCP/IP character select".into())),
@@ -1413,14 +1568,18 @@ fn run(server: &str, account: String, password: String, create_account: bool, cl
                 }
                 // There is no MCP request outstanding while the worker is idle.
                 if !realm.mcp_dropped {
-                    let _ = realm.mcp.take_unsolicited();
+                    if let Some(mcp) = realm.mcp.as_mut() {
+                        let _ = mcp.take_unsolicited();
+                    }
                 }
                 realm.pending_events(&tx);
             }
         }
     }
     if realm.game_returns.active() {
-        realm.mcp.left_game();
+        if let Some(mcp) = realm.mcp.as_mut() {
+            mcp.left_game();
+        }
         let _ = realm.bncs.leave_game();
     }
 }
@@ -1784,5 +1943,153 @@ mod tests {
         let mut other = b"PX2DLocal,Other,".to_vec();
         other.extend_from_slice(&raw);
         assert!(!apply_chat_statstring_to_roster(&mut roster, Some("Ab"), &other));
+    }
+
+    #[test]
+    fn realm_logon_retries_transient_unavailable_until_clear() {
+        let (tx, rx) = mpsc::channel();
+        let mut later = Vec::new();
+        let mut state = (0usize, 0usize);
+        let value = retry_realm_logon(
+            &mut state,
+            &rx,
+            Some(&mut later),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            |(attempts, _)| {
+                *attempts += 1;
+                if *attempts == 2 {
+                    tx.send(Cmd::Friends).unwrap();
+                }
+                if *attempts < 4 {
+                    Err(RealmError::Refused {
+                        step: "realm logon",
+                        code: bs::realm_logon::UNAVAILABLE,
+                        info: None,
+                    })
+                } else {
+                    Ok("ticket")
+                }
+            },
+            |(_, pumps), _| {
+                *pumps += 1;
+                Ok(())
+            },
+        )
+        .expect("transient unavailable clears within budget");
+        assert_eq!(value, "ticket");
+        assert_eq!(state, (4, 3));
+        assert!(matches!(later.as_slice(), [Cmd::Friends]));
+    }
+
+    #[test]
+    fn realm_logon_fails_cleanly_when_unavailable_budget_exhausted() {
+        let (_tx, rx) = mpsc::channel();
+        let mut later = Vec::new();
+        let mut attempts = 0usize;
+        let started = std::time::Instant::now();
+        let err = retry_realm_logon(
+            &mut attempts,
+            &rx,
+            Some(&mut later),
+            Duration::from_millis(75),
+            Duration::from_millis(15),
+            |n| {
+                *n += 1;
+                Err::<(), _>(RealmError::Refused {
+                    step: "realm logon",
+                    code: bs::realm_logon::UNAVAILABLE,
+                    info: None,
+                })
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RealmError::Refused { step: "realm logon", code: bs::realm_logon::UNAVAILABLE, info: None }
+        ));
+        assert!(attempts >= 2, "expected bounded retries before exhaustion, got {attempts}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(later.is_empty());
+    }
+
+    #[test]
+    fn realm_logon_does_not_retry_other_refusals_and_aborts_promptly_on_quit() {
+        let (_tx, rx) = mpsc::channel();
+        for non_retryable in [
+            RealmError::Refused { step: "realm logon", code: bs::realm_logon::FAILED, info: None },
+            RealmError::Closed,
+            RealmError::Timeout { step: "realm logon" },
+        ] {
+            let mut attempts = 0usize;
+            let mut err = Some(non_retryable);
+            let got = retry_realm_logon(
+                &mut attempts,
+                &rx,
+                None,
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                |n| {
+                    *n += 1;
+                    Err::<(), _>(err.take().unwrap())
+                },
+                |_, _| panic!("non-retryable error must not pump or retry"),
+            );
+            assert!(got.is_err());
+            assert_eq!(attempts, 1);
+        }
+
+        // Cmd::Quit during retry backoff must abort promptly instead of waiting out the interval.
+        let (tx, rx) = mpsc::channel();
+        let mut later = vec![Cmd::Friends];
+        let mut attempts = 0usize;
+        let started = std::time::Instant::now();
+        let got = retry_realm_logon(
+            &mut attempts,
+            &rx,
+            Some(&mut later),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            |n| {
+                *n += 1;
+                tx.send(Cmd::Quit).unwrap();
+                Err::<(), _>(RealmError::Refused {
+                    step: "realm logon",
+                    code: bs::realm_logon::UNAVAILABLE,
+                    info: None,
+                })
+            },
+            |_, _| panic!("quit must abort before pumping"),
+        );
+        assert!(matches!(got, Err(RealmError::Closed)));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(later.as_slice(), [Cmd::Quit]));
+
+        // Channel disconnect also aborts immediately.
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let mut attempts = 0usize;
+        let started = std::time::Instant::now();
+        let got = retry_realm_logon(
+            &mut attempts,
+            &rx,
+            None,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            |n| {
+                *n += 1;
+                Err::<(), _>(RealmError::Refused {
+                    step: "realm logon",
+                    code: bs::realm_logon::UNAVAILABLE,
+                    info: None,
+                })
+            },
+            |_, _| panic!("disconnect must abort before pumping"),
+        );
+        assert!(matches!(got, Err(RealmError::Closed)));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

@@ -269,7 +269,7 @@ fn a_pvpgn_realm_that_closes_mcp_during_the_game_returns_to_the_lobby() {
         realm.idle_pump().expect("an MCP close during the game keeps the session");
         assert!(t.elapsed() < Duration::from_secs(10), "the MCP close was not seen");
     }
-    let returned = realm.game_ended(joined.generation, None, &tx).expect("a return reply");
+    let returned = realm.game_ended(joined.generation, None, &rx, &tx, &mut later).expect("a return reply");
     assert!(matches!(returned, Reply::GameReturned(_)), "{returned:?}");
     assert!(!realm.mcp_dropped);
     drop(realm);
@@ -290,6 +290,249 @@ fn a_closed_battle_net_session_reads_as_a_lost_connection() {
     let Reply::Closed(text, cause) = reply else { panic!("expected Closed") };
     assert!(!text.is_empty());
     assert!(matches!(cause, CloseCause::Connection), "{cause:?}");
+}
+
+/// Loopback realm that keeps MCP open during games and enforces single active MCP lease +
+/// configurable transient `0x80000001` (`UNAVAILABLE`) replies on `SID_LOGONREALMEX`.
+fn busy_gateway_realm(
+    busy_on_relogon: usize,
+) -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let (b, m) = (bncs_log.clone(), mcp_log.clone());
+    std::thread::spawn(move || {
+        let mcp_connections = AtomicUsize::new(0);
+        let active_mcp = Arc::new(AtomicUsize::new(0));
+        let logon_calls = Arc::new(AtomicUsize::new(0));
+        let busy_remaining = Arc::new(AtomicUsize::new(busy_on_relogon));
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut protocol = [0u8; 1];
+            if stream.read_exact(&mut protocol).is_err() {
+                continue;
+            }
+            let mut peer = Peer { stream, buffer: Vec::new(), mcp: false };
+            if !peer.fill() {
+                continue;
+            }
+            peer.mcp = peer.buffer[0] != 0xff;
+            if peer.mcp {
+                let n = mcp_connections.fetch_add(1, Ordering::SeqCst) + 1;
+                let log = m.clone();
+                let active = active_mcp.clone();
+                active.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    struct ActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ActiveGuard(active);
+                    while let Some((id, body)) = peer.next() {
+                        let message = McpClient::decode(id, &body).unwrap();
+                        log.lock().unwrap().push(format!("{n}:{}", message.name()));
+                        match message {
+                            McpClient::Startup(_) => peer.send_mcp(msrv::Startup { result: 0 }.into()),
+                            McpClient::CharList2(m) => peer.send_mcp(
+                                msrv::CharList2 {
+                                    requested: m.requested as u16,
+                                    total: 1,
+                                    characters: vec![msrv::Character2 {
+                                        expiration: 0xffff_ffff,
+                                        name: "PleaseWork".into(),
+                                        statstring: CBytes(new_sorceress_blob()),
+                                    }],
+                                }
+                                .into(),
+                            ),
+                            McpClient::CharLogon(_) => peer.send_mcp(msrv::CharLogon { result: 0 }.into()),
+                            McpClient::JoinGame(m) => {
+                                // Keep MCP open during the game, matching d2-gateway.
+                                peer.send_mcp(
+                                    msrv::JoinGame {
+                                        request_id: m.request_id,
+                                        game_token: 0x21,
+                                        unknown: 0,
+                                        game_server_ip: Ipv4([127, 0, 0, 1]),
+                                        game_hash: 0x0bad_cafe,
+                                        result: 0,
+                                    }
+                                    .into(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            } else {
+                let log = b.clone();
+                let active = active_mcp.clone();
+                let calls = logon_calls.clone();
+                let busy = busy_remaining.clone();
+                std::thread::spawn(move || {
+                    while let Some((id, body)) = peer.next() {
+                        let message = BncsClient::decode(id, &body).unwrap();
+                        log.lock().unwrap().push(message.name().to_string());
+                        match message {
+                            BncsClient::AuthInfo(_) => peer.send_bncs(
+                                srv::AuthInfo {
+                                    logon_type: 0,
+                                    server_token: 0x5eed_0001,
+                                    udp_value: 0,
+                                    mpq_filetime: 0,
+                                    mpq_filename: "ver-IX86-1.mpq".into(),
+                                    value_string: CBytes(CHALLENGE.to_vec()),
+                                    signature: Rest(vec![]),
+                                }
+                                .into(),
+                            ),
+                            BncsClient::AuthCheck(_) => peer.send_bncs(srv::AuthCheck { result: 0, info: String::new() }.into()),
+                            BncsClient::LogonResponse2(_) => peer.send_bncs(srv::LogonResponse2 { status: 0, info: None }.into()),
+                            BncsClient::NewsInfo(_) => peer.send_bncs(srv::NewsInfo { entries: vec![], ..Default::default() }.into()),
+                            BncsClient::QueryRealms2(_) => peer.send_bncs(
+                                srv::QueryRealms2 {
+                                    unknown: 0,
+                                    realms: vec![srv::Realm { unknown: 1, title: "Local D2".into(), description: "loopback".into() }],
+                                }
+                                .into(),
+                            ),
+                            BncsClient::LogonRealmEx(m) => {
+                                let call = calls.fetch_add(1, Ordering::SeqCst);
+                                let still_mcp_active = active.load(Ordering::SeqCst) > 0;
+                                let still_busy = call > 0
+                                    && busy
+                                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                                        .is_ok();
+                                if still_mcp_active || still_busy {
+                                    peer.send_bncs(
+                                        srv::LogonRealmEx {
+                                            mcp_cookie: m.client_token,
+                                            mcp_status: srv::realm_logon::UNAVAILABLE,
+                                            ticket: None,
+                                        }
+                                        .into(),
+                                    );
+                                } else {
+                                    peer.send_bncs(
+                                        srv::LogonRealmEx {
+                                            mcp_cookie: m.client_token,
+                                            mcp_status: 0,
+                                            ticket: Some(srv::RealmTicket {
+                                                chunk1: [42, 0],
+                                                ip_address: Ipv4([127, 0, 0, 1]),
+                                                port: PortBe(address.port()),
+                                                port_padding: 0,
+                                                chunk2: [0; 12],
+                                                unique_name: "loopacc".into(),
+                                            }),
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            }
+                            BncsClient::Ping(p) => peer.send_bncs(srv::Ping { cookie: p.cookie }.into()),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (address, bncs_log, mcp_log)
+}
+
+#[test]
+fn return_to_select_closes_old_mcp_and_retries_transient_realm_unavailable() {
+    let (address, bncs_log, mcp_log) = busy_gateway_realm(2);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut later = Vec::new();
+    let mut realm = Realm::connect(
+        &address.to_string(),
+        "loopacc",
+        "loopback-only".into(),
+        false,
+        ClassicAuth::default(),
+        &rx,
+        &tx,
+    )
+    .expect("initial realm logon");
+    let _ = realm.characters().expect("initial character list");
+    realm.mcp_mut().unwrap().char_logon("PleaseWork").expect("char logon");
+    realm.chosen = Some(("PleaseWork".into(), 1));
+    let Reply::Joined(joined) = realm
+        .join_game("private-game", "pw", ReturnTo::CharacterSelect, None)
+        .expect("private join")
+    else {
+        panic!("expected Joined");
+    };
+
+    // MCP connection 1 is still open and the gateway refuses two SID_LOGONREALMEX calls with
+    // 0x80000001 (UNAVAILABLE) while departure commits. Return must close MCP 1, retry, and succeed.
+    let returned = realm
+        .game_ended(joined.generation, None, &rx, &tx, &mut later)
+        .expect("return reply");
+    assert!(
+        matches!(returned, Reply::GameReturned(ReturnedGame { rows: Some(ref rows), .. }) if rows.len() == 1),
+        "{returned:?}"
+    );
+    assert!(!realm.mcp_dropped && realm.mcp.is_some());
+    drop(realm);
+
+    let bncs = bncs_log.lock().unwrap().clone();
+    let relogon_attempts = bncs.iter().filter(|m| *m == "LogonRealmEx").count();
+    assert!(relogon_attempts >= 4, "expected initial logon + retries, got {bncs:?}");
+    let mcp = mcp_log.lock().unwrap().clone();
+    assert!(mcp.contains(&"2:Startup".to_string()) && mcp.contains(&"2:CharList2".to_string()), "{mcp:?}");
+}
+
+#[test]
+fn return_to_select_fails_cleanly_when_realm_stays_unavailable() {
+    let (address, bncs_log, _mcp_log) = busy_gateway_realm(usize::MAX);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut later = Vec::new();
+    let mut realm = Realm::connect(
+        &address.to_string(),
+        "loopacc",
+        "loopback-only".into(),
+        false,
+        ClassicAuth::default(),
+        &rx,
+        &tx,
+    )
+    .expect("initial realm logon");
+    let _ = realm.characters().expect("initial character list");
+
+    let started = std::time::Instant::now();
+    let err = realm
+        .relogon_realm_with(&rx, &mut later, Duration::from_millis(120), Duration::from_millis(25))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RealmError::Refused {
+                step: "realm logon",
+                code: srv::realm_logon::UNAVAILABLE,
+                info: None
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(realm.mcp.is_none() && realm.mcp_dropped);
+    drop(realm);
+
+    let bncs = bncs_log.lock().unwrap().clone();
+    let relogon_attempts = bncs.iter().filter(|m| *m == "LogonRealmEx").count();
+    assert!(relogon_attempts >= 3, "expected bounded retries on loopback, got {bncs:?}");
 }
 
 // Exercise the PvPGN fixture entirely in memory. Keep the legacy reply independent
