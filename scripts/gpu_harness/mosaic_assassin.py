@@ -21,39 +21,34 @@ from .common import base_env, inspect_d2s_header, write_verdict
 from .serve_control import ServeControl, generate_native_fixtures
 
 CHARGE_OVERLAY_RE = re.compile(
-    r"state overlay StateOverlay::Set\s*\{[^}]*state:\s*(12[2-7])\b",
+    r"clientwire:\s+held overlay\s+(progressive_(?:damage|steal|fire|cold|lightning|other)_[123])\s+\(row\s+(\d+)\)\s+on\s+Local\b[^\n]*:\s+started",
     re.IGNORECASE,
 )
-CHARGE_OFF_RE = re.compile(
-    r"state overlay StateOverlay::Off\s*\{[^}]*state:\s*(12[2-7])\b",
+MELEE_SKILL_RE = re.compile(
+    r"melee:\s+(?:press|queued)\b.*?\bskill\s+(254|255|259|265|269|274|280)\b",
     re.IGNORECASE,
 )
-FINISHER_CAST_RE = re.compile(
-    r"(?:SelectSkill|SelectRight|skill:0\.\d+:255|skill[= ]255\b|Dragon Talon)",
-    re.IGNORECASE,
-)
-SKILL_EVENT_PACKET_RE = re.compile(
-    r"opcode=0x4d\b|QueueSkillEvent|skill event|cast_fx.*(?:phoenix|tiger|thunder|ice|dragon|talon)",
-    re.IGNORECASE,
-)
+STATE_SET_PACKET_RE = re.compile(r"opcode=0xa8\s+outcome=decoded\b", re.IGNORECASE)
+STATE_END_PACKET_RE = re.compile(r"opcode=0xa9\s+outcome=decoded\b", re.IGNORECASE)
+SKILL_EVENT_PACKET_RE = re.compile(r"opcode=0x4d\s+outcome=decoded\b", re.IGNORECASE)
 SOUND_TRACE_RE = re.compile(r"sound trace|play_skill|play_unit_overlay_sound|voice\s+\d+", re.IGNORECASE)
 
 
 def build_mosaic_steps() -> str:
     """Build `D2R_MOVE_STEPS` for dual-Mosaic Assassin charge-up + finisher verification."""
     lines = [
-        "# Wait for server warp to Cold Plains (level 3) with spawned melee targets.",
+        "# Wait for server warp to Cold Plains (level 3) before spawning melee targets.",
         "mosaic.arrive 600 AwaitLevel 3",
-        "mosaic.arrival_shot 800 Shot",
+        "mosaic.arrival_shot 1200 Shot",
         "# Build Phoenix Strike (280) and Tiger Strike (254) charges, then execute Dragon Talon (255) finishers.",
-        "mosaic.charge_phoenix 400 Hand skill:0.4:280,rmob:1.0,rmob:1.0,rmob:1.0",
-        "mosaic.charged_shot 3800 Shot",
-        "mosaic.charge_tiger 400 Hand skill:0.4:254,rmob:1.0,rmob:1.0",
-        "mosaic.double_charged_shot 2800 Shot",
-        "mosaic.finisher_1 400 Hand skill:0.4:255,rmob:1.2,rmob:1.2,rmob:1.2",
-        "mosaic.after_finisher_1 4200 Shot",
-        "mosaic.finisher_2 400 Hand rmob:1.2,rmob:1.2",
-        "mosaic.after_finisher_2 2800 Shot",
+        "mosaic.charge_phoenix 400 Hand skill:0.4:280,rmob:0.9:0.01,rmob:0.9:0.01,rmob:0.9:0.01,rmob:0.9:0.01",
+        "mosaic.charged_shot 4200 Shot",
+        "mosaic.charge_tiger 400 Hand skill:0.4:254,rmob:0.9:0.01,rmob:0.9:0.01,rmob:0.9:0.01",
+        "mosaic.double_charged_shot 3400 Shot",
+        "mosaic.finisher_1 400 Hand skill:0.4:255,rmob:1.0:0.01,rmob:1.0:0.01,rmob:1.0:0.01",
+        "mosaic.after_finisher_1 3800 Shot",
+        "mosaic.finisher_2 400 Hand rmob:1.0:0.01,rmob:1.0:0.01",
+        "mosaic.after_finisher_2 2600 Shot",
         "mosaic.report 600 Report",
         "mosaic.leave 500 Leave",
     ]
@@ -62,9 +57,12 @@ def build_mosaic_steps() -> str:
 
 def analyze_mosaic_log(log_text: str, debug_events: list[dict[str, object]]) -> dict[str, object]:
     """Validate Mosaic charge-up overlays, finisher execution, retention, and audio trace."""
-    charge_sets = [int(m.group(1)) for m in CHARGE_OVERLAY_RE.finditer(log_text)]
-    charge_offs = [int(m.group(1)) for m in CHARGE_OFF_RE.finditer(log_text)]
-    finisher_seen = bool(FINISHER_CAST_RE.search(log_text))
+    charge_overlays = sorted({m.group(1) for m in CHARGE_OVERLAY_RE.finditer(log_text)})
+    melee_skills = [int(m.group(1)) for m in MELEE_SKILL_RE.finditer(log_text)]
+    charge_up_casts = sum(1 for s in melee_skills if s in (254, 259, 265, 269, 274, 280))
+    finisher_casts = sum(1 for s in melee_skills if s == 255)
+    state_set_packets = len(STATE_SET_PACKET_RE.findall(log_text))
+    state_end_packets = len(STATE_END_PACKET_RE.findall(log_text))
     skill_events = len(SKILL_EVENT_PACKET_RE.findall(log_text))
     sound_events = len(SOUND_TRACE_RE.findall(log_text))
     warped = any(
@@ -76,20 +74,45 @@ def analyze_mosaic_log(log_text: str, debug_events: list[dict[str, object]]) -> 
         for e in debug_events
         if e.get("event") == "debug" and e.get("ok") is True and e.get("class") == 5
     )
-    reached_level = bool(re.search(r"AwaitLevel\s*\{\s*level:\s*3\s*\}|lvl=3\b|level=Some\(3\)|level 3\b", log_text))
-    passed = bool(warped and spawned >= 1 and reached_level and finisher_seen and len(charge_sets) >= 1)
+    reached_level = bool(re.search(r"level 3 ready|level Some\(3\)", log_text))
+    hero_died = bool(re.search(r"world local hero life.*Some\(Dead\)", log_text))
+    passed = bool(
+        warped
+        and spawned >= 1
+        and reached_level
+        and not hero_died
+        and len(charge_overlays) >= 1
+        and charge_up_casts >= 1
+        and finisher_casts >= 1
+        and state_set_packets >= 1
+    )
     return {
         "passed": passed,
         "warped_cold_plains": warped,
         "spawned_targets": spawned,
         "reached_level": reached_level,
-        "charge_overlay_sets": len(charge_sets),
-        "charge_states_seen": sorted(set(charge_sets)),
-        "charge_overlay_offs": len(charge_offs),
-        "finisher_seen": finisher_seen,
+        "hero_died": hero_died,
+        "charge_overlays_started": charge_overlays,
+        "charge_up_casts": charge_up_casts,
+        "finisher_casts": finisher_casts,
+        "state_set_packets": state_set_packets,
+        "state_end_packets": state_end_packets,
         "skill_event_hits": skill_events,
         "sound_trace_hits": sound_events,
     }
+
+
+def _wait_log_marker(log_path: Path, marker: str, proc: subprocess.Popen[bytes], timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        if log_path.is_file():
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+            if marker in text:
+                return True
+        time.sleep(0.15)
+    return False
 
 
 def run_mosaic_assassin(args: argparse.Namespace) -> int:
@@ -124,7 +147,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
 
     try:
         server.wait_ready(timeout_s=90.0)
-        server.host(args.port, game_name="MosaicRun", difficulty="hell", seats=2)
+        server.host(args.port, game_name="MosaicRun", difficulty="nightmare", seats=2)
 
         client = Path(args.client).resolve()
         argv = [str(client), "--d2r", "realm", "--test-drivers"]
@@ -137,6 +160,9 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                 "D2R_CLIENT_MOVE_SCRIPT": "steps",
                 "D2R_MOVE_STEPS": str(steps_path),
                 "D2R_CLIENT_MOVE_SCRIPT_DUMP": str(frames_dir),
+                "D2R_MOVE_TRACE": "1",
+                "D2R_HAND": "up:0.1",
+                "D2R_HAND_LOG": str(out_dir / "hand.csv"),
                 "D2R_CLIENT_SOUND_TRACE": "1",
                 "D2R_PACKET_HEADERS": "1",
                 "D2R_CLIENT_MONSTER_ADMISSION": "1",
@@ -155,9 +181,16 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
             server.wait_player_joined(hero_name, timeout_s=120.0)
             time.sleep(2.5)
             debug_events.append(server.debug("warp", hero_name, level=3))
-            time.sleep(1.5)
-            for dx, dy in ((2, 0), (0, 2), (-2, 0)):
-                debug_events.append(server.debug("spawn-monster", hero_name, **{"class": 5, "dx": dx, "dy": dy}))
+            # Wait until Cold Plains finishes loading before spawning targets so the hero is alive and active.
+            if _wait_log_marker(client_log_path, "level 3 ready", client_proc, timeout_s=60.0):
+                for dx, dy in ((3, 0), (0, 3), (-3, 0)):
+                    debug_events.append(server.debug("spawn-monster", hero_name, **{"class": 5, "dx": dx, "dy": dy}))
+            if _wait_log_marker(client_log_path, "mosaic.charged_shot: shot", client_proc, timeout_s=30.0):
+                for dx, dy in ((3, 0), (-3, 0)):
+                    debug_events.append(server.debug("spawn-monster", hero_name, **{"class": 5, "dx": dx, "dy": dy}))
+            if _wait_log_marker(client_log_path, "mosaic.double_charged_shot: shot", client_proc, timeout_s=30.0):
+                for dx, dy in ((3, 0), (-3, 0)):
+                    debug_events.append(server.debug("spawn-monster", hero_name, **{"class": 5, "dx": dx, "dy": dy}))
             try:
                 client_rc = client_proc.wait(timeout=args.cap + 60)
             except subprocess.TimeoutExpired:

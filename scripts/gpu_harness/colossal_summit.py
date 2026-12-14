@@ -25,6 +25,7 @@ UBER_ANCIENT_CLASSES = (745, 746, 747)
 
 ALTAR_PRESS_RE = re.compile(r"BossNav press rec=583\b", re.IGNORECASE)
 ANCIENT_ADMISSION_RE = re.compile(r"\bclass[= ](74[567])\b|\bmonstats\s+(74[567])\b", re.IGNORECASE)
+LEVEL_137_READY_RE = re.compile(r"level 137 ready|level Some\(137\)|level 137 revealed", re.IGNORECASE)
 
 
 def build_summit_steps() -> str:
@@ -49,8 +50,13 @@ def build_summit_steps() -> str:
 
 def analyze_summit_log(log_text: str, debug_events: list[dict[str, object]]) -> dict[str, object]:
     """Validate level-137 warp, Altar 583 activation, and Uber Ancient classes 745..747 admission."""
+    # Cross-act warp parks travel asynchronously and reports ok=true before Act 5 finishes loading,
+    # so accept either a direct level=137 reply or an ok=true warp paired with client level-137 arrival.
+    reached_level_137 = bool(LEVEL_137_READY_RE.search(log_text))
     warped = any(
-        e.get("event") == "debug" and e.get("ok") is True and e.get("level") == COLOSSAL_SUMMIT_LEVEL
+        e.get("event") == "debug"
+        and e.get("ok") is True
+        and (e.get("level") == COLOSSAL_SUMMIT_LEVEL or reached_level_137)
         for e in debug_events
     )
     altar_pressed = bool(ALTAR_PRESS_RE.search(log_text))
@@ -58,10 +64,11 @@ def analyze_summit_log(log_text: str, debug_events: list[dict[str, object]]) -> 
         {int(m.group(1) or m.group(2)) for m in ANCIENT_ADMISSION_RE.finditer(log_text)}
     )
     all_three_admitted = all(cls in classes_seen for cls in UBER_ANCIENT_CLASSES)
-    passed = bool(warped and altar_pressed and all_three_admitted)
+    passed = bool(warped and reached_level_137 and altar_pressed and all_three_admitted)
     return {
         "passed": passed,
         "warped_colossal_summit": warped,
+        "reached_level_137": reached_level_137,
         "altar_pressed": altar_pressed,
         "uber_ancient_classes_seen": classes_seen,
         "all_three_admitted": all_three_admitted,

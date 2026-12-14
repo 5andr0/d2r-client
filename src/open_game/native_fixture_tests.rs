@@ -119,6 +119,7 @@ fn compact_item(code: [u8; 4], mode: u32, body_loc: u32, x: u32, y: u32, page: u
 }
 
 fn tome_record(code: [u8; 4], x: u32, y: u32, seed: u32, tables: &TxtSaveTables) -> Record {
+    let scroll = if code == *b"ibk " { 1 } else { 0 };
     let model = Item {
         flags: F_IDENTIFIED | F_JUSTSAVED,
         format: 101,
@@ -139,7 +140,7 @@ fn tome_record(code: [u8; 4], x: u32, y: u32, seed: u32, tables: &TxtSaveTables)
             n_socketed: 0,
             seed,
             ilvl: 1,
-            quality: Quality::Normal(NormalData { scroll: Some(0), ..Default::default() }),
+            quality: Quality::Normal(NormalData { scroll: Some(scroll), ..Default::default() }),
             gfx: None,
             auto_affix: None,
             runeword: None,

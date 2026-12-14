@@ -441,10 +441,12 @@ class HarnessModuleTests(unittest.TestCase):
         self.assertIn("skill:0.4:255", steps)
         log = "\n".join(
             [
-                "move script: mosaic.arrive: AwaitLevel { level: 3 }",
-                "clientwire: shrine state overlay StateOverlay::Set { unit: (0, 1), state: 127, cast: None, holds: [\"phoenix1\"], linked: false }",
-                "hand: SelectSkill Right 255",
-                "packet opcode=0x4d QueueSkillEvent",
+                "move script: mosaic.arrive: level 3 ready (in_town Some(false))",
+                "melee: press 1200 ms Right skill 280 unit 99: in reach -> written at once",
+                "[d2gs-header] seq=210 subsystem=d2gs phase=world dir=s2c opcode=0xa8 outcome=decoded len=15",
+                "clientwire: held overlay progressive_other_1 (row 236) on Local { id: 1, assignment: SkillOwner { unit: 1, generation: 1 } }: started",
+                "melee: press 4500 ms Right skill 255 unit 99: in reach -> written at once",
+                "[d2gs-header] seq=250 subsystem=d2gs phase=world dir=s2c opcode=0x4d outcome=decoded len=17",
                 "sound trace voice 12",
             ]
         )
@@ -454,7 +456,8 @@ class HarnessModuleTests(unittest.TestCase):
         ]
         res = mosaic_assassin.analyze_mosaic_log(log, debug_events)
         self.assertTrue(res["passed"], res)
-        self.assertEqual(res["charge_states_seen"], [127])
+        self.assertEqual(res["charge_overlays_started"], ["progressive_other_1"])
+        self.assertEqual(res["finisher_casts"], 1)
 
     def test_colossal_summit_script_and_log_analysis(self):
         steps = colossal_summit.build_summit_steps()
@@ -462,15 +465,18 @@ class HarnessModuleTests(unittest.TestCase):
         self.assertIn("BossNav 583 2", steps)
         log = "\n".join(
             [
+                "move script: summit.arrive: level 137 ready (in_town Some(false))",
                 "move script: summit.altar_press: BossNav press rec=583 guid=12 mode=0",
                 "monster admission unit 501 class=745",
                 "monster admission unit 502 class=746",
                 "monster admission unit 503 class=747",
             ]
         )
-        debug_events = [{"event": "debug", "ok": True, "level": 137}]
+        # Cross-act warp returns ok=True with the pre-warp act/level before Act 5 finishes loading.
+        debug_events = [{"event": "debug", "ok": True, "act": 0, "level": 1}]
         res = colossal_summit.analyze_summit_log(log, debug_events)
         self.assertTrue(res["passed"], res)
+        self.assertTrue(res["warped_colossal_summit"])
         self.assertEqual(res["uber_ancient_classes_seen"], [745, 746, 747])
 
     def test_colossal_jewels_contact_sheets_and_live_analysis(self):
@@ -524,14 +530,21 @@ class HarnessModuleTests(unittest.TestCase):
             [
                 "items-parity jewel.pick_1: PickGround(Code) PASS cjw id 55 Bag { x: 2, y: 0 }",
                 "items-parity jewel.identify_1: Identify(Code) PASS cjw id 55 identified=true row=Row(422) view=Some((\"Protector's Frost\", None))",
+                "items-parity jewel.pick_2: PickGround(Code) PASS cjw id 56 Bag { x: 3, y: 0 }",
+                "items-parity jewel.identify_2: Identify(Code) PASS cjw id 56 identified=true row=NotDecoded view=Some((\"Rune Eye\", None))",
             ]
         )
         live_res = colossal_jewels.analyze_live_jewel_log(
             live_log,
-            [{"event": "debug", "ok": True, "code": "cjw", "guid": 55}],
+            [
+                {"event": "debug", "ok": True, "code": "cjw", "guid": 55},
+                {"event": "debug", "ok": True, "code": "cjw", "guid": 56},
+            ],
         )
         self.assertTrue(live_res["passed"], live_res)
+        self.assertEqual(live_res["identified_count"], 2)
         self.assertEqual(live_res["valid_colossal_rows"], [422])
+        self.assertEqual(live_res["rare_fallback_count"], 1)
 
     def test_harness_sources_contain_no_private_paths_or_lan_ips(self):
         harness_dir = ROOT / "scripts" / "gpu_harness"

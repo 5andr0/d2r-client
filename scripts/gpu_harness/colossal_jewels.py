@@ -7,12 +7,13 @@ Supports two complementary verification legs (either or both):
    contact sheets + full 1920x1080 PNGs.
 2. Live Connected Run (`--client` + `--server-exe` + `--server-data-dir`): spawns unique `cjw`
    (ilvl 110) drops via `d2-server serve-control --d2r --debug-commands`, picks them up from
-   the ground, identifies them with `ibk`, opens Inventory, and captures 1920x1080 PNGs.
+   the ground, identifies them with `isc`, opens Inventory, and captures 1920x1080 PNGs.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -37,10 +38,10 @@ MATRIX_SELECTOR = (
 )
 COLOSSAL_ROWS = (420, 421, 422, 423, 424, 425)
 
-PICKUP_PASS_RE = re.compile(r"items-parity\s+\S+:\s+PickGround\(.*?\)\s+PASS\s+cjw\b", re.IGNORECASE)
+PICKUP_PASS_RE = re.compile(r"^items-parity\s+\S+:\s+PickGround\(.*?\)\s+PASS\s+cjw\b", re.IGNORECASE | re.MULTILINE)
 IDENTIFY_PASS_RE = re.compile(
-    r"items-parity\s+\S+:\s+Identify\(.*?\)\s+PASS\s+cjw\s+id\s+(\d+)\s+identified=true\s+row=Row\((\d+)\)",
-    re.IGNORECASE,
+    r"^items-parity\s+\S+:\s+Identify\(.*?\)\s+PASS\s+cjw\s+id\s+(\d+)\s+identified=true\s+row=(Row\((\d+)\)|NotDecoded)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -125,7 +126,7 @@ def build_live_jewel_steps(count: int = 3) -> str:
         lines.extend(
             [
                 f"jewel.pick_{idx} 500 Item PickGround cjw",
-                f"jewel.use_tome_{idx} 500 Item UseBag ibk",
+                f"jewel.use_scroll_{idx} 500 Item UseBag isc",
                 f"jewel.identify_{idx} 500 Item Identify cjw",
             ]
         )
@@ -141,30 +142,44 @@ def build_live_jewel_steps(count: int = 3) -> str:
 
 
 def analyze_live_jewel_log(log_text: str, debug_events: list[dict[str, object]]) -> dict[str, object]:
-    """Validate ground spawn, pickup, and identification of unique `cjw` jewels."""
+    """Validate ground spawn, pickup, and identification of live `cjw` jewels.
+
+    Note: `d2-server` `debug spawn-item` has no `DropConditionCalc` / unique-row override,
+    so `code=cjw quality=unique` falls back to Rare `cjw` (`row=NotDecoded`). Unique rows
+    420..425 are verified by the DX12 tooltip matrix leg (`--test-exe`), while this live leg
+    verifies wire spawn, ground pickup, `isc` scroll identification, and Inventory rendering.
+    """
     spawned = sum(
         1
         for e in debug_events
         if e.get("event") == "debug" and e.get("ok") is True and e.get("code") == "cjw"
     )
     pickups = len(PICKUP_PASS_RE.findall(log_text))
-    identified_rows = [int(m.group(2)) for m in IDENTIFY_PASS_RE.finditer(log_text)]
+    ident_matches = list(IDENTIFY_PASS_RE.finditer(log_text))
+    identified_rows = [int(m.group(3)) for m in ident_matches if m.group(3) is not None]
+    rare_fallbacks = sum(1 for m in ident_matches if m.group(3) is None)
     valid_rows = [r for r in identified_rows if r in COLOSSAL_ROWS]
-    passed = bool(spawned >= 1 and pickups >= 1 and len(valid_rows) >= 1)
+    passed = bool(spawned >= 1 and pickups >= 1 and len(ident_matches) >= 1)
     return {
         "passed": passed,
         "spawned_cjw": spawned,
         "pickups_passed": pickups,
+        "identified_count": len(ident_matches),
         "identified_rows": identified_rows,
         "valid_colossal_rows": sorted(set(valid_rows)),
+        "rare_fallback_count": rare_fallbacks,
     }
 
 
-def _run_matrix_leg(test_exe: Path, out_dir: Path, cap: int) -> dict[str, object]:
+def _run_matrix_leg(test_exe: Path, out_dir: Path, cap: int, game_files: str | None = None) -> dict[str, object]:
     dump_dir = out_dir / "dump"
     sheets_dir = out_dir / "sheets"
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = base_env({"D2R_UI_DUMP_DIR": str(dump_dir)})
+    extra: dict[str, str] = {"D2R_UI_DUMP_DIR": str(dump_dir)}
+    resolved_game = game_files or os.environ.get("D2R_GAME_FILES")
+    if resolved_game:
+        extra["D2R_GAME_FILES"] = str(Path(resolved_game).resolve())
+    env = base_env(extra)
     argv = [str(test_exe.resolve()), "--ignored", "--exact", "--test-threads=1", "--nocapture", MATRIX_SELECTOR]
     rc = run_logged(argv, out_dir / "matrix_test.log", cwd=test_exe.resolve().parent, env=env, timeout_s=cap)
     result: dict[str, object] = {"exit_code": rc, "selector": MATRIX_SELECTOR}
@@ -273,7 +288,7 @@ def run_colossal_jewels(args: argparse.Namespace) -> int:
     verdict: dict[str, object] = {}
     leg_results: list[bool] = []
     if args.test_exe:
-        matrix = _run_matrix_leg(Path(args.test_exe), out_dir / "matrix", args.cap)
+        matrix = _run_matrix_leg(Path(args.test_exe), out_dir / "matrix", args.cap, args.server_data_dir)
         verdict["matrix"] = matrix
         leg_results.append(bool(matrix["passed"]))
     if args.client:
