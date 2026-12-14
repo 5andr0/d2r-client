@@ -101,6 +101,7 @@ fn heart_plan() -> MapPlan {
         pieces: vec![PiecePlacement {
             def: 862, file: 0, flags: 0, cell: [0, 0], room_seeds: vec![0; 9],
             room_flags: 0, size_tiles: None, origin_tiles: None, single_room: false,
+            level_id: None, level_type: None,
         }],
         wild: Default::default(), preset_units: Vec::new(), level_points: Vec::new(),
     }
