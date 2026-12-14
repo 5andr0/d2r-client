@@ -4,7 +4,10 @@ use super::{Wire, checked_caps};
 use crate::wire::{Facts, RAW_OPCODES};
 use crate::world::ClientWorld;
 use d2_gs::d2gs::{WorldEvent, decode_world_typed};
-use d2_gs::d2r::{self, ALL_CAPABILITIES, CAP_MONSTER_STATUS, Event, MONSTER_STATUS, Profile};
+use d2_gs::d2r::{
+    self, ALL_CAPABILITIES, CAP_HIRELING_SPEEDS, CAP_MONSTER_STATUS, Event, HIRELING_SPEEDS,
+    MONSTER_STATUS, Profile,
+};
 use d2_gs::monsters::ServerUnitId;
 
 mod e1_replacements;
@@ -38,8 +41,12 @@ impl Observer {
     // Supply the same Other tag as Session, keeping the negotiated profile local
     // to this observer. Forward complete frames only, including raw 0x0A cleanup.
     fn receive(&mut self, stream: &[u8]) -> usize {
-        let (event, len) = if let Some(op @ (super::WARLOCK_STATE | super::WARLOCK_SUCCESS | MONSTER_STATUS)) =
-            stream.first().copied()
+        let (event, len) = if let Some(
+            op @ (super::WARLOCK_STATE
+            | super::WARLOCK_SUCCESS
+            | MONSTER_STATUS
+            | HIRELING_SPEEDS),
+        ) = stream.first().copied()
         {
             let Some(len) = d2r::frame_len(stream).unwrap() else { return 0 };
             (WorldEvent::Other(op), len)
@@ -68,6 +75,43 @@ impl Observer {
     fn status(&mut self) -> Option<(u32, u8, u8)> {
         self.wire.publish_current().native.monster_status.get(&ID).map(|s| (s.spawn, s.level, s.immunities))
     }
+
+    fn hireling_speeds(&mut self) -> Option<(u32, i16, i16, i16)> {
+        self.wire
+            .publish_current()
+            .native
+            .hireling_speeds
+            .get(&ID)
+            .map(|s| (s.spawn, s.attack_rate, s.ias, s.fcr))
+    }
+}
+
+#[test]
+fn native_e7_hireling_speeds_split_coalesced_and_removal() {
+    assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS, ALL_CAPABILITIES), (0xe7, 128, 0x9f));
+    let first_ev = Event::HirelingSpeeds { unit_id: ID, attack_rate: 110, ias: 45, fcr: 35 };
+    let second_ev = Event::HirelingSpeeds { unit_id: ID, attack_rate: 100, ias: 15, fcr: 86 };
+    let first_bytes = first_ev.encode().unwrap();
+    let second_bytes = second_ev.encode().unwrap();
+    assert_eq!(first_bytes.len(), 11);
+
+    let mut observer = Observer::new("Ash", 95032);
+    observer.receive_frame(&ASSIGN);
+    let spawn = observer.spawn();
+    for cut in 1..first_bytes.len() {
+        assert_eq!(observer.receive(&first_bytes[..cut]), 0);
+        assert_eq!(observer.hireling_speeds(), None);
+    }
+    let stream = [first_bytes.as_slice(), second_bytes.as_slice(), REMOVE.as_slice()].concat();
+    let n1 = observer.receive(&stream);
+    assert_eq!(n1, 11);
+    assert_eq!(observer.hireling_speeds(), Some((spawn, 110, 45, 35)));
+    let n2 = observer.receive(&stream[n1..]);
+    assert_eq!(n2, 11);
+    assert_eq!(observer.hireling_speeds(), Some((spawn, 100, 15, 86)));
+    observer.receive_frame(&stream[n1 + n2..]);
+    assert!(observer.world.monsters.get(ServerUnitId(ID)).is_none());
+    assert_eq!(observer.hireling_speeds(), None);
 }
 
 #[test]

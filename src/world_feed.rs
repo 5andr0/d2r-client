@@ -1097,6 +1097,14 @@ pub fn host_commands(commands: Vec<UnitCommand>) -> Vec<d2r_render::world_frame:
         if a.rode {
             out.push(C::Mount { server_id: a.key.id.0, generation: a.key.spawn, mount: a.mount });
         }
+        if a.had_hireling_anim_rates || a.hireling_anim_rates.is_some() {
+            out.push(C::AnimRates {
+                server_id: a.key.id.0,
+                generation: a.key.spawn,
+                attack_rate_pct: a.hireling_anim_rates.map(|r| r.attack_rate_pct),
+                cast_rate_pct: a.hireling_anim_rates.map(|r| r.cast_rate_pct),
+            });
+        }
         // A `0x0C` refresh that is the unit's last change plays the hit overlay of its hit class (the mode stays).
         if let (Some(revision), Some(hit_class)) = (a.hit_refresh, a.hit_class) {
             if revision == a.changed_at {

@@ -862,13 +862,23 @@ impl MonsterSoundTables {
     /// Resolve the `data/global/animdata.d2` action trigger tick for monster
     /// `monstats_id` in COF mode (`A1`, `A2`, `SC`, `S1`..`S4`), falling back to `default_ticks` when offline.
     pub fn anim_action_ticks(&self, monstats_id: &str, cof_mode: &str, default_ticks: u32) -> u32 {
+        self.anim_action_ticks_at(monstats_id, cof_mode, default_ticks, 100)
+    }
+
+    pub fn anim_action_ticks_at(
+        &self,
+        monstats_id: &str,
+        cof_mode: &str,
+        default_ticks: u32,
+        rate_percent: u32,
+    ) -> u32 {
         let Some(code) = self.mon_codes.get(&monstats_id.to_ascii_lowercase()) else {
             return default_ticks;
         };
         let ticks = match &self.anim_override {
-            Some(ad) => ad.monster_action_ticks(code, cof_mode),
+            Some(ad) => ad.monster_action_ticks_at(code, cof_mode, rate_percent),
             None => crate::cast_sounds::AnimData::installed()
-                .and_then(|ad| ad.monster_action_ticks(code, cof_mode)),
+                .and_then(|ad| ad.monster_action_ticks_at(code, cof_mode, rate_percent)),
         };
         ticks.unwrap_or(default_ticks)
     }
@@ -944,6 +954,8 @@ pub struct UnitSoundInfo<'a> {
     pub umods: &'a [u8],
     /// Skeleton Mage (`necromage`) element index (`0=pos, 1=cld, 2=fir, 3=lht`) from `0xAC` parts.
     pub necromage_elem: Option<usize>,
+    /// Native hireling animation rates (`None` in classic 1.14d and for non-hirelings).
+    pub hireling_anim_rates: Option<crate::monsters::HirelingAnimRates>,
 }
 
 #[derive(Default)]
@@ -1095,6 +1107,7 @@ impl MonsterSounds {
                 superunique_key,
                 umods,
                 necromage_elem,
+                hireling_anim_rates: unit.hireling_anim_rates,
             })
         });
         if muted { Vec::new() } else { out }
@@ -1357,7 +1370,8 @@ impl MonsterSounds {
                             let delay_ticks = if wea_delay > 0 {
                                 wea_delay
                             } else {
-                                tables.anim_action_ticks(monstats_id, cof_mode, 4).saturating_sub(2)
+                                let rate_pct = unit.hireling_anim_rates.map_or(100, |r| r.attack_rate_pct);
+                                tables.anim_action_ticks_at(monstats_id, cof_mode, 4, rate_pct).saturating_sub(2)
                             };
                             out.push(SoundDecision { sound: sound.to_owned(), delay_ticks, emitter });
                         }
@@ -1415,7 +1429,12 @@ impl MonsterSounds {
                                 mode::SKILL4 => "S4",
                                 _ => "A1",
                             };
-                            let delay_ticks = tables.anim_action_ticks(monstats_id, cof_mode, 4);
+                            let rate_pct = match (entered, unit.hireling_anim_rates) {
+                                (mode::ATTACK1 | mode::ATTACK2, Some(r)) => r.attack_rate_pct,
+                                (mode::CAST, Some(r)) => r.cast_rate_pct,
+                                _ => 100,
+                            };
+                            let delay_ticks = tables.anim_action_ticks_at(monstats_id, cof_mode, 4, rate_pct);
                             out.push(SoundDecision { sound: sound.to_owned(), delay_ticks, emitter });
                         }
                     }
@@ -1828,6 +1847,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
                 superunique_key: None,
                 umods,
                 necromage_elem: None,
+                hireling_anim_rates: None,
             })
         };
         let mut state = MonsterSounds::default();
@@ -2172,6 +2192,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
             superunique_key: None,
             umods: &[],
             necromage_elem: None,
+            hireling_anim_rates: None,
         });
         let cast = WorldEvent::Cast(CastPacket::AtPoint {
             queued: false, unit_type: 1, unit_id: 77, skill: 160, level: 1, x: 108, y: 200, item_effect: 0,
@@ -2222,6 +2243,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
                 superunique_key: None,
                 umods: &[],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             })
         };
         let c1 = ms.decide_with(t, 1000, &make_assign(1, 101), lookup_wall);
@@ -2239,6 +2261,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
                 superunique_key: None,
                 umods: &[],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             })
         };
         let p1 = ms.decide_with(t, 1000, &make_assign(10, 110), lookup_prison);
@@ -2393,6 +2416,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
                 superunique_key: None,
                 umods: &[UMOD_FIRE, UMOD_LIGHT, UMOD_COLD],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             })
         };
         let death = WorldEvent::Monster(MonsterPacket::Action {

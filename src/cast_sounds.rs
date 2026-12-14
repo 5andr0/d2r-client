@@ -257,6 +257,10 @@ impl AnimData {
     /// so non-HTH combat families (Corrupt Rogues `CR`, Iron Wolves `IW`, Act 5 Mercs `GM`, Guards `0A`, Fetishes `FK`)
     /// resolve their authentic `animdata.d2` action frames too.
     pub fn monster_action_ticks(&self, mon_code: &str, mode: &str) -> Option<u32> {
+        self.monster_action_ticks_at(mon_code, mode, 100)
+    }
+
+    pub fn monster_action_ticks_at(&self, mon_code: &str, mode: &str, rate_percent: u32) -> Option<u32> {
         let tok = mon_code.trim().to_ascii_uppercase();
         let mode = mode.trim().to_ascii_uppercase();
         let wclasses = ["HTH", "1HS", "2HS", "BOW", "2HT", "1HT", "STF"];
@@ -264,7 +268,7 @@ impl AnimData {
         for m in modes {
             for wc in wclasses {
                 if let Some(r) = self.records.get(&format!("{tok}{m}{wc}")).copied() {
-                    return Some(r.trigger_ticks(100));
+                    return Some(r.trigger_ticks(rate_percent));
                 }
             }
         }

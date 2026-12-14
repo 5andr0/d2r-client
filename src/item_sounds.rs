@@ -4603,6 +4603,7 @@ mod tests {
                 superunique_key: su_key,
                 umods: &[],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             };
             let assign = WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
                 id: uid,
@@ -4666,7 +4667,7 @@ mod tests {
             });
             ms.decide_with(&mt, now_ms, &ev, |_| Some(crate::play::monster_sounds::UnitSoundInfo {
                 spawn: 2, mode: mode::CAST, position: Position { x: 104, y: 100 }, monstats_id: Some(mid),
-                is_unique: true, superunique_key: None, umods: &[], necromage_elem: None,
+                is_unique: true, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
             }))
         };
         let nih_ce = cast_check(&mut ms, 501, "nihlathakboss", 351, 4000);
@@ -5022,6 +5023,7 @@ mod tests {
             superunique_key: None,
             umods: &[],
             necromage_elem: None,
+            hireling_anim_rates: None,
         };
         let assign = WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
             id: ServerUnitId(501),
@@ -5193,7 +5195,7 @@ mod tests {
         }));
         let bg_info = crate::play::monster_sounds::UnitSoundInfo {
             spawn: 1, mode: mode::NEUTRAL, position: Position { x: 100, y: 100 },
-            monstats_id: Some("bloodgolem"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None,
+            monstats_id: Some("bloodgolem"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
         };
         let bg_out = ms.decide_with(&mt, 1000, &bg_assign, |_| Some(bg_info.clone()));
         assert!(bg_out.iter().any(|d| d.sound == "golemblood_spawn"), "ord22: bloodgolem spawn must emit golemblood_spawn: {bg_out:?}");
@@ -5207,7 +5209,7 @@ mod tests {
         }));
         let meph_info = crate::play::monster_sounds::UnitSoundInfo {
             spawn: 1, mode: mode::NEUTRAL, position: Position { x: 110, y: 100 },
-            monstats_id: Some("mephisto"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None,
+            monstats_id: Some("mephisto"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
         };
         let meph_out = ms.decide_with(&mt, 1000, &meph_assign, |_| Some(meph_info.clone()));
         assert!(meph_out.iter().all(|d| d.sound != "mephisto_loop"), "ord22: looping mephisto_loop must not fire as one-shot on Assign: {meph_out:?}");
@@ -5277,7 +5279,7 @@ mod tests {
         let mut ms = crate::play::monster_sounds::MonsterSounds::default();
         let wisp_info = crate::play::monster_sounds::UnitSoundInfo {
             spawn: 1, mode: mode::NEUTRAL, position: Position { x: 100, y: 100 },
-            monstats_id: Some("willowisp1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None,
+            monstats_id: Some("willowisp1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
         };
         let wisp_assign = WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
             id: ServerUnitId(701), class: MonsterClassId(118), position: Position { x: 100, y: 100 }, life: Life128(128), bits: Vec::new(),
@@ -5293,7 +5295,7 @@ mod tests {
         // Verify Stygian Doll (`bonefetish1`) death emits both bonefetish_death_1 and necromancer_corpseexp_1.
         let doll_info = crate::play::monster_sounds::UnitSoundInfo {
             spawn: 1, mode: mode::NEUTRAL, position: Position { x: 105, y: 100 },
-            monstats_id: Some("bonefetish1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None,
+            monstats_id: Some("bonefetish1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
         };
         let doll_death = WorldEvent::Monster(MonsterPacket::Action {
             id: ServerUnitId(702), action: 8, position: Position { x: 105, y: 100 }, mode_data: 0, hit_class: 0,
@@ -5304,7 +5306,7 @@ mod tests {
         // Verify Baal Tentacle (`baaltentacle1`) one-shot appear Init sound fires on fresh Assign.
         let tent_info = crate::play::monster_sounds::UnitSoundInfo {
             spawn: 1, mode: mode::NEUTRAL, position: Position { x: 106, y: 100 },
-            monstats_id: Some("baaltentacle1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None,
+            monstats_id: Some("baaltentacle1"), is_unique: false, superunique_key: None, umods: &[], necromage_elem: None, hireling_anim_rates: None,
         };
         let tent_assign = WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
             id: ServerUnitId(703), class: MonsterClassId(562), position: Position { x: 106, y: 100 }, life: Life128(128), bits: Vec::new(),
@@ -6531,6 +6533,7 @@ mod tests {
                         superunique_key: None,
                         umods: &[],
                         necromage_elem: None,
+                        hireling_anim_rates: None,
                     })
                 });
                 let names: Vec<&str> = cues.iter().map(|c| c.sound.as_str()).collect();
@@ -7038,6 +7041,7 @@ mod tests {
                 superunique_key: None,
                 umods: &[],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             };
             let hit1 = ms.decide_with(&mt, 1000, &WorldEvent::Cast(CastPacket::UnitHit {
                 unit_type: 1, unit_id: 501, message: 0, life: 90, hit_class: 0,
@@ -7062,6 +7066,7 @@ mod tests {
                 superunique_key: None,
                 umods: &[9, 17, 18],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             };
             let _ = ms.decide_with(&mt, 2000, &WorldEvent::Monster(MonsterPacket::Stop {
                 id: ServerUnitId(502), position: Position { x: 60, y: 60 }, life: d2_gs::monsters::Life128(128),
@@ -7088,6 +7093,7 @@ mod tests {
                 superunique_key: None,
                 umods: &[33],
                 necromage_elem: None,
+                hireling_anim_rates: None,
             };
             let _ = ms.decide_with(&mt, 3000, &WorldEvent::Monster(MonsterPacket::Stop {
                 id: ServerUnitId(503), position: Position { x: 70, y: 70 }, life: d2_gs::monsters::Life128(128),

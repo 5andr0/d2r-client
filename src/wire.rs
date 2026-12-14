@@ -103,6 +103,12 @@ pub enum Effect {
     MonsterStates { id: ServerUnitId, spawn: u32, flags: u8 },
     /// A monster state message that can change its mount (`MonsterRegistry::apply_mount_state`).
     MonsterMountState(d2_gs::unit_states::StateMessage),
+    /// A monster state message that can change temporary attack/cast speed deltas (`MonsterRegistry::apply_speed_state`).
+    MonsterSpeedState(d2_gs::unit_states::StateMessage),
+    /// Native `Event::HirelingSpeeds` base+gear stats for one spawn (`MonsterRegistry::apply_hireling_base_speeds`).
+    HirelingBaseSpeeds { id: ServerUnitId, spawn: u32, speeds: Option<crate::monsters::HirelingBaseSpeeds> },
+    /// Clear all native hireling speed overrides on unload, capability loss, or session end.
+    ClearHirelingSpeeds,
     /// 0x92: the unit's inventory is freed before a trade restores it (`LiveItems::clear_unit_inventory`).
     ClearInventory { unit_type: u8, unit_id: u32 },
 }
@@ -265,21 +271,29 @@ impl Wire {
     /// decoded again here.
     pub fn on_world(&mut self, event: &WorldEvent, raw: &[u8], facts: &Facts<'_>) -> Vec<Effect> {
         self.on_world_inner(
-            event, raw, facts,
+            event,
+            raw,
+            facts,
+            crate::ruleset::d2r().then(native::caps),
             #[cfg(feature = "world")]
             None,
         )
     }
 
     fn on_world_inner(
-        &mut self, event: &WorldEvent, raw: &[u8], facts: &Facts<'_>,
+        &mut self,
+        event: &WorldEvent,
+        raw: &[u8],
+        facts: &Facts<'_>,
+        native_caps: Option<u32>,
         #[cfg(feature = "world")] movement: Option<&crate::play::movement::MovementLane>,
     ) -> Vec<Effect> {
         self.now_ms = facts.now_ms;
-        if crate::ruleset::d2r() {
-            self.observe_native(event, raw, native::caps(), &facts.world.monsters, native::show_zone);
+        let mut native_effects = Vec::new();
+        if let Some(caps) = native_caps {
+            native_effects = self.observe_native(event, raw, caps, &facts.world.monsters, native::show_zone);
             if matches!(event, WorldEvent::Other(op) if native::event_capability(*op).is_some()) {
-                return Vec::new();
+                return native_effects;
             }
         }
         if let WorldEvent::Pet(d2_gs::hirelings::PetPacket::Update { added: false, pet, .. }) = event
@@ -310,7 +324,7 @@ impl Wire {
             let rows = state_overlays::OverlayRows::installed().map(|r| r.len());
             self.unit_overlays.on_frame(raw, facts, |id| remote.contains_key(&id), rows);
         }
-        match event {
+        let mut effects = match event {
             WorldEvent::Message(message) => self.on_message(message, facts),
             // 0x7F is already decoded by the life path. A pet sharing a roster GUID has no player area.
             WorldEvent::Pet(PetPacket::UnitLife { is_player: true, unit, level, .. }) => {
@@ -365,7 +379,12 @@ impl Wire {
             }
             _ if raw.first().is_some_and(|o| RAW_OPCODES.contains(o)) => self.on_frame(raw, facts),
             _ => Vec::new(),
+        };
+        if !native_effects.is_empty() {
+            native_effects.extend(effects);
+            effects = native_effects;
         }
+        effects
     }
 
     /// One server frame (its exact bytes). Returns the effects for the session loop.
@@ -551,15 +570,24 @@ impl Wire {
                 }
             }
             ServerMessage::GameExitSuccessful(_) | ServerMessage::SystemError(_) => {
-                self.retain_native(0, native::show_zone);
+                if self.retain_native(0, native::show_zone) {
+                    effects.push(Effect::ClearHirelingSpeeds);
+                }
             }
             ServerMessage::UnloadComplete(_) => {
-                if self.reset_monster_status(true) {
+                let (status_changed, speeds_cleared) = self.reset_monster_status(true);
+                if status_changed {
                     self.bump();
+                }
+                if speeds_cleared {
+                    effects.push(Effect::ClearHirelingSpeeds);
                 }
             }
             ServerMessage::LoadAct(_) => {
-                self.reset_monster_status(false);
+                let (_, speeds_cleared) = self.reset_monster_status(false);
+                if speeds_cleared {
+                    effects.push(Effect::ClearHirelingSpeeds);
+                }
                 self.units.reset_act();
                 self.states.reset_act();
                 #[cfg(feature = "world")]
@@ -673,6 +701,19 @@ impl Wire {
                 if mount {
                     effects.push(Effect::MonsterMountState(msg.clone()));
                 }
+                let speed_state = match msg {
+                    M::All { .. } => true,
+                    M::Set { state, stats, .. } => {
+                        stats.iter().any(|s| matches!(s.stat, 68 | 93 | 105))
+                            || facts.world.monsters.has_speed_state(ServerUnitId(unit_id), *state)
+                    }
+                    M::On { state, .. } | M::Off { state, .. } => {
+                        facts.world.monsters.has_speed_state(ServerUnitId(unit_id), *state)
+                    }
+                };
+                if speed_state {
+                    effects.push(Effect::MonsterSpeedState(msg.clone()));
+                }
             }
         }
         (effects, strict)
@@ -740,6 +781,28 @@ impl Wire {
         end
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_step_native(
+        &mut self,
+        world: &mut ClientWorld,
+        event: &WorldEvent,
+        raw: &[u8],
+        now_ms: u64,
+        caps: u32,
+    ) -> Option<unit_facts::SessionEnd> {
+        let effects = self.on_world_inner(
+            event,
+            raw,
+            &Facts { world, now_ms },
+            Some(native::checked_caps(caps)),
+            #[cfg(feature = "world")]
+            None,
+        );
+        let end = self.apply_world_effects(world, effects);
+        self.walk.receive(event, raw, end.is_some());
+        end
+    }
+
     #[cfg(feature = "world")]
     pub fn play_step(
         &mut self,
@@ -756,7 +819,13 @@ impl Wire {
             .map(|_| self.states.overlays.len());
         self.warcry_recipients.observe_lifecycle(event, world, movement);
         self.sigil_hits.begin(event, world, movement, self.states.sounds.len());
-        let effects = self.on_world_inner(event, raw, &Facts { world, now_ms }, Some(movement));
+        let effects = self.on_world_inner(
+            event,
+            raw,
+            &Facts { world, now_ms },
+            crate::ruleset::d2r().then(native::caps),
+            Some(movement),
+        );
         if let (Some(probe), Some(start)) = (&mut self.quickness_peer, cleanup_from) {
             probe.cleanup(&self.states.overlays[start..], now_ms);
         }
@@ -797,6 +866,11 @@ impl Wire {
                     world.monsters.apply_state_flags(id, spawn, flags);
                 }
                 Effect::MonsterMountState(msg) => world.monsters.apply_mount_state(&msg),
+                Effect::MonsterSpeedState(msg) => world.monsters.apply_speed_state(&msg),
+                Effect::HirelingBaseSpeeds { id, spawn, speeds } => {
+                    world.monsters.apply_hireling_base_speeds(id, spawn, speeds);
+                }
+                Effect::ClearHirelingSpeeds => world.monsters.clear_hireling_speeds(),
                 Effect::ClearInventory { unit_type, unit_id } => world.items.clear_unit_inventory(unit_type, unit_id),
             }
         }

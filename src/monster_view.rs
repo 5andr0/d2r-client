@@ -209,6 +209,10 @@ pub struct ActorInput {
     pub(crate) place_rev: u64,
     /// `MonsterUnit::cast`, the used skill and cast revision of the current mode.
     pub cast: Option<(u16, u64)>,
+    /// Native hireling effective attack/cast animation rates (`None` in classic 1.14d and for non-hirelings).
+    pub hireling_anim_rates: Option<crate::monsters::HirelingAnimRates>,
+    /// True once this spawn has received native hireling speeds.
+    pub had_hireling_anim_rates: bool,
 }
 
 impl ActorInput {
@@ -281,6 +285,8 @@ impl ActorInput {
             point_rev: u.point.0,
             place_rev: u.place_rev,
             cast: u.cast,
+            hireling_anim_rates: u.hireling_anim_rates,
+            had_hireling_anim_rates: u.had_hireling_anim_rates,
         }
     }
 }
@@ -871,6 +877,23 @@ pub fn native_hover_status(key: ActorKey, wire: &crate::wire::WireView, caps: u3
         }
     }
     Some((status.level, mask))
+}
+
+/// Return the observer's native base+gear hireling speeds for the exact spawn when `CAP_HIRELING_SPEEDS` is active.
+pub fn native_hireling_speeds(
+    key: ActorKey,
+    wire: &crate::wire::WireView,
+    caps: u32,
+) -> Option<crate::wire::native::HirelingSpeeds> {
+    use d2_gs::d2r::{ALL_CAPABILITIES, CAP_HIRELING_SPEEDS, REQUIRED_CAPABILITIES, STASH_CAPABILITIES};
+
+    let valid_caps = caps == STASH_CAPABILITIES
+        || (caps & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES && caps & !ALL_CAPABILITIES == 0);
+    if !valid_caps || caps & CAP_HIRELING_SPEEDS == 0 {
+        return None;
+    }
+    let speeds = *wire.native.hireling_speeds.get(&key.id.0)?;
+    (speeds.spawn == key.spawn).then_some(speeds)
 }
 
 /// The descriptor line of the hovered instance (module notes): `None` without a live instance of that exact key,

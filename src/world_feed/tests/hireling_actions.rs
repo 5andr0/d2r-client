@@ -374,3 +374,118 @@ fn only_accepted_jab_breaks_attack_continuity_between_syncs() {
         assert!(sync(&mut r, 2100).is_empty());
     }
 }
+
+#[test]
+fn native_hireling_speeds_scale_rendered_attack_jab_and_cast_while_classic_stays_1x() {
+    use crate::monsters::HirelingBaseSpeeds;
+    use crate::resistance_feed::ResistanceFeed;
+    use crate::wire::Wire;
+    use d2_gs::d2gs::{WorldEvent, decode_world_typed};
+    use d2_gs::d2r::{ALL_CAPABILITIES, Event, HIRELING_SPEEDS};
+    use d2_gs::unit_states::{StateMessage, StateStat};
+
+    const SPEED_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                             attackrate\t68\t1\t10\t\t0\t\t\t\t\t\t\n\
+                             item_fasterattackrate\t93\t1\t9\t\t0\t\t\t\t\t\t\n\
+                             item_fastercastrate\t105\t1\t9\t\t0\t\t\t\t\t\t\n";
+
+    // Classic attack emits no AnimRates command and runs at 1.0x.
+    let mut r = BatchReplay::new();
+    let (mut host, first) = attacking(&mut r, GUARD, mode::ATTACK1);
+    check_clock(&host, &first, 1.2, Mode::Attack1, 0.2);
+
+    // Native D2R session applies Event::HirelingSpeeds + Fanaticism buff (+30 stat 68) through Wire -> WorldFeed -> WorldUnits.
+    r.world.resistance = ResistanceFeed::parse(SPEED_ISC).unwrap();
+    let mut wire = Wire::new();
+    let speeds_raw = Event::HirelingSpeeds {
+        unit_id: ACTOR,
+        attack_rate: 110,
+        ias: 45,
+        fcr: 86,
+    }
+    .encode()
+    .unwrap();
+    wire.session_step_native(
+        &mut r.world,
+        &WorldEvent::Other(HIRELING_SPEEDS),
+        &speeds_raw,
+        150,
+        ALL_CAPABILITIES,
+    );
+    let fanat_raw = StateMessage::Set {
+        unit_type: UNIT_MONSTER,
+        unit_id: ACTOR,
+        state: 49,
+        stats: vec![StateStat { stat: 68, param: 0, value: 8 }],
+    }
+    .to_server_message(|s| r.world.resistance.send_width(s))
+    .unwrap()
+    .encode();
+    let (ev, _) = decode_world_typed(&fanat_raw).unwrap().unwrap();
+    r.world.apply(&ev);
+    wire.session_step_native(&mut r.world, &ev, &fanat_raw, 160, ALL_CAPABILITIES);
+    // 110 + 8 + dim(45)=32 = 150% attack rate; 100 + dim(86)=50 = 150% cast rate.
+    assert_eq!(
+        r.world.monsters.get(ServerUnitId(ACTOR)).unwrap().hireling_base_speeds,
+        Some(HirelingBaseSpeeds { attack_rate: 110, ias: 45, fcr: 86 })
+    );
+    let commands = sync(&mut r, 160);
+    assert!(
+        commands.iter().any(|c| matches!(
+            c,
+            C::AnimRates {
+                server_id: ACTOR,
+                generation: 1,
+                attack_rate_pct: Some(150),
+                cast_rate_pct: Some(150),
+            }
+        )),
+        "expected AnimRates in {commands:?}"
+    );
+    assert!(host.apply(commands, 1.2).refused.is_empty());
+    // Prior 0.2s elapsed at 1.0x + next 0.2s at 1.5x = 0.5s (continuous, no jump).
+    check_clock(&host, &first, 1.4, Mode::Attack1, 0.5);
+
+    // Fresh Jab swing starts at 0.0 and runs at 1.5x.
+    r.apply(hireling_pet(true, 7, ACTOR));
+    jab(&mut r, false);
+    let jab_cmds = sync(&mut r, 200);
+    assert!(host.apply(jab_cmds, 2.0).refused.is_empty());
+    check_clock(&host, &first, 2.2, Mode::HirelingJab, 0.3);
+
+    // Iron Wolf cast (SC = 7) scales with cast_rate_pct (150%).
+    let (mut wolf_host, wolf_first) = attacking(&mut r, (359, "act3hire"), mode::ATTACK1);
+    r.world.resistance = ResistanceFeed::parse(SPEED_ISC).unwrap();
+    let mut wolf_wire = Wire::new();
+    let wolf_speeds = Event::HirelingSpeeds {
+        unit_id: ACTOR,
+        attack_rate: 100,
+        ias: 0,
+        fcr: 86,
+    }
+    .encode()
+    .unwrap();
+    wolf_wire.session_step_native(
+        &mut r.world,
+        &WorldEvent::Other(HIRELING_SPEEDS),
+        &wolf_speeds,
+        150,
+        ALL_CAPABILITIES,
+    );
+    r.bytes(
+        &CastPacket::OnUnit {
+            queued: false,
+            unit_type: UNIT_MONSTER,
+            unit_id: ACTOR,
+            skill: 38, // Charged Bolt -> SC
+            level: 1,
+            target_type: UNIT_MONSTER,
+            target_id: EAST,
+            item_effect: 0,
+        }
+        .encode(),
+    );
+    let wolf_cmds = sync(&mut r, 200);
+    assert!(wolf_host.apply(wolf_cmds, 2.0).refused.is_empty());
+    check_clock(&wolf_host, &wolf_first, 2.4, Mode::Cast, 0.6);
+}
