@@ -28,6 +28,17 @@ REWARD_LOG_RE = re.compile(
     r"chronicle reward kind=(\w+)\s+enabled=(true|false)\s+gen=(\d+)\s+mask_before=(0x[0-9a-f]+)\s+mask_after=(0x[0-9a-f]+)\s+t_ms=(\d+)",
     re.IGNORECASE,
 )
+RENDER_COSMETIC_SELECTOR = "world_host::client::cosmetic_frames::confirmed_chronicle_cosmetics"
+RENDER_EXPECTED_PNGS = (
+    "00-off-111.png",
+    "01-local-111.png",
+    "02-peer-111.png",
+    "03-split-111.png",
+    "04-off-111.png",
+    "05-removed.png",
+)
+RENDER_PHASE_RE = re.compile(r"^phase\s+(\S+)\s+confirmed masks\s+(\[[^\]]+\])", re.MULTILINE)
+RENDER_FRAME_RE = re.compile(r"^portal-host-frame\s+(\S+)/(\d+)\s+elapsed_ms=([0-9.]+)", re.MULTILINE)
 
 
 def build_chronicle_portal_steps(*, record: bool = True) -> str:
@@ -106,8 +117,59 @@ def analyze_chronicle_portal_log(log_text: str) -> dict[str, object]:
     }
 
 
+def analyze_render_cosmetics(log_text: str, frames_dir: Path) -> dict[str, object]:
+    """Validate DX12 `confirmed_chronicle_cosmetics` phases, teardown restoration, and PNG outputs."""
+    phases = [m.group(1) for m in RENDER_PHASE_RE.finditer(log_text)]
+    frame_ms = [float(m.group(3)) for m in RENDER_FRAME_RE.finditer(log_text)]
+    present_pngs = [name for name in RENDER_EXPECTED_PNGS if (frames_dir / name).is_file()]
+    missing_pngs = [name for name in RENDER_EXPECTED_PNGS if name not in present_pngs]
+    test_ok = bool(re.search(r"test result:\s+ok\.\s+1 passed;\s+0 failed", log_text))
+    phases_ok = all(p in phases for p in ("00-off", "01-local", "02-peer", "03-split", "04-off"))
+    passed = bool(test_ok and phases_ok and not missing_pngs)
+    return {
+        "passed": passed,
+        "mode": "render-dx12",
+        "selector": RENDER_COSMETIC_SELECTOR,
+        "test_ok": test_ok,
+        "phases": phases,
+        "phases_ok": phases_ok,
+        "present_pngs": [str(frames_dir / name) for name in present_pngs],
+        "missing_pngs": missing_pngs,
+        "max_switch_frame_ms": round(max(frame_ms), 3) if frame_ms else 0.0,
+    }
+
+
+def _run_render_dx12(args: argparse.Namespace, out_dir: Path) -> int:
+    frames_dir = out_dir / "frames"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    render_exe = Path(args.render_test_exe).resolve()
+    env = base_env({"D2R_COSMETIC_FRAMES": str(frames_dir)})
+    argv = [
+        str(render_exe),
+        "--ignored",
+        "--exact",
+        "--test-threads=1",
+        "--nocapture",
+        RENDER_COSMETIC_SELECTOR,
+    ]
+    log_path = out_dir / "render_dx12.log"
+    rc = run_logged(argv, log_path, cwd=render_exe.parent, env=env, timeout_s=args.cap)
+    verdict = analyze_render_cosmetics(log_path.read_text(encoding="utf-8", errors="replace"), frames_dir)
+    verdict["exit_code"] = rc
+    verdict["passed"] = bool(verdict["passed"] and rc == 0)
+    write_verdict(out_dir / "verdict.json", verdict)
+    print(f"chronicle_portal (render-dx12): exit={rc} passed={verdict['passed']}")
+    return 0 if verdict["passed"] else 1
+
+
 def run_chronicle_portal(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
+    if getattr(args, "render_test_exe", None):
+        return _run_render_dx12(args, out_dir)
+    if not args.client or not args.save:
+        raise SystemExit("provide --render-test-exe, or both --client and --save")
     saves_dir = out_dir / "d2r-saves"
     frames_dir = out_dir / "frames"
     saves_dir.mkdir(parents=True, exist_ok=True)
@@ -154,16 +216,17 @@ def run_chronicle_portal(args: argparse.Namespace) -> int:
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("chronicle-portal", help="Run native TCP/IP Chronicle town portal toggle route")
-    p.add_argument("--client", required=True, help="Path to d2r-client.exe")
-    p.add_argument("--save", required=True, help="Native v105 .d2s character save carrying a Town Portal tome/scroll")
+    p = subparsers.add_parser("chronicle-portal", help="Run Chronicle town portal DX12 or live TCP/IP verification")
+    p.add_argument("--render-test-exe", help="Path to d2r_render test binary for DX12 eligible-owner and teardown proof")
+    p.add_argument("--client", help="Path to d2r-client.exe (live TCP/IP mode)")
+    p.add_argument("--save", help="Native .d2s character save carrying a Town Portal tome/scroll (live TCP/IP mode)")
     p.add_argument("--shared-stash-file", help="Optional Chronicle-eligible SharedStashSoftCoreV2.d2i file")
     p.add_argument("--server-exe", help="Path to d2-server.exe")
     p.add_argument("--server-data-dir", help="Data directory for d2-server.exe")
     p.add_argument("--port", type=int, default=4000, help="Local TCP/IP host port")
     p.add_argument("--no-record", action="store_true", help="Skip 1080p60 recorder toggle")
     p.add_argument("--out", required=True, help="Output directory")
-    p.add_argument("--cap", type=int, default=180, help="Timeout in seconds")
+    p.add_argument("--cap", type=int, default=240, help="Timeout in seconds")
     p.set_defaults(func=run_chronicle_portal)
 
 

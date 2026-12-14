@@ -62,6 +62,9 @@ pub enum ItemOp {
     Drop(Code),
     PickCursor,
     PickBag,
+    PickGround(Code),
+    UseBag(Code),
+    Identify(Code),
     CursorEquip(u8),
     CursorBag,
     Unequip(u8),
@@ -95,6 +98,9 @@ impl ItemOp {
             "Drop" => { want(1)?; Self::Drop(code(0)?) }
             "PickCursor" => { want(0)?; Self::PickCursor }
             "PickBag" => { want(0)?; Self::PickBag }
+            "PickGround" => { want(1)?; Self::PickGround(code(0)?) }
+            "UseBag" => { want(1)?; Self::UseBag(code(0)?) }
+            "Identify" => { want(1)?; Self::Identify(code(0)?) }
             "CursorEquip" => { want(1)?; Self::CursorEquip(loc(0)?) }
             "CursorBag" => { want(0)?; Self::CursorBag }
             "Unequip" => { want(1)?; Self::Unequip(loc(0)?) }
@@ -138,6 +144,10 @@ pub enum Expect {
     CubeOutput(Code),
     /// The quest log status changes from this revision.
     Quests(u32),
+    /// The identify targeting cursor is armed on item `id`.
+    Targeting(u32),
+    /// The bag item `id` is confirmed identified.
+    Identified(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +279,9 @@ mod tests {
     #[test]
     fn item_ops_parse_with_their_arguments() {
         assert_eq!(ItemOp::parse(&["Drop", "crs"]), Ok(ItemOp::Drop(Code::parse("crs").unwrap())));
+        assert_eq!(ItemOp::parse(&["PickGround", "cjw"]), Ok(ItemOp::PickGround(Code::parse("cjw").unwrap())));
+        assert_eq!(ItemOp::parse(&["UseBag", "ibk"]), Ok(ItemOp::UseBag(Code::parse("ibk").unwrap())));
+        assert_eq!(ItemOp::parse(&["Identify", "cjw"]), Ok(ItemOp::Identify(Code::parse("cjw").unwrap())));
         assert_eq!(ItemOp::parse(&["Equip", "skp", "1"]), Ok(ItemOp::Equip(Code::parse("skp").unwrap(), 1)));
         assert_eq!(ItemOp::parse(&["Deposit", "10000"]), Ok(ItemOp::Deposit(10000)));
         assert_eq!(ItemOp::parse(&["BeltUse", "0"]), Ok(ItemOp::BeltUse(0)));

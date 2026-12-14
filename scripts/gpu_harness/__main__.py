@@ -11,9 +11,12 @@ import sys
 from . import (
     blood_moor_walk,
     chronicle_portal,
+    colossal_jewels,
+    colossal_summit,
     diablo_clone,
     gateway_restart,
     heavy_armor_drift,
+    mosaic_assassin,
     realm_char_create,
     tooltip_matrix,
     warlock_lifecycle,
@@ -32,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
         chronicle_portal,
         heavy_armor_drift,
         warlock_lifecycle,
+        mosaic_assassin,
+        colossal_summit,
+        colossal_jewels,
     ):
         module.add_parser(subparsers)
     return parser

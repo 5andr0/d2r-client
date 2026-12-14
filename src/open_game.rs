@@ -42,6 +42,8 @@ mod stash_pair;
 mod shared_save;
 mod worn_receipt;
 use worn_receipt::WornReceipt;
+#[cfg(test)]
+mod native_fixture_tests;
 
 // The first player assignment follows successful native character admission.
 const CREATE_PLAYER: u8 = 0x59;

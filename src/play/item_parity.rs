@@ -137,6 +137,57 @@ impl Network {
                     None => miss(format!("the dropped item {dropped:?} is not on the ground")),
                 }
             }
+            ItemOp::PickGround(code) => {
+                let hero = self.world.position.map(|p| (i32::from(p.x), i32::from(p.y)));
+                let found = self
+                    .world
+                    .items
+                    .items()
+                    .filter(|i| class(i) == Some(PlaceClass::Ground) && code.matches(code_of(i)))
+                    .min_by_key(|i| match (hero, i.place) {
+                        (Some((hx, hy)), Place::Ground { x, y }) => (i32::from(x) - hx).abs() + (i32::from(y) - hy).abs(),
+                        _ => i32::MAX,
+                    });
+                match found {
+                    Some(i) => Start::Send(
+                        Action::PickUpGroundItem { item_id: i.id, spawn: i.spawn, to_cursor: false },
+                        Expect::At { id: i.id, place: PlaceClass::BagOrBelt },
+                        format!("pick up ground {} id {} to bag", code_of(i), i.id),
+                    ),
+                    None => miss(format!("no ground item {}", code.as_str())),
+                }
+            }
+            ItemOp::UseBag(code) => match self.parity_bag_item(code) {
+                Some((id, ..)) => Start::Send(
+                    Action::UseItem(id),
+                    Expect::Targeting(id),
+                    format!("use bag {} id {id}", code.as_str()),
+                ),
+                None => miss(format!("no bag item {}", code.as_str())),
+            },
+            ItemOp::Identify(code) => {
+                let used = self.inventory.targeting().map(|g| g.0);
+                let target = self
+                    .world
+                    .items
+                    .items()
+                    .find(|i| {
+                        self.world.items.is_local(i)
+                            && matches!(i.place, Place::Bag { .. })
+                            && code.matches(code_of(i))
+                            && !i.flags.is_some_and(|f| f.has(d2_items::items::ItemFlags::IDENTIFIED))
+                    })
+                    .map(|i| i.id);
+                match (used, target) {
+                    (Some(used), Some(target)) => Start::Send(
+                        Action::UseItemOnItem { target, used },
+                        Expect::Identified(target),
+                        format!("identify {} id {target} with {used}", code.as_str()),
+                    ),
+                    (None, _) => miss("no active identify targeting item".into()),
+                    (_, None) => miss(format!("no unidentified bag item {}", code.as_str())),
+                }
+            }
             ItemOp::CursorEquip(loc) => match self.world.items.cursor() {
                 Some(c) => Start::Send(
                     Action::PlaceCursorItem { item_id: c.id, to: Location::Equipment(loc) },
@@ -390,6 +441,20 @@ impl Network {
             Expect::Quests(rev) => {
                 let now = self.world.quests.revision();
                 if now != rev { Ok(format!("quest log revision {rev} -> {now}")) } else { Err(format!("quest log revision still {now}")) }
+            }
+            Expect::Targeting(id) => {
+                let cur = self.inventory.targeting().map(|g| g.0);
+                if cur == Some(id) { Ok(format!("targeting armed on id {id}")) } else { Err(format!("targeting is {cur:?}")) }
+            }
+            Expect::Identified(id) => {
+                let (code, identified, row) = {
+                    let Some(i) = items.get(id) else { return Err(format!("item {id} is gone")) };
+                    (code_of(i).to_owned(), i.flags.is_some_and(|f| f.has(d2_items::items::ItemFlags::IDENTIFIED)), i.quality_row)
+                };
+                let view = self.world.items.view();
+                let title = view.items.iter().find(|v| v.id == id).map(|v| (v.label.clone(), v.art.clone()));
+                let line = format!("{code} id {id} identified={identified} row={row:?} view={title:?}");
+                if identified { Ok(line) } else { Err(line) }
             }
         }
     }

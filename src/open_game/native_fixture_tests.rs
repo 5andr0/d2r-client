@@ -1,0 +1,353 @@
+//! Programmatic native v105 `.d2s` fixture builder for installed-table verification.
+//!
+//! Round-trips generated saves through `D2rSave::encode_native` and `D2rSave::parse_native`
+//! against installed tables. When `D2R_NATIVE_FIXTURE_OUT` is set to a directory path,
+//! writes `MosaicSin.d2s` and `SummitHero.d2s` into that directory for harness runs.
+#![cfg(test)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use d2_gs::d2r;
+use d2_items::d2r_item_codec::{D2rItemData, d2r_from_item};
+use d2_items::item_codec::{
+    Extended, F_COMPACT, F_IDENTIFIED, F_JUSTSAVED, F_RUNEWORD, F_SOCKETED, Item, MODE_BELT, MODE_EQUIP,
+    MODE_SOCKETED, MODE_STORED, NormalData, Quality, Stat,
+};
+use d2_save::d2r::{D2rSave, game_version};
+use d2_save::layout::{
+    char_stats::CharStat,
+    d2r_head::{HeaderLadder, LadderV104, QuestRecord, SkillKey, SkillSelection, WaypointRecord},
+    d2r_item_lists::{DemonSection, Record},
+};
+use d2_tables::TxtSaveTables;
+
+const ASSASSIN: u8 = 6;
+const SORCERESS: u8 = 1;
+const MOSAIC_RUNES: [[u8; 4]; 3] = [*b"r23 ", *b"r25 ", *b"r11 "];
+const MOSAIC_RUNEWORD_ID: u32 = 2717;
+
+fn base_save(name: &str, class: u8, level: u8, created: u32, selected: [u16; 4]) -> D2rSave {
+    let mut save = D2rSave::default();
+    let h = &mut save.head.header;
+    h.version = d2r::SAVE_VERSION;
+    h.class = class;
+    h.level = level;
+    h.progression = 15;
+    h.stats = 16;
+    h.skills = 30;
+    h.create_time = created;
+    h.last_time = created;
+    h.skill_keys = vec![SkillKey { skill: u16::MAX, key: 0 }; 16];
+    h.selected_skills = selected
+        .map(|skill| SkillSelection { skill, item_index: 0 })
+        .to_vec();
+    h.component = vec![0xff; 16];
+    h.comp_color = vec![0xff; 16];
+    h.town = vec![0x80, 0, 0];
+    h.preview_name = vec![0; 96];
+    h.preview_name[..name.len()].copy_from_slice(name.as_bytes());
+    h.preview_items.resize(4, Default::default());
+    h.ladder = HeaderLadder::LadderV104(LadderV104 {
+        game_version: game_version::WARLOCK,
+        save_times: vec![0; 6],
+        experiences: vec![0; 6],
+        ..Default::default()
+    });
+    save.head.quests.version = 6;
+    save.head.quests.size = 298;
+    // Mark major act completion quests done across all difficulties so Hell and Act V are open.
+    let mut words = vec![0u16; 48];
+    for idx in [0usize, 6, 7, 14, 15, 22, 23, 26, 28, 39, 40] {
+        words[idx] = 0x0001;
+    }
+    save.head.quests.records = vec![QuestRecord { words }; 3];
+    save.head.waypoints.unk_02 = 1;
+    save.head.waypoints.size = 80;
+    save.head.waypoints.records = vec![
+        WaypointRecord {
+            history: vec![0x102, 0xFFFF, 0xFFFF, 0x007F, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        3
+    ];
+    save.head.intro.size = 52;
+    save.head.intro.quest_intro = vec![vec![0; 8]; 3];
+    save.head.intro.npc_intro = vec![vec![0; 8]; 3];
+    save.items.tail.get_or_insert_default().demon = Some(DemonSection {
+        section_version: 1,
+        ..Default::default()
+    });
+    save
+}
+
+fn fill_stats(save: &mut D2rSave, values: [u64; 16]) {
+    save.stats.stats = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| CharStat {
+            id: i as u16,
+            param: Some(0),
+            value: Some(v),
+        })
+        .collect();
+    save.stats.stats.push(CharStat {
+        id: 511,
+        ..Default::default()
+    });
+}
+
+fn compact_item(code: [u8; 4], mode: u32, body_loc: u32, x: u32, y: u32, page: u32) -> Item {
+    Item {
+        flags: F_IDENTIFIED | F_COMPACT | F_JUSTSAVED,
+        format: 101,
+        mode,
+        ground: None,
+        body_loc,
+        x,
+        y,
+        page,
+        code,
+        ear: None,
+        gold: None,
+        quest_diff: None,
+        name: None,
+        realm: None,
+        socketed: Vec::new(),
+        ext: None,
+    }
+}
+
+fn tome_record(code: [u8; 4], x: u32, y: u32, seed: u32, tables: &TxtSaveTables) -> Record {
+    let model = Item {
+        flags: F_IDENTIFIED | F_JUSTSAVED,
+        format: 101,
+        mode: MODE_STORED,
+        ground: None,
+        body_loc: 0,
+        x,
+        y,
+        page: 1,
+        code,
+        ear: None,
+        gold: None,
+        quest_diff: None,
+        name: None,
+        realm: None,
+        socketed: Vec::new(),
+        ext: Some(Extended {
+            n_socketed: 0,
+            seed,
+            ilvl: 1,
+            quality: Quality::Normal(NormalData { scroll: Some(0), ..Default::default() }),
+            gfx: None,
+            auto_affix: None,
+            runeword: None,
+            defense: None,
+            max_dur: None,
+            cur_dur: None,
+            gold: None,
+            quantity: Some(20),
+            sockets: None,
+            set_mask: None,
+            lists: vec![Vec::new()],
+        }),
+    };
+    let item = d2r_from_item(&model, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+    Record {
+        item,
+        socketed: Vec::new(),
+    }
+}
+
+fn mosaic_claw_record(body_loc: u32, seed: u32, tables: &TxtSaveTables) -> Record {
+    let runeword_stats = vec![
+        Stat { id: 17, param: 0, value: 225 },
+        Stat { id: 18, param: 0, value: 225 },
+        Stat { id: 93, param: 0, value: 20 },
+        Stat { id: 188, param: 50, value: 2 },
+        Stat { id: 200, param: 0, value: 50 },
+        Stat { id: 329, param: 0, value: 12 },
+        Stat { id: 330, param: 0, value: 12 },
+        Stat { id: 331, param: 0, value: 12 },
+    ];
+    let model = Item {
+        flags: F_IDENTIFIED | F_SOCKETED | F_RUNEWORD | F_JUSTSAVED,
+        format: 101,
+        mode: MODE_EQUIP,
+        ground: None,
+        body_loc,
+        x: body_loc,
+        y: 0,
+        page: 0,
+        code: *b"9tw ",
+        ear: None,
+        gold: None,
+        quest_diff: None,
+        name: None,
+        realm: None,
+        socketed: Vec::new(),
+        ext: Some(Extended {
+            n_socketed: 3,
+            seed,
+            ilvl: 85,
+            quality: Quality::Normal(NormalData::default()),
+            gfx: None,
+            auto_affix: None,
+            runeword: Some(MOSAIC_RUNEWORD_ID),
+            defense: None,
+            max_dur: Some(69),
+            cur_dur: Some(69),
+            gold: None,
+            quantity: None,
+            sockets: Some(3),
+            set_mask: None,
+            lists: vec![Vec::new(), runeword_stats],
+        }),
+    };
+    let item = d2r_from_item(&model, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+    let socketed = MOSAIC_RUNES
+        .iter()
+        .enumerate()
+        .map(|(slot, &code)| {
+            let rune = compact_item(code, MODE_SOCKETED, 0, slot as u32, 0, 0);
+            let item = d2r_from_item(&rune, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+            Record { item, socketed: Vec::new() }
+        })
+        .collect();
+    Record { item, socketed }
+}
+
+fn build_mosaic_assassin(tables: &TxtSaveTables) -> Vec<u8> {
+    let mut save = base_save("MosaicSin", ASSASSIN, 90, 0x6700_1001, [255, 280, 255, 280]);
+    fill_stats(
+        &mut save,
+        [
+            150,
+            100,
+            150,
+            250,
+            0,
+            0,
+            1500 << 8,
+            1500 << 8,
+            800 << 8,
+            800 << 8,
+            400 << 8,
+            400 << 8,
+            90,
+            1_618_470_619,
+            100_000,
+            100_000,
+        ],
+    );
+    let mut ranks = vec![0u8; 30];
+    ranks[1] = 20;  // Claw Mastery (252)
+    ranks[3] = 20;  // Tiger Strike (254)
+    ranks[4] = 12;  // Dragon Talon (255, three kicks)
+    ranks[8] = 20;  // Fists of Fire (259)
+    ranks[14] = 5;  // Cobra Strike (265)
+    ranks[16] = 20; // Fade (267)
+    ranks[18] = 20; // Claws of Thunder (269)
+    ranks[23] = 20; // Blades of Ice (274)
+    ranks[29] = 20; // Phoenix Strike (280)
+    save.skills.ranks = ranks;
+
+    save.items.player.items.push(mosaic_claw_record(4, 0x1020_3040, tables));
+    save.items.player.items.push(mosaic_claw_record(5, 0x2030_4050, tables));
+    save.items.player.items.push(tome_record(*b"tbk ", 0, 0, 0x3040_5060, tables));
+    save.items.player.items.push(tome_record(*b"ibk ", 1, 0, 0x4050_6070, tables));
+    for slot in 0..4u32 {
+        let pot = compact_item(*b"hp5 ", MODE_BELT, 0, slot, 0, 0);
+        let item = d2r_from_item(&pot, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+        save.items.player.items.push(Record { item, socketed: Vec::new() });
+    }
+    save.items.player.count = save.items.player.items.len() as u16;
+
+    let bytes = save.encode_native(tables).unwrap();
+    let parsed = D2rSave::parse_native(&bytes, tables).unwrap();
+    assert_eq!(parsed.encode_native(tables).unwrap(), bytes);
+    assert_eq!(parsed.head.header.class, ASSASSIN);
+    assert_eq!(parsed.head.header.level, 90);
+    bytes
+}
+
+fn build_summit_hero(tables: &TxtSaveTables) -> Vec<u8> {
+    let mut save = base_save("SummitHero", SORCERESS, 99, 0x6700_2002, [64, 54, 64, 54]);
+    fill_stats(
+        &mut save,
+        [
+            156,
+            200,
+            120,
+            300,
+            0,
+            0,
+            2500 << 8,
+            2500 << 8,
+            1500 << 8,
+            1500 << 8,
+            400 << 8,
+            400 << 8,
+            99,
+            3_520_485_254,
+            100_000,
+            100_000,
+        ],
+    );
+    let mut ranks = vec![0u8; 30];
+    ranks[1] = 20;  // Warmth (37)
+    ranks[4] = 20;  // Frozen Armor (40)
+    ranks[6] = 10;  // Static Field (42)
+    ranks[7] = 1;   // Telekinesis (43)
+    ranks[18] = 20; // Teleport (54)
+    ranks[22] = 20; // Energy Shield (58)
+    ranks[28] = 20; // Frozen Orb (64)
+    save.skills.ranks = ranks;
+
+    save.items.player.items.push(tome_record(*b"tbk ", 0, 0, 0x5060_7080, tables));
+    save.items.player.items.push(tome_record(*b"ibk ", 1, 0, 0x6070_8090, tables));
+    for col in 2..6u32 {
+        let scroll = compact_item(*b"isc ", MODE_STORED, 0, col, 0, 1);
+        let item = d2r_from_item(&scroll, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+        save.items.player.items.push(Record { item, socketed: Vec::new() });
+    }
+    for slot in 0..4u32 {
+        let pot = compact_item(*b"hp5 ", MODE_BELT, 0, slot, 0, 0);
+        let item = d2r_from_item(&pot, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+        save.items.player.items.push(Record { item, socketed: Vec::new() });
+    }
+    save.items.player.count = save.items.player.items.len() as u16;
+
+    let bytes = save.encode_native(tables).unwrap();
+    let parsed = D2rSave::parse_native(&bytes, tables).unwrap();
+    assert_eq!(parsed.encode_native(tables).unwrap(), bytes);
+    assert_eq!(parsed.head.header.class, SORCERESS);
+    assert_eq!(parsed.head.header.level, 99);
+    bytes
+}
+
+#[test]
+#[ignore = "requires installed native game tables (D2R_GAME_FILES)"]
+fn installed_native_harness_fixtures_roundtrip() {
+    d2r_assets::gamefiles::require();
+    let tables = super::native_tables().expect("installed native save tables");
+    let mosaic = build_mosaic_assassin(tables);
+    let summit = build_summit_hero(tables);
+
+    super::validate_with_tables(&mosaic, "MosaicSin", ASSASSIN, game_version::WARLOCK, tables).unwrap();
+    super::validate_with_tables(&summit, "SummitHero", SORCERESS, game_version::WARLOCK, tables).unwrap();
+
+    if let Some(dir) = std::env::var_os("D2R_NATIVE_FIXTURE_OUT").filter(|v| !v.is_empty()) {
+        let out = PathBuf::from(dir);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("MosaicSin.d2s"), &mosaic).unwrap();
+        fs::write(out.join("SummitHero.d2s"), &summit).unwrap();
+        eprintln!(
+            "native fixtures written to {} (MosaicSin={} B, SummitHero={} B)",
+            out.display(),
+            mosaic.len(),
+            summit.len()
+        );
+    }
+}

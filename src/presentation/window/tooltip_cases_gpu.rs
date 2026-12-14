@@ -43,6 +43,8 @@ mod lowq;
 mod retail_cpu;
 #[path = "sunder_tooltip_matrix.rs"]
 mod sunder_tooltip_matrix;
+#[path = "colossal_jewel_tooltip_matrix.rs"]
+mod colossal_jewel_tooltip_matrix;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/_hook_tooltip_cases_gpu.rs"));
 

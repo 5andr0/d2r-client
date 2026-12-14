@@ -22,10 +22,13 @@ from scripts.gpu_harness import (
     __main__ as cli,
     blood_moor_walk,
     chronicle_portal,
+    colossal_jewels,
+    colossal_summit,
     common,
     diablo_clone,
     gateway_restart,
     heavy_armor_drift,
+    mosaic_assassin,
     realm_char_create,
     tooltip_matrix,
     warlock_lifecycle,
@@ -161,7 +164,7 @@ class CommonMetricsTests(unittest.TestCase):
 
 
 class HarnessModuleTests(unittest.TestCase):
-    def test_cli_registers_all_eight_subcommands(self):
+    def test_cli_registers_all_subcommands(self):
         parser = cli.build_parser()
         subparsers = [a for a in parser._actions if isinstance(a, unittest.mock.MagicMock) or getattr(a, "choices", None)]
         choices = set(subparsers[0].choices.keys())
@@ -174,6 +177,9 @@ class HarnessModuleTests(unittest.TestCase):
             "chronicle-portal",
             "heavy-armor-drift",
             "warlock-lifecycle",
+            "mosaic-assassin",
+            "colossal-summit",
+            "colossal-jewels",
         }
         self.assertEqual(choices, expected)
 
@@ -405,6 +411,127 @@ class HarnessModuleTests(unittest.TestCase):
             self.assertEqual(verdict["epoch1_exits"], [0, 0])
             self.assertEqual(verdict["epoch2_exits"], [0, 0])
             self.assertGreater(verdict["store_bytes_after"], verdict["store_bytes_before"])
+
+    def test_chronicle_portal_render_dx12_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = Path(tmp) / "frames"
+            frames.mkdir()
+            for name in chronicle_portal.RENDER_EXPECTED_PNGS:
+                (frames / name).write_bytes(b"\x89PNG\r\n\x1a\n")
+            log = "\n".join(
+                [
+                    "phase 00-off confirmed masks [0, 0]",
+                    "phase 01-local confirmed masks [7, 0]",
+                    "portal-host-frame 01-local/000 elapsed_ms=14.250",
+                    "phase 02-peer confirmed masks [0, 7]",
+                    "phase 03-split confirmed masks [2, 1]",
+                    "phase 04-off confirmed masks [0, 0]",
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                ]
+            )
+            res = chronicle_portal.analyze_render_cosmetics(log, frames)
+            self.assertTrue(res["passed"], res)
+            self.assertEqual(res["missing_pngs"], [])
+            self.assertEqual(res["max_switch_frame_ms"], 14.25)
+
+    def test_mosaic_assassin_script_and_log_analysis(self):
+        steps = mosaic_assassin.build_mosaic_steps()
+        self.assertIn("AwaitLevel 3", steps)
+        self.assertIn("skill:0.4:280", steps)
+        self.assertIn("skill:0.4:255", steps)
+        log = "\n".join(
+            [
+                "move script: mosaic.arrive: AwaitLevel { level: 3 }",
+                "clientwire: shrine state overlay StateOverlay::Set { unit: (0, 1), state: 127, cast: None, holds: [\"phoenix1\"], linked: false }",
+                "hand: SelectSkill Right 255",
+                "packet opcode=0x4d QueueSkillEvent",
+                "sound trace voice 12",
+            ]
+        )
+        debug_events = [
+            {"event": "debug", "ok": True, "level": 3},
+            {"event": "debug", "ok": True, "class": 5, "guid": 99},
+        ]
+        res = mosaic_assassin.analyze_mosaic_log(log, debug_events)
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["charge_states_seen"], [127])
+
+    def test_colossal_summit_script_and_log_analysis(self):
+        steps = colossal_summit.build_summit_steps()
+        self.assertIn("AwaitLevel 137", steps)
+        self.assertIn("BossNav 583 2", steps)
+        log = "\n".join(
+            [
+                "move script: summit.altar_press: BossNav press rec=583 guid=12 mode=0",
+                "monster admission unit 501 class=745",
+                "monster admission unit 502 class=746",
+                "monster admission unit 503 class=747",
+            ]
+        )
+        debug_events = [{"event": "debug", "ok": True, "level": 137}]
+        res = colossal_summit.analyze_summit_log(log, debug_events)
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["uber_ancient_classes_seen"], [745, 746, 747])
+
+    def test_colossal_jewels_contact_sheets_and_live_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump"
+            sheets = Path(tmp) / "sheets"
+            dump.mkdir()
+            w, h = 64, 48
+            rgba = bytes([50, 70, 90, 255] * (w * h))
+            captures = [
+                {
+                    "row": 420,
+                    "identified": False,
+                    "show_item_level": False,
+                    "file": "colossal_420_unid.rgba",
+                    "rect": [10.0, 8.0, 30.0, 20.0],
+                    "body": ["Jewel", "Unidentified"],
+                }
+            ]
+            (dump / "colossal_420_unid.rgba").write_bytes(rgba)
+            for row in range(420, 426):
+                for show in (False, True):
+                    tag = "on" if show else "off"
+                    fname = f"colossal_{row}_{tag}.rgba"
+                    (dump / fname).write_bytes(rgba)
+                    body = [f"Colossal {row}", "Jewel", "Required Level: 75"]
+                    if show:
+                        body.insert(2, "Item Level: 110")
+                    captures.append(
+                        {
+                            "row": row,
+                            "identified": True,
+                            "show_item_level": show,
+                            "file": fname,
+                            "rect": [10.0, 8.0, 30.0, 20.0],
+                            "body": body,
+                        }
+                    )
+            (dump / "manifest.json").write_text(
+                json.dumps({"width": w, "height": h, "captures": captures}),
+                encoding="utf-8",
+            )
+            report = colossal_jewels.build_colossal_jewel_contact_sheets(dump, sheets)
+            self.assertEqual((report["off_count"], report["on_count"]), (6, 6))
+            self.assertTrue(report["level_diff_ok"])
+            for name in ("colossal-6-off.png", "colossal-6-on.png", "colossal-6-off-vs-on.png", "colossal-unid-and-6-on.png"):
+                p = sheets / name
+                self.assertTrue(p.is_file() and p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        live_log = "\n".join(
+            [
+                "items-parity jewel.pick_1: PickGround(Code) PASS cjw id 55 Bag { x: 2, y: 0 }",
+                "items-parity jewel.identify_1: Identify(Code) PASS cjw id 55 identified=true row=Row(422) view=Some((\"Protector's Frost\", None))",
+            ]
+        )
+        live_res = colossal_jewels.analyze_live_jewel_log(
+            live_log,
+            [{"event": "debug", "ok": True, "code": "cjw", "guid": 55}],
+        )
+        self.assertTrue(live_res["passed"], live_res)
+        self.assertEqual(live_res["valid_colossal_rows"], [422])
 
     def test_harness_sources_contain_no_private_paths_or_lan_ips(self):
         harness_dir = ROOT / "scripts" / "gpu_harness"
