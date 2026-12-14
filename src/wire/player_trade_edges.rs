@@ -313,3 +313,95 @@ fn trade_edge_a_completed_trade_leaves_no_grid_item() {
     assert!(side.in_bag(30) && side.in_bag(132));
     assert!(side.on_trade_pages().is_empty());
 }
+
+/// Clicking Agree enters local state 3 before the server confirms the open window with `0x77 0x06`
+/// and `0x78`. Outgoing trade offers stay refused until `0x78` arrives, while any server-confirmed
+/// trade-grid item update (including newly created items carrying `ItemFlags::IN_STORE` / `0x2000`)
+/// is preserved in `LiveItems` and stays visible in `ours` / `theirs` across `0x77 0x06`, `0x78`,
+/// and `0x79`.
+#[test]
+fn trade_edge_offer_gated_until_0x78_and_server_updates_before_0x78_stay_visible() {
+    use crate::inventory_actions::{Ended, InventoryActions, Rejected};
+    use crate::presentation::Location;
+    use crate::trade_actions::{self, TradeItemMove, TradeMoveRejected};
+    use d2_gs::item_commands::{GridCell, ItemCommand, ItemGuid, StoragePage};
+
+    let new_flags = F | ItemFlags::JUST_SAVED | ItemFlags::IN_STORE;
+    let mut side = Side::new();
+    let mut actions = InventoryActions::new();
+    actions.set_player(ME);
+
+    // Starter / newly created bag items carrying 0x2000 (ITEMFLAG_NEW / IN_STORE).
+    let put_flagged = |side: &mut Side, actions: &mut InventoryActions, id: u32, c: &[u8; 4], x: u8, y: u8, page: InvPage| {
+        let pkt = ItemPacket {
+            opcode: 0x9c,
+            action: ItemAction::PutInContainer,
+            length: 0,
+            component: 0,
+            item_id: id,
+            owner: None,
+            item: bits(new_flags, ItemMode::Stored, stored(x, y, Some(page)), code(c)),
+        };
+        let event = WorldEvent::Item(pkt.clone());
+        side.item(pkt);
+        actions.on_world_event(&event, &side.world.items, 0)
+    };
+    let _ = put_flagged(&mut side, &mut actions, 24, b"hp1 ", 9, 2, InvPage::Inventory);
+    let _ = put_flagged(&mut side, &mut actions, 31, b"cap ", 0, 0, InvPage::Inventory);
+
+    // Partner invites (0x77 0x01 -> state 2), we agree (0x4F 3 -> local state 3 before 0x77 0x06 / 0x78).
+    side.action(0x01);
+    assert!(!side.wire.trade_page_open());
+    assert_eq!(side.wire.trade.button(TradeButton::Agree, None), Ok(TradeReply { action: 3, gold: 0 }));
+    assert_eq!(side.view().window_state, 3);
+    assert!(!side.wire.trade_page_open(), "trade grid stays closed for outgoing offers until 0x78");
+
+    let premature_offer = TradeItemMove::Offer { item_id: 31, from: Location::Bag { column: 0, row: 0 }, column: 2, row: 0 };
+    assert_eq!(
+        trade_actions::start(&mut actions, premature_offer, side.wire.trade_page_open(), &side.world.items, 0).err(),
+        Some(Rejected::Trade(TradeMoveRejected::TradeClosed)),
+    );
+
+    // Even if a server-confirmed trade-buffer update arrives before 0x78 with 0x2000 set, keep it on our grid.
+    let _ = put_flagged(&mut side, &mut actions, 24, b"hp1 ", 0, 0, InvPage::Trade);
+    assert_eq!(side.world.items.get(24).map(|i| i.place), Some(Place::Trade { x: 0, y: 0 }));
+    assert_eq!(side.grids(), Some((vec![24], vec![])));
+
+    // 0x77 0x06 arrives before 0x78: outgoing offers still wait for 0x78, and item 24 stays visible.
+    side.action(0x06);
+    assert!(!side.wire.trade_page_open());
+    assert_eq!(
+        trade_actions::start(&mut actions, premature_offer, side.wire.trade_page_open(), &side.world.items, 0).err(),
+        Some(Rejected::Trade(TradeMoveRejected::TradeClosed)),
+    );
+    assert_eq!(side.grids(), Some((vec![24], vec![])));
+
+    // 0x78 TradeAccepted, follow-on 0x77 0x06, and 0x79 zero gold updates open our grid without losing item 24.
+    side.frame(NAME);
+    side.action(0x06);
+    side.gold(0, 0);
+    side.gold(1, 0);
+    assert!(side.wire.trade_page_open());
+    assert_eq!(side.grids(), Some((vec![24], vec![])));
+
+    // Once open, a full TradeItemMove::Offer for another 0x2000-flagged item succeeds and appears in ours.
+    actions.set_open_page(trade_actions::open_page(side.wire.trade_page_open()));
+    let step1 = trade_actions::start(&mut actions, premature_offer, side.wire.trade_page_open(), &side.world.items, 0).unwrap();
+    assert_eq!(step1.send, Some(ItemCommand::PickUpStoredItem { item: ItemGuid(31) }));
+    let to_cursor = owned(ItemAction::RemoveFromContainer, 31, (0, ME), bits(new_flags, ItemMode::OnCursor, stored(0, 0, Some(InvPage::Inventory)), code(b"cap ")));
+    let cursor_event = WorldEvent::Item(to_cursor.clone());
+    side.item(to_cursor);
+    let step2 = actions.on_world_event(&cursor_event, &side.world.items, 0);
+    assert_eq!(step2.send, Some(ItemCommand::PlaceCursorItem { item: ItemGuid(31), cell: GridCell { x: 2, y: 0 }, page: StoragePage::Trade }));
+    let step3 = put_flagged(&mut side, &mut actions, 31, b"cap ", 2, 0, InvPage::Trade);
+    assert_eq!(step3.report.map(|r| r.ended), Some(Ended::Done));
+    assert_eq!(side.world.items.get(31).map(|i| i.place), Some(Place::Trade { x: 2, y: 0 }));
+
+    // A partner offer carrying 0x2000 also stays on TradeOffer rather than being misfiled as shop stock.
+    let _ = put_flagged(&mut side, &mut actions, 54, b"hax ", 3, 1, InvPage::TradeOffer);
+    assert_eq!(side.grids(), Some((vec![24, 31], vec![54])));
+
+    // Local Close immediately closes the outgoing trade grid before 0x77 0x0C arrives.
+    assert_eq!(side.wire.trade.button(TradeButton::Close, None), Ok(TradeReply { action: 2, gold: 0 }));
+    assert!(!side.wire.trade_page_open());
+}

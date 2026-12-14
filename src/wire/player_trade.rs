@@ -280,6 +280,18 @@ impl PlayerTrade {
         (self.view != TradeView::default()).then(|| self.view.clone())
     }
 
+    /// True while the trade panel is shown (states 3 to 7), including between local `Agree` and
+    /// the server's `0x77 0x06` / `0x78` confirmation.
+    pub fn page_shown(&self) -> bool {
+        (3..=7).contains(&self.view.window_state)
+    }
+
+    /// True once the server has confirmed the trade window open (`0x77 0x06` followed by `0x78`)
+    /// and the trade page is still active (states 3 to 7, not locally closing).
+    pub fn grid_open(&self) -> bool {
+        self.page_shown() && self.partner_receipt == PartnerReceipt::Received
+    }
+
     /// The C2S 0x4F replies the receivers asked for (sent by the session loop).
     pub fn take_replies(&mut self) -> Vec<TradeReply> {
         std::mem::take(&mut self.replies)

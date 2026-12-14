@@ -1208,9 +1208,14 @@ impl LiveItems {
             Some(ItemBase::Ear { class, level, name }) => (Some(name.clone()), Some(HoverEarOwner { class: *class, level: *level })),
             _ => (None, None),
         };
+        let trade_grid =
+            matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Trade | InvPage::TradeOffer), .. }));
         let personal_grid =
             matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Cube | InvPage::Inventory | InvPage::Stash), .. }));
-        let own_container_put = cube_output_flag_on() && packet.action == ItemAction::PutInContainer && personal_grid;
+        // Newly created items carry 0x2000 (ITEMFLAG_NEW / IN_STORE) until save/reload; trade grid
+        // placements are never vendor stock even when that bit is set.
+        let own_container_put =
+            packet.action == ItemAction::PutInContainer && (trade_grid || (cube_output_flag_on() && personal_grid));
         // A newly created item can carry 0x2000 through belt and grid moves. The ownerless
         // placement replies identify the receiving player's item even with that bit set.
         let carried_move = packet.opcode == d2_items::items::ITEM_WORLD
@@ -6172,6 +6177,41 @@ Odd	odd	1	1	x
         let shop_it = l.get(106).expect("shop item tracked");
         assert_eq!(shop_it.place, Place::Shop { x: 0, y: 0 });
         assert_eq!(shop_it.holder, Holder::Vendor);
+    }
+
+    #[test]
+    fn trade_grid_put_with_in_store_flag_stays_on_trade_grids() {
+        let mut l = live();
+        // Starter and newly created items carry 0x2000 (ITEMFLAG_NEW / IN_STORE) until save/reload.
+        let flags = ItemFlags::IDENTIFIED | ItemFlags::JUST_SAVED | ItemFlags::COMPACT_SAVE | ItemFlags::IN_STORE;
+        l.apply(&world(
+            ItemAction::PutInContainer,
+            24,
+            bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Trade)), code(b"cap ")),
+        ));
+        let own = l.get(24).expect("own trade item tracked");
+        assert_eq!(own.place, Place::Trade { x: 0, y: 0 });
+        assert_eq!(own.holder, Holder::Own);
+        assert!(l.is_local(own));
+
+        l.apply(&world(
+            ItemAction::PutInContainer,
+            25,
+            bits(flags, ItemMode::Stored, stored(2, 1, Some(InvPage::TradeOffer)), code(b"hax ")),
+        ));
+        let partner = l.get(25).expect("partner trade item tracked");
+        assert_eq!(partner.place, Place::TradeOffer { x: 2, y: 1 });
+        assert_eq!(partner.holder, Holder::Own);
+        assert!(l.is_local(partner));
+
+        // Vendor stock still classifies as shop.
+        l.apply(&world(
+            ItemAction::AddToShop,
+            26,
+            bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"cap ")),
+        ));
+        let shop = l.get(26).expect("shop item tracked");
+        assert_eq!((shop.place, shop.holder), (Place::Shop { x: 0, y: 0 }, Holder::Vendor));
     }
 
     #[test]

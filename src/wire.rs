@@ -1111,9 +1111,10 @@ impl Wire {
     }
 
 
-    /// The trade screen shows both grids (window states 3 to 7): our grid takes items (`crate::trade_actions`).
+    /// True once the server has confirmed the trade window open (`0x77 0x06` and `0x78`) and our
+    /// grid accepts `0x18` / `0x19` commands (`crate::trade_actions`).
     pub fn trade_page_open(&self) -> bool {
-        self.trade.view().is_some_and(|t| (3..=7).contains(&t.window_state))
+        self.trade.grid_open()
     }
 
     pub fn revision(&self) -> u64 {
@@ -1123,7 +1124,9 @@ impl Wire {
     /// The window's view; the same `Arc` until the state changes.
     /// [`Self::publish`] with the trade page's item grids from the live items (`trade_items`).
     pub fn publish_with_items(&mut self, items: &mut crate::live_items::LiveItems) -> Arc<WireView> {
-        let open = self.trade_page_open();
+        // Publish confirmed trade-grid items whenever the trade page is shown so server item
+        // updates arriving around 0x77 0x06 / 0x78 are never hidden.
+        let open = self.trade.page_shown();
         let grids = self.trade_items.publish(open, items);
         let same = match (&grids, &self.trade_items_shown) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),

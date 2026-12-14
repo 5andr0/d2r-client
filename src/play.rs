@@ -3796,6 +3796,9 @@ impl Network {
             }
             Action::Wire(command) => match self.wire.command(&command, &self.world) {
                 Ok(message) => {
+                    if matches!(command, crate::wire::commands::WireCommand::Trade(_)) {
+                        self.sync_stash_page();
+                    }
                     if let Err(e) = self.send_wire_command_message(&message) {
                         eprintln!("clientwire: could not send {message:?}: {e}");
                     } else if let crate::wire::commands::WireCommand::Phrase(sound) = command {
