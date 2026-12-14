@@ -45,6 +45,7 @@ exceptions = [
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-cinema" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-game" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-map" },
+    { allow = ["AGPL-3.0-or-later"], crate = "d2r-mod" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-modules" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-motion" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-options" },

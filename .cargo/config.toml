@@ -33,6 +33,7 @@ d2r-classes = { path = "../d2r-engine/crates/d2r-classes" }
 d2r-quality = { path = "../d2r-engine/crates/d2r-quality" }
 d2r-cinema = { path = "../d2r-engine/crates/d2r-cinema" }
 d2r-modules = { path = "../d2r-engine/crates/d2r-modules" }
+d2r-mod = { path = "../d2r-engine/crates/d2r-mod" }
 
 # d2/ layout: the sibling d2-proto checkout instead of the pinned git revision, like d2r-engine above.
 [patch."https://github.com/5andr0/d2-proto"]

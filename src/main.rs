@@ -75,11 +75,13 @@ fn main() {
     let prompt_on_exit = match run() {
         Ok(prompt_on_exit) => prompt_on_exit,
         Err(error) => {
+            mods::shutdown("client error");
             eprintln!("d2r-client: {error}");
             exit::raise_for_exit(); // The process end is not starved (`exit` note)
             std::process::exit(1);
         }
     };
+    mods::shutdown("client exit");
     if exit::begun() {
         exit::mark("main returns"); // The process end follows
     }
@@ -134,6 +136,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     hang_report::install_from_env();
     let mut args = ruleset::startup_args()?;
+    let mods_config = mods::take_startup_flags(&mut args)?;
     let test_drivers = args.first().is_some_and(|arg| arg == "play" || arg == "realm")
         && args.last().is_some_and(|arg| arg == "--test-drivers");
     if test_drivers {
@@ -210,6 +213,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         // cinema: the Bestiary backdrop stage child (spawned by the render view, viewer child arguments)
         std::process::exit(d2r_bestiary_view::stage::child_main(&args[1..]));
     }
+    mods::initialize(&mods_config)?;
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("bestiary3d") {
         return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view

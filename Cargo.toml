@@ -44,6 +44,7 @@ d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "8b1dc189c5438544
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
 d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "8b1dc189c54385445c7b44a3ce22221938882b46", features = ["gpu", "device"] }
 d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "8b1dc189c54385445c7b44a3ce22221938882b46" } # The client module root (Bestiary catalogue)
+d2r-mod = { git = "https://github.com/5andr0/d2r-engine", rev = "8b1dc189c54385445c7b44a3ce22221938882b46" } # Modular mod system (data patches, wasmi Wasm runtime, Rust plugins)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
