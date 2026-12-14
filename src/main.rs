@@ -180,7 +180,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     stop::watch(); // Only with D2R_STOP_FILE set (capped runners)
     #[cfg(all(windows, feature = "world"))]
-    d2r_client_core::allocator_trim::start(); // Opt in with D2R_ALLOC_TRIM=2000 for a two-second period.
+    {
+        d2r_render::workers::register_allocator_hooks(
+            d2r_client_core::allocator_trim::collect_current_thread,
+            d2r_client_core::allocator_trim::trim_on_helper_force,
+        );
+        d2r_client_core::allocator_trim::start(); // Opt in with D2R_ALLOC_TRIM=2000 for a two-second period.
+    }
     if test_drivers {
         if args.first().is_some_and(|arg| arg == "realm") {
             play::REALM_TEST_DRIVERS.store(true, std::sync::atomic::Ordering::Relaxed); // tcpip-mp 1212

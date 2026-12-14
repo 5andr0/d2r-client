@@ -50,6 +50,16 @@ pub fn period() -> Option<Duration> {
 
 /// One trim pass on the calling thread. Returns the abandoned segments it took.
 pub fn trim_once() -> usize {
+    trim_once_with(false)
+}
+
+/// One forced trim pass on the calling thread, immediately purging retired arena chunks without
+/// waiting for the purge delay. Returns the abandoned segments it took.
+pub fn trim_once_force() -> usize {
+    trim_once_with(true)
+}
+
+fn trim_once_with(force_purge: bool) -> usize {
     // Counted before the heap promotion: the promotion itself may adopt an abandoned segment when it needs one.
     let before = rusty_alloc::init::ABANDONED_COUNT.load(Ordering::Acquire);
     let t = Instant::now();
@@ -68,7 +78,7 @@ pub fn trim_once() -> usize {
         }
     }
     rusty_alloc::alloc::collect(true);
-    let purged = rusty_alloc::arena::purge_due(false);
+    let purged = rusty_alloc::arena::purge_due(force_purge);
     let us = t.elapsed().as_micros() as u64;
     let after = rusty_alloc::init::ABANDONED_COUNT.load(Ordering::Acquire);
     let taken = before.saturating_sub(after);
@@ -78,6 +88,30 @@ pub fn trim_once() -> usize {
     TOTAL_US.fetch_add(us, Ordering::Relaxed);
     MAX_US.fetch_max(us, Ordering::Relaxed);
     taken
+}
+
+/// Reclaim retired pages and cross-thread frees on the calling thread when `rusty_alloc` is active.
+pub fn collect_current_thread() {
+    if crate::allocator::is_rusty() {
+        rusty_alloc::alloc::collect(true);
+    }
+}
+
+/// Run one forced abandoned-segment adoption and arena purge pass on a short-lived helper thread
+/// so segments that still hold live blocks are immediately re-abandoned cleanly.
+pub fn trim_on_helper_force() {
+    if !crate::allocator::is_rusty() {
+        return;
+    }
+    match std::thread::Builder::new().name("alloc-trim-once".into()).spawn(trim_once_force) {
+        Ok(h) => {
+            let _ = h.join();
+            REABANDONED.store(rusty_alloc::init::ABANDONED_COUNT.load(Ordering::Acquire), Ordering::Relaxed);
+        }
+        Err(_) => {
+            trim_once_force();
+        }
+    }
 }
 
 /// Starts the trim thread once, when the period is set. Call it from `main` after the allocator is chosen.
@@ -225,7 +259,7 @@ mod tests {
                 RustyAlloc.dealloc(p as *mut u8, keep);
             }
         }
-        trim_once();
+        trim_once_force();
         assert!(census().contains("passes"));
     }
 }
