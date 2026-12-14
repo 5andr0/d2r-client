@@ -388,13 +388,15 @@ impl CorpsePresentation {
     }
 }
 
-/// Base + equipped gear speed stats from native `Event::HirelingSpeeds` (`0xE7`),
+/// Base + equipped gear animation speeds from native `Event::HirelingSpeeds` (`0xE7`),
 /// excluding temporary buffs/debuffs carried by unit state messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HirelingBaseSpeeds {
-    pub attack_rate: i16,
-    pub ias: i16,
-    pub fcr: i16,
+    /// Base attack animation speed percent (`100 - WSM + diminished(gear IAS)`), clamped to `u8`.
+    pub attack_speed: u8,
+    /// Base cast animation speed percent (`100 + diminished(gear FCR)`, `100..=175`) for Act III
+    /// Iron Wolf hirelings; `0` for all other hireling types (default 100% cast base).
+    pub cast_speed: u8,
 }
 
 /// Effective hireling attack and cast animation rate percentages (clamped 15..=175).
@@ -404,35 +406,20 @@ pub struct HirelingAnimRates {
     pub cast_rate_pct: u32,
 }
 
-/// Diminishing returns `120 * v / (120 + v)` with truncating integer division.
-/// Guards `v <= -120` against division by zero or sign inversion so extreme penalties clamp to 15%.
-fn diminished_rate_bonus(value: i32) -> i32 {
-    if value == 0 {
-        0
-    } else if value <= -120 {
-        -1000
-    } else {
-        120i32.saturating_mul(value) / (120 + value)
-    }
-}
-
-/// Combine base+gear hireling speeds with active state stat deltas
-/// (stat 68 `attackrate`, stat 93 `item_fasterattackrate`, stat 105 `item_fastercastrate`).
+/// Combine base+gear hireling animation speeds with active state `attackrate` (stat 68) deltas.
+/// Non-Act III hirelings send `cast_speed == 0`, which maps to the default 100% cast rate.
 pub fn compute_hireling_anim_rates(
     base: HirelingBaseSpeeds,
     state_attack_rate: i32,
-    state_ias: i32,
-    state_fcr: i32,
 ) -> HirelingAnimRates {
-    let attack_rate = i32::from(base.attack_rate).saturating_add(state_attack_rate);
-    let ias = i32::from(base.ias).saturating_add(state_ias);
-    let fcr = i32::from(base.fcr).saturating_add(state_fcr);
-    let attack_rate_pct = attack_rate
-        .saturating_add(diminished_rate_bonus(ias))
+    let attack_rate_pct = i32::from(base.attack_speed)
+        .saturating_add(state_attack_rate)
         .clamp(15, 175) as u32;
-    let cast_rate_pct = 100i32
-        .saturating_add(diminished_rate_bonus(fcr))
-        .clamp(15, 175) as u32;
+    let cast_rate_pct = if base.cast_speed == 0 {
+        100
+    } else {
+        u32::from(base.cast_speed).clamp(15, 175)
+    };
     HirelingAnimRates {
         attack_rate_pct,
         cast_rate_pct,
@@ -518,10 +505,10 @@ pub struct MonsterUnit {
     attached: bool,
     source: Option<(u8, u32)>,
     teleport_target: Option<u32>,
-    /// Native `Event::HirelingSpeeds` base + gear speed stats (`None` in classic 1.14d and for non-hirelings).
+    /// Native `Event::HirelingSpeeds` base + gear animation speeds (`None` in classic 1.14d and for non-hirelings).
     pub hireling_base_speeds: Option<HirelingBaseSpeeds>,
-    /// Temporary speed stat deltas `(attack_rate, ias, fcr)` per active state from `0xA7`..=`0xAA`.
-    speed_state_deltas: BTreeMap<u8, (i32, i32, i32)>,
+    /// Temporary `attackrate` (stat 68) deltas per active state from `0xA7`..=`0xAA`.
+    speed_state_deltas: BTreeMap<u8, i32>,
     /// Combined attack/cast animation rates (`None` when `hireling_base_speeds` is `None`).
     pub hireling_anim_rates: Option<HirelingAnimRates>,
     /// True once this spawn has received native hireling speeds, so clearing them also notifies the renderer.
@@ -1337,13 +1324,12 @@ impl MonsterRegistry {
 
     fn recompute_hireling_anim_rates(unit: &mut MonsterUnit) -> bool {
         let next = unit.hireling_base_speeds.map(|base| {
-            let (mut d_ar, mut d_ias, mut d_fcr) = (0i32, 0i32, 0i32);
-            for &(ar, ias, fcr) in unit.speed_state_deltas.values() {
-                d_ar = d_ar.saturating_add(ar);
-                d_ias = d_ias.saturating_add(ias);
-                d_fcr = d_fcr.saturating_add(fcr);
-            }
-            compute_hireling_anim_rates(base, d_ar, d_ias, d_fcr)
+            let d_ar = unit
+                .speed_state_deltas
+                .values()
+                .copied()
+                .fold(0i32, i32::saturating_add);
+            compute_hireling_anim_rates(base, d_ar)
         });
         if unit.hireling_anim_rates != next {
             unit.hireling_anim_rates = next;
@@ -1391,30 +1377,25 @@ impl MonsterRegistry {
         self.units.get(&id).is_some_and(|u| u.speed_state_deltas.contains_key(&state))
     }
 
-    /// Update a monster's temporary speed stat deltas from a decoded `0xA7`..=`0xAA` state message.
+    /// Update a monster's temporary `attackrate` (stat 68) state deltas from a decoded `0xA7`..=`0xAA` state message.
     /// Never sets `hireling_anim_rates` when `hireling_base_speeds` is absent (classic 1.14d stays untouched).
     pub fn apply_speed_state(&mut self, msg: &d2_gs::unit_states::StateMessage) {
         use d2_gs::unit_states::{StateMessage as M, StateStat};
         const STAT_ATTACKRATE: u16 = 68;
-        const STAT_FASTER_ATTACK: u16 = 93;
-        const STAT_FASTER_CAST: u16 = 105;
 
         let (kind, id) = msg.unit();
         if kind != d2_gs::monsters::UNIT_MONSTER {
             return;
         }
         let Some(unit) = self.units.get_mut(&ServerUnitId(id)) else { return };
-        let delta_of = |stats: &[StateStat]| -> (i32, i32, i32) {
-            let (mut ar, mut ias, mut fcr) = (0i32, 0i32, 0i32);
+        let delta_of = |stats: &[StateStat]| -> i32 {
+            let mut ar = 0i32;
             for s in stats {
-                match s.stat {
-                    STAT_ATTACKRATE => ar = ar.saturating_add(s.value),
-                    STAT_FASTER_ATTACK => ias = ias.saturating_add(s.value),
-                    STAT_FASTER_CAST => fcr = fcr.saturating_add(s.value),
-                    _ => {}
+                if s.stat == STAT_ATTACKRATE {
+                    ar = ar.saturating_add(s.value);
                 }
             }
-            (ar, ias, fcr)
+            ar
         };
         let mut map_changed = false;
         match msg {
@@ -1423,7 +1404,7 @@ impl MonsterRegistry {
                 for (state, stats) in states {
                     if let Some(stats) = stats {
                         let d = delta_of(stats);
-                        if d != (0, 0, 0) {
+                        if d != 0 {
                             next.insert(*state, d);
                         }
                     }
@@ -1435,7 +1416,7 @@ impl MonsterRegistry {
             }
             M::Set { state, stats, .. } => {
                 let d = delta_of(stats);
-                if d == (0, 0, 0) {
+                if d == 0 {
                     map_changed = unit.speed_state_deltas.remove(state).is_some();
                 } else {
                     map_changed = unit.speed_state_deltas.insert(*state, d) != Some(d);

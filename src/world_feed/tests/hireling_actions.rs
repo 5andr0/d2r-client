@@ -385,26 +385,24 @@ fn native_hireling_speeds_scale_rendered_attack_jab_and_cast_while_classic_stays
     use d2_gs::unit_states::{StateMessage, StateStat};
 
     const SPEED_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
-                             attackrate\t68\t1\t10\t\t0\t\t\t\t\t\t\n\
-                             item_fasterattackrate\t93\t1\t9\t\t0\t\t\t\t\t\t\n\
-                             item_fastercastrate\t105\t1\t9\t\t0\t\t\t\t\t\t\n";
+                             attackrate\t68\t1\t10\t\t0\t\t\t\t\t\t\n";
 
     // Classic attack emits no AnimRates command and runs at 1.0x.
     let mut r = BatchReplay::new();
     let (mut host, first) = attacking(&mut r, GUARD, mode::ATTACK1);
     check_clock(&host, &first, 1.2, Mode::Attack1, 0.2);
 
-    // Native D2R session applies Event::HirelingSpeeds + Fanaticism buff (+30 stat 68) through Wire -> WorldFeed -> WorldUnits.
+    // Native D2R session applies Event::HirelingSpeeds (attack_speed 142, cast_speed 0 for Guard) + Fanaticism (+8 stat 68) through Wire -> WorldFeed -> WorldUnits.
     r.world.resistance = ResistanceFeed::parse(SPEED_ISC).unwrap();
     let mut wire = Wire::new();
     let speeds_raw = Event::HirelingSpeeds {
         unit_id: ACTOR,
-        attack_rate: 110,
-        ias: 45,
-        fcr: 86,
+        attack_speed: 142,
+        cast_speed: 0,
     }
     .encode()
     .unwrap();
+    assert_eq!(speeds_raw.len(), 7);
     wire.session_step_native(
         &mut r.world,
         &WorldEvent::Other(HIRELING_SPEEDS),
@@ -424,10 +422,10 @@ fn native_hireling_speeds_scale_rendered_attack_jab_and_cast_while_classic_stays
     let (ev, _) = decode_world_typed(&fanat_raw).unwrap().unwrap();
     r.world.apply(&ev);
     wire.session_step_native(&mut r.world, &ev, &fanat_raw, 160, ALL_CAPABILITIES);
-    // 110 + 8 + dim(45)=32 = 150% attack rate; 100 + dim(86)=50 = 150% cast rate.
+    // 142 + 8 = 150% attack rate; cast_speed 0 -> default 100% cast rate.
     assert_eq!(
         r.world.monsters.get(ServerUnitId(ACTOR)).unwrap().hireling_base_speeds,
-        Some(HirelingBaseSpeeds { attack_rate: 110, ias: 45, fcr: 86 })
+        Some(HirelingBaseSpeeds { attack_speed: 142, cast_speed: 0 })
     );
     let commands = sync(&mut r, 160);
     assert!(
@@ -437,7 +435,7 @@ fn native_hireling_speeds_scale_rendered_attack_jab_and_cast_while_classic_stays
                 server_id: ACTOR,
                 generation: 1,
                 attack_rate_pct: Some(150),
-                cast_rate_pct: Some(150),
+                cast_rate_pct: Some(100),
             }
         )),
         "expected AnimRates in {commands:?}"
@@ -453,18 +451,18 @@ fn native_hireling_speeds_scale_rendered_attack_jab_and_cast_while_classic_stays
     assert!(host.apply(jab_cmds, 2.0).refused.is_empty());
     check_clock(&host, &first, 2.2, Mode::HirelingJab, 0.3);
 
-    // Iron Wolf cast (SC = 7) scales with cast_rate_pct (150%).
+    // Iron Wolf cast (SC = 7) scales with non-zero cast_speed (150%).
     let (mut wolf_host, wolf_first) = attacking(&mut r, (359, "act3hire"), mode::ATTACK1);
     r.world.resistance = ResistanceFeed::parse(SPEED_ISC).unwrap();
     let mut wolf_wire = Wire::new();
     let wolf_speeds = Event::HirelingSpeeds {
         unit_id: ACTOR,
-        attack_rate: 100,
-        ias: 0,
-        fcr: 86,
+        attack_speed: 100,
+        cast_speed: 150,
     }
     .encode()
     .unwrap();
+    assert_eq!(wolf_speeds.len(), 7);
     wolf_wire.session_step_native(
         &mut r.world,
         &WorldEvent::Other(HIRELING_SPEEDS),

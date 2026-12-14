@@ -103,9 +103,9 @@ pub enum Effect {
     MonsterStates { id: ServerUnitId, spawn: u32, flags: u8 },
     /// A monster state message that can change its mount (`MonsterRegistry::apply_mount_state`).
     MonsterMountState(d2_gs::unit_states::StateMessage),
-    /// A monster state message that can change temporary attack/cast speed deltas (`MonsterRegistry::apply_speed_state`).
+    /// A monster state message that can change temporary `attackrate` (stat 68) deltas (`MonsterRegistry::apply_speed_state`).
     MonsterSpeedState(d2_gs::unit_states::StateMessage),
-    /// Native `Event::HirelingSpeeds` base+gear stats for one spawn (`MonsterRegistry::apply_hireling_base_speeds`).
+    /// Native `Event::HirelingSpeeds` base+gear animation speeds for one spawn (`MonsterRegistry::apply_hireling_base_speeds`).
     HirelingBaseSpeeds { id: ServerUnitId, spawn: u32, speeds: Option<crate::monsters::HirelingBaseSpeeds> },
     /// Clear all native hireling speed overrides on unload, capability loss, or session end.
     ClearHirelingSpeeds,
@@ -704,7 +704,7 @@ impl Wire {
                 let speed_state = match msg {
                     M::All { .. } => true,
                     M::Set { state, stats, .. } => {
-                        stats.iter().any(|s| matches!(s.stat, 68 | 93 | 105))
+                        stats.iter().any(|s| s.stat == 68)
                             || facts.world.monsters.has_speed_state(ServerUnitId(unit_id), *state)
                     }
                     M::On { state, .. } | M::Off { state, .. } => {

@@ -76,24 +76,25 @@ impl Observer {
         self.wire.publish_current().native.monster_status.get(&ID).map(|s| (s.spawn, s.level, s.immunities))
     }
 
-    fn hireling_speeds(&mut self) -> Option<(u32, i16, i16, i16)> {
+    fn hireling_speeds(&mut self) -> Option<(u32, u8, u8)> {
         self.wire
             .publish_current()
             .native
             .hireling_speeds
             .get(&ID)
-            .map(|s| (s.spawn, s.attack_rate, s.ias, s.fcr))
+            .map(|s| (s.spawn, s.attack_speed, s.cast_speed))
     }
 }
 
 #[test]
 fn native_e7_hireling_speeds_split_coalesced_and_removal() {
     assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS, ALL_CAPABILITIES), (0xe7, 128, 0x9f));
-    let first_ev = Event::HirelingSpeeds { unit_id: ID, attack_rate: 110, ias: 45, fcr: 35 };
-    let second_ev = Event::HirelingSpeeds { unit_id: ID, attack_rate: 100, ias: 15, fcr: 86 };
+    let first_ev = Event::HirelingSpeeds { unit_id: ID, attack_speed: 142, cast_speed: 0 };
+    let second_ev = Event::HirelingSpeeds { unit_id: ID, attack_speed: 117, cast_speed: 150 };
     let first_bytes = first_ev.encode().unwrap();
     let second_bytes = second_ev.encode().unwrap();
-    assert_eq!(first_bytes.len(), 11);
+    assert_eq!(first_bytes.len(), 7);
+    assert_eq!(second_bytes.len(), 7);
 
     let mut observer = Observer::new("Ash", 95032);
     observer.receive_frame(&ASSIGN);
@@ -104,11 +105,11 @@ fn native_e7_hireling_speeds_split_coalesced_and_removal() {
     }
     let stream = [first_bytes.as_slice(), second_bytes.as_slice(), REMOVE.as_slice()].concat();
     let n1 = observer.receive(&stream);
-    assert_eq!(n1, 11);
-    assert_eq!(observer.hireling_speeds(), Some((spawn, 110, 45, 35)));
+    assert_eq!(n1, 7);
+    assert_eq!(observer.hireling_speeds(), Some((spawn, 142, 0)));
     let n2 = observer.receive(&stream[n1..]);
-    assert_eq!(n2, 11);
-    assert_eq!(observer.hireling_speeds(), Some((spawn, 100, 15, 86)));
+    assert_eq!(n2, 7);
+    assert_eq!(observer.hireling_speeds(), Some((spawn, 117, 150)));
     observer.receive_frame(&stream[n1 + n2..]);
     assert!(observer.world.monsters.get(ServerUnitId(ID)).is_none());
     assert_eq!(observer.hireling_speeds(), None);

@@ -33,15 +33,14 @@ pub(super) fn event_capability(op: u8) -> Option<u32> {
     }
 }
 
-/// Base + equipped gear speed stats for one owned hireling, excluding temporary buffs/debuffs.
+/// Base + equipped gear animation speeds for one hireling, excluding temporary buffs/debuffs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HirelingSpeeds {
-    /// Base + gear `attackrate` (stat 68).
-    pub attack_rate: i16,
-    /// Base + gear `item_fasterattackrate` (stat 93).
-    pub ias: i16,
-    /// Base + gear `item_fastercastrate` (stat 105).
-    pub fcr: i16,
+    /// Base attack animation speed percent (`100 - WSM + diminished(gear IAS)`), clamped to `u8`.
+    pub attack_speed: u8,
+    /// Base cast animation speed percent (`100 + diminished(gear FCR)`, `100..=175`) for Act III
+    /// Iron Wolf hirelings; `0` for all other hireling types.
+    pub cast_speed: u8,
     /// Compare with the drawn monster's spawn before using a snapshot.
     pub spawn: u32,
 }
@@ -338,9 +337,8 @@ impl Wire {
                     }
                     Ok(Event::HirelingSpeeds {
                         unit_id,
-                        attack_rate,
-                        ias,
-                        fcr,
+                        attack_speed,
+                        cast_speed,
                     }) if *op == HIRELING_SPEEDS => {
                         if self.monster_status_unloaded {
                             return effects;
@@ -350,9 +348,8 @@ impl Wire {
                             return effects;
                         };
                         let speeds = HirelingSpeeds {
-                            attack_rate,
-                            ias,
-                            fcr,
+                            attack_speed,
+                            cast_speed,
                             spawn: unit.spawn,
                         };
                         let updated =
@@ -362,9 +359,8 @@ impl Wire {
                                 id: ServerUnitId(unit_id),
                                 spawn: unit.spawn,
                                 speeds: Some(crate::monsters::HirelingBaseSpeeds {
-                                    attack_rate,
-                                    ias,
-                                    fcr,
+                                    attack_speed,
+                                    cast_speed,
                                 }),
                             });
                         }
@@ -509,9 +505,8 @@ mod tests {
             },
             Event::HirelingSpeeds {
                 unit_id: 3,
-                attack_rate: 110,
-                ias: 45,
-                fcr: 35,
+                attack_speed: 142,
+                cast_speed: 0,
             },
         ] {
             let raw = packet.encode().unwrap();
@@ -1239,12 +1234,11 @@ mod tests {
         assert!(wire.publish_current().native.warlock_state.is_empty());
     }
 
-    fn hireling_speeds_frame(id: u32, attack_rate: i16, ias: i16, fcr: i16) -> Vec<u8> {
+    fn hireling_speeds_frame(id: u32, attack_speed: u8, cast_speed: u8) -> Vec<u8> {
         Event::HirelingSpeeds {
             unit_id: id,
-            attack_rate,
-            ias,
-            fcr,
+            attack_speed,
+            cast_speed,
         }
         .encode()
         .unwrap()
@@ -1265,7 +1259,8 @@ mod tests {
         assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS, ALL_CAPABILITIES, STASH_CAPABILITIES), (0xe7, 128, 0x9f, 0xdf));
         let mut monsters = MonsterRegistry::new(None);
         monsters.apply(&assigned_monster(7));
-        let raw = hireling_speeds_frame(7, 110, 45, 35);
+        let raw = hireling_speeds_frame(7, 142, 127);
+        assert_eq!(raw.len(), 7);
         for caps in [
             0,
             CAP_HIRELING_SPEEDS,
@@ -1291,14 +1286,13 @@ mod tests {
             assert_eq!(
                 before.native.hireling_speeds[&7],
                 HirelingSpeeds {
-                    attack_rate: 110,
-                    ias: 45,
-                    fcr: 35,
+                    attack_speed: 142,
+                    cast_speed: 127,
                     spawn: 1,
                 }
             );
             // Truncated, trailing bytes, wrong event payload, or wrong opcode tag are all refused.
-            receive_hireling_speeds(&mut wire, &monsters, valid_caps, &raw[..10]);
+            receive_hireling_speeds(&mut wire, &monsters, valid_caps, &raw[..6]);
             receive_hireling_speeds(&mut wire, &monsters, valid_caps, &[raw.as_slice(), &[0]].concat());
             receive_hireling_speeds(&mut wire, &monsters, valid_caps, &status(7, 88, 0));
             wire.observe_native(
@@ -1319,7 +1313,7 @@ mod tests {
         let mut monsters = MonsterRegistry::new(None);
         let caps = ALL_CAPABILITIES;
         let id = 42;
-        let initial_frame = hireling_speeds_frame(id, 100, 0, 0);
+        let initial_frame = hireling_speeds_frame(id, 100, 0);
         // Unseen unit is ignored and not queued for a future assignment.
         assert!(receive_hireling_speeds(&mut wire, &monsters, caps, &initial_frame).is_empty());
         assert!(wire.native.hireling_speeds.is_empty());
@@ -1331,20 +1325,20 @@ mod tests {
         let view1 = wire.publish_current();
         assert_eq!(
             view1.native.hireling_speeds[&id],
-            HirelingSpeeds { attack_rate: 100, ias: 0, fcr: 0, spawn: spawn1 }
+            HirelingSpeeds { attack_speed: 100, cast_speed: 0, spawn: spawn1 }
         );
         // Identical repeat keeps cached view and emits no effect.
         assert!(receive_hireling_speeds(&mut wire, &monsters, caps, &initial_frame).is_empty());
         assert!(Arc::ptr_eq(&view1, &wire.publish_current()));
 
         // Gear swap updates speeds and bumps the view.
-        let swapped = hireling_speeds_frame(id, 110, 45, 35);
+        let swapped = hireling_speeds_frame(id, 142, 127);
         assert_eq!(receive_hireling_speeds(&mut wire, &monsters, caps, &swapped).len(), 1);
         let view2 = wire.publish_current();
         assert!(!Arc::ptr_eq(&view1, &view2));
         assert_eq!(
             view2.native.hireling_speeds[&id],
-            HirelingSpeeds { attack_rate: 110, ias: 45, fcr: 35, spawn: spawn1 }
+            HirelingSpeeds { attack_speed: 142, cast_speed: 127, spawn: spawn1 }
         );
 
         // Fresh 0xAC without removal clears the prior spawn's speeds.
@@ -1397,18 +1391,16 @@ mod tests {
         use d2_gs::unit_states::{StateMessage, StateStat};
 
         const SPEED_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
-                                 attackrate\t68\t1\t10\t\t0\t\t\t\t\t\t\n\
-                                 item_fasterattackrate\t93\t1\t9\t\t0\t\t\t\t\t\t\n\
-                                 item_fastercastrate\t105\t1\t9\t\t0\t\t\t\t\t\t\n";
+                                 attackrate\t68\t1\t10\t\t0\t\t\t\t\t\t\n";
         let state_bytes = |world: &ClientWorld, msg: StateMessage| -> Vec<u8> {
             msg.to_server_message(|s| world.resistance.send_width(s))
                 .unwrap()
                 .encode()
         };
-        let hire_assign = |id: u32| -> Vec<u8> {
+        let hire_assign = |id: u32, class_id: u16| -> Vec<u8> {
             ServerMessage::AssignNpc(s2c::AssignNpc {
                 unit_id: id,
-                class_id: 338, // Act II Guard
+                class_id,
                 x: 5000,
                 y: 5100,
                 life: 128,
@@ -1427,7 +1419,7 @@ mod tests {
             let mut wire = Wire::new();
             let mut actors = ActorSync::new();
 
-            let assign_raw = hire_assign(15);
+            let assign_raw = hire_assign(15, 338);
             let (ev, _) = decode_world_typed(&assign_raw).unwrap().unwrap();
             world.apply(&ev);
             wire.session_step(&mut world, &ev, &assign_raw, 10);
@@ -1446,7 +1438,7 @@ mod tests {
             world.apply(&ev);
             wire.session_step(&mut world, &ev, &fanat_raw, 20);
 
-            let speeds_raw = hireling_speeds_frame(15, 110, 45, 35);
+            let speeds_raw = hireling_speeds_frame(15, 142, 0);
             wire.session_step(&mut world, &WorldEvent::Other(HIRELING_SPEEDS), &speeds_raw, 30);
 
             let unit = world.monsters.get(ServerUnitId(15)).unwrap();
@@ -1484,7 +1476,7 @@ mod tests {
                 wire.session_step_native(world, &ev, raw, ms, caps);
             };
 
-            step_wire(&mut world, &mut wire, &hire_assign(21), 100);
+            step_wire(&mut world, &mut wire, &hire_assign(21, 338), 100); // Act II Guard
             let spawn1 = world.monsters.get(ServerUnitId(21)).unwrap().spawn;
             let key1 = ActorKey { id: ServerUnitId(21), spawn: spawn1 };
 
@@ -1501,16 +1493,16 @@ mod tests {
             step_wire(&mut world, &mut wire, &fanat30, 110);
             assert_eq!(world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates, None);
 
-            // Initial Event::HirelingSpeeds (Thresher -10 WSM -> 110, Treachery +45 IAS, +35 FCR).
-            // Combined with already-active Fanaticism (+30): attack = 110 + 30 + dim(45)=32 = 172, cast = 100 + dim(35)=27 = 127.
-            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 110, 45, 35), 120);
+            // Initial Event::HirelingSpeeds for Act II Guard: attack_speed 142 (110 + dim(45)=32), cast_speed 0 (-> 100 default).
+            // Combined with already-active Fanaticism (+30): attack = 142 + 30 = 172, cast = 100.
+            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 142, 0), 120);
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 172, cast_rate_pct: 127 })
+                Some(HirelingAnimRates { attack_rate_pct: 172, cast_rate_pct: 100 })
             );
             assert_eq!(
                 native_hireling_speeds(key1, &wire.publish_current(), caps),
-                Some(HirelingSpeeds { attack_rate: 110, ias: 45, fcr: 35, spawn: spawn1 })
+                Some(HirelingSpeeds { attack_speed: 142, cast_speed: 0, spawn: spawn1 })
             );
             assert_eq!(
                 native_hireling_speeds(key1, &wire.publish_current(), ALL_CAPABILITIES & !CAP_HIRELING_SPEEDS),
@@ -1521,7 +1513,7 @@ mod tests {
             step_wire(&mut world, &mut wire, &fanat30, 130);
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 172, cast_rate_pct: 127 })
+                Some(HirelingAnimRates { attack_rate_pct: 172, cast_rate_pct: 100 })
             );
             let fanat35 = state_bytes(
                 &world,
@@ -1533,13 +1525,13 @@ mod tests {
                 },
             );
             step_wire(&mut world, &mut wire, &fanat35, 140);
-            // 110 + 35 + 32 = 177 -> clamped to 175.
+            // 142 + 35 = 177 -> clamped to 175.
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 175, cast_rate_pct: 127 })
+                Some(HirelingAnimRates { attack_rate_pct: 175, cast_rate_pct: 100 })
             );
 
-            // Cold chill debuff (-50 stat 68 in state 11) combines with Fanaticism (+35) and gear (110 + 32).
+            // Cold chill debuff (-50 stat 68 in state 11) combines with Fanaticism (+35) and base+gear (142).
             let cold50 = state_bytes(
                 &world,
                 StateMessage::Set {
@@ -1550,18 +1542,18 @@ mod tests {
                 },
             );
             step_wire(&mut world, &mut wire, &cold50, 150);
-            // 110 + 35 - 50 + 32 = 127.
+            // 142 + 35 - 50 = 127.
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 127, cast_rate_pct: 127 })
+                Some(HirelingAnimRates { attack_rate_pct: 127, cast_rate_pct: 100 })
             );
 
             // Gear swap while buffs & debuffs remain active: base+gear replaces cleanly, states stay intact.
-            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 100, 20, 86), 160);
-            // attack: 100 + 35 - 50 + dim(20)=17 = 102; cast: 100 + dim(86)=50 = 150.
+            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 117, 0), 160);
+            // attack: 117 + 35 - 50 = 102; cast: 0 -> 100.
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 102, cast_rate_pct: 150 })
+                Some(HirelingAnimRates { attack_rate_pct: 102, cast_rate_pct: 100 })
             );
 
             // Removing Cold (0xA9 state 11) drops only the cold penalty.
@@ -1570,10 +1562,10 @@ mod tests {
                 StateMessage::Off { unit_type: npc_services::UNIT_MONSTER, unit_id: 21, state: 11 },
             );
             step_wire(&mut world, &mut wire, &cold_off, 170);
-            // attack: 100 + 35 + 17 = 152.
+            // attack: 117 + 35 = 152.
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 152, cast_rate_pct: 150 })
+                Some(HirelingAnimRates { attack_rate_pct: 152, cast_rate_pct: 100 })
             );
 
             // Full 0xAA snapshot with empty states clears Fanaticism cleanly.
@@ -1582,17 +1574,17 @@ mod tests {
                 StateMessage::All { unit_type: npc_services::UNIT_MONSTER, unit_id: 21, states: vec![] },
             );
             step_wire(&mut world, &mut wire, &all_empty, 180);
-            // attack: 100 + 17 = 117.
+            // attack: 117.
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 117, cast_rate_pct: 150 })
+                Some(HirelingAnimRates { attack_rate_pct: 117, cast_rate_pct: 100 })
             );
 
             actors.sync(&world.monsters, 180);
             let actor = actors.get(key1).unwrap();
             assert_eq!(
                 actor.hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 117, cast_rate_pct: 150 })
+                Some(HirelingAnimRates { attack_rate_pct: 117, cast_rate_pct: 100 })
             );
 
             // Despawn (0x0A) and respawn (0xAC) under reused GUID starts fresh without old speeds or buffs.
@@ -1603,17 +1595,17 @@ mod tests {
             .encode();
             step_wire(&mut world, &mut wire, &remove_raw, 190);
             assert!(wire.publish_current().native.hireling_speeds.is_empty());
-            step_wire(&mut world, &mut wire, &hire_assign(21), 200);
+            step_wire(&mut world, &mut wire, &hire_assign(21, 359), 200); // Act III Iron Wolf
             let spawn2 = world.monsters.get(ServerUnitId(21)).unwrap().spawn;
             assert_ne!(spawn1, spawn2);
             assert_eq!(world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates, None);
             assert_eq!(native_hireling_speeds(ActorKey { id: ServerUnitId(21), spawn: spawn2 }, &wire.publish_current(), caps), None);
 
-            // Apply speeds on spawn2, then game exit (0x06) clears both NativeView and MonsterUnit.
-            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 110, 45, 35), 210);
+            // Apply Iron Wolf speeds (non-zero cast_speed 150) on spawn2, then game exit (0x06) clears both NativeView and MonsterUnit.
+            step_wire(&mut world, &mut wire, &hireling_speeds_frame(21, 100, 150), 210);
             assert_eq!(
                 world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates,
-                Some(HirelingAnimRates { attack_rate_pct: 142, cast_rate_pct: 127 })
+                Some(HirelingAnimRates { attack_rate_pct: 100, cast_rate_pct: 150 })
             );
             let exit_raw = ServerMessage::GameExitSuccessful(s2c::GameExitSuccessful {}).encode();
             step_wire(&mut world, &mut wire, &exit_raw, 220);
@@ -1621,17 +1613,25 @@ mod tests {
             assert_eq!(world.monsters.get(ServerUnitId(21)).unwrap().hireling_anim_rates, None);
         }
 
-        // 3) Extreme and negative stat clamping never panics or overflows.
+        // 3) Clamping, high unclamped attack_speed + debuff, zero cast_speed default, and extreme bounds never panic or overflow.
         assert_eq!(
-            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_rate: 80, ias: -10, fcr: 125 }, 0, 0, 0),
+            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: 210, cast_speed: 0 }, 0),
+            HirelingAnimRates { attack_rate_pct: 175, cast_rate_pct: 100 }
+        );
+        assert_eq!(
+            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: 210, cast_speed: 0 }, -50),
+            HirelingAnimRates { attack_rate_pct: 160, cast_rate_pct: 100 }
+        );
+        assert_eq!(
+            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: 70, cast_speed: 161 }, 0),
             HirelingAnimRates { attack_rate_pct: 70, cast_rate_pct: 161 }
         );
         assert_eq!(
-            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_rate: i16::MIN, ias: i16::MIN, fcr: -120 }, -50, -50, -50),
+            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: 0, cast_speed: 10 }, i32::MIN),
             HirelingAnimRates { attack_rate_pct: 15, cast_rate_pct: 15 }
         );
         assert_eq!(
-            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_rate: i16::MAX, ias: i16::MAX, fcr: i16::MAX }, 100, 100, 100),
+            compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: u8::MAX, cast_speed: u8::MAX }, i32::MAX),
             HirelingAnimRates { attack_rate_pct: 175, cast_rate_pct: 175 }
         );
     }
