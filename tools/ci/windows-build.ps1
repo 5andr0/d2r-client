@@ -85,9 +85,13 @@ foreach ($ws in $workspaces) {
         if ($cross) {
             rustup target add $triple
         }
-        cargo fetch --locked --target $triple
+        if ($cross) {
+            cargo fetch --locked --target $triple --target x86_64-unknown-linux-gnu
+        } else {
+            cargo fetch --locked --target $triple
+        }
         $build = if ($cross) {
-            @('xwin', 'build', '--frozen', '--release', '--target', $triple)
+            @('xwin', 'build', '--frozen', '--release', '--xwin-arch', 'x86_64', '--target', $triple)
         } else {
             @('build', '--frozen', '--release', '--target', $triple)
         }

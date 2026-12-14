@@ -67,7 +67,11 @@ class WorkflowTests(unittest.TestCase):
         uses = re.findall(r"^\s+uses:\s+(\S+)", WORKFLOW, re.M)
         self.assertGreaterEqual(len(uses), 10)
         for ref in uses:
-            self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", f"unpinned action: {ref}")
+            self.assertRegex(
+                ref,
+                r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$",
+                f"unpinned action: {ref}",
+            )
 
     def test_xwin_and_sccache_configuration(self):
         self.assertIn("CARGO_INCREMENTAL: '0'", BUILD)
@@ -77,15 +81,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("cargo-xwin-v0.25.0.x86_64-unknown-linux-musl.tar.gz".replace("v0.25.0", "{version}"), BUILD)
         self.assertIn("expected_size = 3_766_961", BUILD)
         self.assertIn("0f09f9df77889309550cf868f38172b3adc103f6509078c1130c145fc3016a85", BUILD)
-        self.assertIn("cargo-xwin cache xwin", BUILD)
+        self.assertIn("cargo-xwin cache xwin --xwin-arch x86_64", BUILD)
         self.assertIn("mozilla-actions/sccache-action@", BUILD)
         self.assertIn("0d9adcd5f95857aa5a4e04bd9db0d22e95c9f0c395f34f9a85d40e7e233c0889", BUILD)
         self.assertIn("SCCACHE_GHA_ENABLED=true", BUILD)
         self.assertIn("RUSTC_WRAPPER=sccache", BUILD)
         self.assertGreaterEqual(BUILD.count("if: ${{ !inputs.no_cache }}"), 4)
         self.assertIn("actions/cache@", BUILD)
+        self.assertIn("actions/cache/restore@", BUILD)
+        self.assertIn("actions/cache/save@", BUILD)
         self.assertIn("path: /tmp/xwin-cache", BUILD)
         self.assertIn("~/.cargo/registry/cache", BUILD)
+        build_ps1 = (CI / "windows-build.ps1").read_text(encoding="utf-8")
+        self.assertIn("cargo fetch --locked --target $triple --target x86_64-unknown-linux-gnu", build_ps1)
+        self.assertIn("'--xwin-arch', 'x86_64'", build_ps1)
 
     def test_gateway_checkout_and_server_members_handoff(self):
         step, = [s for s in BUILD.split("\n      - name: ") if "repository: 5andr0/d2-gateway" in s]

@@ -169,16 +169,25 @@ jobs:
           with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path_file:
               print(str(dest_dir), file=path_file)
 
-      - name: Cache xwin MSVC CRT and Windows SDK
+      - name: Restore xwin MSVC CRT and Windows SDK cache
+        id: xwin-cache
         if: ${{ !inputs.no_cache }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/xwin-cache
           key: xwin-x86_64-v0.25.0-v1
 
       - name: Prepare xwin MSVC CRT and Windows SDK
+        if: ${{ inputs.no_cache || steps.xwin-cache.outputs.cache-hit != 'true' }}
         shell: bash
-        run: cargo-xwin cache xwin
+        run: cargo-xwin cache xwin --xwin-arch x86_64
+
+      - name: Save xwin MSVC CRT and Windows SDK cache
+        if: ${{ !inputs.no_cache && steps.xwin-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/xwin-cache
+          key: xwin-x86_64-v0.25.0-v1
 
       - name: Cache Cargo registry and git databases
         if: ${{ !inputs.no_cache }}
