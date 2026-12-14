@@ -108,7 +108,7 @@ def analyze_chronicle_portal_log(log_text: str) -> dict[str, object]:
 
 def run_chronicle_portal(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
-    saves_dir = out_dir / "saves"
+    saves_dir = out_dir / "d2r-saves"
     frames_dir = out_dir / "frames"
     saves_dir.mkdir(parents=True, exist_ok=True)
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -132,8 +132,8 @@ def run_chronicle_portal(args: argparse.Namespace) -> int:
 
     env = base_env(
         {
+            "D2R_STABLE_PATH": "0",
             "D2R_WINDOW_SIZE": "1920x1080",
-            "D2R_SAVE_DIR": str(saves_dir),
             "D2R_TCPIP_AUTO": f"host:{src_save.stem}:{args.port}",
             "D2R_TCPIP_AUTO_GAMES": "1",
             "D2R_CLIENT_MOVE_SCRIPT": "steps",
@@ -144,7 +144,7 @@ def run_chronicle_portal(args: argparse.Namespace) -> int:
         }
     )
     log_path = out_dir / "client.log"
-    rc = run_logged(argv, log_path, cwd=client.parent, env=env, timeout_s=args.cap + 60)
+    rc = run_logged(argv, log_path, cwd=out_dir, env=env, timeout_s=args.cap + 60)
     verdict = analyze_chronicle_portal_log(log_path.read_text(encoding="utf-8", errors="replace"))
     verdict["exit_code"] = rc
     verdict["passed"] = bool(verdict["passed"] and rc == 0)

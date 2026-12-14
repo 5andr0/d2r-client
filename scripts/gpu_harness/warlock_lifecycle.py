@@ -21,6 +21,26 @@ from .realm_char_create import parse_hero_skill_snapshots
 
 WARLOCK_CLASS = 7
 MIASMA_BOLT_SKILL = 395
+SAVE_WRITTEN_RE = re.compile(r"tcpip-ui: save \d+ of \d+ bytes written to (.+\.d2s)\s*$", re.MULTILINE)
+
+
+def find_written_warlock_save(create_log: str, search_dirs: list[Path], character: str) -> Path | None:
+    """Locate the native v105 `.d2s` written by Process 1 from log output or save directories."""
+    matches = SAVE_WRITTEN_RE.findall(create_log)
+    for raw in reversed(matches):
+        candidate = Path(raw.strip())
+        if candidate.is_file():
+            return candidate
+    for directory in search_dirs:
+        named = directory / f"{character}.d2s"
+        if named.is_file():
+            return named
+    for directory in search_dirs:
+        if directory.is_dir():
+            warlocks = sorted(directory.glob("warlock-*.d2s"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if warlocks:
+                return warlocks[0]
+    return None
 
 
 def build_warlock_create_steps(skill_id: int = MIASMA_BOLT_SKILL) -> str:
@@ -32,7 +52,7 @@ def build_warlock_create_steps(skill_id: int = MIASMA_BOLT_SKILL) -> str:
         "warlock.cast 600 CastRight 6 0",
         "warlock.shot 600 Shot",
         "warlock.state 400 Hand up:0.5,herostate:1.0",
-        "warlock.report 1200 Report",
+        "warlock.report 3500 Report",
         "warlock.leave 500 Leave",
     ]
     return "\n".join(lines) + "\n"
@@ -43,7 +63,7 @@ def build_warlock_rejoin_steps() -> str:
     lines = [
         "rejoin.shot 800 Shot",
         "rejoin.state 400 Hand up:0.5,herostate:1.0",
-        "rejoin.report 1200 Report",
+        "rejoin.report 3500 Report",
         "rejoin.leave 500 Leave",
     ]
     return "\n".join(lines) + "\n"
@@ -96,7 +116,7 @@ def verify_warlock_lifecycle(
 
 def run_warlock_lifecycle(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
-    saves_dir = out_dir / "saves"
+    saves_dir = out_dir / "d2r-saves"
     p1_dir = out_dir / "create"
     p2_dir = out_dir / "rejoin"
     for d in (saves_dir, p1_dir / "frames", p2_dir / "frames"):
@@ -117,8 +137,9 @@ def run_warlock_lifecycle(args: argparse.Namespace) -> int:
 
     env1 = base_env(
         {
+            "D2R_STABLE_PATH": "0",
             "D2R_WINDOW_SIZE": "1920x1080",
-            "D2R_SAVE_DIR": str(saves_dir),
+            "D2R_HAND": "up:0.1",
             "D2R_TCPIP_AUTO": f"create-warlock:{args.character}:{args.port}",
             "D2R_TCPIP_AUTO_GAMES": "1",
             "D2R_CLIENT_MOVE_SCRIPT": "steps",
@@ -128,15 +149,17 @@ def run_warlock_lifecycle(args: argparse.Namespace) -> int:
         }
     )
     log1 = p1_dir / "client.log"
-    rc1 = run_logged(argv, log1, cwd=client.parent, env=env1, timeout_s=args.cap + 60)
+    rc1 = run_logged(argv, log1, cwd=out_dir, env=env1, timeout_s=args.cap + 60)
 
-    save_path = saves_dir / f"{args.character}.d2s"
-    save_info = inspect_d2s_header(save_path) if save_path.is_file() else None
+    create_log_text = log1.read_text(encoding="utf-8", errors="replace") if log1.is_file() else ""
+    save_path = find_written_warlock_save(create_log_text, [client.parent / "d2r-saves", saves_dir], args.character)
+    save_info = inspect_d2s_header(save_path) if save_path is not None else None
 
     env2 = base_env(
         {
+            "D2R_STABLE_PATH": "0",
             "D2R_WINDOW_SIZE": "1920x1080",
-            "D2R_SAVE_DIR": str(saves_dir),
+            "D2R_HAND": "up:0.1",
             "D2R_TCPIP_AUTO": f"host:{args.character}:{args.port}",
             "D2R_TCPIP_AUTO_GAMES": "1",
             "D2R_CLIENT_MOVE_SCRIPT": "steps",
@@ -146,7 +169,7 @@ def run_warlock_lifecycle(args: argparse.Namespace) -> int:
         }
     )
     log2 = p2_dir / "client.log"
-    rc2 = run_logged(argv, log2, cwd=client.parent, env=env2, timeout_s=args.cap + 60)
+    rc2 = run_logged(argv, log2, cwd=out_dir, env=env2, timeout_s=args.cap + 60)
 
     verdict = verify_warlock_lifecycle(
         log1.read_text(encoding="utf-8", errors="replace"),

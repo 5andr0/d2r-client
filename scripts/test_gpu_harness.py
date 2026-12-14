@@ -41,8 +41,12 @@ def _free_port() -> int:
 def _make_d2s(version: int, class_id: int, level: int = 1) -> bytes:
     buf = bytearray(765)
     struct.pack_into("<3I", buf, 0, 0xAA55AA55, version, len(buf))
-    buf[40] = class_id
-    buf[43] = level
+    if version >= 104:
+        buf[24] = class_id
+        buf[27] = level
+    else:
+        buf[40] = class_id
+        buf[43] = level
     checksum = 0
     for i, b in enumerate(buf):
         checksum = ((checksum << 1) + (checksum >> 31) + (0 if 12 <= i < 16 else b)) & 0xFFFFFFFF
@@ -75,8 +79,20 @@ class CommonMetricsTests(unittest.TestCase):
         self.assertLess(res_flicker["median_ratio"], 0.1)
 
     def test_grass_trace_monotonicity(self):
-        good = "grass trace: time=1.000\ngrass trace: time=1.016\ngrass trace: time=1.033\n"
-        self.assertTrue(common.check_grass_time_monotonic(good)["monotonic"])
+        good = (
+            "grass trace s 0.7796 cb10.2w 0.7796\n"
+            "grass trace s 1.1387 cb10.2w 1.1387\n"
+            "world scene ready at 2326 ms\n"
+            "grass trace s 1.0281 cb10.2w 1.0281\n"
+            "grass trace s 2.1050 cb10.2w 2.1050\n"
+            "grass trace s 29.8574 cb10.2w 29.8574\n"
+            "hand: SaveExit chose=Ok(()) quit_requested=true\n"
+            "grass trace s 0.3627 cb10.2w 0.3627\n"
+        )
+        ok = common.check_grass_time_monotonic(good)
+        self.assertTrue(ok["monotonic"])
+        self.assertEqual(ok["samples"], 3)
+
         bad = "grass trace: time=1.000\ngrass trace: time=1.050\ngrass trace: time=1.010\n"
         res = common.check_grass_time_monotonic(bad)
         self.assertFalse(res["monotonic"])
@@ -101,12 +117,21 @@ class CommonMetricsTests(unittest.TestCase):
 
     def test_d2s_header_inspection(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "Ash.d2s"
-            p.write_bytes(_make_d2s(105, 7, 1))
-            info = common.inspect_d2s_header(p)
+            p105 = Path(tmp) / "Ash.d2s"
+            p105.write_bytes(_make_d2s(105, 7, 1))
+            info = common.inspect_d2s_header(p105)
             self.assertEqual(info["version"], 105)
             self.assertEqual(info["class_id"], 7)
+            self.assertEqual(info["level"], 1)
             self.assertTrue(info["checksum_ok"])
+
+            p96 = Path(tmp) / "Classic.d2s"
+            p96.write_bytes(_make_d2s(96, 3, 50))
+            info96 = common.inspect_d2s_header(p96)
+            self.assertEqual(info96["version"], 96)
+            self.assertEqual(info96["class_id"], 3)
+            self.assertEqual(info96["level"], 50)
+            self.assertTrue(info96["checksum_ok"])
 
 
 class HarnessModuleTests(unittest.TestCase):
@@ -127,6 +152,7 @@ class HarnessModuleTests(unittest.TestCase):
         self.assertEqual(choices, expected)
 
     def test_blood_moor_walk_script_and_analysis(self):
+        self.assertEqual(blood_moor_walk.AA_ENV_MAP, {"off": "0", "smaa-1x": "2", "smaa-t2x": "3"})
         phases = blood_moor_walk.parse_phases("still:8,sweep:12,still:6,sweep:8")
         script = blood_moor_walk.build_hand_script(phases)
         self.assertIn("level:45:2", script)
@@ -135,7 +161,7 @@ class HarnessModuleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "client.log"
             log.write_text(
-                "grass trace: time=0.50\ngrass trace: time=0.52\nd2r-client present: t_us=500000 dt_us=16666\nhand: script over ms=40000\n",
+                "world scene ready at 2000 ms\ngrass trace s 0.50 cb10.2w 0.50\ngrass trace s 0.52 cb10.2w 0.52\nd2r-client present: t_us=500000 dt_us=16666\nhand: SaveExit chose=Ok(()) quit_requested=true\n",
                 encoding="utf-8",
             )
             smooth = [bytes([i * 8] * 8) for i in range(5)]
@@ -210,13 +236,23 @@ class HarnessModuleTests(unittest.TestCase):
         self.assertIn("VendorSell", steps)
         self.assertIn("WaypointTravel 111", steps)
         log = (
-            'move script: akara.sell: VendorSell item 44 Some("rin ") from Bag(0,0)\n'
+            'move script: akara.sell: VendorSell item 1 Some(ItemCode("rin")) from Bag { column: 0, row: 0 }\n'
             "1 Stones of Jordan Sold to Merchants\n"
             "realm clone: walk received (pending=1)\n"
-            "monster admission: unit 901 diabloclone class=333\n"
+            "move script: clone.hunt: hunt diabloclone: unit 901 at (3778, 5075), d 4\n"
         )
         verdict = diablo_clone.verify_clone_log(log)
         self.assertTrue(verdict["passed"], verdict)
+
+        # Missing clone must not false-positive on the Hunt log line.
+        miss_log = (
+            'move script: akara.sell: VendorSell item 1 Some(ItemCode("rin")) from Bag { column: 0, row: 0 }\n'
+            "move script: clone.hunt: hunt diabloclone: no living monster of that kind is known (hero (3778, 5089))\n"
+        )
+        miss = diablo_clone.verify_clone_log(miss_log)
+        self.assertTrue(miss["sold_ring"])
+        self.assertFalse(miss["clone_spawned"])
+        self.assertFalse(miss["passed"])
 
     def test_chronicle_portal_script_and_switching_cost(self):
         steps = chronicle_portal.build_chronicle_portal_steps(record=True)
@@ -250,9 +286,11 @@ class HarnessModuleTests(unittest.TestCase):
                 ms = step * 500
                 heavy_rows.append(f"{ms},3,1,960,540,{100 + step * 3.0},100,{100 + step * 3.0},100")
                 light_rows.append(f"{ms},3,1,960,540,{100 + step * 4.5},100,{100 + step * 4.5},100")
+            # Early segment 4 deceleration (before settle_ms) must not fail post-stop drift.
+            light_rows.append("5500,4,0,960,540,141.0,100.0,145.0,100.0")
             for seg in (4, 5):
                 for step in range(4):
-                    ms = 5500 + (seg - 4) * 2000 + step * 300
+                    ms = 5500 + (seg - 4) * 2000 + (step + 1) * 450
                     heavy_rows.append(f"{ms},{seg},0,960,540,130.1,100.1,130.0,100.0")
                     light_rows.append(f"{ms},{seg},0,960,540,145.1,100.0,145.0,100.0")
             heavy.write_text("\n".join(heavy_rows) + "\n", encoding="utf-8")
@@ -266,9 +304,10 @@ class HarnessModuleTests(unittest.TestCase):
 
     def test_warlock_lifecycle_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
-            save = Path(tmp) / "AshWarlock.d2s"
+            saves_dir = Path(tmp) / "d2r-saves"
+            saves_dir.mkdir()
+            save = saves_dir / "warlock-6b201a1f-65c9acdd.d2s"
             save.write_bytes(_make_d2s(105, 7, 1))
-            info = common.inspect_d2s_header(save)
             log1 = (
                 'tcpip-auto: created warlock "AshWarlock" class=7\n'
                 "move script: warlock.select: SelectRight { skill: 395 }\n"
@@ -276,7 +315,11 @@ class HarnessModuleTests(unittest.TestCase):
                 "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(15), Some(20), Some(20), Some(25)) "
                 "stat_pts=None skill_pts=None gold=Some(0) belt=4([]) merc=None tomes=[] recent_chat=[] "
                 "class=Some(7) left_skill=Some(0) right_skill=Some(395)\n"
+                f"tcpip-ui: save 1 of 765 bytes written to {save}\n"
             )
+            found = warlock_lifecycle.find_written_warlock_save(log1, [saves_dir], "AshWarlock")
+            self.assertEqual(found, save)
+            info = common.inspect_d2s_header(found)
             log2 = (
                 "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(15), Some(20), Some(20), Some(25)) "
                 "stat_pts=None skill_pts=None gold=Some(0) belt=4([]) merc=None tomes=[] recent_chat=[] "

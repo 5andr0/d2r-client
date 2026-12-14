@@ -76,21 +76,37 @@ def analyze_drift_pair(
     *,
     run_segment: int = 3,
     stop_segments: tuple[int, ...] = (4, 5),
+    char_segment: int = 5,
+    settle_ms: int = 1200,
     max_drift_subtiles: float = 1.0,
 ) -> dict[str, object]:
     """Compare heavy and light `D2R_HAND_LOG` CSVs for post-stop drift and speed penalty."""
+    if not heavy_csv.is_file() or not light_csv.is_file():
+        return {
+            "passed": False,
+            "drift_ok": False,
+            "speed_ok": False,
+            "max_drift_limit": max_drift_subtiles,
+            "missing_logs": [str(p) for p in (heavy_csv, light_csv) if not p.is_file()],
+        }
     heavy_samples = parse_hand_log(heavy_csv)
     light_samples = parse_hand_log(light_csv)
     heavy_speed = measure_segment_speed(heavy_samples, run_segment)
     light_speed = measure_segment_speed(light_samples, run_segment)
-    heavy_drift = measure_post_stop_drift(heavy_samples, stop_segments)
-    light_drift = measure_post_stop_drift(light_samples, stop_segments)
+    heavy_drift = measure_post_stop_drift(heavy_samples, stop_segments, settle_ms=settle_ms)
+    light_drift = measure_post_stop_drift(light_samples, stop_segments, settle_ms=settle_ms)
+    heavy_char_drift = measure_post_stop_drift(heavy_samples, (char_segment,), settle_ms=0)
+    light_char_drift = measure_post_stop_drift(light_samples, (char_segment,), settle_ms=0)
 
     drift_ok = (
         heavy_drift["samples"] > 0
         and light_drift["samples"] > 0
+        and heavy_char_drift["samples"] > 0
+        and light_char_drift["samples"] > 0
         and float(heavy_drift["max_drift"]) <= max_drift_subtiles
         and float(light_drift["max_drift"]) <= max_drift_subtiles
+        and float(heavy_char_drift["max_drift"]) <= max_drift_subtiles
+        and float(light_char_drift["max_drift"]) <= max_drift_subtiles
     )
     speed_ok = (
         heavy_speed["samples"] >= 2
@@ -103,8 +119,8 @@ def analyze_drift_pair(
         "drift_ok": drift_ok,
         "speed_ok": speed_ok,
         "max_drift_limit": max_drift_subtiles,
-        "heavy": {"speed": heavy_speed, "drift": heavy_drift},
-        "light": {"speed": light_speed, "drift": light_drift},
+        "heavy": {"speed": heavy_speed, "drift": heavy_drift, "char_screen_drift": heavy_char_drift},
+        "light": {"speed": light_speed, "drift": light_drift, "char_screen_drift": light_char_drift},
     }
 
 
@@ -113,7 +129,7 @@ def _generate_save(d2hero: Path, game_dir: Path, out_dir: Path, name: str, *, he
     save = out_dir / f"{name}.d2s"
     recipe.write_text(json.dumps(build_drift_hero_recipe(name, heavy=heavy), indent=2) + "\n", encoding="utf-8")
     rc = run_logged(
-        [str(d2hero), "create", "--game", str(game_dir), "--recipe", str(recipe), "--out", str(save)],
+        [str(d2hero), "gen", "--game", str(game_dir), str(recipe), "-o", str(save)],
         out_dir / f"d2hero-{name}.log",
         cwd=out_dir,
         env=base_env(),
@@ -135,7 +151,7 @@ def _run_one(
     script: str,
     cap: int,
 ) -> tuple[int, Path]:
-    saves_dir = run_dir / "saves"
+    saves_dir = run_dir / "1.14d-saves"
     saves_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(save_path, saves_dir / save_path.name)
     hand_csv = run_dir / "hand.csv"
@@ -147,8 +163,8 @@ def _run_one(
     argv.append("--test-drivers")
     env = base_env(
         {
+            "D2R_STABLE_PATH": "0",
             "D2R_WINDOW_SIZE": "1920x1080",
-            "D2R_SAVE_DIR": str(saves_dir),
             "D2R_TCPIP_AUTO": f"host:{save_path.stem}:{port}",
             "D2R_TCPIP_AUTO_GAMES": "1",
             "D2R_HAND": script,
@@ -159,7 +175,7 @@ def _run_one(
             "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(cap),
         }
     )
-    rc = run_logged(argv, run_dir / "client.log", cwd=client.parent, env=env, timeout_s=cap + 60)
+    rc = run_logged(argv, run_dir / "client.log", cwd=run_dir, env=env, timeout_s=cap + 60)
     return rc, hand_csv
 
 

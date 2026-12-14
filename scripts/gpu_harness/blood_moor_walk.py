@@ -22,6 +22,7 @@ from .common import (
 )
 
 DEFAULT_PHASES = (("still", 8.0), ("sweep", 12.0), ("still", 6.0), ("sweep", 8.0))
+AA_ENV_MAP = {"off": "0", "smaa-1x": "2", "smaa-t2x": "3"}
 
 
 def build_hand_script(
@@ -77,7 +78,8 @@ def analyze_run(log_path: Path, raw_gray_frames: list[bytes] | None = None) -> d
     text = log_path.read_text(encoding="utf-8", errors="replace")
     grass = check_grass_time_monotonic(text)
     present = summarize_frame_times(parse_present_trace(text))
-    reached_script_end = "hand: script over" in text
+    reached_script_end = "hand: script over" in text or "hand: SaveExit chose=Ok(())" in text
+    grass_ok = bool(grass["samples"] > 0 and grass["monotonic"])
     verdict: dict[str, object] = {
         "script_completed": reached_script_end,
         "grass_trace": grass,
@@ -86,9 +88,9 @@ def analyze_run(log_path: Path, raw_gray_frames: list[bytes] | None = None) -> d
     if raw_gray_frames is not None:
         aba = count_aba_backjumps(raw_gray_frames)
         verdict["aba"] = aba
-        verdict["passed"] = bool(reached_script_end and grass["monotonic"] and aba["backjumps"] == 0)
+        verdict["passed"] = bool(reached_script_end and grass_ok and aba["backjumps"] == 0)
     else:
-        verdict["passed"] = bool(reached_script_end and grass["monotonic"])
+        verdict["passed"] = bool(reached_script_end and grass_ok)
     return verdict
 
 
@@ -103,7 +105,7 @@ def run_blood_moor_walk(args: argparse.Namespace) -> int:
             "D2R_CLOCK_START": "day,0.5",
             "D2R_GRASS_TRACE": "1",
             "D2R_CLIENT_PRESENT_TRACE": "1",
-            "D2R_ANTIALIASING": args.aa,
+            "D2R_ANTIALIASING": AA_ENV_MAP[args.aa],
             "D2R_VSYNC": "0",
             "D2R_REALM_LOOP": str(out_dir / "loop"),
             "D2R_REALM_LOOP_SINGLE": "1",
@@ -125,9 +127,17 @@ def run_blood_moor_walk(args: argparse.Namespace) -> int:
         env.pop("D2R_REALM_LOOP_SINGLE", None)
         env.pop("D2R_REALM_LOOP_CHAR", None)
         env.pop("D2R_REALM_LOOP_G1", None)
+        env["D2R_STABLE_PATH"] = "0"
         env["D2R_TCPIP_AUTO"] = f"host:{args.character}:{args.port}"
         env["D2R_TCPIP_AUTO_GAMES"] = "1"
         env["D2R_HAND"] = script
+        if args.save:
+            saves_dir = out_dir / "1.14d-saves"
+            saves_dir.mkdir(parents=True, exist_ok=True)
+            import shutil
+
+            src = Path(args.save).resolve()
+            shutil.copy2(src, saves_dir / src.name)
         if args.server_exe:
             argv.extend(["--server-exe", str(Path(args.server_exe).resolve())])
         if args.server_data_dir:
@@ -142,7 +152,8 @@ def run_blood_moor_walk(args: argparse.Namespace) -> int:
     argv.append("--test-drivers")
 
     log_path = out_dir / "client.log"
-    rc = run_logged(argv, log_path, cwd=Path(args.client).resolve().parent, env=env, stdin_text=stdin_text, timeout_s=args.cap + 60)
+    run_cwd = out_dir if args.tcpip else Path(args.client).resolve().parent
+    rc = run_logged(argv, log_path, cwd=run_cwd, env=env, stdin_text=stdin_text, timeout_s=args.cap + 60)
     verdict = analyze_run(log_path)
     verdict["exit_code"] = rc
     verdict["aa"] = args.aa
@@ -162,10 +173,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--account", help="Realm account name")
     p.add_argument("--password", help="Realm password (or pass via wrapper)")
     p.add_argument("--tcpip", action="store_true", help="Host a local TCP/IP game instead of connecting to a realm")
+    p.add_argument("--save", help="Optional .d2s save to stage into 1.14d-saves (for --tcpip)")
     p.add_argument("--port", type=int, default=4000, help="Local TCP/IP host port")
     p.add_argument("--server-exe", help="Path to d2-server.exe (for --tcpip)")
     p.add_argument("--server-data-dir", help="Data directory for d2-server.exe (for --tcpip)")
-    p.add_argument("--aa", default="smaa_t2x", choices=("smaa_t2x", "smaa_1x", "off"), help="Antialiasing mode")
+    p.add_argument("--aa", default="smaa-t2x", choices=("smaa-t2x", "smaa-1x", "off"), help="Antialiasing mode")
     p.add_argument("--phases", default="still:8,sweep:12,still:6,sweep:8", help="Comma-separated still/sweep phases")
     p.add_argument("--walk-out-s", type=float, default=45.0, help="Timeout seconds for walking out to Blood Moor")
     p.add_argument("--deep-s", type=float, default=8.0, help="Seconds walking deeper into open grass")

@@ -32,6 +32,13 @@ KEEP_ENV_EXACT = (
     "PATHEXT",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
     "D2R_STOP_FILE",
     "D2R_GAME",
     "D2R_GAME_FILES",
@@ -235,12 +242,29 @@ def window_frame_times(
 # Grass trace monotonicity & A-B-A flicker analysis
 # ---------------------------------------------------------------------------
 
-GRASS_TIME_RE = re.compile(r"grass trace:[^\n]*\b(?:time|wind_time|t)=([0-9]+(?:\.[0-9]+)?)")
+GRASS_TIME_RE = re.compile(
+    r"grass trace(?::[^\n]*\b(?:time|wind_time|t)=|\s+s\s+)([0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def _world_session_slice(text: str) -> str:
+    """Restrict trace checks to the active in-world window when frontend-to-world transitions are logged."""
+    start = text.find("world scene ready")
+    if start == -1:
+        return text
+    end_candidates = [
+        idx
+        for marker in ("hand: SaveExit", "hand: script over", "returned to the character select")
+        if (idx := text.find(marker, start)) != -1
+    ]
+    end = min(end_candidates) if end_candidates else len(text)
+    return text[start:end]
 
 
 def check_grass_time_monotonic(text: str, tolerance: float = 1e-6) -> dict[str, object]:
     """Verify that logged grass simulation timestamps never move backward."""
-    values = [float(m.group(1)) for m in GRASS_TIME_RE.finditer(text)]
+    scope = _world_session_slice(text)
+    values = [float(m.group(1)) for m in GRASS_TIME_RE.finditer(scope)]
     regressions = []
     for i in range(1, len(values)):
         if values[i] + tolerance < values[i - 1]:
@@ -394,10 +418,10 @@ def inspect_d2s_header(path: Path) -> dict[str, object]:
     for i, byte in enumerate(data):
         calc = ((calc << 1) + (calc >> 31) + (0 if 12 <= i < 16 else byte)) & 0xFFFFFFFF
     checksum_ok = calc == checksum
-    if version >= 100:
-        # D2R v105+ places status/class/level at the standard header offsets after signature/version/size/checksum.
-        class_id = data[40]
-        level = data[43]
+    if version >= 104:
+        # D2R v104+ drops the 16-byte legacy name field from the fixed header, shifting class/level back by 16 bytes.
+        class_id = data[24]
+        level = data[27]
     else:
         class_id = data[40]
         level = data[43]

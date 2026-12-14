@@ -18,7 +18,14 @@ from pathlib import Path
 
 from .common import base_env, run_logged, write_verdict
 
-CLONE_ADMISSION_RE = re.compile(r"diabloclone|class=333\b|monstats\s+333\b", re.IGNORECASE)
+CLONE_ADMISSION_RE = re.compile(
+    r"hunt diabloclone:\s*(?:unit|reached)\b|hunt diabloclone unit \d+\b|\bdiabloclone\s+\d+/|class[= ]333\b|monstats\s+333\b",
+    re.IGNORECASE,
+)
+VENDOR_SELL_RIN_RE = re.compile(
+    r'VendorSell item \d+ Some\((?:ItemCode\("rin"\)|"rin ")\)|merchant gold: sell item \d+ ItemCode\("rin"\).*-> Sold',
+    re.IGNORECASE,
+)
 SOJ_NOTICE_RE = re.compile(r"Stones? of Jordan Sold|0x5a.*0x11|type=0x11", re.IGNORECASE)
 WALK_NOTICE_RE = re.compile(r"realm clone: walk received|Diablo Walks the Earth", re.IGNORECASE)
 
@@ -78,7 +85,7 @@ def build_clone_steps(spawn_waypoint: int = 111) -> str:
 
 def verify_clone_log(log_text: str) -> dict[str, object]:
     """Check vendor sale, Walk event receipt, and Diablo Clone monster admission."""
-    sold_ring = bool(re.search(r"VendorSell item \d+ Some\(\"rin \"\)", log_text))
+    sold_ring = bool(VENDOR_SELL_RIN_RE.search(log_text))
     soj_notice = bool(SOJ_NOTICE_RE.search(log_text))
     walk_received = bool(WALK_NOTICE_RE.search(log_text))
     clone_spawned = bool(CLONE_ADMISSION_RE.search(log_text))
@@ -93,12 +100,12 @@ def verify_clone_log(log_text: str) -> dict[str, object]:
 
 
 def generate_soj_save(d2hero: Path, game_dir: Path, out_dir: Path, name: str) -> Path:
-    """Invoke `d2hero` to synthesize a Hell save carrying a Stone of Jordan."""
+    """Invoke `d2hero gen` to synthesize a Hell save carrying a Stone of Jordan."""
     recipe_path = out_dir / f"{name}.recipe.json"
     save_path = out_dir / f"{name}.d2s"
     recipe_path.write_text(json.dumps(build_soj_hero_recipe(name), indent=2) + "\n", encoding="utf-8")
     rc = run_logged(
-        [str(d2hero), "create", "--game", str(game_dir), "--recipe", str(recipe_path), "--out", str(save_path)],
+        [str(d2hero), "gen", "--game", str(game_dir), str(recipe_path), "-o", str(save_path)],
         out_dir / "d2hero.log",
         cwd=out_dir,
         env=base_env(),
@@ -111,51 +118,62 @@ def generate_soj_save(d2hero: Path, game_dir: Path, out_dir: Path, name: str) ->
 
 def run_diablo_clone(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve()
-    saves_dir = out_dir / "saves"
+    saves_dir = out_dir / "1.14d-saves"
     frames_dir = out_dir / "frames"
     saves_dir.mkdir(parents=True, exist_ok=True)
     frames_dir.mkdir(parents=True, exist_ok=True)
-
-    if args.save:
-        src = Path(args.save).resolve()
-        hero_name = src.stem
-        shutil.copy2(src, saves_dir / src.name)
-    else:
-        if not args.d2hero or not args.classic_game:
-            raise SystemExit("provide either --save or both --d2hero and --classic-game")
-        hero_name = args.character
-        save = generate_soj_save(Path(args.d2hero).resolve(), Path(args.classic_game).resolve(), out_dir, hero_name)
-        shutil.copy2(save, saves_dir / save.name)
 
     steps_path = out_dir / "steps.txt"
     steps_path.write_text(build_clone_steps(args.waypoint), encoding="utf-8")
 
     client = Path(args.client).resolve()
     argv = [str(client), "realm"]
-    if args.server_exe:
-        argv.extend(["--server-exe", str(Path(args.server_exe).resolve())])
-    if args.server_data_dir:
-        argv.extend(["--server-data-dir", str(Path(args.server_data_dir).resolve())])
-    argv.append("--test-drivers")
+    stdin_text = None
+    env_extra: dict[str, str] = {
+        "D2R_STABLE_PATH": "0",
+        "D2R_WINDOW_SIZE": "1920x1080",
+        "D2R_CLIENT_MOVE_SCRIPT": "steps",
+        "D2R_MOVE_STEPS": str(steps_path),
+        "D2R_CLIENT_MOVE_SCRIPT_DUMP": str(frames_dir),
+        "D2R_MOVE_VENDOR_SELL_PREFER": "rin",
+        "D2R_PACKET_HEADERS": "1",
+        "D2R_CLIENT_MONSTER_ADMISSION": "1",
+        "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(args.cap),
+    }
 
-    env = base_env(
-        {
-            "D2R_WINDOW_SIZE": "1920x1080",
-            "D2R_SAVE_DIR": str(saves_dir),
-            "D2R_TCPIP_AUTO": f"host:{hero_name}:{args.port}",
-            "D2R_TCPIP_AUTO_DIFFICULTY": "2",
-            "D2R_TCPIP_AUTO_GAMES": "1",
-            "D2R_CLIENT_MOVE_SCRIPT": "steps",
-            "D2R_MOVE_STEPS": str(steps_path),
-            "D2R_CLIENT_MOVE_SCRIPT_DUMP": str(frames_dir),
-            "D2R_MOVE_VENDOR_SELL_PREFER": "rin",
-            "D2R_PACKET_HEADERS": "1",
-            "D2R_CLIENT_MONSTER_ADMISSION": "1",
-            "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(args.cap),
-        }
-    )
+    if getattr(args, "server", None):
+        hero_name = args.character
+        argv.extend(["--server", args.server, "--credentials-stdin"])
+        stdin_text = f"{args.account or ''}\n{args.password or ''}\n"
+        env_extra["D2R_REALM_LOOP"] = str(out_dir / "loop")
+        env_extra["D2R_REALM_LOOP_SINGLE"] = "1"
+        env_extra["D2R_REALM_LOOP_CHAR"] = hero_name
+        env_extra["D2R_REALM_LOOP_DIFFICULTY"] = "2"
+    else:
+        if args.save:
+            src = Path(args.save).resolve()
+            hero_name = src.stem
+            shutil.copy2(src, saves_dir / src.name)
+        else:
+            if not args.d2hero or not args.classic_game:
+                raise SystemExit("provide --server, or --save, or both --d2hero and --classic-game")
+            hero_name = args.character
+            save = generate_soj_save(Path(args.d2hero).resolve(), Path(args.classic_game).resolve(), out_dir, hero_name)
+            shutil.copy2(save, saves_dir / save.name)
+        if args.server_exe:
+            argv.extend(["--server-exe", str(Path(args.server_exe).resolve())])
+        if getattr(args, "server_data", None):
+            argv.extend(["--server-data", args.server_data])
+        if args.server_data_dir:
+            argv.extend(["--server-data-dir", str(Path(args.server_data_dir).resolve())])
+        env_extra["D2R_TCPIP_AUTO"] = f"host:{hero_name}:{args.port}"
+        env_extra["D2R_TCPIP_AUTO_DIFFICULTY"] = "2"
+        env_extra["D2R_TCPIP_AUTO_GAMES"] = "1"
+
+    argv.append("--test-drivers")
+    env = base_env(env_extra)
     log_path = out_dir / "client.log"
-    rc = run_logged(argv, log_path, cwd=client.parent, env=env, timeout_s=args.cap + 60)
+    rc = run_logged(argv, log_path, cwd=out_dir, env=env, stdin_text=stdin_text, timeout_s=args.cap + 60)
     verdict = verify_clone_log(log_path.read_text(encoding="utf-8", errors="replace"))
     verdict["exit_code"] = rc
     verdict["passed"] = bool(verdict["passed"] and rc == 0)
@@ -172,7 +190,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--d2hero", help="Path to d2hero.exe (used if --save is omitted)")
     p.add_argument("--classic-game", help="Classic 1.14d game data folder (used with --d2hero)")
     p.add_argument("--character", default="CloneScout", help="Generated character name")
-    p.add_argument("--server-exe", help="Path to d2-server.exe")
+    p.add_argument("--server", help="Optional local realm host (e.g. 127.0.0.1 for serve-realm --soj-threshold 1)")
+    p.add_argument("--account", help="Realm account name (used with --server)")
+    p.add_argument("--password", help="Realm password (used with --server)")
+    p.add_argument("--server-exe", help="Path to d2-server.exe (for local TCP/IP)")
+    p.add_argument("--server-data", choices=("legacy", "d2r"), help="Server table source for d2-server.exe")
     p.add_argument("--server-data-dir", help="Data directory for d2-server.exe")
     p.add_argument("--port", type=int, default=4000, help="Local TCP/IP host port")
     p.add_argument("--waypoint", type=int, default=111, help="Target waypoint level for SuperUnique replacement")
