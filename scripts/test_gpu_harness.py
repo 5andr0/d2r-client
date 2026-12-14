@@ -98,6 +98,32 @@ class CommonMetricsTests(unittest.TestCase):
         self.assertFalse(res["monotonic"])
         self.assertEqual(len(res["regressions"]), 1)
 
+    def test_grass_trace_ignores_concurrent_stderr_interleave(self):
+        interleaved = (
+            "world scene ready at 2326 ms\n"
+            "grass trace s 3.2373 cb10.2w 3.2373 wind55 [1.000 0.000 0.000 0.500]\n"
+            "grass trace s 906 primeline t 9186 plan census window id 18: 333 textures\n"
+            "3.2659 cb10.2w 3.2659 wind55 [1.000 0.000 0.000 0.500]\n"
+            "grass trace s 3.2993 cb10.2w 3.2993 wind55 [1.000 0.000 0.000 0.500]\n"
+            "hand: SaveExit chose=Ok(()) quit_requested=true\n"
+        )
+        ok = common.check_grass_time_monotonic(interleaved)
+        self.assertTrue(ok["monotonic"], ok)
+        self.assertEqual(ok["samples"], 2)
+        self.assertEqual(ok["regressions"], [])
+
+        real_regression = (
+            "world scene ready at 2326 ms\n"
+            "grass trace s 3.2373 cb10.2w 3.2373\n"
+            "grass trace s 906 primeline t 9186 plan census\n"
+            "grass trace s 3.1000 cb10.2w 3.1000\n"
+            "hand: SaveExit chose=Ok(()) quit_requested=true\n"
+        )
+        bad = common.check_grass_time_monotonic(real_regression)
+        self.assertFalse(bad["monotonic"])
+        self.assertEqual(bad["samples"], 2)
+        self.assertEqual(len(bad["regressions"]), 1)
+
     def test_present_trace_summary_and_window(self):
         log = "\n".join(
             [
