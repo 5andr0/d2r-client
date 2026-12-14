@@ -438,21 +438,16 @@ fn bench(list: &[String]) -> Result<(), String> {
     let mut host = WorldScene::open_with_avatar(open.clone(), Some(a.class))?;
     // The client's monster path at the world open (module notes): no kinds installed, the plan's kinds queued.
     let mut preloaded: Vec<String> = Vec::new();
-    let mut preload_rest: Vec<(String, String)> = Vec::new();
     if !a.kinds_at_arrival {
-        // The client's ring size too: the ring is made at the first stage from the kinds adopted by then (one bank
-        // per unit at least), so the bench's 64 would leave a mixed 64 group waiting for ring space.
+        // The client's ring size too: the ring is made at the first stage from the first adopted kind
+        // (the on-demand loader serializes the first adoption so bank-ring sizing is deterministic).
         let install = host.install_monsters(&[], d2r_render::map_monsters::DRAW_UNITS_MAX as u32)?;
         println!("FRAMEBENCH monsters installed without kinds: {:?}", install.notes);
         if std::env::var("D2R_CLIENT_KIND_PRELOAD").map_or(true, |v| v.trim() != "0") {
             let kinds = crate::world_feed::plan_kinds(&open);
             preloaded = kinds.iter().map(|(m, _)| m.clone()).collect();
-            // The first plan kind alone first: the ring is made at the stage of the first adopted kind, from its banks
-            // per unit, so two loaders racing would size it differently from run to run (VRAM). The rest are queued
-            // once it is adopted (below).
-            let queued = host.preload_kinds(&kinds[..kinds.len().min(1)]);
-            println!("FRAMEBENCH kind preload: plan {} -> {} kinds, first {queued} queued: {preloaded:?}", open.plan_level(), preloaded.len());
-            preload_rest = kinds.into_iter().skip(1).collect();
+            let queued = host.preload_kinds(&kinds);
+            println!("FRAMEBENCH kind preload: plan {} -> {} kinds, {queued} queued: {preloaded:?}", open.plan_level(), preloaded.len());
         }
     }
     let plan = d2r_render::world_host::generated::plan_start().ok_or("no plan start")?;
@@ -530,11 +525,6 @@ fn bench(list: &[String]) -> Result<(), String> {
     loop {
         let states = host.kind_states(&preloaded).unwrap_or_default();
         let loading: Vec<&String> = preloaded.iter().zip(&states).filter(|(_, s)| **s == KindState::Loading).map(|(m, _)| m).collect();
-        if loading.is_empty() && !preload_rest.is_empty() {
-            let queued = host.preload_kinds(&std::mem::take(&mut preload_rest));
-            println!("FRAMEBENCH kind preload: first kind {:?} after {load_frames} frames, the other {queued} queued", states.first());
-            continue;
-        }
         if loading.is_empty() {
             let withheld: Vec<&String> = preloaded.iter().zip(&states).filter(|(_, s)| matches!(s, KindState::Withheld(_))).map(|(m, _)| m).collect();
             if !preloaded.is_empty() {
@@ -748,17 +738,35 @@ fn bench(list: &[String]) -> Result<(), String> {
         };
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut settle = 0u32;
+        let mut last_rendered = 0usize;
+        let mut stable = 0u32;
         loop {
             place(&mut host, at, L::Neutral);
             step(&mut host, "settle", settle, false, None, (0, false))?;
             settle += 1;
-            if host.unit_stage().drawn >= want(&host) || Instant::now() > deadline {
-                break;
+            let target = want(&host);
+            let submitted = host.unit_stage().drawn;
+            let (rendered, deferred) = host.monster_stage_counts();
+            if a.kinds_at_arrival {
+                if submitted >= target || Instant::now() > deadline {
+                    break;
+                }
+            } else {
+                if deferred == 0 && rendered == last_rendered {
+                    stable += 1;
+                } else {
+                    last_rendered = rendered;
+                    stable = 0;
+                }
+                if (submitted >= target && deferred == 0 && (rendered >= target || stable >= 3)) || Instant::now() > deadline {
+                    break;
+                }
             }
         }
         let states = host.kind_states(&names).unwrap_or_default();
+        let (rendered, deferred) = host.monster_stage_counts();
         println!(
-            "FRAMEBENCH group {n} units + {} corpses (kinds {:?}; preloaded at the open {at_open:?}; states {states:?}), drawn {} of {} after {settle} frames, {:.1} s",
+            "FRAMEBENCH group {n} units + {} corpses (kinds {:?}; preloaded at the open {at_open:?}; states {states:?}), submitted {} rendered {rendered} deferred {deferred} of {} after {settle} frames, {:.1} s",
             a.corpses,
             names,
             host.unit_stage().drawn,
