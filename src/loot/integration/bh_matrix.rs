@@ -169,3 +169,66 @@ fn name_only_after_failed_or_blank_rename_preserves_formatted_ground_text() {
         assert_eq!(rt.glowing().next(), Some(items[0].key));
     }
 }
+
+#[test]
+fn stock_bh_cfg_snippet_with_indexed_settings_and_dark_green_loads_and_styles() {
+    let cfg = "\u{feff}// General BH configuration\r\n\
+        Reveal Automap: True, None\r\n\
+        Automap Items: True, None\r\n\
+        Show Level: True\r\n\
+        Missile Color[Player]: 0x97\r\n\
+        Missile Color[Neutral]: 0x0A\r\n\
+        Missile Color[Partied]: 0x84\r\n\
+        Missile Color[Hostile]: 0x5B\r\n\
+        Monster Color[Normal]: 0x5B\r\n\
+        Monster Color[Minion]: 0x60\r\n\
+        Monster Color[Champion]: 0x91\r\n\
+        Monster Color[Boss]: 0x84\r\n\
+        Monster Color[118]: 0x9B\r\n\
+        Skill Warning[16]: True\r\n\
+        Skill Warning[32]: True\r\n\
+        // ItemDisplay rules\r\n\
+        ItemDisplay[GOLD<100]:\r\n\
+        ItemDisplay[GOLD>=100]: %DARK_GREEN%%NAME%\r\n\
+        ItemDisplay[RUNE>=24]: %DARK_GREEN%[%CODE%] %NAME%%MAP%\r\n\
+        ItemDisplay[SET]: %GREEN%%NAME%\r\n";
+
+    let plugin = store::Plugin::parse(cfg.as_bytes()).unwrap();
+    assert!(matches!(plugin, store::Plugin::Bh(_)));
+
+    let mut rt = filtered(br#"{"rules":[]}"#, plugin);
+    rt.settings.enabled = false;
+
+    let mut small_gold = drop_at(620, 1, "gld", "Gold");
+    small_gold.amount = GroundAmount::Gold(50);
+
+    let mut large_gold = drop_at(621, 2, "gld", "Gold");
+    large_gold.amount = GroundAmount::Gold(250);
+
+    let ist = drop_at(622, 3, "r24", "Ist Rune");
+
+    let set_ring = drop_at(623, 4, "rin", "Ring");
+
+    let items = [small_gold, large_gold, ist, set_ring];
+    let mut facts = snapshot(&items);
+    facts.get_mut(&items[3].key).unwrap().rarity = Some("set".into());
+    rt.update(&items, Some(&facts), Instant::now());
+
+    assert!(!rt.visible(items[0].key));
+
+    assert!(rt.visible(items[1].key));
+    let mut gold_label = "250 Gold".to_owned();
+    rt.style_label(items[1].key, &mut gold_label);
+    assert_eq!(gold_label, "\u{ff}c:250 Gold");
+
+    assert!(rt.visible(items[2].key));
+    let mut ist_label = "Ist Rune".to_owned();
+    rt.style_label(items[2].key, &mut ist_label);
+    assert_eq!(ist_label, "\u{ff}c:[r24] Ist Rune");
+    assert!(rt.alerts().eq(["\u{ff}c:[r24] Ist Rune"]));
+
+    assert!(rt.visible(items[3].key));
+    let mut set_label = "Ring".to_owned();
+    rt.style_label(items[3].key, &mut set_label);
+    assert_eq!(set_label, "\u{ff}c2Ring");
+}

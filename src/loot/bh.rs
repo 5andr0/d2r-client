@@ -37,12 +37,8 @@ impl Filter {
                 return Err(error("line too long or contains control characters"));
             }
             let Some(rest) = line.strip_prefix("ItemDisplay") else {
-                // A full BH.cfg can contain unrelated key bindings and settings.
-                if let Some((key, _)) = line.split_once(':')
-                    && !key.trim().is_empty()
-                    && !key.to_ascii_lowercase().contains("itemdisplay")
-                    && (!key.contains(['[', ']']) || key.starts_with("Mustache["))
-                {
+                // A full BH.cfg can contain unrelated key bindings and indexed settings.
+                if is_unrelated_setting(line) {
                     continue;
                 }
                 return Err(error("expected ItemDisplay[conditions]: action"));
@@ -179,6 +175,27 @@ impl Filter {
             out.color = tint;
         }
         Some(out)
+    }
+}
+
+fn is_unrelated_setting(line: &str) -> bool {
+    let Some((raw_key, _)) = line.split_once(':') else {
+        return false;
+    };
+    let key = raw_key.trim();
+    if key.is_empty() || key.to_ascii_lowercase().contains("itemdisplay") {
+        return false;
+    }
+    match key.split_once('[') {
+        None => !key.contains(']'),
+        Some((name, rest)) => {
+            let name = name.trim();
+            !name.is_empty()
+                && !name.contains(']')
+                && rest
+                    .strip_suffix(']')
+                    .is_some_and(|inner| !inner.trim().is_empty() && !inner.contains(['[', ']']))
+        }
     }
 }
 
@@ -967,5 +984,89 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.name.unwrap().len(), MAX_LABEL);
+    }
+
+    #[test]
+    fn unrelated_indexed_bh_settings_are_ignored_and_malformed_lines_fail() {
+        let cfg = "\u{feff}// Stock BH.cfg map and warning settings\r\n\
+            Reveal Automap: True, None\r\n\
+            Item Display: True\r\n\
+            Missile Color[Player]: 0x97 // player missiles\r\n\
+            Missile Color[Neutral]: 0x0A\r\n\
+            Missile Color[Partied]: 0x84\r\n\
+            Missile Color[Hostile]: 0x5B\r\n\
+            Monster Color[Normal]: 0x5B\r\n\
+            Monster Color[118]: 0x9B\r\n\
+            Skill Warning[16]: True\r\n\
+            Chat Message [1] : Note: keep colon in value\r\n\
+            ItemDisplay[rin]: %NAME%\r\n";
+        let out = evaluate(cfg, &item()).unwrap();
+        assert_eq!(out.show, Some(true));
+        assert_eq!(out.name.as_deref(), Some("Ring"));
+
+        assert_eq!(
+            Filter::parse(b"Missile Color[Player]: 0x97\n").unwrap_err(),
+            "no ItemDisplay rules in BH file"
+        );
+        for bad in [
+            "[rin]: %NAME%",
+            "itemdisplay[rin]: %NAME%",
+            "Missile Color[Player: 0x97",
+            "Missile Color]Player[: 0x97",
+            "Missile Color[Player]extra: 0x97",
+            "Missile Color[]: 0x97",
+            "Missile Color[   ]: 0x97",
+            "Missile Color[a[b]]: 0x97",
+            "Missile Color[a][b]: 0x97",
+            "Foo]bar: 1",
+            ": 0x97",
+        ] {
+            let text = format!("ItemDisplay[rin]: %NAME%\n{bad}\n");
+            let err = Filter::parse(text.as_bytes()).unwrap_err();
+            assert!(err.contains("line 2"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn dark_green_token_renders_and_preserves_tint_only_passthrough() {
+        let filter = Filter::parse(
+            b"ItemDisplay[rin]: %DARK_GREEN%[%CODE%] %NAME%\n\
+              ItemDisplay[amu]: %dark_green%%NAME%\n\
+              ItemDisplay[gld]: %GREEN%%NAME%\n",
+        )
+        .unwrap();
+
+        let out = filter.evaluate(&item()).unwrap();
+        assert_eq!(out.name.as_deref(), Some("ÿc:[rin] Ring"));
+
+        let amulet = Facts {
+            code: "amu".into(),
+            name: "Amulet".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.evaluate(&amulet).unwrap().name.as_deref(),
+            Some("ÿc:Amulet")
+        );
+        let runtime = filter.evaluate_for_runtime(&amulet).unwrap();
+        assert_eq!(runtime.show, Some(true));
+        assert_eq!(runtime.name, None);
+        assert_eq!(runtime.color.as_deref(), Some("DARK_GREEN"));
+
+        let gold = Facts {
+            code: "gld".into(),
+            name: "Gold".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.evaluate(&gold).unwrap().name.as_deref(),
+            Some("ÿc2Gold")
+        );
+
+        assert!(
+            Filter::parse(b"ItemDisplay[rin]: %DGREEN%%NAME%")
+                .unwrap_err()
+                .contains("unsupported action %DGREEN%")
+        );
     }
 }

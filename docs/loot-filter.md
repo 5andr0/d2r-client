@@ -94,7 +94,7 @@ PlugY uses `Rarity` for grades such as `inferior`, `normal`, `superior` and `rar
 ItemDisplay[SOCK>=4]: %GOLD%%NAME% %BLUE%[%SOCKETS%]%NOTIFY%%SOUND-item_rune%%GLOW%
 ```
 
-Keep the rule on one line. Use `//` for comments. Each token has its own opening and closing percent signs. An empty action after the colon means Hide. Use `%CONTINUE%` to keep matching. A later Hide can override a continued rename. `%MAP%` protects a matching item from a later BH Hide and requests a local alert without drawing an automap marker. `NORM`, `EXC` and `ELT` test the equipment tier. `NMAG` includes inferior, normal and superior items. `%SOUND-item_rune%` and `%GLOW%` are client extensions.
+Keep the rule on one line. Use `//` for comments. Each token has its own opening and closing percent signs. An empty action after the colon means Hide. Use `%CONTINUE%` to keep matching. A later Hide can override a continued rename. `%MAP%` protects a matching item from a later BH Hide and requests a local alert without drawing an automap marker. `NORM`, `EXC` and `ELT` test the equipment tier. `NMAG` includes inferior, normal and superior items. `%SOUND-item_rune%` and `%GLOW%` are client extensions. Unrelated `BH.cfg` settings (such as `Missile Color[...]`, `Monster Color[...]` and `Skill Warning[...]`) are ignored.
 
 ## Combining files
 
@@ -152,7 +152,7 @@ Supply at least one action. `show` overrides visibility with a boolean. `name` r
 
 - `sound` selects an installed `sounds.txt` row such as `item_gold`. Use 1-128 ASCII letters, digits or underscores. Only the keys listed below can play. File paths, extensions and template substitutions are rejected.
 - `glow` requests a highlight when true. It defaults to false.
-- `color` sets the starting label color. Choose `white`, `red`, `green`, `blue`, `gold`, `gray` (or `grey`), `orange`, `yellow`, `black`, `tan`, `darkgreen` or `purple`. Names are case-insensitive.
+- `color` sets the starting label color. Choose `white`, `red`, `green`, `blue`, `gold`, `gray` (or `grey`), `orange`, `yellow`, `black`, `tan`, `darkgreen` (or `dark_green`) or `purple`. Names are case-insensitive.
 
 In JSON, **`%gold` always inserts the confirmed pile amount** in both `name` and `alert`, regardless of capitalization. For a pile of 202, `"name": "Stack %gold"` displays `Stack 202`. If the amount is unknown, the client omits that template.
 

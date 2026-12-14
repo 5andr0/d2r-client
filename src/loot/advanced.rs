@@ -43,6 +43,7 @@ pub fn color_code(name: &str) -> Option<&'static str> {
         ("tan", "ÿc7"),
         ("darkgreen", "ÿc:"),
         ("dark green", "ÿc:"),
+        ("dark_green", "ÿc:"),
         ("purple", "ÿc;"),
         ("orange", "ÿc8"),
         ("yellow", "ÿc9"),
@@ -770,10 +771,18 @@ mod tests {
         );
         assert_eq!(color_code("GOLD"), Some("ÿc4"));
         assert_eq!(color_code("grey"), Some("ÿc5"));
+        assert_eq!(color_code("green"), Some("ÿc2"));
+        assert_eq!(color_code("darkgreen"), Some("ÿc:"));
+        assert_eq!(color_code("dark green"), Some("ÿc:"));
+        assert_eq!(color_code("DARK_GREEN"), Some("ÿc:"));
+        assert_eq!(color_code("dark_green"), Some("ÿc:"));
         assert_eq!(color_code("unknown"), None);
         for action in [
             r#""glow":true"#,
             r#""color":"orange""#,
+            r#""color":"dark_green""#,
+            r#""name":"%dark_green%name""#,
+            r#""name":"%color:dark_green%name""#,
             r#""sound":"item_gold""#,
         ] {
             let json = format!(r#"{{"rules":[{{"when":{{}},{action}}}]}}"#);
