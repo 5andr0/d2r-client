@@ -32,6 +32,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+#[cfg(test)]
+use std::sync::Arc;
 
 use d2r_ui::assets::Assets;
 use d2r_ui::frontend::login::{self, Login, LoginEvent, Message};
@@ -50,18 +52,33 @@ pub const SAVE_FILE: &str = "realm-login1300.json";
 /// DPAPI optional entropy: ties the blob to this use (a blob from another program does not decrypt here).
 const ENTROPY: &[u8] = b"d2rvs realm login1300";
 
+/// Realm sign-in policies supplied by CLI flags and preserved across reconnect recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct LoginPolicy {
+    /// Enforce e-mail registration on `Form::BindEmail` (`--require-email`).
+    pub(super) require_email: bool,
+    /// Optional validated `https://` account registration page (`--registration-url`).
+    pub(super) registration_url: Option<String>,
+}
+
 /// The sign-in screen's state between frames.
 pub struct LoginStage {
     pub form: Login,
     tree: Tree,
     server: String,
     classic: ClassicAuth,
+    policy: LoginPolicy,
     /// the account a sign-in is under way for
     signing_in: Option<String>,
     /// the worker a Log In started, for the host to take ([`take_worker`])
     worker: Option<Worker>,
     /// a Create New Account under way: its answer
     creating: Option<Receiver<Result<(), String>>>,
+    /// a background browser launch under way: its answer
+    opening_browser: Option<Receiver<Result<(), String>>>,
+    /// optional test hook overriding system browser launch
+    #[cfg(test)]
+    browser_opener: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
     /// the settings folder for [`SAVE_FILE`]; None: nothing is saved
     save_dir: Option<PathBuf>,
     /// the headless check's account and password (from the launcher pipe), typed in by `lobby_check`
@@ -71,25 +88,52 @@ pub struct LoginStage {
 }
 
 impl LoginStage {
-    pub(super) fn new(assets: &Assets, server: &str, classic: ClassicAuth, save_dir: Option<PathBuf>) -> Result<Self, String> {
+    pub(super) fn new(assets: &Assets, server: &str, classic: ClassicAuth, save_dir: Option<PathBuf>, policy: LoginPolicy) -> Result<Self, String> {
         let saved = save_dir.as_deref().and_then(|d| load(d, server));
         let form = match &saved {
             Some(s) => Login::new(&s.account, s.password.as_deref()),
             None => Login::default(),
         };
-        Self::with_form(assets, server, classic, save_dir, form)
+        Self::with_form(assets, server, classic, save_dir, form, policy)
     }
 
     /// Build a sign-in after the realm session has ended. The account name is the only prefill.
-    pub(super) fn recover(assets: &Assets, server: &str, classic: ClassicAuth, account: &str, reason: &str) -> Result<Self, String> {
+    pub(super) fn recover(assets: &Assets, server: &str, classic: ClassicAuth, account: &str, reason: &str, policy: LoginPolicy) -> Result<Self, String> {
         let mut form = Login::new(account, None);
         form.message = Some(Message::Error(reason.into()));
         let save_dir = d2r_ui::options::store::file::settings_dir();
-        Self::with_form(assets, server, classic, save_dir, form)
+        Self::with_form(assets, server, classic, save_dir, form, policy)
     }
 
-    fn with_form(assets: &Assets, server: &str, classic: ClassicAuth, save_dir: Option<PathBuf>, form: Login) -> Result<Self, String> {
-        Ok(Self { form, tree: login::layout(assets)?, server: server.into(), classic, signing_in: None, worker: None, creating: None, save_dir, script: None, account: AccountStage::new(assets)? })
+    fn with_form(assets: &Assets, server: &str, classic: ClassicAuth, save_dir: Option<PathBuf>, mut form: Login, policy: LoginPolicy) -> Result<Self, String> {
+        form.has_registration_url = policy.registration_url.is_some();
+        let account = AccountStage::new(assets, policy.require_email)?;
+        Ok(Self {
+            form,
+            tree: login::layout(assets)?,
+            server: server.into(),
+            classic,
+            policy,
+            signing_in: None,
+            worker: None,
+            creating: None,
+            opening_browser: None,
+            #[cfg(test)]
+            browser_opener: None,
+            save_dir,
+            script: None,
+            account,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn policy(&self) -> &LoginPolicy {
+        &self.policy
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_browser_opener(&mut self, opener: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static) {
+        self.browser_opener = Some(Arc::new(opener));
     }
 
     /// One screen event (the window's or the check's).
@@ -100,9 +144,10 @@ impl LoginStage {
                 let account = self.form.account.text().to_string();
                 self.form.busy = true;
                 self.form.message = Some(Message::Info("@strConnecting".into()));
-                let worker = Worker::spawn(self.server.clone(), account.clone(), self.form.take_password(), false, self.classic.clone());
+                let worker = Worker::spawn_with_email_policy(self.server.clone(), account.clone(), self.form.take_password(), false, self.classic.clone(), self.policy.require_email);
                 self.account.commands = Some(worker.commands.clone()); // The e-mail address request's answer
                 self.account.registered = false;
+                self.account.cancelled_email = false;
                 self.worker = Some(worker);
                 self.signing_in = Some(account);
             }
@@ -126,13 +171,57 @@ impl LoginStage {
                 }
             }
             LoginEvent::AccountSettings => self.account.open_menu(self.form.account.text()),
+            LoginEvent::RegisterInBrowser => {
+                if self.opening_browser.is_some() {
+                    return false;
+                }
+                let Some(url) = self.policy.registration_url.clone() else {
+                    return false;
+                };
+                #[cfg(test)]
+                if let Some(opener) = self.browser_opener.clone() {
+                    self.form.message = Some(match opener(&url) {
+                        Ok(()) => Message::Info("Opened registration page in browser.".into()),
+                        Err(e) => Message::Error(e),
+                    });
+                    return false;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.form.message = Some(Message::Info("Opening registration page in browser...".into()));
+                let spawned = std::thread::Builder::new().name("realm open browser".into()).spawn(move || {
+                    let _ = tx.send(crate::open_url::open_https_url(&url));
+                });
+                match spawned {
+                    Ok(_) => self.opening_browser = Some(rx),
+                    Err(e) => {
+                        self.form.message = Some(Message::Error(format!("Could not open browser: {e}")));
+                    }
+                }
+            }
             LoginEvent::LogIn | LoginEvent::CreateAccount => {}
         }
         false
     }
 
-    /// The account creation's answer, once it is there.
+    /// The account creation or browser launch answer, once ready.
     pub(super) fn poll(&mut self) {
+        if let Some(rx) = &self.opening_browser {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.opening_browser = None;
+                    self.form.message = Some(Message::Info("Opened registration page in browser.".into()));
+                }
+                Ok(Err(e)) => {
+                    self.opening_browser = None;
+                    self.form.message = Some(Message::Error(e));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.opening_browser = None;
+                    self.form.message = Some(Message::Error("Could not open registration page in browser.".into()));
+                }
+            }
+        }
         let Some(rx) = &self.creating else { return };
         let answer = match rx.try_recv() {
             Ok(a) => a,
@@ -203,15 +292,20 @@ impl LoginStage {
 
 /// The realm window's start: the earlier path with `--credentials-stdin` (`creds`, unless `screen`), else the sign-in
 /// screen and a worker that waits for it. `screen` with `creds`: the headless check types them into the screen.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn start(assets: &Assets, server: &str, creds: Option<(String, String)>, create_account: bool, classic: ClassicAuth, screen: bool) -> Result<(Worker, Option<LoginStage>), String> {
+    start_with_policy(assets, server, creds, create_account, classic, screen, LoginPolicy::default())
+}
+
+pub(super) fn start_with_policy(assets: &Assets, server: &str, creds: Option<(String, String)>, create_account: bool, classic: ClassicAuth, screen: bool, policy: LoginPolicy) -> Result<(Worker, Option<LoginStage>), String> {
     match creds {
-        Some((account, password)) if !screen => Ok((Worker::spawn(server.into(), account, password, create_account, classic), None)),
+        Some((account, password)) if !screen => Ok((Worker::spawn_with_email_policy(server.into(), account, password, create_account, classic, policy.require_email), None)),
         script => {
             // the headless check saves only into a moved settings folder (`D2R_SETTINGS_DIR`), never the user's
             let check = script.is_some();
             let moved = std::env::var_os(d2r_ui::options::store::file::DIR_ENV).is_some_and(|d| !d.is_empty());
             let save_dir = (!check || moved).then(d2r_ui::options::store::file::settings_dir).flatten();
-            let mut stage = LoginStage::new(assets, server, classic, save_dir)?;
+            let mut stage = LoginStage::new(assets, server, classic, save_dir, policy)?;
             stage.script = script;
             Ok((idle_worker(), Some(stage)))
         }
@@ -249,7 +343,13 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             // After REGISTER the sign-in ends with no message (account module note)
             stage.account.commands = None;
             stage.account.open = false;
-            stage.form.message = if std::mem::take(&mut stage.account.registered) { None } else { Some(Message::Error(sign_in_text(&why, &cause))) };
+            stage.form.message = if std::mem::take(&mut stage.account.registered) {
+                None
+            } else if std::mem::take(&mut stage.account.cancelled_email) {
+                Some(Message::Info("Email registration cancelled.".into()))
+            } else {
+                Some(Message::Error(sign_in_text(&why, &cause)))
+            };
             None
         }
         Reply::Email(r) => {
@@ -442,17 +542,29 @@ pub mod dpapi {
 
 #[cfg(test)]
 pub(super) fn bare_login(server: &str) -> LoginStage {
+    bare_login_with_policy(server, LoginPolicy::default())
+}
+
+#[cfg(test)]
+pub(super) fn bare_login_with_policy(server: &str, policy: LoginPolicy) -> LoginStage {
+    let mut form = Login::default();
+    form.has_registration_url = policy.registration_url.is_some();
+    let mut account = AccountStage::empty();
+    account.set_require_email(policy.require_email);
     LoginStage {
-        form: Login::default(),
+        form,
         tree: Tree { file: String::new(), nodes: Vec::new() },
         server: server.into(),
         classic: ClassicAuth::default(),
+        policy,
         signing_in: None,
         worker: None,
         creating: None,
+        opening_browser: None,
+        browser_opener: None,
         save_dir: None,
         script: None,
-        account: AccountStage::empty(),
+        account,
     }
 }
 
@@ -697,5 +809,89 @@ mod tests {
         assert_eq!(from_hex(&to_hex(&[0, 1, 0xab, 0xff])), Some(vec![0, 1, 0xab, 0xff]));
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
+    }
+
+    #[test]
+    fn registration_url_invokes_browser_opener_and_policy_persists_across_recovery() {
+        use std::sync::Mutex;
+
+        let policy = LoginPolicy {
+            require_email: true,
+            registration_url: Some("https://example.invalid/register".into()),
+        };
+
+        let mut stage = bare_login_with_policy("realm.test", policy.clone());
+        assert!(stage.form.has_registration_url);
+        assert!(stage.account.require_email);
+        assert!(stage.account.form.require_email);
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ok = Arc::clone(&seen);
+        stage.set_browser_opener(move |url| {
+            seen_ok.lock().unwrap().push(url.to_string());
+            Ok(())
+        });
+        assert!(!stage.event(LoginEvent::RegisterInBrowser));
+        assert_eq!(*seen.lock().unwrap(), ["https://example.invalid/register"]);
+        assert_eq!(
+            stage.form.message,
+            Some(Message::Info("Opened registration page in browser.".into())),
+        );
+
+        stage.set_browser_opener(|_| Err("browser unavailable".into()));
+        assert!(!stage.event(LoginEvent::RegisterInBrowser));
+        assert_eq!(stage.form.message, Some(Message::Error("browser unavailable".into())));
+
+        // Verify LoginStage::recover preserves both flags on the real asset-backed path.
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(d2r_ui::assets::GameReader::new().unwrap())).unwrap();
+        let recovered = LoginStage::recover(
+            &assets,
+            "realm.test",
+            ClassicAuth::default(),
+            "acc",
+            "Disconnected",
+            policy.clone(),
+        )
+        .expect("recovered login stage");
+        assert_eq!(recovered.policy(), &policy);
+        assert!(recovered.form.has_registration_url);
+        assert!(recovered.account.require_email);
+        assert!(recovered.account.form.require_email);
+        assert_eq!(recovered.form.account.text(), "acc");
+        assert_eq!(recovered.form.message, Some(Message::Error("Disconnected".into())));
+    }
+
+    #[test]
+    fn cancelling_required_bind_email_aborts_sign_in_cleanly() {
+        use super::super::{Cmd, Frontend};
+        use super::super::account::EmailReply;
+        use d2r_ui::frontend::account::{AccountEvent, Form};
+
+        let policy = LoginPolicy { require_email: true, registration_url: None };
+        let mut front = Frontend {
+            login: Some(bare_login_with_policy("realm.test", policy)),
+            ..Frontend::default()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        {
+            let st = front.login.as_mut().unwrap();
+            st.form.account.set_text("acc");
+            st.form.set_password("pw");
+            st.form.busy = true;
+            st.signing_in = Some("acc".into());
+            st.account.commands = Some(cmd_tx);
+            st.account.email_reply(EmailReply::Asked);
+            assert!(st.account.open && st.account.form.form == Form::BindEmail);
+            st.account.event(AccountEvent::Close, "realm.test", &ClassicAuth::default());
+            assert!(!st.account.open);
+        }
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Quit)));
+        assert!(cmd_rx.try_recv().is_err());
+
+        front.reply(Reply::Closed("Connection closed".into(), CloseCause::Connection));
+        let st = front.login.as_ref().expect("stays on sign-in screen");
+        assert!(!st.busy());
+        assert_eq!(st.form.message, Some(Message::Info("Email registration cancelled.".into())));
     }
 }

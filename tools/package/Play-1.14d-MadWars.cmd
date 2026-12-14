@@ -14,7 +14,7 @@ if not defined MADWARS_IP (
   exit /b 1
 )
 echo 1.14d MadWars realm: %MADWARS_IP%
-call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window
+call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window --require-email --registration-url https://madwars.ru/register
 exit /b %errorlevel%
 
 :check

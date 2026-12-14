@@ -35,6 +35,7 @@ mod ui {
 }
 mod warlock_writer;
 mod realm_ui; // The in-window realm screens (`d2r-client realm`)
+mod open_url;
 mod star_prompt;
 mod open_game; // tcpip-ui: an open (TCP/IP) game's save upload, 0xB3 returns and their write-back
 #[cfg(all(windows, feature = "world"))]
@@ -192,7 +193,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if args.is_empty() || args == ["--help"] {
         println!("Usage: d2r-client <play|attach> ADDRESS GAME_HASH GAME_TOKEN CLASS CHARACTER");
         println!("       d2r-client --ui-preview | --version");
-        println!("       d2r-client realm [--server HOST] [--credentials-stdin]");
+        println!("       d2r-client realm [--server HOST] [--require-email] [--registration-url HTTPS_URL] [--credentials-stdin]");
         println!("       d2r-client --rust-gateway realm --server HOST (1.14d rules, Rust gateway only)");
         println!("       d2r-client --rust-gateway --d2r [--realm-terror-zones] [--shared-stash] realm --server 127.0.0.1 (3.4 private realm, build 95032)");
         println!("       d2r-client [--d2r [--shared-stash]] realm [--server-exe PATH] [--server-data-dir DIR] (offline TCP/IP, 1.14d by default, 3.4 with --d2r)");

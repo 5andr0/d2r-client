@@ -131,29 +131,9 @@ mod win {
     }
 
     #[cfg(not(test))]
-    // The existing windows-sys feature set does not include Win32_UI_Shell.
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: isize, operation: *const u16, file: *const u16, parameters: *const u16,
-            directory: *const u16, show: i32,
-        ) -> isize;
-    }
-
-    #[cfg(not(test))]
     pub(super) fn open(repository: &'static str) {
-        use std::ptr::null;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let verb = wide("open");
-        let url = wide(repository);
-        // SAFETY: Pass the fixed HTTPS URL directly to the registered handler.
-        // Both strings live through the call. There are no arguments or working directory.
-        let result = unsafe {
-            ShellExecuteW(0, verb.as_ptr(), url.as_ptr(), null(), null(), SW_SHOWNORMAL)
-        };
-        if result <= 32 {
-            eprintln!("Could not open the d2r-client project page (Windows error {result}).");
+        if let Err(error) = crate::open_url::open_https_url(repository) {
+            eprintln!("Could not open the d2r-client project page ({error}).");
         }
     }
 }

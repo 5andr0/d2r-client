@@ -108,7 +108,7 @@ for profile in ("1.14d", "3.4"):
     wrapper = presets[f"Play-{profile}-Gateway.cmd"]
     check(f"{profile} private gateway", b'%~dp0LocalRealm.ps1" -RealmProfile ' + profile.encode() in wrapper, True)
     check(f"{profile} offline check", b" -Check" in wrapper, True)
-check("MadWars classic", b'call "%~dp0Play.cmd" --server %MADWARS_IP%' in presets["Play-1.14d-MadWars.cmd"], True)
+check("MadWars classic", b'call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window --require-email --registration-url https://madwars.ru/register' in presets["Play-1.14d-MadWars.cmd"], True)
 check("gateway digest", b"gateway_sha256" in presets["LocalRealm.ps1"], True)
 with tempfile.TemporaryDirectory() as d:
     comp = Path(d)
@@ -126,6 +126,8 @@ with tempfile.TemporaryDirectory() as d:
         for args, expected in [
             ([], "--tcpip"), (["--check"], "--check"), (["--server", "localhost"], "--server localhost"),
             (["--d2r", "--dry-run"], "--d2r --dry-run"), (["--tcpip", "--d2r"], "--tcpip --d2r"),
+            (["--server", "192.0.2.1", "--in-window", "--require-email", "--registration-url", "https://example.invalid/register"],
+             "--server 192.0.2.1 --in-window --require-email --registration-url https://example.invalid/register"),
         ]:
             result = subprocess.run(["cmd", "/d", "/c", r".\Play.cmd", *args], cwd=comp, capture_output=True, text=True)
             check(f"launcher {args}", (result.returncode, result.stdout.strip()), (0, f"1 launch {expected}"))

@@ -116,7 +116,7 @@ const DEFAULT_SERVER: &str = "127.0.0.1";
 const LAUNCHER_ENV: [&str; 2] = ["D2R_REALM_PASSWORD", "D2R_REALM_GAME_PASSWORD"];
 const REFRESH_S: f64 = 5.;
 const FRAME: Duration = Duration::from_millis(16);
-const USAGE: &str = "Usage: d2r-client realm [--server HOST] [--credentials-stdin] [--check DIR [--create-account | --login-screen] [--refusals COUNT]]\n\
+const USAGE: &str = "Usage: d2r-client realm [--server HOST] [--require-email] [--registration-url HTTPS_URL] [--credentials-stdin] [--check DIR [--create-account | --login-screen] [--refusals COUNT]]\n\
        d2r-client --rust-gateway realm --server HOST [--credentials-stdin --check DIR]\n\
        d2r-client --rust-gateway --d2r realm --server 127.0.0.1 (3.4 private realm, build 95032)\n\
 Use --rust-gateway only with a Rust gateway that supports saved character acts. Without --d2r gameplay uses 1.14d rules.\n\
@@ -926,6 +926,10 @@ pub(super) struct Options {
     refusals: Option<usize>,
     /// --server was given (without it and without --check the window opens the TCP/IP game)
     server_given: bool,
+    /// Enforce e-mail registration on the BindEmail prompt (`--require-email`)
+    require_email: bool,
+    /// Optional validated `https://` account registration page (`--registration-url`)
+    registration_url: Option<String>,
     /// The local game server's flags
     tcpip: tcpip::Flags,
 }
@@ -938,13 +942,37 @@ impl Options {
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
-    let mut o = Options { server: DEFAULT_SERVER.into(), credentials_stdin: false, check: None, create_account: false, login_screen: false, refusals: None, server_given: false, tcpip: Default::default() };
+    let mut o = Options {
+        server: DEFAULT_SERVER.into(),
+        credentials_stdin: false,
+        check: None,
+        create_account: false,
+        login_screen: false,
+        refusals: None,
+        server_given: false,
+        require_email: false,
+        registration_url: None,
+        tcpip: Default::default(),
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--server" => {
                 o.server = it.next().ok_or("--server needs a host")?.clone();
                 o.server_given = true;
+            }
+            "--require-email" => {
+                if o.require_email {
+                    return Err("Supply --require-email once.".into());
+                }
+                o.require_email = true;
+            }
+            "--registration-url" => {
+                if o.registration_url.is_some() {
+                    return Err("Supply --registration-url once.".into());
+                }
+                let raw = it.next().ok_or("--registration-url needs an https:// URL.")?;
+                o.registration_url = Some(crate::open_url::validate_https_url(raw)?);
             }
             "--credentials-stdin" => o.credentials_stdin = true,
             "--check" => o.check = Some(it.next().ok_or("--check needs a directory")?.into()),
@@ -956,6 +984,9 @@ fn options(args: &[String]) -> Result<Options, String> {
                 None => return Err(USAGE.into()),
             },
         }
+    }
+    if o.tcpip_game() && (o.require_email || o.registration_url.is_some()) {
+        return Err("--require-email and --registration-url require --server HOST.".into());
     }
     // The window signs in on its own screen; the pipe is for --check only
     // (or --test-drivers automated D2R_REALM_LOOP runs).
@@ -998,7 +1029,7 @@ pub(super) fn native_realm_options(args: &[String]) -> Result<Options, String> {
 
 /// Preflight the same options we will use to open the window, before any client setup.
 pub(super) fn d2r_options(args: &[String]) -> Result<Options, String> {
-    if args.iter().any(|a| matches!(a.as_str(), "--server" | "--credentials-stdin" | "--check")) {
+    if args.iter().any(|a| matches!(a.as_str(), "--server" | "--credentials-stdin" | "--check" | "--require-email" | "--registration-url")) {
         return Err("--d2r alone requires offline TCP/IP. For a 3.4 private realm also specify --rust-gateway and --server HOST".into());
     }
     let mut o = options(args)?;
@@ -1091,10 +1122,14 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let friend_auth = (o.server.clone(), classic.clone());
     // Without --server the TCP/IP game: its own worker, character select at once, no sign-in
     let tcpip_game = o.tcpip_game();
+    let login_policy = login::LoginPolicy {
+        require_email: o.require_email,
+        registration_url: o.registration_url,
+    };
     let (worker, login) = if tcpip_game {
         (Worker::tcpip(o.tcpip.config(), worker::TcpipSaves::Nearby), None)
     } else {
-        login::start(&overlay.assets, &o.server, creds, o.create_account, classic, o.login_screen)?
+        login::start_with_policy(&overlay.assets, &o.server, creds, o.create_account, classic, o.login_screen, login_policy.clone())?
     };
     let front = if tcpip_game {
         let mut front = Frontend::tcpip_from_settings(&overlay.options.store);
@@ -1113,7 +1148,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let sounds = Some(crate::item_sounds::ItemSounds::open());
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
+    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
         #[cfg(all(windows, feature = "world"))]
         stage: stage::StageState::new(),
         #[cfg(all(windows, feature = "world"))]
@@ -1468,6 +1503,7 @@ impl Gfx {
 
 struct App {
     server: String,
+    login_policy: login::LoginPolicy,
     worker: Worker,
     overlay: Overlay,
     layouts: Layouts,
@@ -1838,7 +1874,7 @@ impl App {
                 return;
             }
             let classic = ClassicAuth::default();
-            match login::LoginStage::recover(&self.overlay.assets, &self.server, classic, &self.front.account, &self.front.status) {
+            match login::LoginStage::recover(&self.overlay.assets, &self.server, classic, &self.front.account, &self.front.status, self.login_policy.clone()) {
                 Ok(login) => {
                     self.front.detach_warlock();
                     self.worker = login::idle_worker();
@@ -3713,6 +3749,49 @@ mod tests {
         assert!(options(&a(&["--credentials-stdin", "--create-account"])).is_err(), "disposable accounts belong to the check");
         // The classic game files are gone; the client answers the PvPGN version check itself
         assert!(options(&a(&["--credentials-stdin", "--check", "d", "--classic-file", "a.exe"])).is_err());
+    }
+
+    #[test]
+    fn realm_options_parse_and_validate_registration_flags() {
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let o = options(&a(&[
+            "--server", "realm.test",
+            "--require-email",
+            "--registration-url", "https://example.invalid/register",
+        ])).expect("valid flags");
+        assert!(o.require_email);
+        assert_eq!(o.registration_url.as_deref(), Some("https://example.invalid/register"));
+
+        let gw = rust_gateway_options(&a(&[
+            "--server", "realm.test",
+            "--require-email",
+            "--registration-url", "https://example.invalid/register",
+        ])).expect("gateway accepts flags");
+        assert!(gw.require_email);
+        assert_eq!(gw.registration_url.as_deref(), Some("https://example.invalid/register"));
+
+        // Default leaves both disabled.
+        let def = options(&a(&["--server", "realm.test"])).unwrap();
+        assert!(!def.require_email && def.registration_url.is_none());
+
+        // Duplicates, missing values, invalid URLs, and offline TCP/IP combinations are rejected.
+        for bad in [
+            &["--require-email"][..],
+            &["--registration-url", "https://example.invalid/register"],
+            &["--server", "realm.test", "--require-email", "--require-email"],
+            &["--server", "realm.test", "--registration-url"],
+            &["--server", "realm.test", "--registration-url", "https://a.invalid", "--registration-url", "https://b.invalid"],
+            &["--server", "realm.test", "--registration-url", "http://example.invalid/register"],
+            &["--server", "realm.test", "--registration-url", "file:///C:/Windows/calc.exe"],
+            &["--server", "realm.test", "--registration-url", "javascript:alert(1)"],
+            &["--server", "realm.test", "--registration-url", "https://"],
+            &["--server", "realm.test", "--registration-url", "https://example.invalid/a b"],
+        ] {
+            assert!(options(&a(bad)).is_err(), "expected error for {bad:?}");
+        }
+        assert!(d2r_options(&a(&["--require-email"])).is_err());
+        assert!(d2r_options(&a(&["--registration-url", "https://example.invalid/register"])).is_err());
     }
 
     #[test]

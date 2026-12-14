@@ -46,7 +46,7 @@ The client checks the selected folder beside its executable first, then in the w
 Each mode can have a character with the same name. Loose .d2s files are ignored and never moved automatically.
 With the client closed, copy loose 1.14d saves into 1.14d-saves. Keep originals and skip existing names.
 Keep both folders separate from retail saves. Play can overwrite the selected copy.
-Play.cmd --server HOST opens realm sign-in, character selection and the lobby.
+Play.cmd --server HOST [--require-email] [--registration-url https://...] opens realm sign-in, character selection and the lobby.
 Play.cmd --rust-gateway --server HOST --in-window opens sign-in for an explicit Rust gateway.
 Add --d2r for a 3.4 Rust gateway. Play-3.4-Gateway.cmd starts the local services using D2R_GAME (build 95032).
 Use --shared-stash only with --d2r, build 95032 and matching services.
@@ -103,6 +103,10 @@ pub struct LaunchOptions {
     pub shared_stash: bool,
     /// `--server` was given (the TCP/IP game has no realm).
     pub server_given: bool,
+    /// Require registering an e-mail address when the realm prompts for one (`SID_SETEMAIL`).
+    pub require_email: bool,
+    /// Optional validated `https://` account registration page shown on the sign-in screen.
+    pub registration_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -215,6 +219,19 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
                 o.server = v.into();
                 o.server_given = true;
             }
+            "--require-email" => {
+                if o.require_email {
+                    return Err("Supply --require-email once.".into());
+                }
+                o.require_email = true;
+            }
+            "--registration-url" => {
+                if o.registration_url.is_some() {
+                    return Err("Supply --registration-url once.".into());
+                }
+                let v = a.value(option)?;
+                o.registration_url = Some(validate_registration_url(v)?);
+            }
             _ if gateway => {
                 return Err("Use --rust-gateway with in-window sign-in only. Omit TCP/IP and console options.".into());
             }
@@ -272,6 +289,9 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
         if o.server_given {
             return Err("--tcpip starts the TCP/IP game without a realm: use it without --server.".into());
         }
+        if o.require_email || o.registration_url.is_some() {
+            return Err("--tcpip starts the TCP/IP game without a realm: use it without --require-email and --registration-url.".into());
+        }
         if o.console || o.new_profile || o.game.is_some() || o.slot != 0 || o.account.is_some() || o.password.is_some() {
             return Err("--tcpip chooses the character and the game in the window: use it without --id, --pwd, --charslot, --create, --join, --new-profile and --console.".into());
         }
@@ -293,10 +313,67 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
         }
         return Ok(o);
     }
+    if o.require_email || o.registration_url.is_some() {
+        return Err("--require-email and --registration-url apply to in-window realm sign-in only.".into());
+    }
     if (o.account.is_some() || o.slot != 0 || o.password.is_some()) && (o.account.is_none() || o.slot == 0) {
         return Err("Automation requires both --id and --charslot.".into());
     }
     Ok(o)
+}
+
+const MAX_REGISTRATION_URL_LEN: usize = 2048;
+
+/// Validate an `https://` URL for `--registration-url`.
+pub fn validate_registration_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("--registration-url needs an https:// URL.".into());
+    }
+    if raw.len() > MAX_REGISTRATION_URL_LEN {
+        return Err(format!("--registration-url exceeds {MAX_REGISTRATION_URL_LEN} bytes."));
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err("--registration-url must start with https://.".into());
+    };
+    if !raw.bytes().all(|b| {
+        (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'\'' | b'`' | b'\\' | b'<' | b'>')
+    }) {
+        return Err(
+            "--registration-url must contain only printable ASCII characters without whitespace or quotes."
+                .into(),
+        );
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("--registration-url needs a non-empty host after https://.".into());
+    }
+    if authority.contains('@') {
+        return Err("--registration-url must not include userinfo (@).".into());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !host_ok {
+        return Err("--registration-url needs a valid hostname or IPv4 address.".into());
+    }
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|n| n == 0)
+        {
+            return Err("--registration-url has an invalid port number.".into());
+        }
+    }
+    Ok(raw.to_string())
 }
 
 /// The packaged client's revision and digest.
@@ -420,7 +497,7 @@ fn verify_server(client: &Path, manifest: &Manifest) -> Result<Option<PathBuf>, 
 
 /// The client's command line of the in-window start: the realm screens of `--server`, or the TCP/IP game (no realm).
 fn in_window_args(o: &LaunchOptions) -> Vec<String> {
-    if o.d2r && o.rust_gateway {
+    let mut args = if o.d2r && o.rust_gateway {
         let mut args = vec!["--rust-gateway".into(), "--d2r".into()];
         if o.realm_terror_zones {
             args.push("--realm-terror-zones".into());
@@ -437,9 +514,9 @@ fn in_window_args(o: &LaunchOptions) -> Vec<String> {
             args.push("--shared-stash".into());
         }
         args.push("realm".into());
-        args
+        return args;
     } else if o.tcpip {
-        vec!["realm".into()]
+        return vec!["realm".into()];
     } else if o.rust_gateway {
         vec![
             "--rust-gateway".into(),
@@ -449,7 +526,15 @@ fn in_window_args(o: &LaunchOptions) -> Vec<String> {
         ]
     } else {
         vec!["realm".into(), "--server".into(), o.server.clone()]
+    };
+    if o.require_email {
+        args.push("--require-email".into());
     }
+    if let Some(url) = &o.registration_url {
+        args.push("--registration-url".into());
+        args.push(url.clone());
+    }
+    args
 }
 
 fn launch(args: &[String], log: &Arc<RunLog>, stage: &mut &'static str) -> Result<u8, String> {
@@ -1458,5 +1543,70 @@ mod tests {
         let t = std::time::Instant::now();
         assert_eq!(join_readers(readers, Duration::from_millis(5000), &log), 0);
         assert!(t.elapsed() < Duration::from_millis(2000), "both pipes end with the client");
+    }
+
+    #[test]
+    fn registration_flags_parse_validate_and_forward() {
+        let o = parse(&args(&[
+            "--server", "192.0.2.1",
+            "--in-window",
+            "--require-email",
+            "--registration-url", "https://example.invalid/register",
+        ]))
+        .expect("valid registration flags");
+        assert!(o.in_window && o.require_email);
+        assert_eq!(o.registration_url.as_deref(), Some("https://example.invalid/register"));
+        assert_eq!(
+            in_window_args(&o),
+            [
+                "realm",
+                "--server", "192.0.2.1",
+                "--require-email",
+                "--registration-url", "https://example.invalid/register",
+            ],
+        );
+
+        // Rust gateway also forwards both flags when requested.
+        let gw = parse(&args(&[
+            "--rust-gateway",
+            "--server", "192.0.2.1",
+            "--require-email",
+            "--registration-url", "https://example.invalid/signup",
+        ]))
+        .expect("gateway with flags");
+        assert_eq!(
+            in_window_args(&gw),
+            [
+                "--rust-gateway",
+                "realm",
+                "--server", "192.0.2.1",
+                "--require-email",
+                "--registration-url", "https://example.invalid/signup",
+            ],
+        );
+
+        // --check keeps working with or without the flags.
+        assert!(parse(&args(&["--check"])).unwrap().check);
+        assert!(parse(&args(&["--check", "--require-email", "--registration-url", "https://example.invalid/register"])).unwrap().check);
+
+        // Invalid URLs and incompatible modes are rejected cleanly.
+        for bad in [
+            &["--server", "192.0.2.1", "--registration-url"][..],
+            &["--server", "192.0.2.1", "--registration-url", "http://example.invalid/register"],
+            &["--server", "192.0.2.1", "--registration-url", "file:///etc/passwd"],
+            &["--server", "192.0.2.1", "--registration-url", "javascript:alert(1)"],
+            &["--server", "192.0.2.1", "--registration-url", "https://"],
+            &["--server", "192.0.2.1", "--registration-url", "https://example.invalid/has space"],
+            &["--server", "192.0.2.1", "--registration-url", "https://example.invalid/\"quote\""],
+            &["--server", "192.0.2.1", "--require-email", "--require-email"],
+            &["--server", "192.0.2.1", "--registration-url", "https://a.invalid", "--registration-url", "https://b.invalid"],
+            &["--tcpip", "--require-email"],
+            &["--tcpip", "--registration-url", "https://example.invalid/register"],
+            &["--d2r", "--require-email"],
+            &["--console", "--require-email"],
+            &["--id", "acc", "--charslot", "1", "--registration-url", "https://example.invalid/register"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "expected error for {bad:?}");
+        }
     }
 }

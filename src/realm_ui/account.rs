@@ -43,10 +43,11 @@ fn email_on() -> bool {
     std::env::var("D2R_REALM_EMAIL").map_or(true, |v| v != "0")
 }
 
-/// The address request (module note). Ok(false): the sign-in
-/// goes on; Err: it ends (REGISTER, a closed window or a lost connection).
-pub(super) fn email_request(bncs: &mut BncsSession, rx: &Receiver<Cmd>, tx: &Sender<Reply>) -> RealmResult<()> {
-    if !bncs.take_email_request() || !email_on() {
+/// The address request (module note). Ok(()): the sign-in goes on; Err: it ends
+/// (REGISTER, a closed window or a lost connection). When `require_email` is true, an empty
+/// email (`Cmd::Email(None)`) is refused and never sent.
+pub(super) fn email_request(bncs: &mut BncsSession, rx: &Receiver<Cmd>, tx: &Sender<Reply>, require_email: bool) -> RealmResult<()> {
+    if !bncs.take_email_request() || (!require_email && !email_on()) {
         return Ok(());
     }
     eprintln!("realm account: the server asked for an e-mail address (SID_SETEMAIL)");
@@ -58,6 +59,9 @@ pub(super) fn email_request(bncs: &mut BncsSession, rx: &Receiver<Cmd>, tx: &Sen
                 bncs.pump(Duration::from_millis(200))?;
                 let _ = tx.send(Reply::Email(EmailReply::Registered));
                 return Err(RealmError::Closed);
+            }
+            Ok(Cmd::Email(None)) if require_email => {
+                eprintln!("realm account: refused skipping e-mail registration (--require-email)");
             }
             Ok(Cmd::Email(None)) => {
                 bncs.set_email("")?;
@@ -116,23 +120,49 @@ pub(super) enum Then {
 pub(super) struct AccountStage {
     pub(super) form: Account,
     pub(super) open: bool,
+    /// enforce e-mail registration on `Form::BindEmail` (never send an empty `SID_SETEMAIL`)
+    pub(super) require_email: bool,
     /// a request under way: its answer, and the account and new password of a password change
     pending: Option<(Receiver<Result<Option<&'static str>, String>>, Option<(String, String)>)>,
     /// the worker's command channel while a sign-in runs (the address request's answer)
     pub(super) commands: Option<Sender<Cmd>>,
     /// REGISTER went out: the sign-in's end shows no error
     pub(super) registered: bool,
+    /// BindEmail was aborted via Cancel/Escape: the sign-in ends cleanly without a connection error
+    pub(super) cancelled_email: bool,
 }
 
 impl AccountStage {
-    pub(super) fn new(assets: &Assets) -> Result<Self, String> {
-        Ok(Self { form: Account::new(assets, Form::Menu, "")?, open: false, pending: None, commands: None, registered: false })
+    pub(super) fn new(assets: &Assets, require_email: bool) -> Result<Self, String> {
+        Ok(Self {
+            form: Account::new(assets, Form::Menu, "")?.with_require_email(require_email),
+            open: false,
+            require_email,
+            pending: None,
+            commands: None,
+            registered: false,
+            cancelled_email: false,
+        })
     }
 
     /// No layout (tests without the game archives).
     #[cfg(test)]
     pub(super) fn empty() -> Self {
-        Self { form: Account::empty(), open: false, pending: None, commands: None, registered: false }
+        Self {
+            form: Account::empty(),
+            open: false,
+            require_email: false,
+            pending: None,
+            commands: None,
+            registered: false,
+            cancelled_email: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_require_email(&mut self, required: bool) {
+        self.require_email = required;
+        self.form.require_email = required;
     }
 
     /// Account Settings from the sign-in screen.
@@ -149,7 +179,21 @@ impl AccountStage {
     /// One form event: a request starts (on its own thread), or the form closes.
     pub(super) fn event(&mut self, e: AccountEvent, server: &str, classic: &ClassicAuth) {
         match e {
-            AccountEvent::Close => self.open = false,
+            AccountEvent::Close => {
+                if self.form.form == Form::BindEmail {
+                    self.cancelled_email = true;
+                    if let Some(c) = self.commands.take() {
+                        let _ = c.send(Cmd::Quit);
+                    }
+                    self.form.busy = false;
+                }
+                self.open = false;
+            }
+            AccountEvent::Submit(Request::Skip) if self.require_email => {
+                self.form.message = Some(Message::Error(
+                    "This realm requires registering an e-mail address.".into(),
+                ));
+            }
             AccountEvent::Submit(r @ (Request::Register(_) | Request::Skip)) => {
                 let answer = match r {
                     Request::Register(a) => Some(a),
@@ -248,7 +292,7 @@ mod tests {
     fn a_password_change_signs_in_and_an_answer_box_waits() {
         // installed layouts only
         let assets = Assets::load(Box::new(d2r_ui::assets::GameReader::new().expect("the installed game files"))).expect("installed layouts");
-        let mut s = AccountStage::new(&assets).expect("account stage");
+        let mut s = AccountStage::new(&assets, false).expect("account stage");
         s.open_menu("acc");
         assert!(s.open && !s.busy());
         // a finished password change: the form closes and the sign-in starts with the new password
@@ -283,5 +327,35 @@ mod tests {
         assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Email(Some(a))) if a == "me@example.com"));
         s.email_reply(EmailReply::Registered);
         assert!(s.registered && !s.open);
+    }
+
+    #[test]
+    fn require_email_refuses_skip_and_allows_register_or_cancel() {
+        let mut s = AccountStage::empty();
+        s.set_require_email(true);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        s.commands = Some(cmd_tx);
+        s.email_reply(EmailReply::Asked);
+        assert_eq!((s.open, s.form.form), (true, Form::BindEmail));
+
+        // Even if a Request::Skip event arrives directly, it is refused and never sends Cmd::Email(None).
+        s.event(AccountEvent::Submit(Request::Skip), "127.0.0.1:6112", &ClassicAuth::default());
+        assert!(cmd_rx.try_recv().is_err(), "must never send empty SID_SETEMAIL when require_email is set");
+        assert!(s.open && !s.form.busy);
+        assert!(matches!(s.form.message, Some(Message::Error(_))));
+
+        // Valid registration still sends Cmd::Email(Some(...)).
+        s.event(
+            AccountEvent::Submit(Request::Register("me@example.invalid".into())),
+            "127.0.0.1:6112",
+            &ClassicAuth::default(),
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Email(Some(a))) if a == "me@example.invalid"));
+
+        // Closing BindEmail sends Cmd::Quit so the worker aborts cleanly without sending empty SID_SETEMAIL.
+        s.form.busy = false;
+        s.event(AccountEvent::Close, "127.0.0.1:6112", &ClassicAuth::default());
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Quit)));
+        assert!(!s.open && s.cancelled_email);
     }
 }

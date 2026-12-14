@@ -1,7 +1,6 @@
 //! Native macOS yes/no dialog via `osascript` and browser launch via `open`.
 
 pub(super) const PROGRAM: &str = "osascript";
-pub(super) const OPEN_PROGRAM: &str = "open";
 
 const SCRIPT_LINES: [&str; 4] = [
     "on run argv",
@@ -39,8 +38,9 @@ pub(super) fn answered_yes(success: bool, stdout: &[u8]) -> bool {
     matches!(output.trim(), "button returned:Yes" | "Yes")
 }
 
+#[cfg(test)]
 pub(super) fn open_command(repository: &str) -> (&'static str, [&str; 1]) {
-    (OPEN_PROGRAM, [repository])
+    crate::open_url::macos_command(repository)
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -64,16 +64,7 @@ pub(super) fn ask() -> bool {
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub(super) fn open(repository: &'static str) {
-    use std::process::{Command, Stdio};
-
-    let (program, args) = open_command(repository);
-    if let Err(error) = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    if let Err(error) = crate::open_url::open_https_url(repository) {
         eprintln!("Could not open the d2r-client project page ({error}).");
     }
 }

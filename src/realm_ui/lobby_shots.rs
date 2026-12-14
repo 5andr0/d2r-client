@@ -360,7 +360,7 @@ fn game_chat_states(s: &mut Shots) -> Result<(), String> {
 fn login_states(s: &mut Shots) -> Result<(), String> {
     use d2r_ui::frontend::login::{Field, Message};
     use d2_bnet::session::ClassicAuth;
-    let stage = |s: &Shots| super::login::LoginStage::new(&s.overlay.assets, "realm.test", ClassicAuth::default(), None);
+    let stage = |s: &Shots| super::login::LoginStage::new(&s.overlay.assets, "realm.test", ClassicAuth::default(), None, super::login::LoginPolicy::default());
     let mut f = Frontend { login: Some(stage(s)?), ..Frontend::default() };
     s.shoot(&mut f, "40-login", &[])?;
     let mut st = stage(s)?;
