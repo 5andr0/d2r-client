@@ -330,6 +330,38 @@ impl Frontend {
         }
     }
 
+    /// Test-driver helper: enqueue a new offline Warlock through the same local writer path
+    /// as the creation form, without bypassing profile or roster checks.
+    pub(super) fn try_auto_create_warlock(&mut self, name: &str) -> Result<bool, String> {
+        if !self.warlock_idle() || self.warlock.token.is_none() {
+            return Ok(false);
+        }
+        let Some(profile) = self.warlock.installed else {
+            return Err("native Warlock writer profile is not bound".into());
+        };
+        let identity = Identity {
+            profile,
+            name,
+            class: CLASS,
+            edition: game_version::WARLOCK,
+        };
+        if !self.warlock.try_enqueue_new(identity) {
+            return Err(format!("offline Warlock creation refused for {name:?}"));
+        }
+        let Some(request) = &self.warlock.pending else {
+            return Ok(false);
+        };
+        self.busy = true;
+        self.send(Cmd::CreateWarlock {
+            generation: request.generation,
+            profile: request.profile,
+            name: request.name.clone(),
+            class: CLASS,
+            edition: game_version::WARLOCK,
+        });
+        Ok(true)
+    }
+
     pub(super) fn warlock_created(&mut self, generation: u64, result: Result<worker::CreatedWarlock, String>) {
         let Some(request) = self.warlock.pending.take_if(|request| request.generation == generation) else {
             return;

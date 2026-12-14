@@ -45,6 +45,7 @@ impl Walk {
         }
         if matches!(event, WorldEvent::GameMessage(WALK)) && raw.len() == 40 && raw.starts_with(&[0x5a, WALK]) {
             self.pending += 1;
+            eprintln!("realm clone: walk received (pending={})", self.pending);
             #[cfg(feature = "world")]
             if let Some(camera) = &mut self.camera {
                 camera.arm(ENVELOPE);

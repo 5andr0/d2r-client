@@ -238,6 +238,8 @@ pub enum Move {
     /// Shift-buy the stock item with the given items-table `code`. Scrolls fill a matching carried
     /// tome as far as the gold allows. Skip the purchase if every matching tome is full.
     BuyFill { code: &'static str },
+    /// Toggle a confirmed Chronicle cosmetic reward (`unique`, `set`, or `runeword`) on or off.
+    ChronicleReward { kind: u8, enabled: bool },
     Leave,
 }
 
@@ -467,6 +469,21 @@ pub fn parse_steps(text: &str) -> Result<Vec<(&'static str, u64, Move)>, String>
             "NpcStore" => { want(0)?; VendorStore }
             "NpcClose" => { want(0)?; VendorClose }
             "BuyFill" => { want(1)?; BuyFill { code: Box::leak(args[0].to_string().into_boxed_str()) } }
+            "ChronicleReward" => {
+                want(2)?;
+                let kind = match args[0].to_ascii_lowercase().as_str() {
+                    "unique" | "0" => 0,
+                    "set" | "1" => 1,
+                    "runeword" | "portal" | "2" => 2,
+                    _ => return Err(bad("ChronicleReward kind must be unique, set, or runeword")),
+                };
+                let enabled = match args[1].to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return Err(bad("ChronicleReward state must be on or off")),
+                };
+                ChronicleReward { kind, enabled }
+            }
             "Hand" => {
                 if args.is_empty() {
                     return Err(bad("Hand takes the input script"));
@@ -2912,6 +2929,31 @@ c.close 0 NpcClose
         s.go = Some(("a.travel", 100));
         s.arrived(350);
         assert_eq!((s.stray.len(), s.travel_ms), (0, Some(250)));
+    }
+
+    #[test]
+    fn chronicle_reward_step_parses_and_rejects_bad_arguments() {
+        let steps = parse_steps(
+            "c.on 500 ChronicleReward runeword on\nc.off 500 ChronicleReward portal off\nc.uniq 0 ChronicleReward unique 1\nc.set 0 ChronicleReward set 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            steps[..4].iter().map(|s| s.2).collect::<Vec<_>>(),
+            [
+                Move::ChronicleReward { kind: 2, enabled: true },
+                Move::ChronicleReward { kind: 2, enabled: false },
+                Move::ChronicleReward { kind: 0, enabled: true },
+                Move::ChronicleReward { kind: 1, enabled: false },
+            ]
+        );
+        for bad in [
+            "c.x 0 ChronicleReward\n",
+            "c.x 0 ChronicleReward runeword\n",
+            "c.x 0 ChronicleReward bogus on\n",
+            "c.x 0 ChronicleReward runeword maybe\n",
+        ] {
+            assert!(parse_steps(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// The installed portal tables give the Lut Gholein

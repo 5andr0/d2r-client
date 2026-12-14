@@ -301,13 +301,15 @@ enum Kind {
     ClosePanels,
     /// Skill Tree (tab 0/1/2), Advanced Stats drawer, Chat open+type / send,
     /// and exact UI hover targets (`hoverskill:SECS:ID`, `hovereq:SECS:BODY_LOC`, `hoverbag:SECS:IDX`,
-    /// `hoverstore:SECS:IDX`, `hover:SECS:FX:FY`).
+    /// `hoverstore:SECS:IDX`, `hover:SECS:FX:FY`, `sweep:SECS[:PX[:PY]]`).
     Tree { tab: u8 },
     Adv,
     ChatOpen,
     ChatSend,
     HoverSkill { id: u16 },
     HoverEq { body_loc: u8 },
+    /// Smooth button-up Lissajous cursor sweep over the open scene (`sweep:SECS[:PX[:PY]]`).
+    Sweep { px: f32, py: f32 },
     HoverBag { idx: u8 },
     HoverStore { idx: u8 },
     HoverStoreUnmet,
@@ -938,6 +940,14 @@ fn parse(script: &str) -> Result<Vec<Segment>, String> {
             "hoverstore" => (Kind::HoverStore { idx: num(2)? as u8 }, RADIUS),
             "hoverstoreunmet" => (Kind::HoverStoreUnmet, RADIUS),
             "hover" => (Kind::HoverPos { fx: num(2)?, fy: num(3)? }, RADIUS),
+            "sweep" => {
+                let px = if f.len() > 2 { num(2)? } else { 1.3 };
+                let py = if f.len() > 3 { num(3)? } else { 0.9 };
+                if !px.is_finite() || !py.is_finite() || px <= 0. || py <= 0. || f.len() > 4 {
+                    return Err(format!("{s}: expected sweep:SECS[:PX[:PY]] with positive periods"));
+                }
+                (Kind::Sweep { px, py }, RADIUS)
+            }
             "uclickbag" => (Kind::UiClick { target: UiClickTarget::Bag(num(2)? as u8) }, RADIUS),
             "uclickeq" => (Kind::UiClick { target: UiClickTarget::Eq(num(2)? as u8) }, RADIUS),
             "uclickvend" => (Kind::UiClick { target: UiClickTarget::VendorPanel }, RADIUS),
@@ -1061,7 +1071,7 @@ fn pose(seg: Segment, t: f32) -> (bool, f32) {
         // aimed by [`step`]
         Kind::RightWall | Kind::RightMob { .. } | Kind::LeftMob { .. } => (false, 0.),
         // steered by [`Hand::steer`]
-        Kind::Level { .. } | Kind::Hunt { .. } | Kind::Goto { .. } | Kind::Wall | Kind::Pond | Kind::Skill { .. } | Kind::Mobs | Kind::Waypoint { .. } | Kind::Player { .. } | Kind::ToCorpse | Kind::ToGold | Kind::ToMerchant | Kind::ToNpc { .. } | Kind::ToStash | Kind::ToPeer | Kind::RunAudit { .. } | Kind::Stash | Kind::Esc | Kind::Tab | Kind::Inv | Kind::Party | Kind::Invite | Kind::Quest | Kind::CharSheet | Kind::Merc | Kind::Belt | Kind::Cube | Kind::Vendor | Kind::Trade | Kind::ClosePanels | Kind::Tree { .. } | Kind::Adv | Kind::ChatOpen | Kind::ChatSend | Kind::HoverSkill { .. } | Kind::HoverEq { .. } | Kind::HoverBag { .. } | Kind::HoverStore { .. } | Kind::HoverStoreUnmet | Kind::HoverMerc { .. } | Kind::HoverSock | Kind::HoverTrade { .. } | Kind::HoverUiTarget { .. } | Kind::HoverWorld { .. } | Kind::HoverPos { .. } | Kind::BindHotkey { .. } | Kind::PauseMenu | Kind::OptionsTab { .. } | Kind::OptScroll { .. } | Kind::OptApply | Kind::OptClose | Kind::Bestiary { .. } | Kind::SaveExit | Kind::Record => (false, 0.),
+        Kind::Level { .. } | Kind::Hunt { .. } | Kind::Goto { .. } | Kind::Wall | Kind::Pond | Kind::Skill { .. } | Kind::Mobs | Kind::Waypoint { .. } | Kind::Player { .. } | Kind::ToCorpse | Kind::ToGold | Kind::ToMerchant | Kind::ToNpc { .. } | Kind::ToStash | Kind::ToPeer | Kind::RunAudit { .. } | Kind::Stash | Kind::Esc | Kind::Tab | Kind::Inv | Kind::Party | Kind::Invite | Kind::Quest | Kind::CharSheet | Kind::Merc | Kind::Belt | Kind::Cube | Kind::Vendor | Kind::Trade | Kind::ClosePanels | Kind::Tree { .. } | Kind::Adv | Kind::ChatOpen | Kind::ChatSend | Kind::HoverSkill { .. } | Kind::HoverEq { .. } | Kind::HoverBag { .. } | Kind::HoverStore { .. } | Kind::HoverStoreUnmet | Kind::HoverMerc { .. } | Kind::HoverSock | Kind::HoverTrade { .. } | Kind::HoverUiTarget { .. } | Kind::HoverWorld { .. } | Kind::HoverPos { .. } | Kind::Sweep { .. } | Kind::BindHotkey { .. } | Kind::PauseMenu | Kind::OptionsTab { .. } | Kind::OptScroll { .. } | Kind::OptApply | Kind::OptClose | Kind::Bestiary { .. } | Kind::SaveExit | Kind::Record => (false, 0.),
     }
 }
 
@@ -1081,6 +1091,13 @@ fn unpointed_press(kind: Kind, point: Option<[f64; 2]>) -> bool {
 fn pixel([w, h]: [f32; 2], angle: f32, radius: f32) -> [f64; 2] {
     let (s, c) = angle.to_radians().sin_cos();
     [f64::from(w * 0.5 + radius * h * c), f64::from(h * 0.5 + radius * h * 0.5 * s)]
+}
+
+fn sweep_cursor([w, h]: [f32; 2], t: f32, px: f32, py: f32) -> [f64; 2] {
+    let tau = std::f32::consts::TAU;
+    let cx = w * (0.35 + 0.22 * (tau * t / px).sin());
+    let cy = h * (0.55 + 0.15 * (tau * t / py + 0.7).sin());
+    [f64::from(cx), f64::from(cy)]
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -1706,6 +1723,7 @@ pub fn step(now: Instant, size: [f32; 2], hero: Option<[f32; 2]>, server: Option
             UI_TARGETS.lock().ok().and_then(|t| t.iter().find(|(k, _)| *k == key).map(|(_, p)| [f64::from(p[0]), f64::from(p[1])]))
         }
         Kind::HoverPos { fx, fy } => Some([f64::from(size[0] * fx), f64::from(size[1] * fy)]),
+        Kind::Sweep { px, py } => Some(sweep_cursor(size, t, px, py)),
         Kind::UiClick { target } => {
             let key = target.key();
             let at = UI_TARGETS.lock().ok().and_then(|t| t.iter().find(|(k, _)| *k == key).map(|(_, p)| [f64::from(p[0]), f64::from(p[1])]));
@@ -1930,6 +1948,24 @@ mod tests {
         assert_eq!(tap.kind, Kind::Tap { x: 5108, y: 5027 });
         assert!(!pose(tap, 0.1).0 && pose(tap, TAP_AT + 0.01).0 && !pose(tap, TAP_AT + 0.1).0);
         assert!(parse("tap:2:5108").is_err());
+    }
+
+    #[test]
+    fn sweep_parses_validates_and_stays_in_viewport() {
+        let script = parse("sweep:12, sweep:8:1.5:1.1").unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].kind, Kind::Sweep { px: 1.3, py: 0.9 });
+        assert_eq!(script[1].kind, Kind::Sweep { px: 1.5, py: 1.1 });
+        for seg in &script {
+            assert!(!pose(*seg, 0.5).0, "sweep keeps the left button up");
+        }
+        for step in 0..=60 {
+            let p = sweep_cursor([1920., 1080.], step as f32 * 0.2, 1.3, 0.9);
+            assert!((0.0..=1920.0).contains(&p[0]) && (0.0..=1080.0).contains(&p[1]), "{p:?}");
+        }
+        for bad in ["sweep:4:0", "sweep:4:1.0:0", "sweep:4:-1.0:0.9", "sweep:4:1:1:1"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

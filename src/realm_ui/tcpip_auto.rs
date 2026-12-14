@@ -29,15 +29,17 @@ pub const ROSTER_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Plan {
     Host { character: String, port: u16, difficulty: u8 },
     Join { character: String, address: String },
+    /// Create a fresh offline native Warlock through the local writer queue, then host public TCP/IP games.
+    CreateWarlock { character: String, port: u16, difficulty: u8 },
 }
 
 impl Plan {
-    /// `host:<character>:<port>` or `join:<character>:<host[:port]>`.
+    /// `host:<character>:<port>`, `join:<character>:<host[:port]>`, or `create-warlock:<character>:<port>`.
     pub fn parse(text: &str, difficulty: u8) -> Result<Self, String> {
         let mut parts = text.trim().splitn(3, ':');
         let (verb, character, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if character.is_empty() || rest.is_empty() {
-            return Err(format!("{ENV}: host:<character>:<port> or join:<character>:<host[:port]>, not {text:?}"));
+            return Err(format!("{ENV}: host:<character>:<port>, join:<character>:<host[:port]>, or create-warlock:<character>:<port>, not {text:?}"));
         }
         match verb {
             "host" => {
@@ -48,13 +50,17 @@ impl Plan {
                 super::tcpip::parse_address(rest).map_err(|e| format!("{ENV}: {}", e.message()))?;
                 Ok(Self::Join { character: character.into(), address: rest.into() })
             }
-            v => Err(format!("{ENV}: host or join, not {v:?}")),
+            "create-warlock" => {
+                let port = rest.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| format!("{ENV}: {rest:?} is not a port"))?;
+                Ok(Self::CreateWarlock { character: character.into(), port, difficulty })
+            }
+            v => Err(format!("{ENV}: host, join, or create-warlock, not {v:?}")),
         }
     }
 
     fn character(&self) -> &str {
         match self {
-            Self::Host { character, .. } | Self::Join { character, .. } => character,
+            Self::Host { character, .. } | Self::Join { character, .. } | Self::CreateWarlock { character, .. } => character,
         }
     }
 }
@@ -71,6 +77,8 @@ pub struct TcpipAuto {
     idle_since: Option<Instant>,
     started: Instant,
     missing_noted: bool,
+    /// Offline Warlock creation request already submitted for `Plan::CreateWarlock`.
+    warlock_requested: bool,
     /// `Frontend::joined_count` when the current attempt went out.
     joined_at_attempt: u32,
 }
@@ -93,7 +101,7 @@ impl TcpipAuto {
     }
 
     pub fn new(plan: Plan, games: u32, now: Instant) -> Self {
-        Self { plan, games, played: 0, attempted: false, entered: false, tries: 0, idle_since: None, started: now, missing_noted: false, joined_at_attempt: 0 }
+        Self { plan, games, played: 0, attempted: false, entered: false, tries: 0, idle_since: None, started: now, missing_noted: false, warlock_requested: false, joined_at_attempt: 0 }
     }
 
     /// One frame of the TCP/IP character select (`App::draw`). `stage_ready`: the select's 3D stage is open and
@@ -140,7 +148,7 @@ impl TcpipAuto {
             } else {
                 self.tries += 1;
                 eprintln!("tcpip-auto: attempt {} came back without the game", self.tries);
-                if self.tries >= JOIN_TRIES || matches!(self.plan, Plan::Host { .. }) {
+                if self.tries >= JOIN_TRIES || matches!(self.plan, Plan::Host { .. } | Plan::CreateWarlock { .. }) {
                     eprintln!("tcpip-auto: giving up; the window closes");
                     front.exit = true;
                     return;
@@ -156,6 +164,22 @@ impl TcpipAuto {
         }
         let name = self.plan.character().to_string();
         let Some(index) = front.rows.iter().position(|(row, _)| row.name.eq_ignore_ascii_case(&name) && !(row.hardcore && row.dead)) else {
+            if matches!(self.plan, Plan::CreateWarlock { .. }) && !self.warlock_requested {
+                match front.try_auto_create_warlock(&name) {
+                    Ok(true) => {
+                        self.warlock_requested = true;
+                        self.idle_since = None;
+                        eprintln!("tcpip-auto: requested offline Warlock creation for {name:?}");
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(reason) => {
+                        eprintln!("tcpip-auto: offline Warlock creation failed: {reason}");
+                        front.exit = true;
+                        return;
+                    }
+                }
+            }
             if !self.missing_noted {
                 self.missing_noted = true;
                 eprintln!("tcpip-auto: no roster row {name:?} yet ({} rows)", front.rows.len());
@@ -166,13 +190,17 @@ impl TcpipAuto {
             }
             return;
         };
+        if matches!(self.plan, Plan::CreateWarlock { .. }) && self.warlock_requested {
+            self.warlock_requested = false;
+            eprintln!("tcpip-auto: created warlock {:?} class={}", front.rows[index].0.name, front.rows[index].0.class);
+        }
         let character = front.rows[index].0.name.clone();
         front.select.selected = Some(index);
         front.private_play = Some(PrivatePlay::Starting(character.clone()));
         self.attempted = true;
         self.joined_at_attempt = front.joined_count;
         match &self.plan {
-            Plan::Host { port, difficulty, .. } => {
+            Plan::Host { port, difficulty, .. } | Plan::CreateWarlock { port, difficulty, .. } => {
                 front.select.tcpip = Some(TcpipMode { public: true });
                 front.tcpip_port = *port;
                 front.join_wait = Some(JoinModal::Wait);
@@ -200,9 +228,43 @@ mod tests {
         assert_eq!(Plan::parse("host:TcpSorc:4000", 1), Ok(Plan::Host { character: "TcpSorc".into(), port: 4000, difficulty: 1 }));
         assert_eq!(Plan::parse("join:TcpPala:127.0.0.1:4000", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "127.0.0.1:4000".into() }));
         assert_eq!(Plan::parse("join:TcpPala:localhost", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "localhost".into() }));
-        for bad in ["", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:1.2.3.4:99999"] {
+        assert_eq!(Plan::parse("create-warlock:AshHex:4000", 0), Ok(Plan::CreateWarlock { character: "AshHex".into(), port: 4000, difficulty: 0 }));
+        for bad in ["", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:1.2.3.4:99999", "create-warlock:AshHex:0", "create-warlock::4000"] {
             assert!(Plan::parse(bad, 0).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn create_warlock_submits_creation_and_hosts_after_row_appears() {
+        use d2_gs::d2r::Profile;
+        use super::super::RosterTab;
+        use d2r_ui::frontend::CharacterRow;
+
+        let profile = Profile { build: 95032, save_version: 105, layout: 2, capabilities: d2_gs::d2r::ALL_CAPABILITIES };
+        let mut f = Frontend::tcpip(true, 4000);
+        f.screen = Screen::Select;
+        f.busy = false;
+        f.select.set_roster(RosterTab::Offline);
+        f.warlock = super::super::warlock_dialog::State::bound(profile);
+        f.warlock_ready(1, Some(profile));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut d = TcpipAuto::new(Plan::CreateWarlock { character: "AshHex".into(), port: 4000, difficulty: 0 }, 1, t0);
+        for ms in (0..=2000).step_by(100) {
+            d.tick(&mut f, at(ms), true);
+        }
+        assert!(matches!(f.outbox.pop(), Some(Cmd::CreateWarlock { name, class: 7, .. }) if name == "AshHex"));
+        assert!(f.outbox.is_empty());
+
+        // Simulate completed creation returning the Warlock row to the offline roster.
+        let row = CharacterRow { name: "AshHex".into(), class: 7, level: 1, expansion: true, ..CharacterRow::default() };
+        f.offline_rows = vec![row.clone()];
+        f.rows = vec![(row, 0)];
+        f.busy = false;
+        for ms in (2100..=4000).step_by(100) {
+            d.tick(&mut f, at(ms), true);
+        }
+        assert!(matches!(f.outbox.pop(), Some(Cmd::HostTcpip { character, port: 4000, difficulty: 0, public: true, .. }) if character == "AshHex"));
     }
 
     /// The select does not draw while the game runs: the driver sees the game only through the join count, and a

@@ -41,6 +41,8 @@ use d2r_ui::item_tooltip::{self as item_tooltip, Tint};
 mod lowq;
 #[path = "tooltip_retail_cpu.rs"]
 mod retail_cpu;
+#[path = "sunder_tooltip_matrix.rs"]
+mod sunder_tooltip_matrix;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/_hook_tooltip_cases_gpu.rs"));
 

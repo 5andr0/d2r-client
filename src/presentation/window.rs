@@ -9071,11 +9071,14 @@ impl App {
                         let a = &ui.snapshot.hud.attributes;
                         let attrs = (a.get(&12).copied(), a.get(&0).copied(), a.get(&1).copied(), a.get(&2).copied(), a.get(&3).copied());
                         eprintln!(
-                            "hand: R42 HeroState lvl_str_ene_dex_vit={attrs:?} stat_pts={:?} skill_pts={:?} gold={:?} belt={}({belt_items:?}) merc={merc:?} tomes={tomes:?} recent_chat={wire_lines:?}",
+                            "hand: R42 HeroState lvl_str_ene_dex_vit={attrs:?} stat_pts={:?} skill_pts={:?} gold={:?} belt={}({belt_items:?}) merc={merc:?} tomes={tomes:?} recent_chat={wire_lines:?} class={:?} left_skill={:?} right_skill={:?}",
                             a.get(&4).copied(),
                             a.get(&5).copied(),
                             ui.snapshot.gold,
                             belt_items.len(),
+                            ui.snapshot.hud.class,
+                            ui.snapshot.hud.left_skill,
+                            ui.snapshot.hud.right_skill,
                         );
                     }
                     AuditAction::PickEq { body_loc } => {

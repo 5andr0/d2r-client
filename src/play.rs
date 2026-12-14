@@ -7556,6 +7556,41 @@ impl Network {
             },
             Move::TownPortal => self.town_portal(position),
             Move::BuyFill { code } => self.buy_fill(code),
+            Move::ChronicleReward { kind, enabled } => {
+                #[cfg(all(windows, feature = "world"))]
+                {
+                    use d2r_ui::chronicle::model::Kind;
+                    let now = self.now_ms();
+                    let reward = match kind {
+                        0 => Kind::Unique,
+                        1 => Kind::Set,
+                        _ => Kind::Runeword,
+                    };
+                    if let Some(view) = crate::chronicle::view() {
+                        let before = self.world.player_id.map(crate::chronicle::mask).unwrap_or(0);
+                        let res = self.on_action(Action::ChronicleReward {
+                            generation: view.generation,
+                            kind: reward,
+                            enabled,
+                        });
+                        let after = self.world.player_id.map(crate::chronicle::mask).unwrap_or(0);
+                        (
+                            format!(
+                                "chronicle reward kind={reward:?} enabled={enabled} gen={} mask_before={before:#x} mask_after={after:#x} t_ms={now}",
+                                view.generation
+                            ),
+                            res,
+                        )
+                    } else {
+                        (format!("chronicle reward skipped (no Chronicle view) kind={reward:?} enabled={enabled} t_ms={now}"), Ok(true))
+                    }
+                }
+                #[cfg(not(all(windows, feature = "world")))]
+                {
+                    let _ = (kind, enabled);
+                    ("chronicle reward unavailable in non-world build".into(), Ok(true))
+                }
+            }
             Move::Hand { script } => {
                 #[cfg(all(windows, feature = "world"))]
                 crate::presentation::arm_realm_hand(script, "travel-");

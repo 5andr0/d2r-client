@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use d2r_ui::frontend::character_create::CreateEvent;
+use d2r_ui::frontend::character_create::{CreateEvent, NewCharacter};
 use d2r_ui::frontend::character_select::SelectEvent;
 use d2r_ui::frontend::lobby::{LobbyEvent, TAB_CREATE};
 
@@ -21,6 +21,49 @@ use super::stage::LobbyNote;
 use super::{Frontend, Screen};
 
 const ENV: &str = "D2R_REALM_LOOP";
+const CREATE_ENV: &str = "D2R_REALM_LOOP_CREATE";
+
+/// Opt-in character creation target (`D2R_REALM_LOOP_CREATE=<class>:<name>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreateTarget {
+    class: u8,
+    name: String,
+}
+
+impl CreateTarget {
+    fn parse(text: &str) -> Result<Self, String> {
+        let (class_raw, name_raw) = text
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| format!("{CREATE_ENV}: expected <class>:<name>, not {text:?}"))?;
+        let class = match class_raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "amazon" | "ama" => 0,
+            "1" | "sorceress" | "sor" => 1,
+            "2" | "necromancer" | "nec" => 2,
+            "3" | "paladin" | "pal" => 3,
+            "4" | "barbarian" | "bar" => 4,
+            "5" | "druid" | "dru" => 5,
+            "6" | "assassin" | "ass" => 6,
+            other => return Err(format!("{CREATE_ENV}: unsupported classic class {other:?}")),
+        };
+        let name = name_raw.trim();
+        if name.len() < 2 || name.len() > 15 || !name.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'_')) {
+            return Err(format!("{CREATE_ENV}: invalid character name {name:?}"));
+        }
+        Ok(Self { class, name: name.to_string() })
+    }
+
+    fn from_env() -> Option<Self> {
+        let raw = std::env::var(CREATE_ENV).ok().filter(|v| !v.trim().is_empty())?;
+        match Self::parse(&raw) {
+            Ok(target) => Some(target),
+            Err(err) => {
+                eprintln!("REALM_LOOP: {err}");
+                None
+            }
+        }
+    }
+}
 
 const G1_SCRIPT: &str = "up:2.5,pause:1.2,bestiary:6.0:0,bestiary:2.5:1,optclose:1.5,inv:1.5,hovereq:2.0:1,close:0.8,saveexit:1.5";
 const G2_SCRIPT: &str = "up:2.5,inv:1.5,hovereq:2.0:1,close:0.8,saveexit:1.5";
@@ -32,6 +75,8 @@ pub(super) fn enabled() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     WaitInitialSelect,
+    WaitCreateSubmit,
+    WaitCreatedSelect,
     WaitDiffModal,
     WaitReturnSelect,
     WaitCreate,
@@ -50,6 +95,7 @@ pub(super) struct RealmLoop {
     since: Option<Instant>,
     started: Instant,
     game2_name: String,
+    create_target: Option<CreateTarget>,
     pending_dump: Option<PathBuf>,
     dumped: bool,
     probe: LobbyProbe,
@@ -136,6 +182,10 @@ impl RealmLoop {
     }
 
     fn new(dir: PathBuf) -> Self {
+        Self::with_create(dir, CreateTarget::from_env())
+    }
+
+    fn with_create(dir: PathBuf, create_target: Option<CreateTarget>) -> Self {
         let mut seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x517cc1b7, |d| d.as_nanos() as u64)
@@ -155,14 +205,20 @@ impl RealmLoop {
             since: None,
             started: Instant::now(),
             game2_name,
+            create_target,
             pending_dump: None,
             dumped: false,
             probe: LobbyProbe::default(),
         }
     }
 
-    /// Pick `D2R_REALM_LOOP_CHAR` if set, else `MovePaladin`, else slot 3 or 0.
-    fn pick_char(front: &Frontend) -> Option<usize> {
+    /// Pick the newly created character when active, else `D2R_REALM_LOOP_CHAR`, else `MovePaladin`, else slot 3 or 0.
+    fn pick_char(&self, front: &Frontend) -> Option<usize> {
+        if let Some(target) = &self.create_target
+            && let Some(idx) = front.rows.iter().position(|(r, _)| r.name.eq_ignore_ascii_case(&target.name))
+        {
+            return Some(idx);
+        }
         if let Ok(want) = std::env::var("D2R_REALM_LOOP_CHAR")
             && !want.trim().is_empty()
             && let Some(idx) = front.rows.iter().position(|(r, _)| r.name.eq_ignore_ascii_case(want.trim()))
@@ -197,14 +253,14 @@ impl RealmLoop {
         std::env::var("D2R_REALM_LOOP_G3").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| G2_SCRIPT.to_string())
     }
 
-    fn pick_char2(front: &Frontend) -> Option<usize> {
+    fn pick_char2(&self, front: &Frontend) -> Option<usize> {
         let want = Self::char2_name()?;
         front
             .rows
             .iter()
             .position(|(r, _)| r.name.eq_ignore_ascii_case(&want))
             .or_else(|| {
-                let first = Self::pick_char(front);
+                let first = self.pick_char(front);
                 front.rows.iter().enumerate().find(|(i, (r, _))| Some(*i) != first && !(r.hardcore && r.dead)).map(|(i, _)| i)
             })
     }
@@ -253,8 +309,29 @@ impl RealmLoop {
         }
         match self.phase {
             Phase::WaitInitialSelect => {
-                if front.screen == Screen::Select && !front.busy && !front.rows.is_empty() && stage_open {
-                    if let Some(idx) = Self::pick_char(front) {
+                if front.screen == Screen::Select && !front.busy && stage_open {
+                    if let Some(target) = self.create_target.clone() {
+                        let exists = front.rows.iter().any(|(r, _)| r.name.eq_ignore_ascii_case(&target.name));
+                        if !exists {
+                            eprintln!(
+                                "REALM_LOOP: opening Create for class={} name={:?} (rows={})",
+                                target.class,
+                                target.name,
+                                front.rows.len()
+                            );
+                            front.on_select(SelectEvent::Create);
+                            front.create.class = Some(target.class);
+                            front.create.name.set_text(&target.name);
+                            self.phase = Phase::WaitCreateSubmit;
+                            self.since = None;
+                            self.dumped = false;
+                            return;
+                        }
+                    }
+                    if front.rows.is_empty() {
+                        return;
+                    }
+                    if let Some(idx) = self.pick_char(front) {
                         front.select.selected = Some(idx);
                     }
                     let since = *self.since.get_or_insert(now);
@@ -278,7 +355,7 @@ impl RealmLoop {
                             .map(|d: u8| d.min(2))
                             .unwrap_or(0);
                         if std::env::var("D2R_REALM_LOOP_DIFF_SHOT").is_ok_and(|v| v.trim() == "1") {
-                            if let Some(idx) = Self::pick_char(front) {
+                            if let Some(idx) = self.pick_char(front) {
                                 front.on_select(SelectEvent::Play(idx));
                                 eprintln!("REALM_LOOP: opened Difficulty Modal for idx={idx}");
                             }
@@ -287,12 +364,64 @@ impl RealmLoop {
                             self.dumped = false;
                             return;
                         }
-                        if let Some(idx) = Self::pick_char(front) {
+                        if let Some(idx) = self.pick_char(front) {
                             front.on_select(SelectEvent::Play(idx));
                             front.resolve_play_difficulty(Some(diff));
                             eprintln!("REALM_LOOP: launching Game 1 (Private Play diff={diff}, idx={idx})");
                         }
                         self.phase = Phase::WaitReturnSelect;
+                        self.since = None;
+                        self.dumped = false;
+                    }
+                }
+            }
+            Phase::WaitCreateSubmit => {
+                if front.screen == Screen::Create && !front.busy {
+                    let Some(target) = self.create_target.clone() else {
+                        self.phase = Phase::WaitInitialSelect;
+                        return;
+                    };
+                    let since = *self.since.get_or_insert(now);
+                    if since.elapsed() >= Duration::from_millis(1200) {
+                        if !self.dumped {
+                            eprintln!(
+                                "REALM_LOOP: 01a-create-submit class={} name={:?}",
+                                target.class, target.name
+                            );
+                            self.pending_dump = Some(self.dir.join("01a-create-submit.png"));
+                            self.dumped = true;
+                            return;
+                        }
+                        front.on_create(CreateEvent::Create(NewCharacter {
+                            name: target.name.clone(),
+                            class: target.class,
+                            expansion: true,
+                            hardcore: false,
+                            ladder: false,
+                        }));
+                        eprintln!(
+                            "REALM_LOOP: submitted CreateCharacter class={} name={:?}",
+                            target.class, target.name
+                        );
+                        self.phase = Phase::WaitCreatedSelect;
+                        self.since = None;
+                        self.dumped = false;
+                    }
+                }
+            }
+            Phase::WaitCreatedSelect => {
+                if front.screen == Screen::Select && !front.busy && stage_open {
+                    if let Some(target) = &self.create_target
+                        && let Some(idx) = front.rows.iter().position(|(r, _)| r.name.eq_ignore_ascii_case(&target.name))
+                    {
+                        front.select.selected = Some(idx);
+                        eprintln!(
+                            "REALM_LOOP: created character visible idx={idx} name={:?} class={} rows={}",
+                            target.name,
+                            front.rows[idx].0.class,
+                            front.rows.len()
+                        );
+                        self.phase = Phase::WaitInitialSelect;
                         self.since = None;
                         self.dumped = false;
                     }
@@ -320,7 +449,7 @@ impl RealmLoop {
             }
             Phase::WaitReturnSelect => {
                 if front.screen == Screen::Select && !front.busy && !returning && stage_open {
-                    if let Some(idx) = Self::pick_char(front) {
+                    if let Some(idx) = self.pick_char(front) {
                         front.select.selected = Some(idx);
                     }
                     let since = *self.since.get_or_insert(now);
@@ -344,7 +473,7 @@ impl RealmLoop {
                             return;
                         }
                         if Self::skip_create() {
-                            if let Some(idx) = Self::pick_char(front) {
+                            if let Some(idx) = self.pick_char(front) {
                                 front.select.selected = Some(idx);
                                 front.on_select(SelectEvent::Lobby(idx));
                                 eprintln!("REALM_LOOP: skipping Create, entering Lobby idx={idx}");
@@ -374,7 +503,7 @@ impl RealmLoop {
                             return;
                         }
                         front.on_create(CreateEvent::Back);
-                        if let Some(idx) = Self::pick_char(front) {
+                        if let Some(idx) = self.pick_char(front) {
                             front.select.selected = Some(idx);
                             front.on_select(SelectEvent::Lobby(idx));
                             eprintln!("REALM_LOOP: entering Lobby idx={idx}");
@@ -475,7 +604,7 @@ impl RealmLoop {
             }
             Phase::WaitSelectChar2 => {
                 if front.screen == Screen::Select && !front.busy && !returning && stage_open && !front.rows.is_empty() {
-                    if let Some(idx) = Self::pick_char2(front) {
+                    if let Some(idx) = self.pick_char2(front) {
                         front.select.selected = Some(idx);
                         let since = *self.since.get_or_insert(now);
                         if since.elapsed() >= Duration::from_millis(2000) {
@@ -614,6 +743,51 @@ mod tests {
             assert!(front.exit, "{phase:?}");
             assert_eq!(driver.phase, Phase::Done, "{phase:?}");
         }
+    }
+
+    #[test]
+    fn create_target_parses_classic_classes_and_rejects_invalid_inputs() {
+        assert_eq!(CreateTarget::parse("sorceress:StarterSorc"), Ok(CreateTarget { class: 1, name: "StarterSorc".into() }));
+        assert_eq!(CreateTarget::parse("1:EmberWitch"), Ok(CreateTarget { class: 1, name: "EmberWitch".into() }));
+        assert_eq!(CreateTarget::parse("pal:SunGuard"), Ok(CreateTarget { class: 3, name: "SunGuard".into() }));
+        for bad in ["", "sorceress", "sorceress:A", "sorceress:TooLongCharacterName", "warlock:Ash", "7:Ash", "sorceress:Bad1"] {
+            assert!(CreateTarget::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn create_target_opens_create_from_empty_roster_and_submits() {
+        use super::super::worker::Cmd;
+        use d2r_ui::frontend::CharacterRow;
+
+        let target = CreateTarget::parse("sorceress:StarterSorc").unwrap();
+        let mut driver = RealmLoop::with_create(PathBuf::from("out"), Some(target));
+        let mut front = Frontend { screen: Screen::Select, busy: false, ..Frontend::default() };
+        driver.tick(&mut front, true, false);
+        assert_eq!(driver.phase, Phase::WaitCreateSubmit);
+        assert_eq!(front.screen, Screen::Create);
+        assert_eq!(front.create.class, Some(1));
+        assert_eq!(front.create.name.text(), "StarterSorc");
+
+        // Advance past the form hold to dump, then submit CreateCharacter.
+        driver.since = Some(Instant::now() - Duration::from_secs(2));
+        driver.tick(&mut front, true, false);
+        assert!(driver.take_dump().is_some_and(|p| p.ends_with("01a-create-submit.png")));
+        driver.tick(&mut front, true, false);
+        assert_eq!(driver.phase, Phase::WaitCreatedSelect);
+        assert!(matches!(
+            front.outbox.as_slice(),
+            [Cmd::CreateCharacter(c)] if c.name == "StarterSorc" && c.class == 1 && c.expansion && !c.hardcore
+        ));
+
+        // Once the new character arrives on Character Select, it becomes selected and enters the normal flow.
+        front.outbox.clear();
+        front.screen = Screen::Select;
+        front.busy = false;
+        front.rows = vec![(CharacterRow { name: "StarterSorc".into(), class: 1, level: 1, expansion: true, ..CharacterRow::default() }, 0)];
+        driver.tick(&mut front, true, false);
+        assert_eq!(driver.phase, Phase::WaitInitialSelect);
+        assert_eq!(front.select.selected, Some(0));
     }
 
     #[test]

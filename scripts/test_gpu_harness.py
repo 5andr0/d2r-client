@@ -1,0 +1,349 @@
+"""Offline unit tests for scripts/gpu_harness.
+
+Run with:
+    python -I scripts/test_gpu_harness.py
+"""
+from __future__ import annotations
+
+import json
+import socket
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import release_privacy
+from scripts.gpu_harness import (
+    __main__ as cli,
+    blood_moor_walk,
+    chronicle_portal,
+    common,
+    diablo_clone,
+    gateway_restart,
+    heavy_armor_drift,
+    realm_char_create,
+    tooltip_matrix,
+    warlock_lifecycle,
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _make_d2s(version: int, class_id: int, level: int = 1) -> bytes:
+    buf = bytearray(765)
+    struct.pack_into("<3I", buf, 0, 0xAA55AA55, version, len(buf))
+    buf[40] = class_id
+    buf[43] = level
+    checksum = 0
+    for i, b in enumerate(buf):
+        checksum = ((checksum << 1) + (checksum >> 31) + (0 if 12 <= i < 16 else b)) & 0xFFFFFFFF
+    struct.pack_into("<I", buf, 12, checksum)
+    return bytes(buf)
+
+
+class CommonMetricsTests(unittest.TestCase):
+    def test_png_encode_crop_and_contact_sheet(self):
+        w, h = 16, 12
+        buf = bytes([10, 20, 30, 255] * (w * h))
+        cw, ch, cropped = common.crop_rgba(buf, w, h, (2, 2, 10, 8))
+        self.assertEqual((cw, ch), (8, 6))
+        sw, sh, sheet = common.compose_contact_sheet([(cw, ch, cropped), (cw, ch, cropped)], columns=2, padding=4)
+        self.assertEqual((sw, sh), (4 + 2 * (8 + 4), 4 + 6 + 4))
+        png = common.encode_png_rgba(sw, sh, sheet)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIn(b"IHDR", png)
+        self.assertIn(b"IEND", png)
+
+    def test_aba_backjump_distinguishes_smooth_and_oscillating_frames(self):
+        smooth = [bytes([i * 10] * 16) for i in range(6)]
+        res_smooth = common.count_aba_backjumps(smooth)
+        self.assertEqual(res_smooth["backjumps"], 0)
+        self.assertGreater(res_smooth["median_ratio"], 1.5)
+
+        flicker = [bytes([10 if i % 2 == 0 else 40] * 16) for i in range(6)]
+        res_flicker = common.count_aba_backjumps(flicker)
+        self.assertEqual(res_flicker["backjumps"], 4)
+        self.assertLess(res_flicker["median_ratio"], 0.1)
+
+    def test_grass_trace_monotonicity(self):
+        good = "grass trace: time=1.000\ngrass trace: time=1.016\ngrass trace: time=1.033\n"
+        self.assertTrue(common.check_grass_time_monotonic(good)["monotonic"])
+        bad = "grass trace: time=1.000\ngrass trace: time=1.050\ngrass trace: time=1.010\n"
+        res = common.check_grass_time_monotonic(bad)
+        self.assertFalse(res["monotonic"])
+        self.assertEqual(len(res["regressions"]), 1)
+
+    def test_present_trace_summary_and_window(self):
+        log = "\n".join(
+            [
+                "d2r-client present: t_us=1000000 dt_us=16000 mouse=0 area=2 world=1",
+                "d2r-client present: t_us=1016000 dt_us=17000 mouse=0 area=2 world=1",
+                "d2r-client present: t_us=1033000 dt_us=25000 mouse=0 area=2 world=1",
+                "d2r-client present: t_us=3000000 dt_us=15000 mouse=0 area=2 world=1",
+            ]
+        )
+        samples = common.parse_present_trace(log)
+        self.assertEqual(len(samples), 4)
+        win = common.window_frame_times(samples, center_ms=1020.0, half_window_ms=100.0)
+        self.assertEqual(len(win), 3)
+        stats = common.summarize_frame_times(win)
+        self.assertEqual(stats["max_ms"], 25.0)
+        self.assertEqual(stats["median_ms"], 17.0)
+
+    def test_d2s_header_inspection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "Ash.d2s"
+            p.write_bytes(_make_d2s(105, 7, 1))
+            info = common.inspect_d2s_header(p)
+            self.assertEqual(info["version"], 105)
+            self.assertEqual(info["class_id"], 7)
+            self.assertTrue(info["checksum_ok"])
+
+
+class HarnessModuleTests(unittest.TestCase):
+    def test_cli_registers_all_eight_subcommands(self):
+        parser = cli.build_parser()
+        subparsers = [a for a in parser._actions if isinstance(a, unittest.mock.MagicMock) or getattr(a, "choices", None)]
+        choices = set(subparsers[0].choices.keys())
+        expected = {
+            "blood-moor-walk",
+            "realm-char-create",
+            "tooltip-matrix",
+            "diablo-clone",
+            "gateway-restart",
+            "chronicle-portal",
+            "heavy-armor-drift",
+            "warlock-lifecycle",
+        }
+        self.assertEqual(choices, expected)
+
+    def test_blood_moor_walk_script_and_analysis(self):
+        phases = blood_moor_walk.parse_phases("still:8,sweep:12,still:6,sweep:8")
+        script = blood_moor_walk.build_hand_script(phases)
+        self.assertIn("level:45:2", script)
+        self.assertIn("sweep:12", script)
+        self.assertIn("rec:0.5", script)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "client.log"
+            log.write_text(
+                "grass trace: time=0.50\ngrass trace: time=0.52\nd2r-client present: t_us=500000 dt_us=16666\nhand: script over ms=40000\n",
+                encoding="utf-8",
+            )
+            smooth = [bytes([i * 8] * 8) for i in range(5)]
+            res = blood_moor_walk.analyze_run(log, smooth)
+            self.assertTrue(res["passed"])
+
+    def test_realm_char_create_log_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d1, d2 = Path(tmp) / "c1", Path(tmp) / "c2"
+            d1.mkdir()
+            d2.mkdir()
+            (d1 / "01-select-initial.png").write_bytes(b"png")
+            (d2 / "01-select-initial.png").write_bytes(b"png")
+            log1 = (
+                "REALM_LOOP: created character visible idx=0 name=\"StarterSorc\" class=1 rows=1\n"
+                "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(10), Some(35), Some(25), Some(10)) "
+                "stat_pts=None skill_pts=None gold=Some(0) belt=0([]) merc=None tomes=[] recent_chat=[] "
+                "class=Some(1) left_skill=Some(0) right_skill=Some(36)\n"
+                "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(10), Some(35), Some(25), Some(10)) "
+                "stat_pts=None skill_pts=None gold=Some(0) belt=0([]) merc=None tomes=[] recent_chat=[] "
+                "class=Some(1) left_skill=Some(0) right_skill=Some(0)\n"
+            )
+            log2 = (
+                "REALM_LOOP: 01-select-initial rows=1 selected=Some(0) looks=1\n"
+                "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(10), Some(35), Some(25), Some(10)) "
+                "stat_pts=None skill_pts=None gold=Some(0) belt=0([]) merc=None tomes=[] recent_chat=[] "
+                "class=Some(1) left_skill=Some(0) right_skill=Some(0)\n"
+            )
+            res = realm_char_create.verify_two_process_logs(
+                log1, log2, expected_class=1, expected_right_skill=0, create_dir=d1, rejoin_dir=d2
+            )
+            self.assertTrue(res["passed"], res)
+
+    def test_tooltip_matrix_builds_18_off_and_18_on_contact_sheets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump"
+            sheets = Path(tmp) / "sheets"
+            dump.mkdir()
+            w, h = 64, 48
+            rgba = bytes([60, 80, 120, 255] * (w * h))
+            captures = []
+            for row in range(401, 419):
+                for show in (False, True):
+                    tag = "on" if show else "off"
+                    fname = f"sunder_{row}_{tag}.rgba"
+                    (dump / fname).write_bytes(rgba)
+                    body = ["Charm Title", "Grand Charm"]
+                    if show:
+                        body.append("Item Level: 83")
+                    captures.append(
+                        {
+                            "row": row,
+                            "show_item_level": show,
+                            "file": fname,
+                            "rect": [10.0, 8.0, 30.0, 20.0],
+                            "body": body,
+                        }
+                    )
+            (dump / "manifest.json").write_text(
+                json.dumps({"width": w, "height": h, "captures": captures}),
+                encoding="utf-8",
+            )
+            report = tooltip_matrix.build_contact_sheets(dump, sheets)
+            self.assertEqual((report["off_count"], report["on_count"]), (18, 18))
+            self.assertTrue(report["level_diff_ok"])
+            for name in ("sunder-18-off.png", "sunder-18-on.png", "sunder-18-off-vs-on.png"):
+                p = sheets / name
+                self.assertTrue(p.is_file() and p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_diablo_clone_script_and_log_verification(self):
+        steps = diablo_clone.build_clone_steps(111)
+        self.assertIn("VendorSell", steps)
+        self.assertIn("WaypointTravel 111", steps)
+        log = (
+            'move script: akara.sell: VendorSell item 44 Some("rin ") from Bag(0,0)\n'
+            "1 Stones of Jordan Sold to Merchants\n"
+            "realm clone: walk received (pending=1)\n"
+            "monster admission: unit 901 diabloclone class=333\n"
+        )
+        verdict = diablo_clone.verify_clone_log(log)
+        self.assertTrue(verdict["passed"], verdict)
+
+    def test_chronicle_portal_script_and_switching_cost(self):
+        steps = chronicle_portal.build_chronicle_portal_steps(record=True)
+        self.assertIn("ChronicleReward runeword on", steps)
+        self.assertIn("ChronicleReward runeword off", steps)
+        log = "\n".join(
+            [
+                "move script: portal.default_cast: TownPortal",
+                "d2r-client present: t_us=5000000 dt_us=16500",
+                "move script: portal.enable: chronicle reward kind=Runeword enabled=true gen=2 mask_before=0x0 mask_after=0x4 t_ms=5020",
+                "d2r-client present: t_us=5020000 dt_us=19000",
+                "move script: portal.chronicle_cast: TownPortal",
+                "move script: portal.disable: chronicle reward kind=Runeword enabled=false gen=2 mask_before=0x4 mask_after=0x0 t_ms=8000",
+                "d2r-client present: t_us=8005000 dt_us=17500",
+                "move script: portal.restore_cast: TownPortal",
+            ]
+        )
+        res = chronicle_portal.analyze_chronicle_portal_log(log)
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(len(res["switch_frame_times"]), 2)
+        self.assertEqual(res["switch_frame_times"][0]["frame_times"]["max_ms"], 19.0)
+
+    def test_heavy_armor_drift_pair_analysis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            heavy = Path(tmp) / "heavy.csv"
+            light = Path(tmp) / "light.csv"
+            # Heavy moves 6 subtiles/s in segment 3; light moves 9 subtiles/s; both settle to <=0.2 drift.
+            heavy_rows = ["ms,segment,down,cursor_x,cursor_y,hero_x,hero_y,server_x,server_y"]
+            light_rows = ["ms,segment,down,cursor_x,cursor_y,hero_x,hero_y,server_x,server_y"]
+            for step in range(11):
+                ms = step * 500
+                heavy_rows.append(f"{ms},3,1,960,540,{100 + step * 3.0},100,{100 + step * 3.0},100")
+                light_rows.append(f"{ms},3,1,960,540,{100 + step * 4.5},100,{100 + step * 4.5},100")
+            for seg in (4, 5):
+                for step in range(4):
+                    ms = 5500 + (seg - 4) * 2000 + step * 300
+                    heavy_rows.append(f"{ms},{seg},0,960,540,130.1,100.1,130.0,100.0")
+                    light_rows.append(f"{ms},{seg},0,960,540,145.1,100.0,145.0,100.0")
+            heavy.write_text("\n".join(heavy_rows) + "\n", encoding="utf-8")
+            light.write_text("\n".join(light_rows) + "\n", encoding="utf-8")
+            verdict = heavy_armor_drift.analyze_drift_pair(heavy, light)
+            self.assertTrue(verdict["passed"], verdict)
+            self.assertLess(
+                verdict["heavy"]["speed"]["speed_subtiles_per_s"],
+                verdict["light"]["speed"]["speed_subtiles_per_s"],
+            )
+
+    def test_warlock_lifecycle_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save = Path(tmp) / "AshWarlock.d2s"
+            save.write_bytes(_make_d2s(105, 7, 1))
+            info = common.inspect_d2s_header(save)
+            log1 = (
+                'tcpip-auto: created warlock "AshWarlock" class=7\n'
+                "move script: warlock.select: SelectRight { skill: 395 }\n"
+                "move script: warlock.cast: CastRight { dx: 6, dy: 0 }\n"
+                "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(15), Some(20), Some(20), Some(25)) "
+                "stat_pts=None skill_pts=None gold=Some(0) belt=4([]) merc=None tomes=[] recent_chat=[] "
+                "class=Some(7) left_skill=Some(0) right_skill=Some(395)\n"
+            )
+            log2 = (
+                "hand: HeroState lvl_str_ene_dex_vit=(Some(1), Some(15), Some(20), Some(20), Some(25)) "
+                "stat_pts=None skill_pts=None gold=Some(0) belt=4([]) merc=None tomes=[] recent_chat=[] "
+                "class=Some(7) left_skill=Some(0) right_skill=Some(395)\n"
+            )
+            verdict = warlock_lifecycle.verify_warlock_lifecycle(log1, log2, info)
+            self.assertTrue(verdict["passed"], verdict)
+
+    def test_gateway_restart_supervisor_roundtrip_with_mock_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "store" / "realm.redb"
+            ports = gateway_restart.ServicePorts(
+                bncs=_free_port(),
+                mcp=_free_port(),
+                store=_free_port(),
+                game=_free_port(),
+            )
+            # Mock gateway binds bncs + store, touches db, and exits 0 on stdin EOF.
+            mock_gw = (
+                "import socket, sys, pathlib; "
+                f"p=pathlib.Path({str(db)!r}); p.parent.mkdir(parents=True, exist_ok=True); "
+                "p.write_bytes(p.read_bytes() + b'epoch' if p.exists() else b'epoch'); "
+                f"s1=socket.socket(); s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s1.bind(('127.0.0.1', {ports.bncs})); s1.listen(1); "
+                f"s2=socket.socket(); s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s2.bind(('127.0.0.1', {ports.store})); s2.listen(1); "
+                "sys.stdin.read(); s1.close(); s2.close()"
+            )
+            # Mock game server binds game port and exits 0 on stdin EOF.
+            mock_srv = (
+                "import socket, sys; "
+                f"s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', {ports.game})); s.listen(1); "
+                "sys.stdin.read(); s.close()"
+            )
+            # Mock client creates <nonce>.closed, waits for <nonce>.reopened, and exits 0.
+            mock_client = (
+                "import os, pathlib, time, sys\n"
+                "sync = pathlib.Path(os.environ['D2R_GATEWAY_SUPERVISOR_SYNC'])\n"
+                "nonce = os.environ['D2R_GATEWAY_SUPERVISOR_NONCE']\n"
+                "(sync / f'{nonce}.closed').write_bytes(b'')\n"
+                "reopened = sync / f'{nonce}.reopened'\n"
+                "end = time.monotonic() + 30\n"
+                "while time.monotonic() < end and not reopened.is_file():\n"
+                "    time.sleep(0.05)\n"
+                "sys.exit(0 if reopened.is_file() else 2)\n"
+            )
+            verdict = gateway_restart.supervise_restart(
+                client_argv=[sys.executable, "-I", "-c", mock_client],
+                gateway_argv=[sys.executable, "-I", "-c", mock_gw],
+                server_argv=[sys.executable, "-I", "-c", mock_srv],
+                work_root=root / "work",
+                database_path=db,
+                ports=ports,
+                timeout_s=45.0,
+            )
+            self.assertTrue(verdict["passed"], verdict)
+            self.assertTrue(verdict["restarted"])
+            self.assertEqual(verdict["epoch1_exits"], [0, 0])
+            self.assertEqual(verdict["epoch2_exits"], [0, 0])
+            self.assertGreater(verdict["store_bytes_after"], verdict["store_bytes_before"])
+
+    def test_harness_sources_contain_no_private_paths_or_lan_ips(self):
+        harness_dir = ROOT / "scripts" / "gpu_harness"
+        for py_file in sorted(harness_dir.glob("*.py")):
+            release_privacy.check_binary(py_file.name, py_file.read_bytes())
+
+
+if __name__ == "__main__":
+    import unittest.mock
+
+    unittest.main()
