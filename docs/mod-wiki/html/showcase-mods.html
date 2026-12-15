@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Showcase Mods &amp; SDK Examples - D2R Mod Wiki</title>
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <a class="brand-title" href="./index.html">D2R Mod Wiki</a>
+        <button id="theme-toggle" class="theme-btn" type="button" title="Toggle theme">Light</button>
+      </div>
+      <div class="search-wrap">
+        <input id="wiki-search" class="search-input" type="search" placeholder="Search opcodes, callbacks, enums... (/)" autocomplete="off" aria-label="Search Mod Wiki">
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+      <nav class="nav-tree" aria-label="Wiki Navigation">
+      <details class="nav-cat">
+      <summary>Getting Started</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./index.html#at-a-glance">Overview</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-3-tier-mod-system">3-Tier Architecture</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-2-layer-wasm-mod-model">2-Layer Wasm Model</a></li>
+      <li><a class="nav-sublink" href="./index.html#quickstart-minimal-wasm-mod-package">Quickstart</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Wasm ABI &amp; Mod Protocol</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#corpse-transport-walkthrough">Corpse Transport (0x01-0x03)</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Automap &amp; World API</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#full-reveal-and-host-services">Full Reveal &amp; Host Services</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#monster-and-rarity-queries">Monster &amp; Corpse Queries</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#exits-waypoints-and-quest-goals">Exits &amp; Quest Goals</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#a-star-pathfinding">A* Pathfinding</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#overlay-primitives">Overlay Primitives</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>C2S Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-movement">Movement</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-skills-and-combat">Skills &amp; Combat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-items-and-inventory">Items &amp; Inventory</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-party-and-chat">Party &amp; Chat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-quests-and-waypoints">Quests &amp; Waypoints</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>S2C Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-world-and-rooms">World &amp; Rooms</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-monsters-and-units">Monsters &amp; Units</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-combat-skills-and-states">Combat, Skills &amp; States</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-items-and-equipment">Items &amp; Equipment</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-party-chat-and-quests">Party, Chat &amp; Quests</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Value Tables &amp; Enums</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#unit-types">Unit Types</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-actions">Item Actions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-flags">Item Flags</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-qualities">Item Qualities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-modes">Item Modes &amp; BodyLocs</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#monster-rarity">Monster Rarity</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#immunity-bits">Immunity Bits</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#capabilities">Capabilities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#classes-difficulties-and-editions">Classes, Difficulties &amp; Editions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#mod-protocol-codes">Mod Protocol Codes</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat active-cat" open>
+      <summary>Showcase Mods &amp; Examples</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink active-page" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
+      <li><a class="nav-sublink active-page" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
+      <li><a class="nav-sublink active-page" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
+      <li><a class="nav-sublink active-page" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      </ul>
+      </details>
+      </nav>
+    </aside>
+    <main class="content">
+      <div class="topbar">
+        <span>Showcase Mods &amp; Examples &middot; Showcase Mods &amp; SDK Examples</span>
+        <a class="raw-md-link" href="../showcase-mods.md" data-github-md="docs/mod-wiki/showcase-mods.md">View raw Markdown (.md)</a>
+      </div>
+      <article>
+<h1 id="showcase-mods--sdk-examples">Showcase Mods &amp; SDK Examples</h1>
+<p>The repository ships bundled showcase mods and copy-pasteable SDK examples demonstrating all three tiers of the modding system.</p>
+<h2 id="ragdoll-physics"><code>ragdoll-physics</code><a class="heading-anchor" href="#ragdoll-physics" aria-label="Link to section">#</a></h2>
+<p>Bundled Tier 3 client presentation showcase (<code>mods/ragdoll-physics/</code>, implementation in <code>src/mods/ragdoll_physics.rs</code>):</p>
+<ul><li><strong>Manifest ID:</strong> <code>ragdoll-physics</code> (<code>version = &quot;0.1.0&quot;</code>, <code>target = &quot;client&quot;</code>, <code>enabled = false</code>)</li><li><strong>Environment override:</strong> <code>D2R_RAGDOLL_PHYSICS</code> (<code>1</code>/<code>true</code>/<code>yes</code>, <code>0</code>/<code>false</code>/<code>no</code>, or float scale <code>0.1..=3.0</code>)</li><li><strong>Realm &amp; 1.14d safety:</strong> 100% client-side visual presentation on classic realms; optionally upgrades to authoritative corpse transport over dynamic <code>0xEC</code> sub-opcodes (<code>0x01</code>/<code>0x02</code>/<code>0x03</code>) when connected to a modded D2R server (see <a href="./api-mod-protocol.html#corpse-transport-walkthrough">Corpse Transport Walkthrough</a>).</li></ul>
+<h3 id="reusable-inter-mod-physics-hooks">Reusable Inter-Mod Physics Hooks<a class="heading-anchor" href="#reusable-inter-mod-physics-hooks" aria-label="Link to section">#</a></h3>
+<p>When <code>ragdoll-physics</code> is enabled, any Rust or Wasm mod can emit impulses, vortices, or live config overrides through <code>d2r_host.dispatch_hook</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Custom Hook ID</th><th>Payload Summary</th></tr></thead><tbody><tr><td><code>HOOK_IMPULSE</code></td><td><code>mod:physics.impulse</code></td><td><code>origin: [x,y,z]</code>, <code>direction?</code>, <code>radius</code>, <code>strength</code>, <code>upward_lift?</code>, <code>torque?</code>, <code>ttl_s?</code></td></tr><tr><td><code>HOOK_VORTEX</code></td><td><code>mod:physics.vortex</code></td><td><code>id?</code>, <code>origin: [x,y,z]</code>, <code>velocity?</code>, <code>radius</code>, <code>swirl_strength</code>, <code>inward_pull?</code>, <code>upward_lift?</code>, <code>remaining_s</code>, <code>owner_unit?</code></td></tr><tr><td><code>HOOK_CONFIG</code></td><td><code>mod:physics.config</code></td><td>Live-patch <code>gravity</code>, <code>impulse_scale</code>, <code>air_damping</code>, <code>ground_restitution</code>, <code>ground_friction</code>, <code>wall_restitution</code>, <code>max_corpse_drift_hd</code>, <code>hit_recoil_scale</code>, <code>prop_reaction_scale</code>, <code>wind_strength</code></td></tr><tr><td><code>HOOK_CORPSE_LANDING</code></td><td><code>mod:physics.corpse_landing</code></td><td><code>unit_id: u64</code>, <code>world_x: f32</code>, <code>world_y: f32</code> (converge airborne corpse onto server landing tile)</td></tr></tbody></table></div>
+<h2 id="maphack"><code>maphack</code><a class="heading-anchor" href="#maphack" aria-label="Link to section">#</a></h2>
+<p>Bundled Tier 2 WebAssembly automap showcase (<code>mods/maphack/mod.toml</code>, <code>mods/maphack/src/lib.rs</code>, <code>mods/maphack/client.wasm</code>):</p>
+<ul><li><strong>Manifest ID:</strong> <code>maphack</code> (<code>version = &quot;0.1.0&quot;</code>, <code>side = &quot;client&quot;</code>, <code>client_only = true</code>, <code>enabled = false</code>)</li><li><strong>Wasm binary:</strong> <code>client.wasm</code> (zero external crate dependencies)</li></ul>
+<h3 id="features-implemented-inside-webassembly">Features Implemented Inside WebAssembly<a class="heading-anchor" href="#features-implemented-inside-webassembly" aria-label="Link to section">#</a></h3>
+<ol><li>Full automap reveal (<code>reveal_map = true</code>) while enabled; cleanly clears when disabled.</li><li>6-tier color-coded monster rarity crosses plus labeled Boss (<code>star</code>) and SuperUnique (<code>diamond</code>) markers.</li><li>Synchronous A* collision-grid pathing via <code>dispatch_hook(&quot;mod:automap.find_path&quot;, ...)</code> with directional arrows, destination markers, and polylines toward quest goals, level exits, and waypoints.</li></ol>
+<h3 id="rebuilding-modsmaphackclientwasm">Rebuilding <code>mods/maphack/client.wasm</code><a class="heading-anchor" href="#rebuilding-modsmaphackclientwasm" aria-label="Link to section">#</a></h3>
+<div class="code-block"><span class="code-lang">bash</span><pre><code class="lang-bash"><span class="tok-kw">rustc</span> --edition <span class="tok-num">2024</span> --target wasm32-unknown-unknown --crate-type cdylib \
+    -C opt-level=s -C panic=abort mods/maphack/src/lib.rs -o mods/maphack/client.wasm</code></pre></div>
+<p>See <a href="./api-automap-and-world.html">Automap &amp; World API</a> for full payload schemas and color tables.</p>
+<h2 id="typescript-and-assemblyscript-example">TypeScript and AssemblyScript Example<a class="heading-anchor" href="#typescript-and-assemblyscript-example" aria-label="Link to section">#</a></h2>
+<p>Lives under <code>mods/sdk/examples/ts-combat-toolkit/</code> (<code>mod.ts</code>, <code>assemblyscript_mod.ts</code>, <code>mod.toml</code>):</p>
+<ul><li><strong>Manifest ID:</strong> <code>combat-toolkit-ts</code> (<code>version = &quot;0.1.0&quot;</code>, <code>wasm_module = &quot;mod.wasm&quot;</code>, <code>required = false</code>)</li><li><strong>Demonstrates:</strong><ul><li><code>mod.onWalk</code> (<code>C2S 0x01</code>) with <code>PacketVerdict.modify(...)</code> snapping coordinates to even subtiles</li><li><code>mod.onUnitHit</code> (<code>S2C 0x0C</code>) querying <code>queryMonstersAndCorpses()</code> and broadcasting on <code>0xEC</code></li><li><code>mod.onChat</code> (<code>C2S 0x15</code>) intercepting <code>/corpses</code>, <code>/toss</code>, <code>/hello</code> with <code>PacketVerdict.block()</code></li><li><code>setCorpseAirborne</code> + <code>landCorpse</code> + custom <code>0xEC</code> sub-opcodes (<code>0x01</code>, <code>0x02</code>)</li></ul></li></ul>
+<div class="code-block"><span class="code-lang">bash</span><pre><code class="lang-bash"><span class="tok-kw">asc</span> mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \
+    -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \
+    --optimize --runtime minimal --exportRuntime</code></pre></div>
+<h2 id="rust-wasm32-example">Rust <code>wasm32</code> Example<a class="heading-anchor" href="#rust-wasm32-example" aria-label="Link to section">#</a></h2>
+<p>Lives under <code>mods/sdk/examples/rust-combat-toolkit/</code> (<code>Cargo.toml</code>, <code>mod.toml</code>, <code>src/lib.rs</code>):</p>
+<ul><li><strong>Manifest ID:</strong> <code>combat-toolkit-rust</code> (<code>version = &quot;0.1.0&quot;</code>, <code>wasm_module = &quot;mod.wasm&quot;</code>, <code>required = false</code>)</li><li><strong>Demonstrates:</strong> Zero-dependency <code>d2r-mod-sdk</code> + <code>export_wasm_mod!(init)</code> with typed <code>on_walk</code>, <code>on_unit_hit</code>, <code>on_chat</code>, <code>send_server_chat_text</code>, <code>query_monsters_and_corpses</code>, <code>set_corpse_airborne</code>, <code>land_corpse</code>, and <code>send_mod_message</code>.</li></ul>
+<div class="code-block"><span class="code-lang">bash</span><pre><code class="lang-bash"><span class="tok-kw">cargo</span> build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \
+    --target wasm32-unknown-unknown --release</code></pre></div>
+      </article>
+      <footer class="footer">
+        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <a href="../showcase-mods.md" data-github-md="docs/mod-wiki/showcase-mods.md">View raw Markdown (.md)</a>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/search-index.js"></script>
+  <script src="./assets/wiki.js"></script>
+</body>
+</html>

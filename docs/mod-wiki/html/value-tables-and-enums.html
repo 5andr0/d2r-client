@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Value Tables &amp; Clean-Room Enums - D2R Mod Wiki</title>
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <a class="brand-title" href="./index.html">D2R Mod Wiki</a>
+        <button id="theme-toggle" class="theme-btn" type="button" title="Toggle theme">Light</button>
+      </div>
+      <div class="search-wrap">
+        <input id="wiki-search" class="search-input" type="search" placeholder="Search opcodes, callbacks, enums... (/)" autocomplete="off" aria-label="Search Mod Wiki">
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+      <nav class="nav-tree" aria-label="Wiki Navigation">
+      <details class="nav-cat">
+      <summary>Getting Started</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./index.html#at-a-glance">Overview</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-3-tier-mod-system">3-Tier Architecture</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-2-layer-wasm-mod-model">2-Layer Wasm Model</a></li>
+      <li><a class="nav-sublink" href="./index.html#quickstart-minimal-wasm-mod-package">Quickstart</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Wasm ABI &amp; Mod Protocol</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#corpse-transport-walkthrough">Corpse Transport (0x01-0x03)</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Automap &amp; World API</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#full-reveal-and-host-services">Full Reveal &amp; Host Services</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#monster-and-rarity-queries">Monster &amp; Corpse Queries</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#exits-waypoints-and-quest-goals">Exits &amp; Quest Goals</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#a-star-pathfinding">A* Pathfinding</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#overlay-primitives">Overlay Primitives</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>C2S Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-movement">Movement</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-skills-and-combat">Skills &amp; Combat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-items-and-inventory">Items &amp; Inventory</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-party-and-chat">Party &amp; Chat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-quests-and-waypoints">Quests &amp; Waypoints</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>S2C Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-world-and-rooms">World &amp; Rooms</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-monsters-and-units">Monsters &amp; Units</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-combat-skills-and-states">Combat, Skills &amp; States</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-items-and-equipment">Items &amp; Equipment</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-party-chat-and-quests">Party, Chat &amp; Quests</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat active-cat" open>
+      <summary>Value Tables &amp; Enums</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#unit-types">Unit Types</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#item-actions">Item Actions</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#item-flags">Item Flags</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#item-qualities">Item Qualities</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#item-modes">Item Modes &amp; BodyLocs</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#monster-rarity">Monster Rarity</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#immunity-bits">Immunity Bits</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#capabilities">Capabilities</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#classes-difficulties-and-editions">Classes, Difficulties &amp; Editions</a></li>
+      <li><a class="nav-sublink active-page" href="./value-tables-and-enums.html#mod-protocol-codes">Mod Protocol Codes</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Showcase Mods &amp; Examples</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      </ul>
+      </details>
+      </nav>
+    </aside>
+    <main class="content">
+      <div class="topbar">
+        <span>Value Tables &amp; Enums &middot; Value Tables &amp; Clean-Room Enums</span>
+        <a class="raw-md-link" href="../value-tables-and-enums.md" data-github-md="docs/mod-wiki/value-tables-and-enums.md">View raw Markdown (.md)</a>
+      </div>
+      <article>
+<h1 id="value-tables--clean-room-enums">Value Tables &amp; Clean-Room Enums</h1>
+<p>All constants and enumerations on this page are extracted directly from clean-room Rust sources and wire specifications in <code>d2-proto</code> and <code>d2r-client</code>.</p>
+<h2 id="unit-types">Unit Types<a class="heading-anchor" href="#unit-types" aria-label="Link to section">#</a></h2>
+<p>Referenced across <code>d2-gs</code> packet fields (<code>unit_type</code>) and <code>d2-items</code> (<code>NO_OWNER_TYPE</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Name</th><th>Usage</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Player</code></td><td>Player characters</td></tr><tr><td><code>1</code></td><td><code>Monster</code></td><td>Monsters, NPCs, mercenaries, and summons</td></tr><tr><td><code>2</code></td><td><code>Object</code></td><td>Interactive world objects (waypoints, chests, shrines, doors, portals)</td></tr><tr><td><code>3</code></td><td><code>Missile</code></td><td>Projectiles and spell missiles</td></tr><tr><td><code>4</code></td><td><code>Item</code></td><td>Ground, equipped, inventory, and socketed items</td></tr><tr><td><code>5</code></td><td><code>Tile</code></td><td>Level warp / room entrance tiles</td></tr><tr><td><code>6</code></td><td><code>NoOwner</code> (<code>NO_OWNER_TYPE</code>)</td><td>Sentinel owner type in <code>0x9D</code> owned-item frames with no owner unit</td></tr></tbody></table></div>
+<h2 id="mod-protocol-codes">Mod Protocol Codes<a class="heading-anchor" href="#mod-protocol-codes" aria-label="Link to section">#</a></h2>
+<h3 id="packetdirection-d2-modnet"><code>PacketDirection</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#packetdirection-d2-modnet" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th>Variant</th><th>Direction</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>C2S</code></td><td>Client -&gt; Server</td></tr><tr><td><code>1</code></td><td><code>S2C</code></td><td>Server -&gt; Client</td></tr></tbody></table></div>
+<h3 id="packetverdict-d2-modnet"><code>PacketVerdict</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#packetverdict-d2-modnet" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th>Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Allow</code></td><td>Forward/process unchanged (zero re-deserialization)</td></tr><tr><td><code>1</code></td><td><code>Block</code></td><td>Drop/suppress the packet completely</td></tr><tr><td><code>2</code></td><td><code>Modify</code></td><td>Replace with JSON staged via <code>set_packet_output</code> and re-encode via <code>d2-gs</code></td></tr></tbody></table></div>
+<h3 id="modnettarget-d2-modnet"><code>ModNetTarget</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#modnettarget-d2-modnet" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th><code>target_kind</code></th><th>Variant</th><th><code>target_id</code></th><th>Direction</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Player(unit_id)</code></td><td>Live player unit GUID</td><td>Server -&gt; single client</td></tr><tr><td><code>1</code></td><td><code>Broadcast</code></td><td><code>0</code></td><td>Server -&gt; all in-game clients</td></tr><tr><td><code>2</code></td><td><code>Server</code></td><td><code>0</code></td><td>Client -&gt; server</td></tr></tbody></table></div>
+<h3 id="phase--hookphase-hookflow--loglevel"><code>Phase</code> / <code>HookPhase</code>, <code>HookFlow</code> &amp; <code>LogLevel</code><a class="heading-anchor" href="#phase--hookphase-hookflow--loglevel" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th><code>Phase</code> Variant</th><th>Execution Order</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Before</code></td><td>Runs in strict <code>Before -&gt; Replace -&gt; After</code> order</td></tr><tr><td><code>1</code></td><td><code>Replace</code></td><td>Runs in strict <code>Before -&gt; Replace -&gt; After</code> order</td></tr><tr><td><code>2</code></td><td><code>After</code></td><td>Runs in strict <code>Before -&gt; Replace -&gt; After</code> order</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th><code>HookFlow</code> Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>Continue</code></td><td>Pass the (possibly mutated) payload to the next callback in order.</td></tr><tr><td><code>Cancel</code></td><td>Stop invoking remaining callbacks for this dispatch.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th><code>LogLevel</code> Variant</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Error</code></td></tr><tr><td><code>1</code></td><td><code>Warn</code></td></tr><tr><td><code>2</code></td><td><code>Info</code></td></tr><tr><td><code>3</code></td><td><code>Debug</code></td></tr></tbody></table></div>
+<h3 id="modside-tablepatchop--modrejectreason"><code>ModSide</code>, <code>TablePatchOp</code> &amp; <code>ModRejectReason</code><a class="heading-anchor" href="#modside-tablepatchop--modrejectreason" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th><code>ModSide</code> (<code>mod.toml</code> <code>side</code>)</th><th>Behavior</th></tr></thead><tbody><tr><td><code>&quot;both&quot;</code> (<code>Both</code>)</td><td>Loaded on both client and server (default).</td></tr><tr><td><code>&quot;client&quot;</code> (<code>Client</code>)</td><td>Client-only mod (ignored by dedicated/embedded <code>d2-server</code>).</td></tr><tr><td><code>&quot;server&quot;</code> (<code>Server</code>)</td><td>Server-side mod.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th><code>TablePatchOp</code> (<code>[[data_patches.tables]]</code> <code>op</code>)</th><th>Rust Variant</th></tr></thead><tbody><tr><td><code>&quot;set&quot;</code></td><td><code>Set</code></td></tr><tr><td><code>&quot;add&quot;</code></td><td><code>Add</code></td></tr><tr><td><code>&quot;mul&quot;</code></td><td><code>Mul</code></td></tr><tr><td><code>&quot;append&quot;</code></td><td><code>Append</code></td></tr><tr><td><code>&quot;remove_row&quot;</code></td><td><code>RemoveRow</code></td></tr><tr><td><code>&quot;insert_row&quot;</code></td><td><code>InsertRow</code></td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Wire Code</th><th><code>ModRejectReason</code> (<code>0xEB</code>)</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Missing</code></td></tr><tr><td><code>1</code></td><td><code>Outdated</code></td></tr><tr><td><code>2</code></td><td><code>InvalidVersion</code></td></tr><tr><td><code>3</code></td><td><code>ClientRefused</code></td></tr></tbody></table></div>
+<h3 id="d2r-extended-event--mod-opcodes-0xe0-0xec">D2R Extended Event &amp; Mod Opcodes (<code>0xE0</code>-<code>0xEC</code>)<a class="heading-anchor" href="#d2r-extended-event--mod-opcodes-0xe0-0xec" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Opcode</th><th>Source</th></tr></thead><tbody><tr><td><code>TERROR_ZONE</code></td><td><code>0xE0</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>WARLOCK_STATE</code></td><td><code>0xE1</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>WARLOCK_SKILL_SUCCESS</code></td><td><code>0xE2</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>MONSTER_STATUS</code></td><td><code>0xE3</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>HIRELING_SPEEDS</code></td><td><code>0xE7</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>DIFFICULTY_SCALING</code></td><td><code>0xE8</code></td><td><code>d2-gs::d2r_events</code></td></tr><tr><td><code>MOD_MANIFEST</code></td><td><code>0xE9</code></td><td><code>d2-gs::d2r_mods</code></td></tr><tr><td><code>MOD_HANDSHAKE</code></td><td><code>0xEA</code></td><td><code>d2-gs::d2r_mods</code></td></tr><tr><td><code>MOD_REJECT</code></td><td><code>0xEB</code></td><td><code>d2-gs::d2r_mods</code></td></tr><tr><td><code>MOD_MESSAGE</code></td><td><code>0xEC</code></td><td><code>d2-gs::d2r_mods</code></td></tr></tbody></table></div>
+<h2 id="capabilities">Capabilities<a class="heading-anchor" href="#capabilities" aria-label="Link to section">#</a></h2>
+<p>Extracted from <code>d2-proto/crates/d2-gs/src/d2r.rs</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Expression</th><th>Hex Mask</th><th>Bit</th></tr></thead><tbody><tr><td><code>CAP_NATIVE_TABLES</code></td><td><code>1</code></td><td><code>0x0001</code></td><td><code>0</code></td></tr><tr><td><code>CAP_NATIVE_SAVE</code></td><td><code>1 &lt;&lt; 1</code></td><td><code>0x0002</code></td><td><code>1</code></td></tr><tr><td><code>CAP_TERROR_ZONES</code></td><td><code>1 &lt;&lt; 2</code></td><td><code>0x0004</code></td><td><code>2</code></td></tr><tr><td><code>CAP_WARLOCK</code></td><td><code>1 &lt;&lt; 3</code></td><td><code>0x0008</code></td><td><code>3</code></td></tr><tr><td><code>CAP_MONSTER_STATUS</code></td><td><code>1 &lt;&lt; 4</code></td><td><code>0x0010</code></td><td><code>4</code></td></tr><tr><td><code>CAP_HIRELING_SPEEDS</code></td><td><code>1 &lt;&lt; 7</code></td><td><code>0x0080</code></td><td><code>7</code></td></tr><tr><td><code>CAP_DIFFICULTY_SCALING</code></td><td><code>1 &lt;&lt; 8</code></td><td><code>0x0100</code></td><td><code>8</code></td></tr><tr><td><code>CAP_MOD_PROTOCOL</code></td><td><code>1 &lt;&lt; 9</code></td><td><code>0x0200</code></td><td><code>9</code></td></tr><tr><td><code>CAP_SHARED_STASH</code></td><td><code>1 &lt;&lt; 6</code></td><td><code>0x0040</code></td><td><code>6</code></td></tr></tbody></table></div>
+<h3 id="session-profile-constants">Session Profile Constants<a class="heading-anchor" href="#session-profile-constants" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Type</th><th>Value</th></tr></thead><tbody><tr><td><code>PROFILE_LEN</code></td><td><code>usize</code></td><td><code>24</code></td></tr><tr><td><code>PROTOCOL_VERSION</code></td><td><code>u16</code></td><td><code>1</code></td></tr><tr><td><code>SAVE_VERSION</code></td><td><code>u32</code></td><td><code>105</code></td></tr><tr><td><code>LAYOUT_VERSION</code></td><td><code>u32</code></td><td><code>2</code></td></tr></tbody></table></div>
+<h2 id="item-actions">Item Actions<a class="heading-anchor" href="#item-actions" aria-label="Link to section">#</a></h2>
+<p>Byte 1 of <code>0x9C</code> (<code>item_world</code>) and <code>0x9D</code> (<code>item_owned</code>), from <code>d2-items::items::ItemAction</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Code</th><th>Hex</th><th>Variant</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>0x00</code></td><td><code>AddToGround</code></td></tr><tr><td><code>1</code></td><td><code>0x01</code></td><td><code>GroundToCursor</code></td></tr><tr><td><code>2</code></td><td><code>0x02</code></td><td><code>DropToGround</code></td></tr><tr><td><code>3</code></td><td><code>0x03</code></td><td><code>OnGround</code></td></tr><tr><td><code>4</code></td><td><code>0x04</code></td><td><code>PutInContainer</code></td></tr><tr><td><code>5</code></td><td><code>0x05</code></td><td><code>RemoveFromContainer</code></td></tr><tr><td><code>6</code></td><td><code>0x06</code></td><td><code>Equip</code></td></tr><tr><td><code>7</code></td><td><code>0x07</code></td><td><code>IndirectlySwapBodyItem</code></td></tr><tr><td><code>8</code></td><td><code>0x08</code></td><td><code>Unequip</code></td></tr><tr><td><code>9</code></td><td><code>0x09</code></td><td><code>SwapBodyItem</code></td></tr><tr><td><code>10</code></td><td><code>0x0A</code></td><td><code>AddQuantity</code></td></tr><tr><td><code>11</code></td><td><code>0x0B</code></td><td><code>AddToShop</code></td></tr><tr><td><code>12</code></td><td><code>0x0C</code></td><td><code>RemoveFromShop</code></td></tr><tr><td><code>13</code></td><td><code>0x0D</code></td><td><code>SwapInContainer</code></td></tr><tr><td><code>14</code></td><td><code>0x0E</code></td><td><code>PutInBelt</code></td></tr><tr><td><code>15</code></td><td><code>0x0F</code></td><td><code>RemoveFromBelt</code></td></tr><tr><td><code>16</code></td><td><code>0x10</code></td><td><code>SwapInBelt</code></td></tr><tr><td><code>17</code></td><td><code>0x11</code></td><td><code>AutoUnequip</code></td></tr><tr><td><code>18</code></td><td><code>0x12</code></td><td><code>ToCursor</code></td></tr><tr><td><code>19</code></td><td><code>0x13</code></td><td><code>ItemInSocket</code></td></tr><tr><td><code>20</code></td><td><code>0x14</code></td><td><code>Unknown14</code></td></tr><tr><td><code>21</code></td><td><code>0x15</code></td><td><code>UpdateStats</code></td></tr><tr><td><code>22</code></td><td><code>0x16</code></td><td><code>Unknown16</code></td></tr><tr><td><code>23</code></td><td><code>0x17</code></td><td><code>WeaponSwitch</code></td></tr></tbody></table></div>
+<h2 id="item-flags">Item Flags<a class="heading-anchor" href="#item-flags" aria-label="Link to section">#</a></h2>
+<h3 id="wire-itemflags-d2-itemsitemsitemflags">Wire <code>ItemFlags</code> (<code>d2-items::items::ItemFlags</code>)<a class="heading-anchor" href="#wire-itemflags-d2-itemsitemsitemflags" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Hex Mask</th><th>Notes</th></tr></thead><tbody><tr><td><code>NEW_ITEM</code></td><td><code>0x00000001</code></td><td>-</td></tr><tr><td><code>TARGET</code></td><td><code>0x00000002</code></td><td>-</td></tr><tr><td><code>TARGETING</code></td><td><code>0x00000004</code></td><td>-</td></tr><tr><td><code>DELETED</code></td><td><code>0x00000008</code></td><td>-</td></tr><tr><td><code>IDENTIFIED</code></td><td><code>0x00000010</code></td><td>-</td></tr><tr><td><code>QUANTITY</code></td><td><code>0x00000020</code></td><td>-</td></tr><tr><td><code>REMOVED_FROM_CONTAINER</code></td><td><code>0x00000020</code></td><td>On a server RemoveFromContainer, this bit marks an item consumed in storage (classic 1.14d).</td></tr><tr><td><code>SWITCH_IN</code></td><td><code>0x00000040</code></td><td>-</td></tr><tr><td><code>SWITCH_OUT</code></td><td><code>0x00000080</code></td><td>-</td></tr><tr><td><code>BROKEN</code></td><td><code>0x00000100</code></td><td>-</td></tr><tr><td><code>REPAIRED</code></td><td><code>0x00000200</code></td><td>-</td></tr><tr><td><code>SOCKETED</code></td><td><code>0x00000800</code></td><td>-</td></tr><tr><td><code>NO_SELL</code></td><td><code>0x00001000</code></td><td>-</td></tr><tr><td><code>IN_STORE</code></td><td><code>0x00002000</code></td><td>-</td></tr><tr><td><code>NO_EQUIP</code></td><td><code>0x00004000</code></td><td>-</td></tr><tr><td><code>NAMED</code></td><td><code>0x00008000</code></td><td>-</td></tr><tr><td><code>EAR</code></td><td><code>0x00010000</code></td><td>-</td></tr><tr><td><code>START_ITEM</code></td><td><code>0x00020000</code></td><td>-</td></tr><tr><td><code>INIT</code></td><td><code>0x00080000</code></td><td>-</td></tr><tr><td><code>COMPACT_SAVE</code></td><td><code>0x00200000</code></td><td>-</td></tr><tr><td><code>ETHEREAL</code></td><td><code>0x00400000</code></td><td>-</td></tr><tr><td><code>JUST_SAVED</code></td><td><code>0x00800000</code></td><td>-</td></tr><tr><td><code>PERSONALIZED</code></td><td><code>0x01000000</code></td><td>-</td></tr><tr><td><code>GAMBLE</code></td><td><code>0x02000000</code></td><td>The low-quality flag: on the wire it marks a gamble preview (the reader clears it and stops after the code).</td></tr><tr><td><code>RUNEWORD</code></td><td><code>0x04000000</code></td><td>-</td></tr><tr><td><code>ITEM</code></td><td><code>0x08000000</code></td><td>-</td></tr></tbody></table></div>
+<h3 id="save-bitstream-flags-d2-itemsitem_codecf_">Save Bitstream Flags (<code>d2-items::item_codec::F_*</code>)<a class="heading-anchor" href="#save-bitstream-flags-d2-itemsitem_codecf_" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Hex Mask</th></tr></thead><tbody><tr><td><code>F_IDENTIFIED</code></td><td><code>0x00000010</code></td></tr><tr><td><code>F_SOCKETED</code></td><td><code>0x00000800</code></td></tr><tr><td><code>F_NEW</code></td><td><code>0x00002000</code></td></tr><tr><td><code>F_EAR</code></td><td><code>0x00010000</code></td></tr><tr><td><code>F_STARTER</code></td><td><code>0x00020000</code></td></tr><tr><td><code>F_COMPACT</code></td><td><code>0x00200000</code></td></tr><tr><td><code>F_ETHEREAL</code></td><td><code>0x00400000</code></td></tr><tr><td><code>F_JUSTSAVED</code></td><td><code>0x00800000</code></td></tr><tr><td><code>F_PERSONALIZED</code></td><td><code>0x01000000</code></td></tr><tr><td><code>F_LOWQUALITY</code></td><td><code>0x02000000</code></td></tr><tr><td><code>F_RUNEWORD</code></td><td><code>0x04000000</code></td></tr></tbody></table></div>
+<h2 id="item-qualities">Item Qualities<a class="heading-anchor" href="#item-qualities" aria-label="Link to section">#</a></h2>
+<p>4-bit item quality field (<code>d2-items::item_codec::Q_*</code> and <code>d2-items::items::ItemQuality</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Codec Constant</th><th><code>ItemQuality</code> Variant</th></tr></thead><tbody><tr><td><code>1</code></td><td><code>Q_LOW</code></td><td><code>Inferior</code></td></tr><tr><td><code>2</code></td><td><code>Q_NORMAL</code></td><td><code>Normal</code></td></tr><tr><td><code>3</code></td><td><code>Q_SUPERIOR</code></td><td><code>Superior</code></td></tr><tr><td><code>4</code></td><td><code>Q_MAGIC</code></td><td><code>Magic</code></td></tr><tr><td><code>5</code></td><td><code>Q_SET</code></td><td><code>Set</code></td></tr><tr><td><code>6</code></td><td><code>Q_RARE</code></td><td><code>Rare</code></td></tr><tr><td><code>7</code></td><td><code>Q_UNIQUE</code></td><td><code>Unique</code></td></tr><tr><td><code>8</code></td><td><code>Q_CRAFTED</code></td><td><code>Crafted</code></td></tr><tr><td><code>9</code></td><td><code>Q_TEMPERED</code></td><td><code>Tempered</code></td></tr></tbody></table></div>
+<h2 id="item-modes">Item Modes<a class="heading-anchor" href="#item-modes" aria-label="Link to section">#</a></h2>
+<p>3-bit item animation/storage mode (<code>d2-items::item_codec::MODE_*</code> and <code>d2-items::items::ItemMode</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Codec Constant</th><th><code>ItemMode</code> Variant</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>MODE_STORED</code></td><td><code>Stored</code></td></tr><tr><td><code>1</code></td><td><code>MODE_EQUIP</code></td><td><code>Equip</code></td></tr><tr><td><code>2</code></td><td><code>MODE_BELT</code></td><td><code>InBelt</code></td></tr><tr><td><code>3</code></td><td><code>MODE_GROUND</code></td><td><code>OnGround</code></td></tr><tr><td><code>4</code></td><td>-</td><td><code>OnCursor</code></td></tr><tr><td><code>5</code></td><td><code>MODE_DROPPING</code></td><td><code>Dropping</code></td></tr><tr><td><code>6</code></td><td><code>MODE_SOCKETED</code></td><td><code>Socketed</code></td></tr></tbody></table></div>
+<h3 id="bodyloc-4-bit-equipment-slot"><code>BodyLoc</code> (4-bit Equipment Slot)<a class="heading-anchor" href="#bodyloc-4-bit-equipment-slot" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Code</th><th>Variant</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>None</code></td></tr><tr><td><code>1</code></td><td><code>Head</code></td></tr><tr><td><code>2</code></td><td><code>Neck</code></td></tr><tr><td><code>3</code></td><td><code>Torso</code></td></tr><tr><td><code>4</code></td><td><code>RightArm</code></td></tr><tr><td><code>5</code></td><td><code>LeftArm</code></td></tr><tr><td><code>6</code></td><td><code>RightRing</code></td></tr><tr><td><code>7</code></td><td><code>LeftRing</code></td></tr><tr><td><code>8</code></td><td><code>Belt</code></td></tr><tr><td><code>9</code></td><td><code>Feet</code></td></tr><tr><td><code>10</code></td><td><code>Gloves</code></td></tr><tr><td><code>11</code></td><td><code>SwitchRightArm</code></td></tr><tr><td><code>12</code></td><td><code>SwitchLeftArm</code></td></tr></tbody></table></div>
+<h3 id="invpage-3-bit-wire-store-page-field"><code>InvPage</code> (3-bit Wire Store Page Field)<a class="heading-anchor" href="#invpage-3-bit-wire-store-page-field" aria-label="Link to section">#</a></h3>
+<p>Wire field <code>0</code> means no page; values <code>1..=6</code> map to:</p>
+<div class="table-wrap"><table><thead><tr><th>Wire Field</th><th>Variant</th><th>Notes</th></tr></thead><tbody><tr><td><code>1</code></td><td><code>Inventory</code></td><td>-</td></tr><tr><td><code>2</code></td><td><code>TradeOffer</code></td><td>Page 1: the trade partner&#x27;s offer, display only. The server refuses a pick-up from it.</td></tr><tr><td><code>3</code></td><td><code>Trade</code></td><td>Page 2: our own trade grid.</td></tr><tr><td><code>4</code></td><td><code>Cube</code></td><td>-</td></tr><tr><td><code>5</code></td><td><code>Stash</code></td><td>-</td></tr><tr><td><code>6</code></td><td><code>Belt</code></td><td>-</td></tr></tbody></table></div>
+<h2 id="monster-rarity">Monster Rarity<a class="heading-anchor" href="#monster-rarity" aria-label="Link to section">#</a></h2>
+<h3 id="monsterrarity-automap-6-tier-vs-unitrarity-server-snapshot-5-tier"><code>MonsterRarity</code> (Automap 6-Tier) vs <code>UnitRarity</code> (Server Snapshot 5-Tier)<a class="heading-anchor" href="#monsterrarity-automap-6-tier-vs-unitrarity-server-snapshot-5-tier" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Automap <code>MonsterRarity</code> (JSON)</th><th>Server <code>WorldUnitSnapshot.rarity</code> (<code>u8</code>)</th></tr></thead><tbody><tr><td><code>&quot;normal&quot;</code> (<code>Normal</code>)</td><td><code>0</code> (<code>Normal</code>)</td></tr><tr><td><code>&quot;minion&quot;</code> (<code>Minion</code>)</td><td><code>4</code> (<code>Minion</code>)</td></tr><tr><td><code>&quot;champion&quot;</code> (<code>Champion</code>)</td><td><code>1</code> (<code>Champion</code>)</td></tr><tr><td><code>&quot;unique&quot;</code> (<code>Unique</code>)</td><td><code>2</code> (<code>Unique</code>)</td></tr><tr><td><code>&quot;super_unique&quot;</code> (<code>SuperUnique</code>)</td><td><code>3</code> (<code>SuperUnique</code>)</td></tr><tr><td><code>&quot;boss&quot;</code> (<code>Boss</code>)</td><td><code>3</code> (<code>SuperUnique</code> / Boss class ID)</td></tr></tbody></table></div>
+<h3 id="skillhand--casthand--castrepeat"><code>SkillHand</code> / <code>CastHand</code> &amp; <code>CastRepeat</code><a class="heading-anchor" href="#skillhand--casthand--castrepeat" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Enum</th><th>Variants</th></tr></thead><tbody><tr><td><code>SkillHand</code> / <code>CastHand</code></td><td><code>Left</code>, <code>Right</code></td></tr><tr><td><code>CastRepeat</code></td><td><code>Press</code>, <code>Held</code></td></tr></tbody></table></div>
+<h2 id="immunity-bits">Immunity Bits<a class="heading-anchor" href="#immunity-bits" aria-label="Link to section">#</a></h2>
+<blockquote><p>Spec (<code>d2r_monster_status.toml</code>, <code>0xE3</code>): Bits 0 through 5 indicate physical, magic, fire, lightning, cold and poison immunity, respectively. Bits 6 and 7 must be zero.</p></blockquote>
+<div class="table-wrap"><table><thead><tr><th>Bit</th><th>Mask</th><th>Element / Damage Type</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>0x01</code> (<code>1 &lt;&lt; 0</code>)</td><td>Physical</td></tr><tr><td><code>1</code></td><td><code>0x02</code> (<code>1 &lt;&lt; 1</code>)</td><td>Magic</td></tr><tr><td><code>2</code></td><td><code>0x04</code> (<code>1 &lt;&lt; 2</code>)</td><td>Fire</td></tr><tr><td><code>3</code></td><td><code>0x08</code> (<code>1 &lt;&lt; 3</code>)</td><td>Lightning</td></tr><tr><td><code>4</code></td><td><code>0x10</code> (<code>1 &lt;&lt; 4</code>)</td><td>Cold</td></tr><tr><td><code>5</code></td><td><code>0x20</code> (<code>1 &lt;&lt; 5</code>)</td><td>Poison</td></tr></tbody></table></div>
+<h2 id="classes-difficulties-and-editions">Classes, Difficulties and Editions<a class="heading-anchor" href="#classes-difficulties-and-editions" aria-label="Link to section">#</a></h2>
+<h3 id="classid-07"><code>ClassId</code> (<code>0..=7</code>)<a class="heading-anchor" href="#classid-07" aria-label="Link to section">#</a></h3>
+<p>Classic classes <code>0..=6</code> from <code>d2-bnet::mcp_client::class</code> plus <code>WARLOCK_CLASS = 7</code> from <code>d2-save::d2r</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Class ID</th><th>Name</th><th>Edition Scope</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Amazon</code></td><td>Classic &amp; Expansion</td></tr><tr><td><code>1</code></td><td><code>Sorceress</code></td><td>Classic &amp; Expansion</td></tr><tr><td><code>2</code></td><td><code>Necromancer</code></td><td>Classic &amp; Expansion</td></tr><tr><td><code>3</code></td><td><code>Paladin</code></td><td>Classic &amp; Expansion</td></tr><tr><td><code>4</code></td><td><code>Barbarian</code></td><td>Classic &amp; Expansion</td></tr><tr><td><code>5</code></td><td><code>Druid</code></td><td>Expansion (LoD)</td></tr><tr><td><code>6</code></td><td><code>Assassin</code></td><td>Expansion (LoD)</td></tr><tr><td><code>7</code></td><td><code>Warlock</code></td><td>Reign of the Warlock (Edition 3 / <code>CAP_WARLOCK</code>)</td></tr></tbody></table></div>
+<h3 id="difficulty"><code>Difficulty</code><a class="heading-anchor" href="#difficulty" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>In-Game <code>u8</code></th><th>Name</th><th>MCP <code>CreateGame</code> Bits (<code>d2-bnet::mcp_client::difficulty</code>)</th></tr></thead><tbody><tr><td><code>0</code></td><td>Normal</td><td><code>0x0000</code></td></tr><tr><td><code>1</code></td><td>Nightmare</td><td><code>0x1000</code></td></tr><tr><td><code>2</code></td><td>Hell</td><td><code>0x2000</code></td></tr></tbody></table></div>
+<h3 id="edition-d2-saved2rgame_version"><code>Edition</code> (<code>d2-save::d2r::game_version</code>)<a class="heading-anchor" href="#edition-d2-saved2rgame_version" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Constant</th><th>Description</th></tr></thead><tbody><tr><td><code>1</code></td><td><code>CLASSIC</code></td><td>A classic (not expansion) character.</td></tr><tr><td><code>2</code></td><td><code>EXPANSION</code></td><td>An expansion character.</td></tr><tr><td><code>3</code></td><td><code>WARLOCK</code></td><td>A character of the Reign of the Warlock expansion.</td></tr></tbody></table></div>
+<h3 id="character-status-flags-d2-bnetmcp_clientchar_flags">Character Status Flags (<code>d2-bnet::mcp_client::char_flags</code>)<a class="heading-anchor" href="#character-status-flags-d2-bnetmcp_clientchar_flags" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Hex Mask</th></tr></thead><tbody><tr><td><code>CLASSIC</code></td><td><code>0x00</code></td></tr><tr><td><code>HARDCORE</code></td><td><code>0x04</code></td></tr><tr><td><code>DEAD</code></td><td><code>0x08</code></td></tr><tr><td><code>EXPANSION</code></td><td><code>0x20</code></td></tr><tr><td><code>LADDER</code></td><td><code>0x40</code></td></tr></tbody></table></div>
+      </article>
+      <footer class="footer">
+        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <a href="../value-tables-and-enums.md" data-github-md="docs/mod-wiki/value-tables-and-enums.md">View raw Markdown (.md)</a>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/search-index.js"></script>
+  <script src="./assets/wiki.js"></script>
+</body>
+</html>

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Core Wasm ABI &amp; Host Imports - D2R Mod Wiki</title>
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <a class="brand-title" href="./index.html">D2R Mod Wiki</a>
+        <button id="theme-toggle" class="theme-btn" type="button" title="Toggle theme">Light</button>
+      </div>
+      <div class="search-wrap">
+        <input id="wiki-search" class="search-input" type="search" placeholder="Search opcodes, callbacks, enums... (/)" autocomplete="off" aria-label="Search Mod Wiki">
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+      <nav class="nav-tree" aria-label="Wiki Navigation">
+      <details class="nav-cat">
+      <summary>Getting Started</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./index.html#at-a-glance">Overview</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-3-tier-mod-system">3-Tier Architecture</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-2-layer-wasm-mod-model">2-Layer Wasm Model</a></li>
+      <li><a class="nav-sublink" href="./index.html#quickstart-minimal-wasm-mod-package">Quickstart</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat active-cat" open>
+      <summary>Wasm ABI &amp; Mod Protocol</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink active-page" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
+      <li><a class="nav-sublink active-page" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
+      <li><a class="nav-sublink active-page" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink active-page" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#corpse-transport-walkthrough">Corpse Transport (0x01-0x03)</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Automap &amp; World API</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#full-reveal-and-host-services">Full Reveal &amp; Host Services</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#monster-and-rarity-queries">Monster &amp; Corpse Queries</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#exits-waypoints-and-quest-goals">Exits &amp; Quest Goals</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#a-star-pathfinding">A* Pathfinding</a></li>
+      <li><a class="nav-sublink" href="./api-automap-and-world.html#overlay-primitives">Overlay Primitives</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>C2S Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-movement">Movement</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-skills-and-combat">Skills &amp; Combat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-items-and-inventory">Items &amp; Inventory</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-party-and-chat">Party &amp; Chat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-quests-and-waypoints">Quests &amp; Waypoints</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>S2C Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-world-and-rooms">World &amp; Rooms</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-monsters-and-units">Monsters &amp; Units</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-combat-skills-and-states">Combat, Skills &amp; States</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-items-and-equipment">Items &amp; Equipment</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-party-chat-and-quests">Party, Chat &amp; Quests</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Value Tables &amp; Enums</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#unit-types">Unit Types</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-actions">Item Actions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-flags">Item Flags</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-qualities">Item Qualities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-modes">Item Modes &amp; BodyLocs</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#monster-rarity">Monster Rarity</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#immunity-bits">Immunity Bits</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#capabilities">Capabilities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#classes-difficulties-and-editions">Classes, Difficulties &amp; Editions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#mod-protocol-codes">Mod Protocol Codes</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Showcase Mods &amp; Examples</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      </ul>
+      </details>
+      </nav>
+    </aside>
+    <main class="content">
+      <div class="topbar">
+        <span>Wasm ABI &amp; Mod Protocol &middot; Core Wasm ABI &amp; Host Imports</span>
+        <a class="raw-md-link" href="../api-wasm-abi.md" data-github-md="docs/mod-wiki/api-wasm-abi.md">View raw Markdown (.md)</a>
+      </div>
+      <article>
+<h1 id="core-wasm-abi--host-imports">Core Wasm ABI &amp; Host Imports</h1>
+<p>Tier 2 mods compile to portable Core WebAssembly (<code>wasm32-unknown-unknown</code>) executed inside <code>wasmi</code> with strict fuel metering and linear memory limits — no JIT or WASI runtime is required.</p>
+<h2 id="host-imports-module-d2r_host">Host Imports (Module <code>&quot;d2r_host&quot;</code>)<a class="heading-anchor" href="#host-imports-module-d2r_host" aria-label="Link to section">#</a></h2>
+<p>Verified against <code>d2-proto/crates/d2-mod/src/wasm_host.rs</code> (<strong>13 imports</strong>):</p>
+<div class="table-wrap"><table><thead><tr><th>#</th><th>Import Name</th><th>Wasm Signature</th><th>Behavior &amp; Return Codes</th></tr></thead><tbody><tr><td>1</td><td><code>register_hook</code></td><td><code>(name_ptr: i32, name_len: i32, phase: i32, priority: i32, callback_id: u32) -&gt; i64</code></td><td>Registers <code>callback_id</code> on any built-in or custom hook by UTF-8 string ID (<code>phase</code>: <code>0=Before, 1=Replace, 2=After</code>). Returns positive handle ID on success; <code>-1</code> invalid memory/UTF-8, <code>-2</code> invalid phase, <code>-3</code> runtime unavailable.</td></tr><tr><td>2</td><td><code>deregister_hook</code></td><td><code>(handle_id: i64) -&gt; i32</code></td><td>Removes a hook handle owned by this mod. Returns <code>1</code> if removed, <code>0</code> if not found or not owned.</td></tr><tr><td>3</td><td><code>log</code></td><td><code>(level: i32, ptr: i32, len: i32)</code></td><td>Writes a UTF-8 log message (<code>level</code>: <code>0=Error, 1=Warn, 2=Info, 3=Debug</code>; max 8192 bytes). Level <code>0</code> (<code>Error</code>) is surfaced in the in-game Mods panel diagnostics.</td></tr><tr><td>4</td><td><code>read_asset</code></td><td><code>(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -&gt; i32</code></td><td>Reads unhooked base game asset bytes by virtual <code>data/...</code> path. Pass <code>out_cap = 0</code> to query required length; else copies bytes and returns length (<code>-1</code> missing/unreadable, <code>-2</code> buffer too small, <code>-3</code> invalid memory/UTF-8).</td></tr><tr><td>5</td><td><code>dispatch_hook</code></td><td><code>(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -&gt; i32</code></td><td>Emits a custom inter-mod hook (<code>&quot;mod:&lt;namespace&gt;.&lt;event&gt;&quot;</code>) with UTF-8 JSON payload. Pass <code>out_cap = 0</code> to query mutated length; else writes bytes (<code>-1</code> invalid memory/UTF-8, <code>-2</code> buffer too small, <code>-3</code> memory write failed, <code>-4</code> non-custom hook ID, <code>-5</code> recursion depth &gt; 8).</td></tr><tr><td>6</td><td><code>send_mod_message</code></td><td><code>(target_kind: i32, target_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -&gt; i32</code></td><td>Sends an outbound <code>0xEC</code> <code>ModMessage</code> frame (max <code>16384</code> bytes). <code>target_kind</code>: <code>0=Player(target_id)</code>, <code>1=Broadcast</code>, <code>2=Server</code>. Passing <code>channel_id = 0</code> routes on this mod&#x27;s dynamically assigned channel. Returns <code>0</code> ok, <code>-1</code> bad memory/length, <code>-2</code> bad target/channel, <code>-3</code> no net sender, <code>-4</code> send failed.</td></tr><tr><td>7</td><td><code>get_mod_channel_id</code></td><td><code>() -&gt; i32</code></td><td>Returns this mod&#x27;s dynamically assigned non-zero session channel ID (<code>1..=65535</code>), or <code>0</code> if unassigned.</td></tr><tr><td>8</td><td><code>subscribe_packet</code></td><td><code>(dir: i32, opcode: u32) -&gt; i32</code></td><td>Dynamically sets a bit in this mod&#x27;s 256-bit opcode subscription mask during <code>d2r_mod_init()</code> (<code>dir</code>: <code>0=C2S, 1=S2C</code>, <code>opcode</code>: <code>0..=255</code>). Returns <code>0</code> ok, <code>-1</code> invalid arguments.</td></tr><tr><td>9</td><td><code>set_packet_output</code></td><td><code>(ptr: i32, len: i32) -&gt; i32</code></td><td>Stages mutated UTF-8 JSON packet bytes (max <code>65536</code> bytes) during <code>d2r_mod_on_packet</code> before returning <code>2</code> (<code>Modify</code>). Returns <code>0</code> ok, <code>-1</code> invalid memory/length.</td></tr><tr><td>10</td><td><code>send_packet</code></td><td><code>(target_kind: i32, target_id: u32, opcode: u32, json_ptr: i32, json_len: i32) -&gt; i32</code></td><td>Injects a structured D2GS packet JSON (max <code>65536</code> bytes) encoded through <code>d2-gs</code>&#x27;s official bit-aligned codec to <code>target_kind</code>/<code>target_id</code>. Returns <code>0</code> ok, <code>-1</code> bad memory/length, <code>-2</code> bad target/opcode, <code>-3</code> no net sender, <code>-4</code> encode/send failed.</td></tr><tr><td>11</td><td><code>query_monsters_and_corpses</code></td><td><code>(out_ptr: i32, out_cap: i32) -&gt; i32</code></td><td>Queries live authoritative monsters and corpses as a UTF-8 JSON array of <code>WorldUnitSnapshot</code>. Pass <code>out_cap = 0</code> to query length; else writes JSON (<code>-1</code> no bridge/query error, <code>-2</code> buffer too small, <code>-3</code> memory write error).</td></tr><tr><td>12</td><td><code>set_corpse_airborne</code></td><td><code>(unit_id: u32, airborne: i32) -&gt; i32</code></td><td>Marks (<code>airborne != 0</code>) or clears (<code>0</code>) the authoritative in-transport airborne flag on a dead monster corpse. Returns <code>1</code> updated, <code>0</code> not a dead monster corpse, <code>-2</code> no world bridge, <code>-3</code> bridge error.</td></tr><tr><td>13</td><td><code>land_corpse</code></td><td><code>(unit_id: u32, target_x: i32, target_y: i32) -&gt; i64</code></td><td>Snaps <code>(target_x, target_y)</code> to the nearest walkable tile, updates authoritative corpse coordinates, clears <code>airborne</code>, and returns packed <code>i64</code>: <code>&gt;= 0</code> encodes `((x &amp; 0x7FFF_FFFF) &lt;&lt; 32)</td><td>(y &amp; 0xFFFF_FFFF)<code>; </code>&lt; 0<code> error (</code>-1<code> not a corpse, </code>-2<code> no bridge, </code>-3` bridge error).</td></tr></tbody></table></div>
+<h2 id="guest-exports">Guest Exports<a class="heading-anchor" href="#guest-exports" aria-label="Link to section">#</a></h2>
+<p>Exported by the guest <code>.wasm</code> module and resolved by <code>d2-mod::wasm_host</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Export Name</th><th>Signature</th><th>Required</th><th>Purpose</th></tr></thead><tbody><tr><td><code>memory</code></td><td><code>linear memory</code></td><td>Yes</td><td>Guest linear memory (bounded by <code>WasmLimits.max_memory_bytes</code>).</td></tr><tr><td><code>d2r_mod_alloc</code></td><td><code>(len: i32) -&gt; i32</code></td><td>Yes</td><td>Allocates <code>len</code> bytes in guest linear memory for host-written UTF-8 JSON or binary payloads.</td></tr><tr><td><code>d2r_mod_dealloc</code></td><td><code>(ptr: i32, len: i32)</code></td><td>Optional</td><td>Releases host-allocated input/output buffers after each callback (<code>cleanup_fuel</code>).</td></tr><tr><td><code>d2r_mod_init</code></td><td><code>()</code></td><td>Yes</td><td>Called once when the mod is enabled (<code>init_fuel</code>). Register hooks and packet subscriptions here.</td></tr><tr><td><code>d2r_mod_shutdown</code></td><td><code>()</code></td><td>Optional</td><td>Called before disabling the mod and deregistering its hooks (<code>cleanup_fuel</code>).</td></tr><tr><td><code>d2r_mod_invoke</code></td><td><code>(callback_id: u32, payload_ptr: i32, payload_len: i32) -&gt; i64</code></td><td>Optional</td><td>Receives hook callbacks registered via <code>register_hook</code> (<code>fuel_per_call</code>). Returns packed <code>i64</code> flow/buffer verdict.</td></tr><tr><td><code>d2r_mod_on_net_message</code></td><td><code>(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -&gt; i32</code></td><td>Optional</td><td>Receives inbound <code>0xEC</code> mod-channel binary/JSON payloads routed to this mod&#x27;s channel (<code>&gt;= 0</code> ok, <code>&lt; 0</code> error).</td></tr><tr><td><code>d2r_mod_on_packet</code></td><td><code>(dir: i32, opcode: u32, peer_id: u32, json_ptr: i32, json_len: i32) -&gt; i32</code></td><td>Optional</td><td>Receives decoded D2GS packets (UTF-8 JSON) for subscribed opcodes. Returns <code>0</code> (<code>Allow</code>), <code>1</code> (<code>Block</code>), or <code>2</code> (<code>Modify</code>).</td></tr></tbody></table></div>
+<h2 id="verdicts-and-256-bit-opcode-masks">Verdicts and 256-Bit Opcode Masks<a class="heading-anchor" href="#verdicts-and-256-bit-opcode-masks" aria-label="Link to section">#</a></h2>
+<h3 id="d2r_mod_on_packet-verdict-codes-packetverdict"><code>d2r_mod_on_packet</code> Verdict Codes (<code>PacketVerdict</code>)<a class="heading-anchor" href="#d2r_mod_on_packet-verdict-codes-packetverdict" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Value</th><th>Variant</th><th>Behavior</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Allow</code></td><td>Forward/process the packet unchanged (zero re-deserialization on the Wasm boundary).</td></tr><tr><td><code>1</code></td><td><code>Block</code></td><td>Drop/suppress the packet completely.</td></tr><tr><td><code>2</code></td><td><code>Modify</code></td><td>Read mutated JSON staged via <code>set_packet_output</code>, validate via <code>d2-gs</code>, and re-encode wire bytes.</td></tr></tbody></table></div>
+<h3 id="d2r_mod_invoke-packed-i64-encoding"><code>d2r_mod_invoke</code> Packed <code>i64</code> Encoding<a class="heading-anchor" href="#d2r_mod_invoke-packed-i64-encoding" aria-label="Link to section">#</a></h3>
+<ul><li><code>0</code>: Payload unchanged, <code>HookFlow::Continue</code>.</li><li><code>-1</code>: Payload unchanged, <code>HookFlow::Cancel</code> (stops remaining callbacks on this hook).</li><li><code>&lt; -1</code>: Guest error code (isolated to this mod; logged and displayed in Mods panel diagnostics).</li><li><code>&gt; 0</code>: Mutated UTF-8 JSON buffer in guest linear memory:<ul><li>Upper 32 bits: <code>out_ptr</code> (<code>u32</code>)</li><li>Lower 32 bits: <code>(cancel_bit &lt;&lt; 31) | (out_len &amp; 0x7FFF_FFFF)</code></li></ul></li></ul>
+<h3 id="land_corpse-packed-i64-return"><code>land_corpse</code> Packed <code>i64</code> Return<a class="heading-anchor" href="#land_corpse-packed-i64-return" aria-label="Link to section">#</a></h3>
+<ul><li><code>&gt;= 0</code>: Landed walkable tile coordinate <code>(x, y)</code> where <code>x = (ret &gt;&gt; 32) &amp; 0x7FFF_FFFF</code> and <code>y = (ret &amp; 0xFFFF_FFFF) as i32</code>.</li><li><code>&lt; 0</code>: Error (<code>-1</code> not a dead monster corpse, <code>-2</code> no world bridge, <code>-3</code> bridge error).</li></ul>
+<h3 id="256-bit-atomicopcodemask-fast-path">256-Bit <code>AtomicOpcodeMask</code> Fast Path<a class="heading-anchor" href="#256-bit-atomicopcodemask-fast-path" aria-label="Link to section">#</a></h3>
+<p>Packet interception uses two lock-free 256-bit bitmasks (<code>[AtomicU64; 4]</code>, one for C2S and one for S2C):</p>
+<ul><li>Bit index for <code>opcode: u8</code>: word <code>opcode &gt;&gt; 6</code> (<code>0..=3</code>), bit <code>1u64 &lt;&lt; (opcode &amp; 63)</code>.</li><li><strong>Unsubscribed bit (<code>0</code>)</strong>: hot path skips JSON conversion and Wasm invocation completely (<code>~1 ns</code>).</li><li><strong>Subscribed bit (<code>1</code>)</strong>: host decodes the wire frame through <code>d2-gs</code>, passes UTF-8 JSON to <code>d2r_mod_on_packet</code>, and applies <code>Allow</code> / <code>Block</code> / <code>Modify</code>.</li><li>Subscriptions from <code>mod.toml</code> (<code>[hooks] c2s_opcodes</code> / <code>s2c_opcodes</code>) and dynamic <code>d2r_host.subscribe_packet(dir, opcode)</code> calls during <code>d2r_mod_init()</code> are merged via bitwise OR.</li></ul>
+<h2 id="execution-limits-and-sandboxing">Execution Limits and Sandboxing<a class="heading-anchor" href="#execution-limits-and-sandboxing" aria-label="Link to section">#</a></h2>
+<p>Parsed directly from <code>WasmLimits::default()</code> in <code>d2-proto/crates/d2-mod/src/wasm_host.rs</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Limit</th><th>Default Value</th><th>Description</th></tr></thead><tbody><tr><td><code>init_fuel</code></td><td><code>10,000,000</code></td><td>Fuel budget for module startup and <code>d2r_mod_init()</code></td></tr><tr><td><code>fuel_per_call</code></td><td><code>5,000,000</code></td><td>Fuel budget per <code>d2r_mod_invoke</code>, <code>d2r_mod_on_packet</code>, or <code>d2r_mod_on_net_message</code> call</td></tr><tr><td><code>cleanup_fuel</code></td><td><code>250,000</code></td><td>Fuel budget for <code>d2r_mod_shutdown()</code> and <code>d2r_mod_dealloc()</code></td></tr><tr><td><code>max_memory_bytes</code></td><td><code>16,777,216</code> (16 MiB)</td><td>Hard cap on guest linear memory growth</td></tr><tr><td><code>max_table_elements</code></td><td><code>10,000</code></td><td>Hard cap on Wasm function table elements</td></tr><tr><td><code>MAX_CUSTOM_DISPATCH_DEPTH</code></td><td><code>8</code></td><td>Maximum nested <code>d2r_host.dispatch_hook</code> recursion depth</td></tr><tr><td><code>MAX_MOD_MESSAGE_PAYLOAD</code></td><td><code>16,384</code> (16 KiB)</td><td>Maximum <code>0xEC</code> payload bytes</td></tr><tr><td><code>MAX_MOD_PACKET_JSON</code></td><td><code>65,536</code> (64 KiB)</td><td>Maximum UTF-8 JSON bytes for <code>set_packet_output</code> / <code>send_packet</code></td></tr></tbody></table></div>
+<h2 id="worldunitsnapshot-json-schema-query_monsters_and_corpses"><code>WorldUnitSnapshot</code> JSON Schema (<code>query_monsters_and_corpses</code>)<a class="heading-anchor" href="#worldunitsnapshot-json-schema-query_monsters_and_corpses" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th><th>Notes</th></tr></thead><tbody><tr><td><code>unit_id</code></td><td><code>u32</code></td><td><code>number</code></td><td>Live server unit GUID</td></tr><tr><td><code>class_id</code></td><td><code>u16</code></td><td><code>number</code></td><td>Monster class index (<code>monstats.txt</code> record ID)</td></tr><tr><td><code>x</code></td><td><code>i32</code></td><td><code>number</code></td><td>Authoritative world tile/subtile X coordinate</td></tr><tr><td><code>y</code></td><td><code>i32</code></td><td><code>number</code></td><td>Authoritative world tile/subtile Y coordinate</td></tr><tr><td><code>hp</code></td><td><code>i32</code></td><td><code>number</code></td><td>Current hit points (<code>0</code> when dead)</td></tr><tr><td><code>alive</code></td><td><code>bool</code></td><td><code>boolean</code></td><td><code>true</code> while living</td></tr><tr><td><code>is_corpse</code></td><td><code>bool</code></td><td><code>boolean</code></td><td><code>true</code> when dead and targetable as a corpse</td></tr><tr><td><code>airborne</code></td><td><code>bool</code></td><td><code>boolean</code></td><td><code>true</code> while in physics transport (blocks duplicate corpse skills)</td></tr><tr><td><code>rarity</code></td><td><code>u8</code></td><td><code>number</code></td><td><code>0=Normal, 1=Champion, 2=Unique, 3=SuperUnique, 4=Minion</code></td></tr></tbody></table></div>
+<h2 id="built-in-hook-catalog-d2-mod">Built-in Hook Catalog (<code>d2-mod</code>)<a class="heading-anchor" href="#built-in-hook-catalog-d2-mod" aria-label="Link to section">#</a></h2>
+<p>Any Wasm mod can hook these built-in event IDs with <code>register_hook(id, phase, priority, callback_id)</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Hook ID</th><th>Rust Marker</th><th>Payload Struct</th><th>Purpose</th></tr></thead><tbody><tr><td><code>asset.read_raw</code></td><td><code>AssetReadRaw</code></td><td><code>AssetReadRawPayload</code></td><td>Inspect or replace raw bytes of any loaded game asset or config file by virtual path.</td></tr><tr><td><code>asset.parse_json</code></td><td><code>AssetParseJson</code></td><td><code>AssetParseJsonPayload</code></td><td>Modify parsed JSON configuration, layout, entity, biome, or string files in code.</td></tr><tr><td><code>table.parse_tsv</code></td><td><code>TableParseTsv</code></td><td><code>TableParseTsvPayload</code></td><td>Modify parsed D2 Excel <code>.txt</code> tables (<code>weapons.txt</code>, <code>armor.txt</code>, <code>misc.txt</code>, <code>skills.txt</code>, etc.) in code.</td></tr><tr><td><code>localization.resolve</code></td><td><code>LocalizationResolve</code></td><td><code>LocalizationResolvePayload</code></td><td>Intercept or override resolved localization strings.</td></tr><tr><td><code>lifecycle.startup</code></td><td><code>LifecycleStartup</code></td><td><code>LifecycleStartupPayload</code></td><td>Fired once mod initialization finishes at client startup.</td></tr><tr><td><code>lifecycle.shutdown</code></td><td><code>LifecycleShutdown</code></td><td><code>LifecycleShutdownPayload</code></td><td>Fired before client shutdown tears down active mods.</td></tr><tr><td><code>lifecycle.world_enter</code></td><td><code>LifecycleWorldEnter</code></td><td><code>LifecycleWorldEnterPayload</code></td><td>Fired when entering a game world / area.</td></tr><tr><td><code>lifecycle.world_leave</code></td><td><code>LifecycleWorldLeave</code></td><td><code>LifecycleWorldLeavePayload</code></td><td>Fired when leaving a game world / area.</td></tr><tr><td><code>lifecycle.frame_tick</code></td><td><code>LifecycleFrameTick</code></td><td><code>LifecycleFrameTickPayload</code></td><td>Fired once per frame tick (use sparingly in Wasm mods due to per-frame cost).</td></tr><tr><td><code>item.tooltip_build</code></td><td><code>ItemTooltipBuild</code></td><td><code>ItemTooltipBuildPayload</code></td><td>Inspect, append, or rewrite item tooltip lines.</td></tr><tr><td><code>loot.evaluate</code></td><td><code>LootEvaluate</code></td><td><code>LootEvaluatePayload</code></td><td>Inspect or override loot filter visibility, highlight color, and drop sound cue.</td></tr><tr><td><code>shader.resolve_wgsl</code></td><td><code>ShaderResolveWgsl</code></td><td><code>ShaderResolveWgslPayload</code></td><td>Supply or override WGSL source for named shader slots.</td></tr></tbody></table></div>
+<p>In addition to the built-in catalog above, <code>d2r-client</code> exposes <a href="./api-automap-and-world.html"><code>automap.overlay</code></a> and <code>d2-server</code> exposes five authoritative gameplay hooks (<code>server.drop.roll</code>, <code>server.combat.hit</code>, <code>server.unit.killed</code>, <code>server.skill.cast</code>, <code>server.cube.transmute</code>).</p>
+<h2 id="raw-c-layer-1-example-clang---targetwasm32">Raw C Layer 1 Example (<code>clang --target=wasm32</code>)<a class="heading-anchor" href="#raw-c-layer-1-example-clang---targetwasm32" aria-label="Link to section">#</a></h2>
+<div class="code-block"><span class="code-lang">c</span><pre><code class="lang-c"><span class="tok-kw">#include &lt;stdint.h&gt;</span>
+
+__attribute__((import_module(<span class="tok-str">&quot;d2r_host&quot;</span>), import_name(<span class="tok-str">&quot;subscribe_packet&quot;</span>)))
+<span class="tok-kw">extern</span> <span class="tok-kw">int32_t</span> d2r_subscribe_packet(<span class="tok-kw">int32_t</span> dir, <span class="tok-kw">uint32_t</span> opcode);
+
+__attribute__((import_module(<span class="tok-str">&quot;d2r_host&quot;</span>), import_name(<span class="tok-str">&quot;set_packet_output&quot;</span>)))
+<span class="tok-kw">extern</span> <span class="tok-kw">int32_t</span> d2r_set_packet_output(<span class="tok-kw">int32_t</span> ptr, <span class="tok-kw">int32_t</span> len);
+
+<span class="tok-kw">void</span> d2r_mod_init(<span class="tok-kw">void</span>) {
+    d2r_subscribe_packet(<span class="tok-num">0</span> <span class="tok-com">/* C2S */</span>, <span class="tok-num">0x01</span> <span class="tok-com">/* Walk */</span>);
+}
+
+<span class="tok-kw">int32_t</span> d2r_mod_on_packet(<span class="tok-kw">int32_t</span> dir, <span class="tok-kw">uint32_t</span> opcode, <span class="tok-kw">uint32_t</span> peer_id,
+                          <span class="tok-kw">int32_t</span> json_ptr, <span class="tok-kw">int32_t</span> json_len) {
+    <span class="tok-kw">if</span> (dir == <span class="tok-num">0</span> &amp;&amp; opcode == <span class="tok-num">0x01</span>) {
+        <span class="tok-kw">const</span> <span class="tok-kw">char</span> mutated[] = <span class="tok-str">&quot;{\&quot;Move\&quot;:{\&quot;Walk\&quot;:{\&quot;x\&quot;:1200,\&quot;y\&quot;:3400}}}&quot;</span>;
+        d2r_set_packet_output((<span class="tok-kw">int32_t</span>)(<span class="tok-kw">uintptr_t</span>)mutated, (<span class="tok-kw">int32_t</span>)(<span class="tok-kw">sizeof</span>(mutated) - <span class="tok-num">1</span>));
+        <span class="tok-kw">return</span> <span class="tok-num">2</span>; <span class="tok-com">// PacketVerdict::Modify</span>
+    }
+    <span class="tok-kw">return</span> <span class="tok-num">0</span>; <span class="tok-com">// PacketVerdict::Allow</span>
+}</code></pre></div>
+      </article>
+      <footer class="footer">
+        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <a href="../api-wasm-abi.md" data-github-md="docs/mod-wiki/api-wasm-abi.md">View raw Markdown (.md)</a>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/search-index.js"></script>
+  <script src="./assets/wiki.js"></script>
+</body>
+</html>

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Automap, World &amp; Pathfinding API - D2R Mod Wiki</title>
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <a class="brand-title" href="./index.html">D2R Mod Wiki</a>
+        <button id="theme-toggle" class="theme-btn" type="button" title="Toggle theme">Light</button>
+      </div>
+      <div class="search-wrap">
+        <input id="wiki-search" class="search-input" type="search" placeholder="Search opcodes, callbacks, enums... (/)" autocomplete="off" aria-label="Search Mod Wiki">
+        <div id="wiki-search-results" class="search-results" role="listbox"></div>
+      </div>
+      <nav class="nav-tree" aria-label="Wiki Navigation">
+      <details class="nav-cat">
+      <summary>Getting Started</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./index.html#at-a-glance">Overview</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-3-tier-mod-system">3-Tier Architecture</a></li>
+      <li><a class="nav-sublink" href="./index.html#architecture-2-layer-wasm-mod-model">2-Layer Wasm Model</a></li>
+      <li><a class="nav-sublink" href="./index.html#quickstart-minimal-wasm-mod-package">Quickstart</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Wasm ABI &amp; Mod Protocol</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
+      <li><a class="nav-sublink" href="./api-mod-protocol.html#corpse-transport-walkthrough">Corpse Transport (0x01-0x03)</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat active-cat" open>
+      <summary>Automap &amp; World API</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink active-page" href="./api-automap-and-world.html#full-reveal-and-host-services">Full Reveal &amp; Host Services</a></li>
+      <li><a class="nav-sublink active-page" href="./api-automap-and-world.html#monster-and-rarity-queries">Monster &amp; Corpse Queries</a></li>
+      <li><a class="nav-sublink active-page" href="./api-automap-and-world.html#exits-waypoints-and-quest-goals">Exits &amp; Quest Goals</a></li>
+      <li><a class="nav-sublink active-page" href="./api-automap-and-world.html#a-star-pathfinding">A* Pathfinding</a></li>
+      <li><a class="nav-sublink active-page" href="./api-automap-and-world.html#overlay-primitives">Overlay Primitives</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>C2S Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-movement">Movement</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-skills-and-combat">Skills &amp; Combat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-items-and-inventory">Items &amp; Inventory</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-party-and-chat">Party &amp; Chat</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-quests-and-waypoints">Quests &amp; Waypoints</a></li>
+      <li><a class="nav-sublink" href="./opcodes-c2s.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>S2C Opcodes &amp; Callbacks</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-world-and-rooms">World &amp; Rooms</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-monsters-and-units">Monsters &amp; Units</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-combat-skills-and-states">Combat, Skills &amp; States</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-items-and-equipment">Items &amp; Equipment</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-npc-vendor-and-trade">NPC, Vendor &amp; Trade</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-party-chat-and-quests">Party, Chat &amp; Quests</a></li>
+      <li><a class="nav-sublink" href="./opcodes-s2c.html#subsystem-d2r-34-native">Session &amp; D2R 3.4 Native</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Value Tables &amp; Enums</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#unit-types">Unit Types</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-actions">Item Actions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-flags">Item Flags</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-qualities">Item Qualities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#item-modes">Item Modes &amp; BodyLocs</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#monster-rarity">Monster Rarity</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#immunity-bits">Immunity Bits</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#capabilities">Capabilities</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#classes-difficulties-and-editions">Classes, Difficulties &amp; Editions</a></li>
+      <li><a class="nav-sublink" href="./value-tables-and-enums.html#mod-protocol-codes">Mod Protocol Codes</a></li>
+      </ul>
+      </details>
+      <details class="nav-cat">
+      <summary>Showcase Mods &amp; Examples</summary>
+      <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      </ul>
+      </details>
+      </nav>
+    </aside>
+    <main class="content">
+      <div class="topbar">
+        <span>Automap &amp; World API &middot; Automap, World &amp; Pathfinding API</span>
+        <a class="raw-md-link" href="../api-automap-and-world.md" data-github-md="docs/mod-wiki/api-automap-and-world.md">View raw Markdown (.md)</a>
+      </div>
+      <article>
+<h1 id="automap-world--pathfinding-api">Automap, World &amp; Pathfinding API</h1>
+<p>The generic client automap bridge (<code>src/ui/automap_wasm_bridge.rs</code> and <code>src/ui/automap_overlay_draw.rs</code>) lets any Tier 2 WebAssembly or Tier 3 native mod request full level reveal, query live monsters and DRLG objectives, compute walkable collision-grid A* paths, and emit custom vector overlay geometry across Full Screen, Mini Map Left, and Mini Map Right.</p>
+<blockquote><p>When no mod hooks <code>automap.overlay</code>, dispatch short-circuits on a single atomic check with zero overhead. Disabling a mod immediately clears full-reveal and custom overlays on the next frame.</p></blockquote>
+<h2 id="full-reveal-and-host-services">Full Reveal and Host Services<a class="heading-anchor" href="#full-reveal-and-host-services" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Constant</th><th>Hook / Service ID</th><th>Direction</th><th>Purpose</th></tr></thead><tbody><tr><td><code>HOOK_AUTOMAP_OVERLAY</code></td><td><code>automap.overlay</code></td><td>Host -&gt; Mod (<code>register_hook</code>)</td><td>Supplies live world/monster/objective snapshot and collects <code>reveal_map</code> + overlay primitives</td></tr><tr><td><code>SERVICE_FIND_PATH</code></td><td><code>mod:automap.find_path</code></td><td>Mod -&gt; Host (<code>dispatch_hook</code>)</td><td>8-directional A* over <code>CollisionGrid</code> (with room-graph BFS fallback)</td></tr><tr><td><code>SERVICE_QUERY_WORLD</code></td><td><code>mod:automap.query_world</code></td><td>Mod -&gt; Host (<code>dispatch_hook</code>)</td><td>Returns the full current <code>AutomapOverlayPayload</code> snapshot</td></tr><tr><td><code>SERVICE_QUERY_MONSTERS</code></td><td><code>mod:automap.query_monsters</code></td><td>Mod -&gt; Host (<code>dispatch_hook</code>)</td><td>Returns <code>level_id</code> and all live <code>AutomapMonster</code> entries with rarity tiers</td></tr><tr><td><code>SERVICE_QUERY_OBJECTIVES</code></td><td><code>mod:automap.query_objectives</code></td><td>Mod -&gt; Host (<code>dispatch_hook</code>)</td><td>Returns <code>exits</code>, <code>waypoints</code>, and <code>quest_goals</code> in plan-local HD coordinates</td></tr></tbody></table></div>
+<h3 id="automapoverlaypayload-schema"><code>AutomapOverlayPayload</code> Schema<a class="heading-anchor" href="#automapoverlaypayload-schema" aria-label="Link to section">#</a></h3>
+<p>All spatial coordinates are <strong>plan-local HD units</strong> (matching the automap WGSL projection).</p>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th><th>Role</th></tr></thead><tbody><tr><td><code>level_id</code></td><td><code>u32</code></td><td><code>number</code></td><td>Input: active level ID (<code>1..=136</code>)</td></tr><tr><td><code>level_name</code></td><td><code>String</code></td><td><code>string</code></td><td>Input: human-readable area name</td></tr><tr><td><code>act</code></td><td><code>u8</code></td><td><code>number</code></td><td>Input: active act index</td></tr><tr><td><code>hero_x</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Input: local hero X in plan-local HD units</td></tr><tr><td><code>hero_y</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Input: local hero Y in plan-local HD units</td></tr><tr><td><code>monsters</code></td><td><code>Vec&lt;AutomapMonster&gt;</code></td><td><code>AutomapMonster[]</code></td><td>Input: live hostile monsters (<code>AutomapMonster[]</code>)</td></tr><tr><td><code>exits</code></td><td><code>Vec&lt;AutomapExit&gt;</code></td><td><code>AutomapExit[]</code></td><td>Input: level warps and outdoor transitions (<code>AutomapExit[]</code>)</td></tr><tr><td><code>waypoints</code></td><td><code>Vec&lt;AutomapWaypoint&gt;</code></td><td><code>AutomapWaypoint[]</code></td><td>Input: discovered waypoints (<code>AutomapWaypoint[]</code>)</td></tr><tr><td><code>quest_goals</code></td><td><code>Vec&lt;AutomapQuestGoal&gt;</code></td><td><code>AutomapQuestGoal[]</code></td><td>Input: DRLG quest landmarks (<code>AutomapQuestGoal[]</code>)</td></tr><tr><td><code>reveal_map</code></td><td><code>bool</code></td><td><code>boolean</code></td><td>Output: set <code>true</code> to reveal the full level automap</td></tr><tr><td><code>crosses</code></td><td><code>Vec&lt;OverlayCross&gt;</code></td><td><code>OverlayCross[]</code></td><td>Output: color-coded cross primitives (<code>OverlayCross[]</code>)</td></tr><tr><td><code>arrows</code></td><td><code>Vec&lt;OverlayArrow&gt;</code></td><td><code>OverlayArrow[]</code></td><td>Output: directional arrows clamped to clip rect (<code>OverlayArrow[]</code>)</td></tr><tr><td><code>polylines</code></td><td><code>Vec&lt;OverlayPolyline&gt;</code></td><td><code>OverlayPolyline[]</code></td><td>Output: walkable path lines (<code>OverlayPolyline[]</code>)</td></tr><tr><td><code>markers</code></td><td><code>Vec&lt;OverlayMarker&gt;</code></td><td><code>OverlayMarker[]</code></td><td>Output: labeled geometric markers (<code>OverlayMarker[]</code>)</td></tr></tbody></table></div>
+<h2 id="monster-and-rarity-queries">Monster and Rarity Queries<a class="heading-anchor" href="#monster-and-rarity-queries" aria-label="Link to section">#</a></h2>
+<p>Live monsters are supplied in <code>AutomapOverlayPayload.monsters</code> and on-demand via <code>mod:automap.query_monsters</code> (client-side), while server-side mods query live monsters and corpses via <a href="./api-wasm-abi.html#worldunitsnapshot-json-schema-query_monsters_and_corpses"><code>d2r_host.query_monsters_and_corpses</code></a>.</p>
+<h3 id="automapmonster-fields"><code>AutomapMonster</code> Fields<a class="heading-anchor" href="#automapmonster-fields" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>id</code></td><td><code>u32</code></td><td><code>number</code></td></tr><tr><td><code>class_id</code></td><td><code>u16</code></td><td><code>number</code></td></tr><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>rarity</code></td><td><code>MonsterRarity</code></td><td><code>MonsterRarity</code></td></tr><tr><td><code>alive</code></td><td><code>bool</code></td><td><code>boolean</code></td></tr><tr><td><code>name</code></td><td><code>String</code></td><td><code>string</code></td></tr></tbody></table></div>
+<h3 id="6-tier-monsterrarity-classification">6-Tier <code>MonsterRarity</code> Classification<a class="heading-anchor" href="#6-tier-monsterrarity-classification" aria-label="Link to section">#</a></h3>
+<p>Serialized as <code>snake_case</code> strings in <code>AutomapMonster.rarity</code> (<code>src/ui/automap_wasm_bridge.rs</code>):</p>
+<div class="table-wrap"><table><thead><tr><th>Tier</th><th>Rust Variant</th><th>JSON String</th></tr></thead><tbody><tr><td>0</td><td><code>Normal</code></td><td><code>&quot;normal&quot;</code></td></tr><tr><td>1</td><td><code>Minion</code></td><td><code>&quot;minion&quot;</code></td></tr><tr><td>2</td><td><code>Champion</code></td><td><code>&quot;champion&quot;</code></td></tr><tr><td>3</td><td><code>Unique</code></td><td><code>&quot;unique&quot;</code></td></tr><tr><td>4</td><td><code>SuperUnique</code></td><td><code>&quot;super_unique&quot;</code></td></tr><tr><td>5</td><td><code>Boss</code></td><td><code>&quot;boss&quot;</code></td></tr></tbody></table></div>
+<h3 id="canonical-boss-class-ids-is_boss_monster_class">Canonical Boss Class IDs (<code>is_boss_monster_class</code>)<a class="heading-anchor" href="#canonical-boss-class-ids-is_boss_monster_class" aria-label="Link to section">#</a></h3>
+<p>Monsters matching these class IDs are always promoted to <code>&quot;boss&quot;</code>:</p>
+<div class="table-wrap"><table><thead><tr><th>Class ID(s)</th><th>Boss / Group</th></tr></thead><tbody><tr><td><code>156</code></td><td>Andariel</td></tr><tr><td><code>211</code></td><td>Duriel</td></tr><tr><td><code>229</code></td><td>Radament</td></tr><tr><td><code>242</code></td><td>Mephisto</td></tr><tr><td><code>243</code></td><td>Diablo</td></tr><tr><td><code>250</code></td><td>The Summoner</td></tr><tr><td><code>256</code></td><td>Izual</td></tr><tr><td><code>267</code></td><td>Blood Raven</td></tr><tr><td><code>365</code></td><td>Griswold</td></tr><tr><td><code>409</code></td><td>Hephasto the Armorer</td></tr><tr><td><code>526</code></td><td>Nihlathak</td></tr><tr><td><code>540..=542</code></td><td>Korlic / Madawc / Talic (Ancients)</td></tr><tr><td><code>544</code></td><td>Baal (Throne)</td></tr><tr><td><code>545</code></td><td>Baal (Chamber)</td></tr><tr><td><code>570</code></td><td>Baal Clone</td></tr><tr><td><code>704..=709</code></td><td>Pandemonium Uber bosses</td></tr></tbody></table></div>
+<h2 id="exits-waypoints-and-quest-goals">Exits, Waypoints and Quest Goals<a class="heading-anchor" href="#exits-waypoints-and-quest-goals" aria-label="Link to section">#</a></h2>
+<p>Extracted from the active <code>AutomapGrid</code> / <code>MapPlan</code> and exposed both in <code>automap.overlay</code> and on-demand via <code>mod:automap.query_objectives</code>:</p>
+<h3 id="automapexit"><code>AutomapExit</code><a class="heading-anchor" href="#automapexit" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>target_level_id</code></td><td><code>u32</code></td><td><code>number</code></td></tr><tr><td><code>name</code></td><td><code>String</code></td><td><code>string</code></td></tr><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr></tbody></table></div>
+<h3 id="automapwaypoint"><code>AutomapWaypoint</code><a class="heading-anchor" href="#automapwaypoint" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>String</code></td><td><code>string</code></td></tr><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr></tbody></table></div>
+<h3 id="automapquestgoal"><code>AutomapQuestGoal</code><a class="heading-anchor" href="#automapquestgoal" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>quest</code></td><td><code>String</code></td><td><code>string</code></td></tr><tr><td><code>name</code></td><td><code>String</code></td><td><code>string</code></td></tr><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr></tbody></table></div>
+<h2 id="a-star-pathfinding">A-Star Pathfinding<a class="heading-anchor" href="#a-star-pathfinding" aria-label="Link to section">#</a></h2>
+<p>Mods invoke <code>d2r_host.dispatch_hook(&quot;mod:automap.find_path&quot;, json)</code> synchronously during <code>automap.overlay</code>. The host runs 8-directional octile A* over <code>CollisionGrid</code> (blocking flags <code>0x0001 | 0x0008 | 0x1000</code> while keeping doors <code>0x0800</code> traversable for route planning, with adaptive stride 1/2/3 and corner-cut prevention) and falls back to room-graph BFS over <code>AutomapGrid</code> when static collision is not yet resident.</p>
+<h3 id="findpathpayload-schema"><code>FindPathPayload</code> Schema<a class="heading-anchor" href="#findpathpayload-schema" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th><th>Direction</th></tr></thead><tbody><tr><td><code>from_x</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Request (start X in HD units)</td></tr><tr><td><code>from_y</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Request (start Y in HD units)</td></tr><tr><td><code>to_x</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Request (goal X in HD units)</td></tr><tr><td><code>to_y</code></td><td><code>f32</code></td><td><code>f32</code></td><td>Request (goal Y in HD units)</td></tr><tr><td><code>max_nodes</code></td><td><code>Option&lt;u32&gt;</code></td><td><code>Option&lt;u32&gt;</code></td><td>Request (optional A* expansion budget; default <code>16_384</code>, clamped <code>256..=65_536</code>)</td></tr><tr><td><code>ok</code></td><td><code>bool</code></td><td><code>boolean</code></td><td>Response (<code>true</code> when <code>points.len() &gt;= 2</code>)</td></tr><tr><td><code>points</code></td><td><code>Vec&lt;[f32; 2]&gt;</code></td><td><code>Vec&lt;[f32; 2]&gt;</code></td><td>Response (simplified walkable polyline <code>[[x, y], ...]</code> in HD units)</td></tr></tbody></table></div>
+<h2 id="overlay-primitives">Overlay Primitives<a class="heading-anchor" href="#overlay-primitives" aria-label="Link to section">#</a></h2>
+<p>Defined in <code>src/ui/automap_overlay_draw.rs</code>. Overlay vertices are capped at <code>24_576</code> per frame and rendered in strict z-order: polylines first, then crosses, arrows, and markers with projected screen-space labels.</p>
+<h3 id="overlaycross"><code>OverlayCross</code><a class="heading-anchor" href="#overlaycross" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>size_px</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>rgba</code></td><td><code>[u8; 4]</code></td><td><code>[u8; 4]</code></td></tr></tbody></table></div>
+<h3 id="overlayarrow"><code>OverlayArrow</code><a class="heading-anchor" href="#overlayarrow" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>from_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>from_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>to_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>to_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>rgba</code></td><td><code>[u8; 4]</code></td><td><code>[u8; 4]</code></td></tr><tr><td><code>label</code></td><td><code>Option&lt;String&gt;</code></td><td><code>Option&lt;String&gt;</code></td></tr></tbody></table></div>
+<h3 id="overlaypolyline"><code>OverlayPolyline</code><a class="heading-anchor" href="#overlaypolyline" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>points</code></td><td><code>Vec&lt;[f32; 2]&gt;</code></td><td><code>Vec&lt;[f32; 2]&gt;</code></td></tr><tr><td><code>rgba</code></td><td><code>[u8; 4]</code></td><td><code>[u8; 4]</code></td></tr><tr><td><code>width_px</code></td><td><code>f32</code></td><td><code>f32</code></td></tr></tbody></table></div>
+<h3 id="overlaymarker"><code>OverlayMarker</code><a class="heading-anchor" href="#overlaymarker" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Field</th><th>Rust Type</th><th>TypeScript Type</th></tr></thead><tbody><tr><td><code>world_x</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>world_y</code></td><td><code>f32</code></td><td><code>f32</code></td></tr><tr><td><code>shape</code></td><td><code>MarkerShape</code></td><td><code>MarkerShape</code></td></tr><tr><td><code>rgba</code></td><td><code>[u8; 4]</code></td><td><code>[u8; 4]</code></td></tr><tr><td><code>label</code></td><td><code>Option&lt;String&gt;</code></td><td><code>Option&lt;String&gt;</code></td></tr></tbody></table></div>
+<h3 id="markershape-values-snake_case"><code>MarkerShape</code> Values (<code>snake_case</code>)<a class="heading-anchor" href="#markershape-values-snake_case" aria-label="Link to section">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Rust Variant</th><th>JSON String</th></tr></thead><tbody><tr><td><code>Dot</code></td><td><code>&quot;dot&quot;</code></td></tr><tr><td><code>Diamond</code></td><td><code>&quot;diamond&quot;</code></td></tr><tr><td><code>Square</code></td><td><code>&quot;square&quot;</code></td></tr><tr><td><code>Ring</code></td><td><code>&quot;ring&quot;</code></td></tr><tr><td><code>Star</code></td><td><code>&quot;star&quot;</code></td></tr><tr><td><code>Cross</code></td><td><code>&quot;cross&quot;</code></td></tr></tbody></table></div>
+<h2 id="walkthrough-modsmaphack-tier-2-wasm-showcase">Walkthrough: <code>mods/maphack/</code> Tier 2 Wasm Showcase<a class="heading-anchor" href="#walkthrough-modsmaphack-tier-2-wasm-showcase" aria-label="Link to section">#</a></h2>
+<p><code>mods/maphack/</code> is a zero-dependency Core WebAssembly mod (<code>mods/maphack/src/lib.rs</code> compiled to <code>mods/maphack/client.wasm</code>) built entirely on the generic API above:</p>
+<ol><li>In <code>d2r_mod_init()</code>, calls <code>d2r_host.register_hook(&quot;automap.overlay&quot;, 2 /* After */, 0, 1)</code>.</li><li>On every <code>d2r_mod_invoke(1, ...)</code>, parses <code>AutomapOverlayPayload</code> with a tiny zero-dependency JSON scanner and sets <code>reveal_map: true</code>.</li><li>Emits rarity-colored crosses for every living monster plus labeled <code>star</code>/<code>diamond</code> badges for Bosses and SuperUniques:</li></ol>
+<div class="table-wrap"><table><thead><tr><th>Rarity</th><th>RGBA Color</th><th>Cross Size</th><th>Marker Badge</th></tr></thead><tbody><tr><td><code>boss</code></td><td><code>[255, 45, 210, 255]</code></td><td><code>14.5 px</code></td><td><code>star</code></td></tr><tr><td><code>super_unique</code></td><td><code>[235, 85, 255, 255]</code></td><td><code>12.5 px</code></td><td><code>diamond</code></td></tr><tr><td><code>unique</code></td><td><code>[255, 215, 45, 255]</code></td><td><code>11.0 px</code></td><td><code>-</code></td></tr><tr><td><code>champion</code></td><td><code>[75, 165, 255, 248]</code></td><td><code>9.5 px</code></td><td><code>-</code></td></tr><tr><td><code>minion</code></td><td><code>[245, 140, 45, 230]</code></td><td><code>7.5 px</code></td><td><code>-</code></td></tr><tr><td><code>normal</code></td><td><code>[220, 50, 50, 220]</code></td><td><code>6.5 px</code></td><td><code>-</code></td></tr></tbody></table></div>
+<ol><li>Queries <code>mod:automap.find_path</code> synchronously for up to 4 quest goals (gold diamond), 6 level exits (cyan square), and 2 waypoints (green ring), emitting directional arrows, markers, and walkable polylines.</li></ol>
+<p>See <a href="./showcase-mods.html#maphack">Showcase Mods</a> for manifest settings and build commands.</p>
+      </article>
+      <footer class="footer">
+        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <a href="../api-automap-and-world.md" data-github-md="docs/mod-wiki/api-automap-and-world.md">View raw Markdown (.md)</a>
+      </footer>
+    </main>
+  </div>
+  <script src="./assets/search-index.js"></script>
+  <script src="./assets/wiki.js"></script>
+</body>
+</html>
