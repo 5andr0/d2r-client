@@ -3954,6 +3954,15 @@ impl Network {
         // and blade counts depend on it.
         #[cfg(feature = "world")]
         d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), crate::casts::exact_level(&world.skills, planned.skill));
+        // Echoing Strike (388) calc5 scales projectile count from Mirrored Blades (392) hard points.
+        #[cfg(feature = "world")]
+        if planned.skill == 388 {
+            let mb_hard = world.skills.skill(392).and_then(|s| match s.hard {
+                d2_gs::skill_packets::HardRank::Known(r) => Some(r),
+                _ => None,
+            });
+            d2r_render::world_frame::note_local_skill_level(392, mb_hard);
+        }
         // Pass the typed target so Enchant swirls appear on the selected mercenary or ally.
         #[cfg(feature = "world")]
         if planned.skill == 52 {
