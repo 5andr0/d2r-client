@@ -15,7 +15,8 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate_release as ci
 import component_inventory
-from test_component_inventory import ComponentFixture, GATEWAY_REV, pe, write
+from test_component_inventory import (ComponentFixture, GATEWAY_REV, pe, synthetic_classic_save,
+                                      synthetic_d2r_save, write)
 from test_licence_inventory import LINKED_FORKS, changed_fork, install_reviewed_inputs
 
 VERSION = "1.2.3-rc.1+build.03"
@@ -52,17 +53,19 @@ class ReleaseTests(ComponentFixture, unittest.TestCase):
         for key in ("D2R_GATE_PROFILE", "D2R_GPU_RUN_PY"):
             Path(self.env[key]).touch()
         self.saves = runner / "saves"
-        self.pins = {}
+        classic_pins = {}
+        d2r_pins = {}
         for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot")):
-            data = bytearray(800)
-            struct.pack_into("<III", data, 0, 0xaa55aa55, 96, len(data))
-            data[20:20 + len(name)] = name.encode()
-            data[36], data[40], data[43] = 0x20, i, 99
-            struct.pack_into("<I", data, 12, ci.package.save_checksum(data))
-            write(self.saves / f"{name}.d2s", data)
-            self.pins[f"{name}.d2s"] = sha(data)
-        self.enterContext(patch.object(ci.roster, "SAVE_SHA256", self.pins))
-        self.packaged_pins = {f"1.14d-saves/{name}": digest for name, digest in self.pins.items()}
+            data = synthetic_classic_save(name, i)
+            write(self.saves / ci.roster.CLASSIC_DIR / f"{name}.d2s", data)
+            classic_pins[f"{name}.d2s"] = sha(data)
+        for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "MosaicSin", "TestWarlock")):
+            data = synthetic_d2r_save(name, i)
+            write(self.saves / ci.roster.D2R_DIR / f"{name}.d2s", data)
+            d2r_pins[f"{name}.d2s"] = sha(data)
+        self.enterContext(patch.object(ci.roster, "CLASSIC_SAVE_SHA256", classic_pins))
+        self.enterContext(patch.object(ci.roster, "D2R_SAVE_SHA256", d2r_pins))
+        self.packaged_pins = ci.roster.archive_hashes()
         repos = {"d2r-client": {"head": CLIENT, "pin": None}}
         for i, name in enumerate(sorted(ci.REPOS - repos.keys()), 1):
             repos[name] = {"head": str(i) * 40, "pin": str(i) * 40, "pin_matches": True}
@@ -281,23 +284,23 @@ class ReleaseTests(ComponentFixture, unittest.TestCase):
         self.run.assert_not_called()
 
     def test_unreviewed_saves_refused_before_gpu(self):
-        hero = self.saves / "Hero.d2s"
+        hero = self.saves / ci.roster.CLASSIC_DIR / "Hero.d2s"
         original = hero.read_bytes()
         for name in ("Renamed", "Hero"):
             with self.subTest(name=name):
                 hero.unlink()
-                path = self.saves / f"{name}.d2s"
+                path = self.saves / ci.roster.CLASSIC_DIR / f"{name}.d2s"
                 write(path, changed_save(original, name))
                 # Both substitutions have valid header, filename, class and checksum.
-                self.assertEqual(len(ci.package.save_entries(self.saves)), 7)
+                self.assertEqual(len(ci.package.save_entries(self.saves)), 15)
                 with self.assertRaisesRegex(ci.Refused, "^Invalid or unreviewed release roster$"):
                     ci.release(self.root)
                 path.unlink()
                 write(hero, original)
-        write(self.saves / "Extra.d2s", original)
+        write(self.saves / ci.roster.CLASSIC_DIR / "Extra.d2s", original)
         with self.assertRaisesRegex(ci.Refused, "roster"):
             ci.release(self.root)
-        (self.saves / "Extra.d2s").unlink()
+        (self.saves / ci.roster.CLASSIC_DIR / "Extra.d2s").unlink()
         hero.unlink()
         with self.assertRaisesRegex(ci.Refused, "roster"):
             ci.release(self.root)
@@ -305,7 +308,7 @@ class ReleaseTests(ComponentFixture, unittest.TestCase):
         self.assertFalse(self.dist.exists())
 
     def test_rechecksummed_zip_substitution_with_matching_metadata(self):
-        changed = changed_save((self.saves / "Hero.d2s").read_bytes())
+        changed = changed_save((self.saves / ci.roster.CLASSIC_DIR / "Hero.d2s").read_bytes())
         self.wrong_zip = {"1.14d-saves/Hero.d2s": changed}
         self.change_build = lambda data: json.dumps(json.loads(data) | {
             "save_sha256": self.packaged_pins | {"1.14d-saves/Hero.d2s": sha(changed)}})
@@ -711,8 +714,8 @@ class ReceiptTests(unittest.TestCase):
                 return ci.package_receipt(archive, VERSION, sources, 9)
 
             # Historical flat pins remain valid input evidence, never a hosted sidecar layout.
-            flat = ci.roster.SAVE_SHA256
-            pins = {f"1.14d-saves/{name}": digest for name, digest in flat.items()}
+            flat = ci.roster.CLASSIC_SAVE_SHA256 | ci.roster.D2R_SAVE_SHA256
+            pins = ci.roster.archive_hashes()
             self.assertEqual(read({"save_sha256": pins}), (1, sha(b"x")))
             with self.assertRaisesRegex(ci.Refused, "sidecar"):
                 read({})

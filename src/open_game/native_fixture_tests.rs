@@ -431,3 +431,53 @@ fn installed_native_harness_fixtures_roundtrip() {
         );
     }
 }
+
+#[test]
+fn test_saves_offline_roster_roundtrips_without_game_files() {
+    let classic = d2r_test_saves::generate_classic_roster().expect("generate 7 classic v96 saves");
+    assert_eq!(classic.len(), 7);
+    for save in &classic {
+        assert_eq!(save.version, 96);
+        assert!((765..0x2000).contains(&save.bytes.len()));
+        let parsed = d2_save::character::read(&save.bytes, &d2r_test_saves::tables::ClassicTables)
+            .expect("classic save readback");
+        assert_eq!(parsed.header.level, 99);
+        assert_eq!(parsed.skills, vec![20u8; 30]);
+    }
+
+    let d2r = d2r_test_saves::generate_d2r_roster().expect("generate 8 D2R v105 saves");
+    assert_eq!(d2r.len(), 8);
+    for save in &d2r {
+        assert_eq!(save.version, d2r::SAVE_VERSION);
+        let parsed = D2rSave::parse_native(&save.bytes, &d2r_test_saves::tables::D2rTables)
+            .expect("d2r save readback");
+        assert_eq!(parsed.head.header.level, 99);
+        assert_eq!(parsed.skills.ranks, vec![20u8; 30]);
+    }
+}
+
+#[test]
+#[ignore = "requires installed native game tables (D2R_GAME_FILES)"]
+fn installed_test_saves_roster_roundtrips_with_game_tables() {
+    d2r_assets::gamefiles::require();
+    let tables = super::native_tables().expect("installed native save tables");
+    let d2r = d2r_test_saves::generate_d2r_roster().expect("generate 8 D2R v105 saves");
+    assert_eq!(d2r.len(), 8);
+    for save in &d2r {
+        let parsed = D2rSave::parse_native(&save.bytes, tables)
+            .unwrap_or_else(|e| panic!("{} failed parse_native with installed tables: {e}", save.name));
+        let reencoded = parsed
+            .encode_native(tables)
+            .unwrap_or_else(|e| panic!("{} failed encode_native with installed tables: {e}", save.name));
+        assert_eq!(reencoded, save.bytes, "{} round-trip mismatch with installed tables", save.name);
+        super::validate_with_tables(&save.bytes, save.name, save.class_id, game_version::WARLOCK, tables)
+            .unwrap_or_else(|e| panic!("{} failed validate_with_tables: {e}", save.name));
+    }
+
+    if let Some(dir) = std::env::var_os("D2R_TEST_SAVES_OUT").filter(|v| !v.is_empty()) {
+        let out = PathBuf::from(dir);
+        let all = d2r_test_saves::generate_all().expect("generate all 15 test saves");
+        d2r_test_saves::write_saves(&out, &all).expect("write test saves");
+        eprintln!("wrote {} test saves under {}", all.len(), out.display());
+    }
+}

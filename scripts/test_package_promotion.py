@@ -31,6 +31,17 @@ def save(name, klass, last_byte=0):
     return bytes(data)
 
 
+def d2r_save(name, klass, last_byte=0):
+    data = bytearray(900)
+    struct.pack_into("<III", data, 0, 0xaa55aa55, 105, len(data))
+    data[20], data[21], data[24], data[27] = 0, 15, klass, 99
+    data[248] = 3
+    data[299:299 + len(name)] = name.encode()
+    data[-1] = last_byte
+    struct.pack_into("<I", data, 12, pp.save_checksum(data))
+    return bytes(data)
+
+
 class PromotionTests(unittest.TestCase):
     def setUp(self):
         install_reviewed_inputs(self)
@@ -45,14 +56,25 @@ class PromotionTests(unittest.TestCase):
         self.enterContext(patch.object(pp.TS, "check", return_value=[]))
         self.enterContext(patch.object(pp.GATE, "client_stack_problem", return_value=None))
         self.saves = self.root / "saves"
-        self.saves.mkdir()
-        self.pins = {}
+        classic_dir = self.saves / pp.roster.CLASSIC_DIR
+        d2r_dir = self.saves / pp.roster.D2R_DIR
+        classic_dir.mkdir(parents=True)
+        d2r_dir.mkdir(parents=True)
+        self.classic_pins = {}
         for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot")):
-            path = self.saves / f"{name}.d2s"
+            path = classic_dir / f"{name}.d2s"
             data = save(name, i)
             path.write_bytes(data)
-            self.pins[path.name] = pp.sha(data)
-        self.enterContext(patch.object(pp.roster, "SAVE_SHA256", self.pins))
+            self.classic_pins[path.name] = pp.sha(data)
+        self.d2r_pins = {}
+        for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "MosaicSin", "TestWarlock")):
+            path = d2r_dir / f"{name}.d2s"
+            data = d2r_save(name, i)
+            path.write_bytes(data)
+            self.d2r_pins[path.name] = pp.sha(data)
+        self.enterContext(patch.object(pp.roster, "CLASSIC_SAVE_SHA256", self.classic_pins))
+        self.enterContext(patch.object(pp.roster, "D2R_SAVE_SHA256", self.d2r_pins))
+        self.pins = pp.roster.archive_hashes()
         self.run = self.enterContext(patch.object(subprocess, "run", side_effect=self.smoke))
         pl, ps = pp.PL, pp.PS
         repos = {"d2r-client": {"head": REV}, "d2r-engine": {"head": "c" * 40},
@@ -384,7 +406,7 @@ class PromotionTests(unittest.TestCase):
                 build = json.loads(z.read("BUILD.json"))
                 for key in ("sources", "release_gate", "d2_server", "licences", "zip_number", "save_sha256"):
                     self.assertEqual(meta[key], build[key])
-                expected = {f"1.14d-saves/{name}": digest for name, digest in self.pins.items()}
+                expected = self.pins
                 self.assertEqual(build["save_sha256"], expected)
                 self.assertEqual({name: pp.sha(z.read(name)) for name in z.namelist()
                                   if name.lower().endswith(".d2s")}, expected)
@@ -454,9 +476,9 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue(), "")
 
     def test_unreviewed_roster_refused_before_staging(self):
-        hero = self.saves / "Hero.d2s"
+        hero = self.saves / pp.roster.CLASSIC_DIR / "Hero.d2s"
         hero.write_bytes(save("Hero", 0, last_byte=1))
-        self.assertEqual(len(pp.save_entries(self.saves)), 7)  # Valid header and recomputed checksum.
+        self.assertEqual(len(pp.save_entries(self.saves)), 15)  # Valid headers and recomputed checksums.
         self.refused(2)
         hero.write_bytes(save("Hero", 0))
         (self.saves / "private-sentinel.txt").touch()

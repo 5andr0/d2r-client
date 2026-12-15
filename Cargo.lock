@@ -702,6 +702,7 @@ dependencies = [
  "d2r-modules",
  "d2r-render",
  "d2r-stage-scene",
+ "d2r-test-saves",
  "d2r-ui",
  "png",
  "pollster",
@@ -1066,6 +1067,15 @@ name = "d2r-stage-scene"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "d2r-test-saves"
+version = "0.1.0"
+dependencies = [
+ "d2-items",
+ "d2-save",
+ "d2-tables",
 ]
 
 [[package]]

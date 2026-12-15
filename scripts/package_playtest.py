@@ -130,13 +130,19 @@ def save_checksum(data: bytes) -> int:
     return total
 
 
-def save_entries(directory: Path) -> dict[str, bytes]:
-    """Check the roster header and TCP/IP upload envelope before including any saves."""
+def _validate_save_name(name: str, seen: set[str], error: str) -> None:
+    if not (2 <= len(name) <= 15 and re.fullmatch(r"[A-Za-z]+(?:[-_][A-Za-z]+)?", name)
+            and name.upper() not in {"CON", "PRN", "AUX", "NUL"} and name.lower() not in seen):
+        raise SystemExit(error + "invalid, repeated or mismatched character name")
+
+
+def classic_save_entries(directory: Path) -> dict[str, bytes]:
+    """Check the seven v96 roster headers and TCP/IP upload envelope for 1.14d-saves/."""
     if not directory.is_dir():
-        raise SystemExit(f"package_playtest: missing --saves directory {directory}")
+        raise SystemExit(f"package_playtest: missing classic saves directory {directory}")
     paths = sorted(p for p in directory.iterdir() if p.suffix.lower() == ".d2s")
     if len(paths) != 7:
-        raise SystemExit(f"package_playtest: --saves requires exactly seven .d2s files, found {len(paths)}")
+        raise SystemExit(f"package_playtest: 1.14d-saves requires exactly seven .d2s files, found {len(paths)}")
     saves = {}
     classes, names = set(), set()
     for path in paths:
@@ -151,9 +157,8 @@ def save_entries(directory: Path) -> dict[str, bytes]:
         if checksum != save_checksum(data):
             raise SystemExit(error + "save checksum mismatch")
         name = path.stem
-        if not (2 <= len(name) <= 15 and re.fullmatch(r"[A-Za-z]+(?:[-_][A-Za-z]+)?", name)
-                and name.upper() not in {"CON", "PRN", "AUX", "NUL"}
-                and data[20:36] == name.encode("ascii").ljust(16, b"\0") and name.lower() not in names):
+        _validate_save_name(name, names, error)
+        if data[20:36] != name.encode("ascii").ljust(16, b"\0"):
             raise SystemExit(error + "invalid, repeated or mismatched character name")
         status, class_id, level = data[36], data[40], data[43]
         if status & (0x20 | 0x08 | 0x04 | 0x01) != 0x20 or level != 99:
@@ -162,8 +167,56 @@ def save_entries(directory: Path) -> dict[str, bytes]:
             raise SystemExit(error + "expected one of each class 0 through 6")
         classes.add(class_id)
         names.add(name.lower())
-        saves[f"{name}.d2s"] = data
+        saves[f"{roster.CLASSIC_DIR}/{name}.d2s"] = data
     return saves
+
+
+def d2r_save_entries(directory: Path) -> dict[str, bytes]:
+    """Check the eight v105 native roster headers and D2R upload envelope for d2r-saves/."""
+    if not directory.is_dir():
+        raise SystemExit(f"package_playtest: missing D2R saves directory {directory}")
+    paths = sorted(p for p in directory.iterdir() if p.suffix.lower() == ".d2s")
+    if len(paths) != 8:
+        raise SystemExit(f"package_playtest: d2r-saves requires exactly eight .d2s files, found {len(paths)}")
+    saves = {}
+    classes, names = set(), set()
+    for path in paths:
+        error = f"package_playtest: {path.name}: "
+        # Native v105 head is 403+ bytes; d2_gs::open_game::D2R_UPLOAD_LIMIT is 1_048_576 bytes.
+        if path.is_symlink() or not path.is_file() or not 765 <= path.stat().st_size < 1_048_576:
+            raise SystemExit(error + "expected a regular v105 save of 765..1048575 bytes")
+        data = path.read_bytes()
+        magic, version, length, checksum = struct.unpack_from("<4I", data)
+        if magic != 0xaa55aa55 or version != 105 or length != len(data):
+            raise SystemExit(error + "invalid signature, version or length for a v105 save")
+        if checksum != save_checksum(data):
+            raise SystemExit(error + "save checksum mismatch")
+        name = path.stem
+        _validate_save_name(name, names, error)
+        if data[299:395] != name.encode("ascii").ljust(96, b"\0"):
+            raise SystemExit(error + "invalid, repeated or mismatched character name")
+        status, class_id, level, game_version = data[20], data[24], data[27], data[248]
+        if status & (0x08 | 0x04 | 0x01) != 0 or level != 99 or game_version != 3:
+            raise SystemExit(error + "expected a living level-99 softcore Reign of the Warlock character")
+        if class_id > 7 or class_id in classes:
+            raise SystemExit(error + "expected one of each class 0 through 7")
+        classes.add(class_id)
+        names.add(name.lower())
+        saves[f"{roster.D2R_DIR}/{name}.d2s"] = data
+    return saves
+
+
+def save_entries(directory: Path, d2r_directory: Path | None = None) -> dict[str, bytes]:
+    """Check both the 7 v96 (1.14d-saves/) and 8 v105 (d2r-saves/) offline test saves."""
+    if not directory.is_dir():
+        raise SystemExit(f"package_playtest: missing --saves directory {directory}")
+    if d2r_directory is None:
+        classic_dir = directory / roster.CLASSIC_DIR
+        d2r_dir = directory / roster.D2R_DIR
+    else:
+        classic_dir = directory
+        d2r_dir = d2r_directory
+    return classic_save_entries(classic_dir) | d2r_save_entries(d2r_dir)
 
 
 SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -592,7 +645,9 @@ def main() -> int:
     ap.add_argument("template", type=Path)
     ap.add_argument("purpose", help="local release description, printed only")
     ap.add_argument("--saves", type=Path, required=True, metavar="DIR",
-                    help="directory containing only the seven reviewed v96 level-99 expansion .d2s files to ship in 1.14d-saves/")
+                    help="directory containing 1.14d-saves/ (7 v96) and d2r-saves/ (8 v105), or 1.14d saves when --d2r-saves is also passed")
+    ap.add_argument("--d2r-saves", type=Path, default=None, metavar="DIR",
+                    help="optional separate directory containing the eight reviewed v105 saves for d2r-saves/")
     ap.add_argument("--worktree", type=Path, default=LAYOUT.layout_root(), help="layout root (default %(default)s)")
     ap.add_argument("--target-dir", type=Path, default=None, help="cargo target dir with x86_64-pc-windows-msvc/release "
                     "(default: the target_dir setting)")
@@ -621,9 +676,11 @@ def main() -> int:
 
 def _package(a: argparse.Namespace, receipt: TextIO | None = None) -> int:
     try:
-        saves = save_entries(a.saves)
-        save_hashes = roster.verified_hashes(a.saves, saves)
-    except (OSError, SystemExit, ValueError):
+        saves = save_entries(a.saves, a.d2r_saves)
+        save_hashes = roster.verified_hashes(a.saves, saves, a.d2r_saves)
+        for save_path, save_data in saves.items():
+            privacy.check_binary(save_path, save_data)
+    except (OSError, SystemExit, ValueError, privacy.PrivacyError):
         print("package_playtest: refused: invalid or unreviewed release roster", file=sys.stderr)
         return 2
     wt = a.worktree
@@ -796,7 +853,7 @@ def _package(a: argparse.Namespace, receipt: TextIO | None = None) -> int:
         "d2r-realm.manifest": manifest,
         "BUILD.json": (json.dumps(build, indent=2) + "\n").encode(),
         PLAY_CMD: play,
-    } | gateway_files | presets | {roster.archive_path(name): data for name, data in saves.items()}
+    } | gateway_files | presets | dict(sorted(saves.items()))
     name = zip_name(num, short)
     with zipfile.ZipFile(a.template) as tz:
         entries = dict(package_entries(tz, new, licences))

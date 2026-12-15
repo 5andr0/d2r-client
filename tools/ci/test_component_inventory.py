@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,26 @@ def download(root, entries, *, digest=None):
     return env["SERVER_SHA256"]
 
 
+def synthetic_classic_save(name, klass, last_byte=0):
+    data = bytearray(800)
+    struct.pack_into("<III", data, 0, 0xaa55aa55, 96, len(data))
+    data[20:20 + len(name)] = name.encode("ascii")
+    data[36], data[40], data[43], data[-1] = 0x20, klass, 99, last_byte
+    struct.pack_into("<I", data, 12, ci.package.save_checksum(data))
+    return bytes(data)
+
+
+def synthetic_d2r_save(name, klass, last_byte=0):
+    data = bytearray(900)
+    struct.pack_into("<III", data, 0, 0xaa55aa55, 105, len(data))
+    data[20], data[21], data[24], data[27] = 0, 15, klass, 99
+    data[248] = 3
+    data[299:299 + len(name)] = name.encode("ascii")
+    data[-1] = last_byte
+    struct.pack_into("<I", data, 12, ci.package.save_checksum(data))
+    return bytes(data)
+
+
 class ComponentFixture:
     """Synthetic hosted inputs shared with the download and publication tests."""
     def make_components(self, built=UTC):
@@ -96,10 +117,28 @@ class ComponentFixture:
         self.enterContext(patch.object(ci.layout, "head", return_value=GATEWAY_REV))
         self.make_client()
         self.make_server(built)
+        self.make_saves()
         self.members = {p.relative_to(self.server).as_posix(): p.read_bytes()
                         for p in self.server.rglob("*") if p.is_file()}
         self.assertEqual(len(self.members), 11)
         self.env["SERVER_MEMBERS_SHA256"] = member_digest(self.members)
+
+    def make_saves(self):
+        roster = ci.package.roster
+        classic_pins = {}
+        d2r_pins = {}
+        saves_root = self.base / "saves"
+        for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot")):
+            data = synthetic_classic_save(name, i)
+            write(saves_root / roster.CLASSIC_DIR / f"{name}.d2s", data)
+            classic_pins[f"{name}.d2s"] = pl.sha(data)
+        for i, name in enumerate(("Hero", "Alpha", "Bravo", "Charlie", "Delta", "Echo", "MosaicSin", "TestWarlock")):
+            data = synthetic_d2r_save(name, i)
+            write(saves_root / roster.D2R_DIR / f"{name}.d2s", data)
+            d2r_pins[f"{name}.d2s"] = pl.sha(data)
+        self.enterContext(patch.object(roster, "CLASSIC_SAVE_SHA256", classic_pins))
+        self.enterContext(patch.object(roster, "D2R_SAVE_SHA256", d2r_pins))
+        self.save_pins = roster.archive_hashes()
 
     def reviewed_download(self):
         self.server.rename(self.root / "original")

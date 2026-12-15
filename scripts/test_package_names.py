@@ -77,8 +77,8 @@ with (patch.object(pp.PL, "DXC_FILES", {name: pp.sha(data) for name, data in com
     check("verified stage left intact", licences["licenses/DXC.txt"], b"stale")
     check("other licences unchanged", entries["licenses/README.txt"], b"unchanged")
     check("no note added if absent", dict(pp.package_entries(None, {}, {})), dxc)
-    for path in ("StormQuiver.d2s", "d2r-saves/StormQuiver.d2s", "1.14d-saves/../StormQuiver.d2s",
-                 "1.14d-saves/Unreviewed.d2s"):
+    for path in ("TestAmazon.d2s", "1.14d-saves/../TestAmazon.d2s",
+                 "1.14d-saves/Unreviewed.d2s", "d2r-saves/Unreviewed.d2s"):
         try:
             pp.package_entries(None, {path: b"unexpected"}, {})
             check(f"reject save entry {path}", False, True)
@@ -163,27 +163,50 @@ def save(name, klass, *, length=800, status=0x20, level=99, version=96, magic=0x
     return bytes(data)
 
 
-def refused(label, directory, reason):
+def d2r_save(name, klass, *, length=900, status=0, level=99, version=105, magic=0xaa55aa55, size=None, game_version=3):
+    data = bytearray(length)
+    struct.pack_into("<III", data, 0, magic, version, size or length)
+    data[20], data[21], data[24], data[27] = status, 15, klass, level
+    data[248] = game_version
+    data[299:395] = name.encode("ascii").ljust(96, b"\0")
+    total = 0
+    for byte in data:
+        total = (2 * total + (total >= 2**31) + byte) % 2**32
+    struct.pack_into("<I", data, 12, total)
+    return bytes(data)
+
+
+def refused(label, fn, reason):
     try:
-        pp.save_entries(directory)
+        fn()
         check(label, "accepted", reason)
     except SystemExit as exc:
         check(label, reason in str(exc), True)
 
 
 with tempfile.TemporaryDirectory() as d:
-    directory = Path(d)
-    roster = {name + ".d2s": save(name, i) for i, name in enumerate(
+    root = Path(d)
+    classic_dir = root / "1.14d-saves"
+    d2r_dir = root / "d2r-saves"
+    classic_dir.mkdir()
+    d2r_dir.mkdir()
+    classic_roster = {f"1.14d-saves/{name}.d2s": save(name, i) for i, name in enumerate(
         ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"])}
-    for name, data in roster.items():
-        (directory / name).write_bytes(data)
-    (directory / "secret.txt").write_bytes(b"ignored")
-    check("seven saves directly in --saves, bytes unchanged", pp.save_entries(directory) == roster, True)
-    extra = directory / "Extra.D2S"
+    d2r_roster = {f"d2r-saves/{name}.d2s": d2r_save(name, i) for i, name in enumerate(
+        ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "MosaicSin", "TestWarlock"])}
+    for rel, data in (classic_roster | d2r_roster).items():
+        (root / rel).write_bytes(data)
+    (classic_dir / "secret.txt").write_bytes(b"ignored")
+    check("15 saves in 1.14d-saves + d2r-saves, bytes unchanged",
+          pp.save_entries(root) == (classic_roster | d2r_roster), True)
+    check("separate --saves and --d2r-saves dirs accepted",
+          pp.save_entries(classic_dir, d2r_dir) == (classic_roster | d2r_roster), True)
+
+    extra = classic_dir / "Extra.D2S"
     extra.write_bytes(save("Extra", 7))
-    refused("extra class", directory, "exactly seven")
+    refused("extra classic class", lambda: pp.classic_save_entries(classic_dir), "exactly seven")
     extra.unlink()
-    first = directory / "Alpha.d2s"
+    first = classic_dir / "Alpha.d2s"
     for label, data, reason in [
         ("dead", save("Alpha", 0, status=0x28), "living"),
         ("hardcore", save("Alpha", 0, status=0x24), "softcore"),
@@ -197,18 +220,35 @@ with tempfile.TemporaryDirectory() as d:
         ("length", save("Alpha", 0, size=900), "length"),
         ("short", save("Alpha", 0, length=764), "765"),
         ("upload limit", save("Alpha", 0, length=8192), "8191"),
-        ("bad checksum", roster["Alpha.d2s"][:-1] + b"x", "checksum"),
+        ("bad checksum", classic_roster["1.14d-saves/Alpha.d2s"][:-1] + b"x", "checksum"),
         ("name mismatch", save("Other", 0), "name"),
     ]:
         first.write_bytes(data)
-        refused(label, directory, reason)
+        refused(label, lambda: pp.classic_save_entries(classic_dir), reason)
     first.unlink()
-    refused("missing class", directory, "exactly seven")
+    refused("missing class", lambda: pp.classic_save_entries(classic_dir), "exactly seven")
     for name in ("A", "A.B", "A--B", "ABCDEFGHIJKLMNOP"):
-        bad = directory / (name + ".d2s")
+        bad = classic_dir / (name + ".d2s")
         bad.write_bytes(save(name, 0))
-        refused("invalid name " + name, directory, "name")
+        refused("invalid name " + name, lambda: pp.classic_save_entries(classic_dir), "name")
         bad.unlink()
+
+    warlock = d2r_dir / "TestWarlock.d2s"
+    for label, data, reason in [
+        ("d2r dead", d2r_save("TestWarlock", 7, status=0x08), "living"),
+        ("d2r hardcore", d2r_save("TestWarlock", 7, status=0x04), "softcore"),
+        ("d2r wrong level", d2r_save("TestWarlock", 7, level=98), "level-99"),
+        ("d2r wrong game_version", d2r_save("TestWarlock", 7, game_version=2), "Reign of the Warlock"),
+        ("d2r wrong version", d2r_save("TestWarlock", 7, version=96), "version"),
+        ("d2r bad class", d2r_save("TestWarlock", 8), "class"),
+        ("d2r duplicate class", d2r_save("TestWarlock", 6), "class"),
+        ("d2r name mismatch", d2r_save("Other", 7), "name"),
+        ("d2r bad checksum", d2r_roster["d2r-saves/TestWarlock.d2s"][:-1] + b"x", "checksum"),
+    ]:
+        warlock.write_bytes(data)
+        refused(label, lambda: pp.d2r_save_entries(d2r_dir), reason)
+    warlock.unlink()
+    refused("missing d2r class", lambda: pp.d2r_save_entries(d2r_dir), "exactly eight")
 
 print(f"{'FAILED ' + str(len(fails)) if fails else 'all passed'}")
 sys.exit(1 if fails else 0)
