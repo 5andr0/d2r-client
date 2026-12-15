@@ -1521,6 +1521,11 @@ impl ItemSounds {
         self.player.as_ref().is_some_and(|p| p.is_looped(sound))
     }
 
+    /// Whether `sound`'s resolved sounds.txt row has `Compound < 0` (all instances share one voice).
+    pub fn is_compound_negative(&self, sound: &str) -> bool {
+        self.player.as_ref().is_some_and(|p| p.is_compound_negative(sound))
+    }
+
     // Looping rows for the selected class in character creation. The player applies `Loop`, `Fade In` and `Fade Out`.
 
     /// Start a sounds.txt row 2D and return its voice; a looping row plays until [`ItemSounds::stop_voice`].

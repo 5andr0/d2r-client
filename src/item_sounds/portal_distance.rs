@@ -62,3 +62,35 @@ fn town_portal_hum_moves_on_one_voice_then_reenters() {
     assert_ne!(sounds.instances[name][0], first);
     assert_eq!(mixer.lock().unwrap().active(), 1);
 }
+
+#[test]
+#[ignore = "installed D2R_GAME_FILES, device-free item mixer"]
+fn two_nearby_town_portals_share_one_compound_voice() {
+    let files = d2r_assets::gamefiles::require();
+    let read: Reader = Box::new(move |path| files.read(path).map_err(|e| e.0));
+    let caps = ItemPlayer::voice_caps(&*read).unwrap();
+    let mixer = Arc::new(Mutex::new(Mixer::new(48000, caps)));
+    let player = ItemPlayer::load(read, Some(mixer.clone())).unwrap();
+    let name = "player_townportal_loop_hd";
+    let mut sounds = ItemSounds {
+        player: Some(player), mixer: Some(mixer.clone()), ..ItemSounds::silent("portal compound")
+    };
+    let mut binding = PortalBinding::from_active();
+    for (guid, x, y) in [(7u32, 1000u16, 1000u16), (8u32, 1006u16, 1000u16)] {
+        let mut packet = vec![0x51, 2];
+        packet.extend_from_slice(&guid.to_le_bytes());
+        for v in [59u16, x, y] { packet.extend_from_slice(&v.to_le_bytes()); }
+        packet.extend_from_slice(&[2, 0]);
+        let event = d2_gs::d2gs::WorldEvent::Object(d2_gs::world_objects::ObjectAssign::parse(&packet).unwrap());
+        binding.on_event(&event, Some(2));
+    }
+    binding.run_loops(&mut sounds, [1000.0, 1000.0]);
+    assert_eq!(sounds.started, [name], "two nearby portals start one compounded voice");
+    let voice = sounds.instances[name][0];
+    for pos in [[1001.0, 1000.0], [1003.0, 1000.0], [1006.0, 1000.0], [1005.0, 1000.0]] {
+        binding.run_loops(&mut sounds, pos);
+        assert_eq!(sounds.started, [name], "moving between portals keeps one voice without Stop Inst restarts");
+        assert!(mixer.lock().unwrap().joinable(voice));
+        assert_eq!(mixer.lock().unwrap().active(), 1);
+    }
+}

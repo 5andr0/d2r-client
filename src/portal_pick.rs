@@ -818,6 +818,9 @@ pub struct PortalBinding {
     /// HD state-machine idle loops owned by other bindings (wells `shrine_idle_hd`, special chests
     /// `object_special_chest_hd`, Diablo seals `object_diabloseal_active_hd`, etc.).
     extra_loops: BTreeMap<u32, Loop>,
+    /// Single shared voice per `Compound < 0` looping sound (`player_townportal_loop_hd`,
+    /// `object_waypoint_fire_loop`, etc.), tracking the closest in-range emitter.
+    compound_loops: BTreeMap<String, (u64, String, String)>,
     /// voices of ended loops, stopped by the next [`PortalBinding::run_loops`].
     stopped: Vec<u64>,
     last_advance: Option<std::time::Instant>,
@@ -1016,6 +1019,9 @@ impl PortalBinding {
         for l in std::mem::take(&mut self.extra_loops).into_values() {
             self.stopped.extend(l.voice.map(|v| v.0));
         }
+        for v in std::mem::take(&mut self.compound_loops).into_values() {
+            self.stopped.push(v.0);
+        }
         self.warps.clear();
         self.portal_owners.clear();
         self.portals.clear();
@@ -1117,19 +1123,26 @@ impl PortalBinding {
     /// Stop any pending stopped voices (used while a loading screen covers the world so stale
     /// act loops stop immediately without starting new loops before the world is visible).
     pub fn drain_stopped_loops(&mut self, sounds: &mut crate::item_sounds::ItemSounds) {
+        for v in std::mem::take(&mut self.compound_loops).into_values() {
+            sounds.stop_voice(v.0);
+        }
         for v in self.stopped.drain(..) {
             sounds.stop_voice(v);
         }
     }
 
     /// Stop ended loops and gate every 3D loop on its
-    /// sounds.txt `Falloff` 3.5x distance (no `maxaudibledistance` cap, approval-fixes 1211), stop playing loops cleanly (`Fade Out`) when
-    /// walking out of range, and seamlessly start/restart when entering range. Non-looping state chimes
-    /// (`shrine_idle_hd`, `Loop=0`) play once per approach and re-arm only after leaving 3.5x range.
+    /// sounds.txt `Falloff` 3.5x distance (no `maxaudibledistance` cap), stop playing loops cleanly (`Fade Out`) when
+    /// walking out of range, and seamlessly start/restart when entering range. Looping rows with
+    /// `Compound < 0` (such as Town Portals and opened waypoints) share one voice positioned at the
+    /// closest in-range emitter so multiple portals/waypoints never stack or fight over `Stop Inst`.
+    /// Non-looping state chimes (`shrine_idle_hd`, `Loop=0`) play once per approach and re-arm only
+    /// after leaving 3.5x range.
     pub fn run_loops(&mut self, sounds: &mut crate::item_sounds::ItemSounds, listener: [f32; 2]) {
         for v in self.stopped.drain(..) {
             sounds.stop_voice(v);
         }
+        let mut compound_best: BTreeMap<String, (f32, [f32; 2])> = BTreeMap::new();
         for l in self
             .loops
             .values_mut()
@@ -1137,6 +1150,22 @@ impl PortalBinding {
             .chain(self.extra_loops.values_mut())
         {
             let in_range = sounds.in_range(&l.sound, l.at, listener);
+            if sounds.is_looped(&l.sound) && sounds.is_compound_negative(&l.sound) {
+                if let Some((v, ..)) = l.voice.take() {
+                    sounds.stop_voice(v);
+                }
+                l.started = false;
+                if in_range {
+                    let dx = l.at[0] - listener[0];
+                    let dy = l.at[1] - listener[1];
+                    let d2 = dx * dx + dy * dy;
+                    let replace = compound_best.get(&l.sound).is_none_or(|&(best, _)| d2 < best);
+                    if replace {
+                        compound_best.insert(l.sound.clone(), (d2, l.at));
+                    }
+                }
+                continue;
+            }
             match &l.voice {
                 Some((v, member, path)) => {
                     if !sounds.place_voice(*v, member, path, l.at, listener) {
@@ -1157,6 +1186,29 @@ impl PortalBinding {
                     }
                 }
                 None => {}
+            }
+        }
+        let stale: Vec<String> = self
+            .compound_loops
+            .keys()
+            .filter(|s| !compound_best.contains_key(*s))
+            .cloned()
+            .collect();
+        for s in stale {
+            if let Some((v, ..)) = self.compound_loops.remove(&s) {
+                sounds.stop_voice(v);
+            }
+        }
+        for (sound, (_, at)) in compound_best {
+            let keep = match self.compound_loops.get(&sound) {
+                Some((v, member, path)) => sounds.place_voice(*v, member, path, at, listener),
+                None => false,
+            };
+            if !keep {
+                self.compound_loops.remove(&sound);
+                if let Some(started) = sounds.play_loop_at(&sound, at, listener) {
+                    self.compound_loops.insert(sound, started);
+                }
             }
         }
     }
