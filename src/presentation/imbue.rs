@@ -139,6 +139,8 @@ pub struct ImbuePresenter {
     requests: Vec<super::Action>,
     /// One cancel per open (Esc and the close button).
     cancel_queued: bool,
+    /// One accept per placed item (blocks double-click before Waiting arrives).
+    accept_queued: Option<u32>,
 }
 
 impl ImbuePresenter {
@@ -150,6 +152,15 @@ impl ImbuePresenter {
         if !self.cancel_queued {
             self.cancel_queued = true;
             self.requests.push(super::Action::Wire(WireCommand::SlotCancel));
+        }
+    }
+
+    fn accept(&mut self, item: Option<u32>) {
+        if let Some(id) = item
+            && self.accept_queued != Some(id)
+        {
+            self.accept_queued = Some(id);
+            self.requests.push(super::Action::Wire(WireCommand::SlotAccept));
         }
     }
 
@@ -169,8 +180,12 @@ impl ImbuePresenter {
     pub fn draw(&mut self, u: &mut Ui<'_>, view: Option<&ItemSlotView>, placed: Option<&CursorItem<'_>>) -> Option<Rect> {
         let Some(view) = view.filter(|v| v.state != SlotState::Closed) else {
             self.cancel_queued = false;
+            self.accept_queued = None;
             return None;
         };
+        if view.state != SlotState::Placed || self.accept_queued != view.item {
+            self.accept_queued = None;
+        }
         if self.layout.is_none() {
             self.layout = Some(ImbueLayout::load(u.assets).map_err(|e| eprintln!("d2r-client presentation: item slot: {e}")).ok());
         }
@@ -216,7 +231,7 @@ impl ImbuePresenter {
         let mut clicked = [false; 2];
         for (i, b) in [&l.accept, &l.cancel].into_iter().enumerate() {
             let c = at(b.rect);
-            let enabled = i == 1 || view.state == SlotState::Placed;
+            let enabled = i == 1 || (view.state == SlotState::Placed && shown.is_some() && self.accept_queued.is_none());
             clicked[i] = u.button(if i == 0 { "imbue_accept" } else { "imbue_cancel" }, &b.sheet, b.frames, [c.x, c.y], "", &plain, enabled, false, b.sound.as_deref()).clicked;
             let tip_text = if i == 0 { service_tip.unwrap_or(b.tip.as_str()) } else { b.tip.as_str() };
             if !tip_text.is_empty() {
@@ -230,7 +245,7 @@ impl ImbuePresenter {
             self.requests.push(super::Action::Wire(WireCommand::SlotClick));
         }
         if clicked[0] {
-            self.requests.push(super::Action::Wire(WireCommand::SlotAccept));
+            self.accept(shown.map(|item| item.id));
         }
         if clicked[1] {
             self.cancel();
@@ -257,6 +272,16 @@ mod tests {
         assert!(ImbuePresenter::holds(Some(&placed), Some(9)));
         assert!(!ImbuePresenter::holds(Some(&placed), Some(10)) && !ImbuePresenter::holds(Some(&open), Some(9)));
         assert!(!ImbuePresenter::holds(None, Some(9)) && !ImbuePresenter::holds(Some(&placed), None));
+
+        // One SlotAccept per placed item; none when nothing is held; resets for a different item.
+        let mut p = ImbuePresenter::default();
+        p.accept(None);
+        assert!(p.take_requests().is_empty(), "empty slot cannot queue SlotAccept");
+        p.accept(Some(9));
+        p.accept(Some(9));
+        assert_eq!(p.take_requests(), vec![Action::Wire(WireCommand::SlotAccept)], "double-click queues one accept");
+        p.accept(Some(10));
+        assert_eq!(p.take_requests(), vec![Action::Wire(WireCommand::SlotAccept)], "new item may be accepted");
     }
 
     /// Requires the installed layout, localized instruction and fonts.

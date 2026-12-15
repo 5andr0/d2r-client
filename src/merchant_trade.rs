@@ -103,11 +103,141 @@ pub fn is_unsellable_quest_item_code(code: &str) -> bool {
     )
 }
 
+/// Minimum cooldown (ms) between consecutive Gamble Refresh requests (`0x30 -> 0x13 -> 0x27 -> 0x2F -> 0x38`).
+pub const GAMBLE_REFRESH_COOLDOWN_MS: u64 = 1_000;
+/// Maximum scroll charges held by a Tome of Town Portal (`tbk`) or Tome of Identify (`ibk`).
+pub const TOME_MAX_SCROLLS: u16 = 20;
+
 fn is_belt_potion_code(code: &str) -> bool {
     matches!(
         code.trim().to_ascii_lowercase().as_str(),
         "hp1" | "hp2" | "hp3" | "hp4" | "hp5" | "mp1" | "mp2" | "mp3" | "mp4" | "mp5" | "vps" | "yps" | "wms"
     )
+}
+
+/// Belt slot capacity (`4`, `8`, `12`, or `16`) for an equipped belt item code (`None` = no belt equipped -> 4 slots).
+pub fn belt_capacity_for_code(equipped: Option<&str>) -> Option<u8> {
+    match equipped {
+        None => Some(4),
+        Some(c) if c.eq_ignore_ascii_case("lbl") || c.eq_ignore_ascii_case("vbl") => Some(8),
+        Some(c) if c.eq_ignore_ascii_case("mbl") || c.eq_ignore_ascii_case("tbl") => Some(12),
+        Some(c)
+            if matches!(
+                c.trim().to_ascii_lowercase().as_str(),
+                "hbl" | "zlb" | "zvb" | "zmb" | "ztb" | "zhb" | "ulc" | "uvc" | "umc" | "utc" | "uhc"
+            ) =>
+        {
+            Some(16)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Potion column family for `Shift+Right-Click` fill-belt column matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PotionFamily {
+    Healing,
+    Mana,
+    Rejuvenation,
+    Stamina,
+    Antidote,
+    Thawing,
+}
+
+pub fn potion_family(code: &str) -> Option<PotionFamily> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "hp1" | "hp2" | "hp3" | "hp4" | "hp5" => Some(PotionFamily::Healing),
+        "mp1" | "mp2" | "mp3" | "mp4" | "mp5" => Some(PotionFamily::Mana),
+        "rvs" | "rvl" => Some(PotionFamily::Rejuvenation),
+        "vps" => Some(PotionFamily::Stamina),
+        "yps" => Some(PotionFamily::Antidote),
+        "wms" => Some(PotionFamily::Thawing),
+        _ => None,
+    }
+}
+
+/// Number of scrolls needed to fill all local bag tomes of `tome_code` (`"tbk"` / `"ibk"`).
+/// Returns `None` when the player carries no matching tome in Inventory Bag or a tome's quantity is not decoded.
+pub fn tome_fill_needed(items: &LiveItems, tome_code: &str) -> Option<u32> {
+    let mut found = false;
+    let mut needed = 0u32;
+    for item in items.items() {
+        if !items.is_local(item) || !matches!(item.place, Place::Bag { .. }) {
+            continue;
+        }
+        if item.code.as_ref().is_some_and(|c| c.as_str().eq_ignore_ascii_case(tome_code)) {
+            found = true;
+            let qty = match &item.tail {
+                InstanceTail::Decoded { tail, .. } => tail.quantity.value()?,
+                _ => return None,
+            };
+            needed = needed.saturating_add(u32::from(TOME_MAX_SCROLLS.saturating_sub(qty)));
+        }
+    }
+    found.then_some(needed)
+}
+
+/// Number of belt slots that can accept a `Shift+Right-Click` multibuy of `potion_code`:
+/// counts empty slots in columns whose row-0 slot is either empty or holds a potion of the same [`PotionFamily`].
+/// Returns `None` when the belt capacity cannot be determined or `potion_code` is not a belt potion.
+pub fn belt_fill_needed(items: &LiveItems, potion_code: &str) -> Option<u32> {
+    let want = potion_family(potion_code)?;
+    let equipped = items
+        .items()
+        .filter(|i| i.place == Place::Equipped(8) && items.is_local(i))
+        .min_by_key(|i| i.id)
+        .and_then(|i| i.code.as_ref())
+        .map(|c| c.as_str());
+    let capacity = belt_capacity_for_code(equipped)?;
+    let rows = usize::from(capacity / 4);
+    let mut occupied = [false; 16];
+    let mut col_family: [Option<PotionFamily>; 4] = [None; 4];
+    for (slot, item) in items.belt() {
+        let idx = usize::from(slot);
+        if idx < usize::from(capacity) {
+            occupied[idx] = true;
+            if idx < 4 {
+                col_family[idx] = item.code.as_ref().and_then(|c| potion_family(c.as_str()));
+            }
+        }
+    }
+    let mut needed = 0u32;
+    for col in 0..4usize {
+        let accepts = match col_family[col] {
+            None => !occupied[col],
+            Some(family) => family == want,
+        };
+        if !accepts {
+            continue;
+        }
+        for row in 0..rows {
+            if !occupied[row * 4 + col] {
+                needed += 1;
+            }
+        }
+    }
+    Some(needed)
+}
+
+/// Maximum number of units affordable with carried + stash gold (`unit_price == 0` yields 0).
+pub fn affordable_count(gold: u32, bank: u32, unit_price: u32) -> u32 {
+    if unit_price == 0 {
+        return 0;
+    }
+    let total = u64::from(gold) + u64::from(bank);
+    u32::try_from(total / u64::from(unit_price)).unwrap_or(u32::MAX)
+}
+
+/// Planned `Shift+Right-Click` multibuy quantity for scrolls (`tsc`/`isc`) or belt potions, clamped by gold.
+pub fn multibuy_fill_count(items: &LiveItems, item_code: &str, unit_price: u32, gold: u32, bank: u32) -> Option<u32> {
+    let needed = if item_code.eq_ignore_ascii_case("tsc") {
+        tome_fill_needed(items, "tbk")?
+    } else if item_code.eq_ignore_ascii_case("isc") {
+        tome_fill_needed(items, "ibk")?
+    } else {
+        belt_fill_needed(items, item_code)?
+    };
+    Some(needed.min(affordable_count(gold, bank, unit_price)))
 }
 /// itemstatcost.txt `item_indesctructible`.
 const STAT_INDESTRUCTIBLE: u16 = 152;
@@ -285,9 +415,10 @@ pub struct TradeDesk {
     /// The store open and its shown refusal.
     refusal: Option<(u32, TradeNotice)>,
     serial: u32,
-    /// When the last transaction and the last Repair All were written (module note, click gates).
+    /// When the last transaction, Repair All, and Gamble Refresh were written (module note, click gates).
     last_sent: Option<u64>,
     last_repair_all: Option<u64>,
+    last_gamble_refresh: Option<u64>,
 }
 
 impl TradeDesk {
@@ -525,9 +656,36 @@ impl TradeDesk {
         Ok(TradeCommand::Repair { npc, item, item_mode, durability })
     }
 
-    /// The Gamble refresh request is unresolved.
+    /// The Gamble refresh request is unresolved on the single-packet `0x32/0x33/0x35` path (1.14d uses
+    /// `0x30 -> 0x13 -> 0x27 -> 0x2F -> 0x38` reopen).
     pub fn refresh(&self) -> Result<TradeCommand, TradeRefused> {
         Err(TradeRefused::Unresolved("gamble refresh: no request source"))
+    }
+
+    /// Validates whether a 1.14d Gamble Refresh (`0x30 -> 0x13 -> 0x27 -> 0x2F -> 0x38`) may start now:
+    /// requires an open Gamble store for `npc`, no pending trade or multibuy tail, empty cursor, and cooldown elapsed.
+    pub fn can_refresh_gamble(&self, npc: u32, now_ms: u64, facts: &TradeFacts<'_>) -> Result<(), TradeRefused> {
+        if self.last_gamble_refresh.is_some_and(|t| now_ms.saturating_sub(t) < GAMBLE_REFRESH_COOLDOWN_MS) {
+            return Err(TradeRefused::ClickGate);
+        }
+        let mode = self.common(npc, facts)?;
+        if mode != StoreMode::Gamble {
+            return Err(TradeRefused::GambleStore);
+        }
+        if facts.items.cursor().is_some() {
+            return Err(TradeRefused::CursorBusy);
+        }
+        Ok(())
+    }
+
+    /// Records a started Gamble Refresh at `now_ms` so rapid double-clicks respect [`GAMBLE_REFRESH_COOLDOWN_MS`].
+    pub fn note_gamble_refresh(&mut self, now_ms: u64) {
+        self.last_gamble_refresh = Some(now_ms);
+    }
+
+    /// Clears the Gamble Refresh cooldown (e.g. after a fresh Gamble store open completes).
+    pub fn clear_gamble_refresh(&mut self) {
+        self.last_gamble_refresh = None;
     }
 
     /// The request was written in store open `opened` (call only after the send succeeded). A refusal notice of
@@ -668,6 +826,7 @@ impl TradeDesk {
     pub fn reset(&mut self) -> Vec<TradeCommand> {
         self.refusal = None;
         self.multibuy_tail = None;
+        self.last_gamble_refresh = None;
         let dropped: Vec<_> = self.queue.drain(..).map(|w| w.command).collect();
         self.unanswered.extend(dropped.iter().copied().map(MerchantReceipt::for_command));
         dropped
@@ -1682,5 +1841,140 @@ mod tests {
             Err(TradeRefused::NotEnoughGold { price: 50, gold: 15 })
         );
         assert_eq!(desk.notice(Some(opened)).map(|n| n.text()), Some("@TransactionResults10"));
+    }
+
+    #[test]
+    fn repair_all_and_gamble_refresh_state_guards_enforce_cooldown_mode_and_cursor() {
+        let mut l = multibuy_catalog_items();
+        let mut s = MerchantStock::new();
+        let mut desk = TradeDesk::new();
+
+        // Repair All requires a smith and enforces the 2,000 ms click gate.
+        s.open(NPC, StoreMode::Trade);
+        {
+            let f = TradeFacts { stock: &s, items: &l, gold: Some(1000), bank: Some(0) };
+            assert_eq!(desk.request_repair_all_clicked(NPC, 5_000, &f), Err(TradeRefused::NotSmith));
+        }
+        s.set_repair(true);
+        let cmd = {
+            let f = TradeFacts { stock: &s, items: &l, gold: Some(1000), bank: Some(0) };
+            desk.request_repair_all_clicked(NPC, 5_000, &f).unwrap()
+        };
+        assert_eq!(cmd, TradeCommand::RepairAll { npc: NPC });
+        desk.sent(cmd, s.opens(), 5_000);
+        // Settle the pending Repair All so only the 2,000 ms click gate guards the next click.
+        desk.on_result(&result(1, RESULT_REPAIRED, u32::MAX), store_open(&s));
+        {
+            let f = TradeFacts { stock: &s, items: &l, gold: Some(1000), bank: Some(0) };
+            assert_eq!(desk.request_repair_all_clicked(NPC, 6_999, &f), Err(TradeRefused::ClickGate));
+            assert_eq!(desk.request_repair_all_clicked(NPC, 7_000, &f), Ok(cmd));
+            // Gamble Refresh guard: refuses Trade store, pending transaction, busy cursor, and cooldown.
+            assert_eq!(desk.can_refresh_gamble(NPC, 10_000, &f), Err(TradeRefused::GambleStore));
+        }
+        s.open(NPC, StoreMode::Gamble);
+        let fg = TradeFacts { stock: &s, items: &l, gold: Some(50_000), bank: Some(0) };
+        assert_eq!(desk.can_refresh_gamble(NPC, 10_000, &fg), Ok(()));
+        desk.note_gamble_refresh(10_000);
+        assert_eq!(desk.can_refresh_gamble(NPC, 10_000 + GAMBLE_REFRESH_COOLDOWN_MS - 1, &fg), Err(TradeRefused::ClickGate));
+        assert_eq!(desk.can_refresh_gamble(NPC, 10_000 + GAMBLE_REFRESH_COOLDOWN_MS, &fg), Ok(()));
+        desk.clear_gamble_refresh();
+
+        // Busy cursor blocks Gamble Refresh.
+        let mut held = packet(ItemAction::ToCursor, 88, ItemMode::OnCursor, None, 0, 0);
+        held.item.base = Some(ItemBase::Code(WireCode(*b"hp1 ")));
+        l.apply(&held);
+        let fg_busy = TradeFacts { stock: &s, items: &l, gold: Some(50_000), bank: Some(0) };
+        assert_eq!(desk.can_refresh_gamble(NPC, 12_000, &fg_busy), Err(TradeRefused::CursorBusy));
+        l.remove(88);
+
+        // Pending transaction also blocks Gamble Refresh until settled.
+        let mut gamble_pot = packet(ItemAction::AddToShop, 15, ItemMode::Stored, Some(InvPage::Inventory), 0, 0);
+        gamble_pot.item.base = Some(ItemBase::Code(WireCode(*b"hp1 ")));
+        feed(&mut l, &mut s, gamble_pot);
+        let page = s.get(15).unwrap().page;
+        let fg_clean = TradeFacts { stock: &s, items: &l, gold: Some(50_000), bank: Some(0) };
+        let gbuy = desk.buy_form(NPC, 15, page, Some(1000), false, &fg_clean).unwrap();
+        desk.sent(gbuy, s.opens(), 12_000);
+        assert_eq!(desk.can_refresh_gamble(NPC, 12_100, &fg_clean), Err(TradeRefused::Pending(gbuy)));
+        desk.on_result(&result(4, RESULT_BOUGHT, 15), store_open(&s));
+        assert_eq!(desk.can_refresh_gamble(NPC, 12_200, &fg_clean), Ok(()));
+    }
+
+    #[test]
+    fn shift_right_click_fill_belt_and_tome_math_covers_tiers_columns_and_gold() {
+        // Belt tier capacities: no belt = 4, Sash/Light = 8, Belt/Heavy = 12, Plated/Exceptional/Elite = 16.
+        assert_eq!(belt_capacity_for_code(None), Some(4));
+        assert_eq!(belt_capacity_for_code(Some("lbl")), Some(8));
+        assert_eq!(belt_capacity_for_code(Some("vbl")), Some(8));
+        assert_eq!(belt_capacity_for_code(Some("mbl")), Some(12));
+        assert_eq!(belt_capacity_for_code(Some("tbl")), Some(12));
+        for code in ["hbl", "zlb", "zvb", "zmb", "ztb", "zhb", "ulc", "uvc", "umc", "utc", "uhc"] {
+            assert_eq!(belt_capacity_for_code(Some(code)), Some(16), "belt {code}");
+        }
+        assert_eq!(belt_capacity_for_code(Some("unknown")), None);
+
+        // Equip a Plated Belt (16 slots = 4 rows x 4 cols).
+        let mut l = LiveItems::new(None);
+        l.set_player(1);
+        let equip_belt = |l: &mut LiveItems, id: u32, code: &[u8; 4]| {
+            let bits = ItemBits {
+                flags: Some(ItemFlags(ItemFlags::IDENTIFIED | ItemFlags::ITEM)),
+                format: Some(101),
+                mode: Some(ItemMode::Equip),
+                location: Some(ItemLocation::Stored { body_loc: BodyLoc::Belt, x: 0, y: 0, page: None }),
+                base: Some(ItemBase::Code(WireCode(*code))),
+                stop: Some(ItemStop::Tables),
+                ..ItemBits::default()
+            };
+            l.apply(&crate::live_items::tests::owned(ItemAction::Equip, id, (0, 1), bits));
+        };
+        let put_belt = |l: &mut LiveItems, id: u32, slot: u8, code: &[u8; 4]| {
+            let mut p = packet(ItemAction::PutInBelt, id, ItemMode::InBelt, None, slot, 0);
+            p.item.base = Some(ItemBase::Code(WireCode(*code)));
+            l.apply(&p);
+        };
+        equip_belt(&mut l, 1, b"hbl ");
+        assert_eq!(belt_fill_needed(&l, "hp1"), Some(16), "empty 4-row belt takes 16 healing potions");
+
+        // Col 0: 2 healing pots (2 empty left); Col 1: 1 mana pot (3 empty left); Col 2: 1 rejuv (3 empty left); Col 3: empty (4 empty).
+        put_belt(&mut l, 10, 0, b"hp1 ");
+        put_belt(&mut l, 11, 4, b"hp5 ");
+        put_belt(&mut l, 12, 1, b"mp1 ");
+        put_belt(&mut l, 13, 2, b"rvl ");
+        // Healing fills col 0 (2 slots) + empty col 3 (4 slots) = 6 slots!
+        assert_eq!(belt_fill_needed(&l, "hp3"), Some(6));
+        // Mana fills col 1 (3 slots) + empty col 3 (4 slots) = 7 slots!
+        assert_eq!(belt_fill_needed(&l, "mp4"), Some(7));
+        // Stamina fills only empty col 3 (4 slots)!
+        assert_eq!(belt_fill_needed(&l, "vps"), Some(4));
+        // Clamped by gold: 6 needed at 50g each, with 120g carried + 100g stash = 220g -> 4 affordable!
+        assert_eq!(affordable_count(120, 100, 50), 4);
+        assert_eq!(affordable_count(120, 100, 0), 0);
+        assert_eq!(multibuy_fill_count(&l, "hp3", 50, 120, 100), Some(4));
+        assert_eq!(multibuy_fill_count(&l, "hp3", 50, 500, 0), Some(6));
+
+        // Tome fill math across multiple carried bag tomes (`tbk` & `ibk`):
+        let add_tome = |l: &mut LiveItems, id: u32, code: &[u8; 4], x: u8, qty: u16| {
+            let mut p = packet(ItemAction::PutInContainer, id, ItemMode::Stored, Some(InvPage::Inventory), x, 0);
+            p.item.base = Some(ItemBase::Code(WireCode(*code)));
+            l.apply(&p);
+            let mut item = l.get(id).unwrap().clone();
+            let mut tail = d2_items::items::ItemTail::default();
+            tail.quantity = d2_items::items::TailField::Value(qty);
+            item.tail = InstanceTail::Decoded { item_level: 1, sockets_filled: 0, tail, stats: Default::default() };
+            l.insert_for_test(item);
+        };
+        assert_eq!(tome_fill_needed(&l, "tbk"), None, "no tome carried");
+        add_tome(&mut l, 20, b"tbk ", 0, 14); // needs 6
+        add_tome(&mut l, 21, b"tbk ", 2, 20); // full (needs 0)
+        add_tome(&mut l, 22, b"ibk ", 4, 17); // needs 3
+        assert_eq!(tome_fill_needed(&l, "tbk"), Some(6));
+        assert_eq!(tome_fill_needed(&l, "ibk"), Some(3));
+        assert_eq!(multibuy_fill_count(&l, "tsc", 100, 350, 100), Some(4), "450g buys 4 of 6 needed TP scrolls");
+        assert_eq!(multibuy_fill_count(&l, "isc", 100, 500, 0), Some(3), "500g fills all 3 missing ID scrolls");
+        // Fill the first TP tome to 20 -> 0 scrolls needed.
+        add_tome(&mut l, 20, b"tbk ", 0, 20);
+        assert_eq!(tome_fill_needed(&l, "tbk"), Some(0));
+        assert_eq!(multibuy_fill_count(&l, "tsc", 100, 5000, 0), Some(0));
     }
 }

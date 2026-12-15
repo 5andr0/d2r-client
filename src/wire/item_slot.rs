@@ -125,16 +125,22 @@ impl ItemSlot {
         self.placed_spawn = None;
     }
 
-    /// NET.client-wiring.c2s.44 custody of the object mode: a placed staff stays placed only while it is the same local
-    /// cursor item birth, still an identified staff. Otherwise the placement clears to the empty slot, so no 0x44
-    /// state 3 can name an item the player no longer holds. The waiting phase keeps its item: the server's 0x58
-    /// answers it. The NPC mode keeps its own check at submission (`WireCommand::ItemService`). Returns whether the
-    /// view changed.
+    /// Cursor custody for both the Horadric Orifice and NPC item-service modes: a placed item stays placed only while
+    /// it is the same local cursor item birth and still accepted by the open dialog. Otherwise the placement clears to
+    /// the empty slot, so no submit can name an item the player no longer holds. The waiting phase keeps its item until
+    /// the server's 0x58 answers it. Returns whether the view changed.
     pub fn sync_custody(&mut self, items: &LiveItems) -> bool {
-        if self.view.state != SlotState::Placed || self.view.service.is_some() {
+        if self.view.state != SlotState::Placed {
             return false;
         }
-        let held = items.cursor().is_some_and(|c| Some(c.id) == self.view.item && self.placed_spawn == Some(c.spawn) && is_staff(c));
+        let held = items.cursor().is_some_and(|c| {
+            Some(c.id) == self.view.item
+                && self.placed_spawn == Some(c.spawn)
+                && match self.view.service {
+                    None => is_staff(c),
+                    Some(service) => service_accepts(service.entry, c, items.entry(c), self.expansion).is_ok(),
+                }
+        });
         if held {
             return false;
         }
@@ -205,7 +211,23 @@ impl ItemSlot {
             // Service results identify the NPC by its full 32-bit GUID.
             // A matching refusal also closes a service outside the Waiting phase.
             6 | 7 if self.view.service.map(|s| s.npc) != Some(m.unit_id as u32) => (false, None),
-            1 | 6 | 7 => {
+            6 => {
+                let was = self.view.state != SlotState::Closed;
+                if was {
+                    self.cue(SlotCue::Drop);
+                }
+                self.close();
+                (was, None)
+            }
+            7 => {
+                let was = self.view.state != SlotState::Closed;
+                if was {
+                    self.cue(SlotCue::Error);
+                }
+                self.close();
+                (was, None)
+            }
+            1 => {
                 let was = self.view.state != SlotState::Closed;
                 self.close();
                 (was, None)
@@ -265,10 +287,14 @@ impl ItemSlot {
     }
 
     /// Tab 1 "close", Esc: the 0x44 state 2, and the dialog closes. In the NPC mode no 0x44: the window closes and
-    /// the NPC interaction ends ([`Self::take_npc_close`]).
+    /// the NPC interaction ends ([`Self::take_npc_close`]). Any placed item stays on the server cursor and returns to
+    /// the hand visually without loss.
     pub fn cancel(&mut self) -> Option<WireCommand> {
         if self.view.state == SlotState::Closed {
             return None;
+        }
+        if self.view.state == SlotState::Placed {
+            self.cue(SlotCue::ItemOut);
         }
         let command = self.cancel_command();
         self.close();
@@ -324,7 +350,7 @@ pub fn service_accepts(entry: MenuEntry, item: &LiveItem, row: Option<&d2r_asset
     let filled = matches!(item.tail, InstanceTail::Decoded { sockets_filled, .. } if sockets_filled > 0);
     match entry {
         MenuEntry::Imbue => {
-            if columns.bitfield1.is_some_and(|b| b & 1 == 0) {
+            if flags.ear() || flags.compact() || columns.compact_save == Some(true) || columns.bitfield1.is_some_and(|b| b & 1 == 0) {
                 return Err(R::NotImbueable);
             }
             if !expansion && columns.throwable == Some(true) {
@@ -333,7 +359,7 @@ pub fn service_accepts(entry: MenuEntry, item: &LiveItem, row: Option<&d2r_asset
             if quest_item {
                 return Err(R::Quest);
             }
-            if filled || flags.has(ItemFlags::SOCKETED) {
+            if filled || flags.has(ItemFlags::SOCKETED) || flags.has(ItemFlags::RUNEWORD) {
                 return Err(R::Socketed);
             }
             if item.quality.is_some_and(|q| !matches!(q, ItemQuality::Inferior | ItemQuality::Normal | ItemQuality::Superior)) {
@@ -348,8 +374,11 @@ pub fn service_accepts(entry: MenuEntry, item: &LiveItem, row: Option<&d2r_asset
             if flags.has(ItemFlags::BROKEN) {
                 return Err(R::Broken);
             }
-            if filled || flags.has(ItemFlags::SOCKETED) {
+            if filled || flags.has(ItemFlags::SOCKETED) || flags.has(ItemFlags::RUNEWORD) {
                 return Err(R::Socketed);
+            }
+            if flags.ear() || flags.compact() || columns.compact_save == Some(true) {
+                return Err(R::NoSockets);
             }
             let level = match item.tail {
                 InstanceTail::Decoded { item_level, .. } => Some(item_level),
@@ -364,7 +393,7 @@ pub fn service_accepts(entry: MenuEntry, item: &LiveItem, row: Option<&d2r_asset
             Ok(())
         }
         MenuEntry::Personalize => {
-            if matches!(type_code, "bowq" | "xboq" | "play") {
+            if flags.ear() || matches!(type_code, "bowq" | "xboq" | "play") {
                 return Err(R::NotNameable);
             }
             if flags.has(ItemFlags::BROKEN) {
@@ -373,7 +402,10 @@ pub fn service_accepts(entry: MenuEntry, item: &LiveItem, row: Option<&d2r_asset
             if flags.has(ItemFlags::PERSONALIZED) {
                 return Err(R::Personalized);
             }
-            if columns.compact_save == Some(true) || columns.nameable == Some(false) {
+            if quest_item && columns.nameable != Some(true) {
+                return Err(R::Quest);
+            }
+            if flags.compact() || columns.compact_save == Some(true) || columns.nameable == Some(false) {
                 return Err(R::NotNameable);
             }
             Ok(())
@@ -625,5 +657,205 @@ mod tests {
         // The server's close (action 1) after a cancel changes nothing more.
         assert_eq!(s.on_unit_action(&action(78, 1, 0), 4100), (false, None));
         assert_eq!(s.on_unit_action(&action(78, 9, 0), 4200), (false, None));
+    }
+
+    /// Tiny authored catalog for deterministic CPU testing of `service_accepts` without game files.
+    fn synthetic_service_catalog() -> std::sync::Arc<d2r_assets::item_catalog::ItemCatalog> {
+        use d2r_assets::item_catalog::{ARMOR, CatalogFiles, ITEMS_JSON, ITEMSTATCOST, ITEMTYPES, ItemCatalog, MISC, STRING_FILES, WEAPONS};
+        use std::collections::HashMap;
+        struct Files(HashMap<&'static str, String>);
+        impl CatalogFiles for Files {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.get(rel).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{rel}: not found"))
+            }
+            fn contains(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let head = "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tstackable\tmaxstack\tgemsockets\tnodurability\tdurability\tbitfield1\tcompactsave\tnameable\tquest\n";
+        let mut f = HashMap::new();
+        f.insert(
+            WEAPONS,
+            format!(
+                "{head}\
+                 Hand Axe\taxe\taxe\taxe\t1\t3\tinvaxe\t0\t0\t2\t0\t28\t3\t0\t1\t0\n\
+                 Javelin\tjave\tjav\tjav\t1\t3\tinvjav\t1\t60\t0\t0\t6\t3\t0\t1\t0\n\
+                 Wirt's Leg\tclub\tleg\tleg\t1\t3\tinvleg\t0\t0\t3\t0\t66\t3\t0\t1\t4\n"
+            ),
+        );
+        f.insert(ARMOR, format!("{head}Cap\thelm\tcap\tcap\t2\t2\tinvcap\t0\t0\t2\t0\t12\t3\t0\t1\t0\n"));
+        f.insert(
+            MISC,
+            format!(
+                "{head}\
+                 Gold\tgold\tgld\tgld\t1\t1\tinvgld\t0\t0\t0\t1\t0\t0\t1\t0\t0\n\
+                 Ring\tring\trin\trin\t1\t1\tinvrin\t0\t0\t0\t1\t0\t1\t0\t0\t0\n\
+                 Minor Healing Potion\thpot\thp1\thp1\t1\t1\tinvhp1\t0\t0\t0\t1\t0\t0\t1\t0\t0\n\
+                 Arrows\tbowq\taqv\taqv\t1\t3\tinvaqv\t0\t0\t0\t1\t0\t0\t0\t0\t0\n\
+                 Scroll of Inifuss\tques\tbks\tbks\t2\t2\tinvbks\t0\t0\t0\t1\t0\t0\t0\t0\t4\n"
+            ),
+        );
+        f.insert(ITEMS_JSON, "[]".to_owned());
+        f.insert(STRING_FILES[0], "[]".to_owned());
+        f.insert(
+            ITEMTYPES,
+            "Code\tEquiv1\tThrowable\tMaxSockets1\tMaxSocketsLevelThreshold1\tMaxSockets2\tMaxSocketsLevelThreshold2\tMaxSockets3\n\
+             axe\tweap\t0\t2\t25\t2\t40\t2\n\
+             club\tweap\t0\t2\t25\t3\t40\t3\n\
+             jave\tweap\t1\t0\t25\t0\t40\t0\n\
+             helm\tarmo\t0\t2\t25\t2\t40\t2\n\
+             weap\t\t0\t0\t25\t0\t40\t0\n\
+             armo\t\t0\t0\t25\t0\t40\t0\n\
+             gold\t\t0\t0\t25\t0\t40\t0\n\
+             ring\t\t0\t0\t25\t0\t40\t0\n\
+             hpot\t\t0\t0\t25\t0\t40\t0\n\
+             bowq\t\t0\t0\t25\t0\t40\t0\n\
+             ques\t\t0\t0\t25\t0\t40\t0\n"
+                .to_owned(),
+        );
+        f.insert(ITEMSTATCOST, "Stat\t*ID\tSave Bits\tSave Add\tSave Param Bits\tValShift\top\top stat1\top stat2\top stat3\n".to_owned());
+        std::sync::Arc::new(ItemCatalog::load(&Files(f), "enUS"))
+    }
+
+    #[test]
+    fn service_accepts_covers_ethereal_socketed_runeword_unique_normal_and_edge_cases() {
+        use d2_items::items::ItemQuality;
+        use ServiceRefusal as R;
+        const ID: u32 = ItemFlags::IDENTIFIED | ItemFlags::ITEM;
+        let mut items = LiveItems::new(Some(synthetic_service_catalog()));
+        items.set_player(1);
+        let mut next = 500u32;
+        let mut eval = |code: &[u8; 4], flags: u32, quality: Option<ItemQuality>, sockets_filled: u8, entry: MenuEntry, exp: bool| {
+            next += 1;
+            on_cursor(&mut items, next, code, flags);
+            let mut item = items.cursor().unwrap().clone();
+            item.quality = quality;
+            if sockets_filled > 0 {
+                item.tail = InstanceTail::Decoded {
+                    item_level: 45,
+                    sockets_filled,
+                    tail: Default::default(),
+                    stats: Default::default(),
+                };
+            }
+            let got = service_accepts(entry, &item, items.entry(&item), exp);
+            items.remove(next);
+            got
+        };
+
+        // Normal, Inferior, Superior, and Ethereal white equipment:
+        for q in [ItemQuality::Inferior, ItemQuality::Normal, ItemQuality::Superior] {
+            assert_eq!(eval(b"axe ", ID, Some(q), 0, MenuEntry::Imbue, true), Ok(()), "Imbue accepts {q:?}");
+            assert_eq!(eval(b"axe ", ID | ItemFlags::ETHEREAL, Some(q), 0, MenuEntry::Imbue, true), Ok(()), "Imbue accepts ethereal {q:?}");
+            assert_eq!(eval(b"axe ", ID | ItemFlags::ETHEREAL, Some(q), 0, MenuEntry::AddSockets, true), Ok(()), "Larzuk accepts ethereal {q:?}");
+            assert_eq!(eval(b"axe ", ID | ItemFlags::ETHEREAL, Some(q), 0, MenuEntry::Personalize, true), Ok(()), "Anya accepts ethereal {q:?}");
+        }
+
+        // Magic, Rare, Set, Unique, Crafted: refused by Imbue, accepted by Larzuk & Anya.
+        for q in [ItemQuality::Magic, ItemQuality::Set, ItemQuality::Rare, ItemQuality::Unique, ItemQuality::Crafted] {
+            assert_eq!(eval(b"cap ", ID, Some(q), 0, MenuEntry::Imbue, true), Err(R::Quality), "Imbue refuses {q:?}");
+            assert_eq!(eval(b"cap ", ID, Some(q), 0, MenuEntry::AddSockets, true), Ok(()), "Larzuk accepts {q:?}");
+            assert_eq!(eval(b"cap ", ID, Some(q), 0, MenuEntry::Personalize, true), Ok(()), "Anya accepts {q:?}");
+        }
+
+        // Socketed (flag or filled) & Runeword: refused by Imbue & Larzuk, accepted by Anya.
+        for (flags, filled, why) in [
+            (ID | ItemFlags::SOCKETED, 0, "empty socketed"),
+            (ID, 1, "filled socket"),
+            (ID | ItemFlags::RUNEWORD, 0, "runeword flag"),
+            (ID | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, 2, "full runeword"),
+        ] {
+            assert_eq!(eval(b"axe ", flags, Some(ItemQuality::Normal), filled, MenuEntry::Imbue, true), Err(R::Socketed), "Imbue {why}");
+            assert_eq!(eval(b"axe ", flags, Some(ItemQuality::Normal), filled, MenuEntry::AddSockets, true), Err(R::Socketed), "Larzuk {why}");
+            assert_eq!(eval(b"axe ", flags, Some(ItemQuality::Normal), filled, MenuEntry::Personalize, true), Ok(()), "Anya {why}");
+        }
+
+        // Unidentified, Broken, Already Personalized, Compact, Ear, Gold, NoSell, Quest vs Wirt's Leg, Throwable:
+        assert_eq!(eval(b"axe ", ItemFlags::ITEM, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, true), Err(R::NotIdentified));
+        assert_eq!(eval(b"axe ", ItemFlags::ITEM, Some(ItemQuality::Unique), 0, MenuEntry::AddSockets, true), Err(R::NotIdentified));
+        assert_eq!(eval(b"axe ", ItemFlags::ITEM, Some(ItemQuality::Unique), 0, MenuEntry::Personalize, true), Err(R::NotIdentified));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::BROKEN, Some(ItemQuality::Normal), 0, MenuEntry::AddSockets, true), Err(R::Broken));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::BROKEN, Some(ItemQuality::Unique), 0, MenuEntry::Personalize, true), Err(R::Broken));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::PERSONALIZED, Some(ItemQuality::Unique), 0, MenuEntry::Personalize, true), Err(R::Personalized));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::COMPACT_SAVE, None, 0, MenuEntry::Imbue, true), Err(R::NotImbueable));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::COMPACT_SAVE, None, 0, MenuEntry::AddSockets, true), Err(R::NoSockets));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::COMPACT_SAVE, None, 0, MenuEntry::Personalize, true), Err(R::NotNameable));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::EAR, None, 0, MenuEntry::Imbue, true), Err(R::NotImbueable));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::EAR, None, 0, MenuEntry::AddSockets, true), Err(R::NoSockets));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::EAR, None, 0, MenuEntry::Personalize, true), Err(R::NotNameable));
+        assert_eq!(eval(b"gld ", ID, None, 0, MenuEntry::Imbue, true), Err(R::Gold));
+        assert_eq!(eval(b"axe ", ID | ItemFlags::NO_SELL, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, true), Err(R::NoSell));
+        assert_eq!(eval(b"bks ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, true), Err(R::NotImbueable));
+        assert_eq!(eval(b"bks ", ID, Some(ItemQuality::Normal), 0, MenuEntry::AddSockets, true), Err(R::Quest));
+        assert_eq!(eval(b"bks ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Personalize, true), Err(R::Quest));
+        assert_eq!(eval(b"leg ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, true), Ok(()), "Wirt's Leg imbueable");
+        assert_eq!(eval(b"leg ", ID, Some(ItemQuality::Normal), 0, MenuEntry::AddSockets, true), Ok(()), "Wirt's Leg socketable");
+        assert_eq!(eval(b"leg ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Personalize, true), Ok(()), "Wirt's Leg personalizable");
+        assert_eq!(eval(b"jav ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, false), Err(R::Throwable));
+        assert_eq!(eval(b"jav ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Imbue, true), Ok(()));
+        assert_eq!(eval(b"jav ", ID, Some(ItemQuality::Normal), 0, MenuEntry::AddSockets, true), Err(R::NoSockets));
+        assert_eq!(eval(b"rin ", ID, Some(ItemQuality::Rare), 0, MenuEntry::AddSockets, true), Err(R::NoSockets));
+        assert_eq!(eval(b"aqv ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Personalize, true), Err(R::NotNameable));
+        assert_eq!(eval(b"axe ", ID, Some(ItemQuality::Normal), 0, MenuEntry::Trade, true), Err(R::NotAService));
+    }
+
+    #[test]
+    fn npc_service_custody_tracks_cursor_birth_cancel_refund_and_result_cues() {
+        const ID: u32 = ItemFlags::IDENTIFIED | ItemFlags::ITEM;
+        let mut items = LiveItems::new(Some(synthetic_service_catalog()));
+        items.set_player(1);
+        let mut s = ItemSlot { expansion: true, ..Default::default() };
+        assert!(s.open_npc(90, MenuEntry::Imbue, 1000));
+        on_cursor(&mut items, 41, b"axe ", ID);
+        assert!(s.click(&items, 1500));
+        assert_eq!((s.view.state, s.view.item), (SlotState::Placed, Some(41)));
+        assert!(!s.sync_custody(&items), "same cursor birth stays placed");
+
+        // Dropping the cursor item clears the placed slot so Accept cannot submit a phantom item.
+        items.remove(41);
+        assert!(s.sync_custody(&items));
+        assert_eq!((s.view.state, s.view.item), (SlotState::Empty, None));
+        assert_eq!(s.accept(), None);
+
+        // Respawning the same GUID (new birth) also invalidates stale placement.
+        on_cursor(&mut items, 41, b"axe ", ID);
+        assert!(s.click(&items, 2000));
+        assert_eq!(s.view.state, SlotState::Placed);
+        items.remove(41);
+        on_cursor(&mut items, 41, b"axe ", ID);
+        assert!(s.sync_custody(&items), "reused GUID with new spawn clears placement");
+        assert_eq!(s.view.state, SlotState::Empty);
+
+        // Replacing cursor item with an ineligible item clears placement.
+        assert!(s.click(&items, 2500));
+        items.remove(41);
+        on_cursor(&mut items, 42, b"hp1 ", ID);
+        assert!(s.sync_custody(&items));
+        assert_eq!(s.view.state, SlotState::Empty);
+
+        // Cancel while placed emits ItemOut, ends NPC interaction (take_npc_close), and leaves cursor item intact.
+        items.remove(42);
+        on_cursor(&mut items, 43, b"cap ", ID);
+        assert!(s.click(&items, 3000));
+        assert_eq!(s.cancel(), None);
+        assert_eq!(s.view.state, SlotState::Closed);
+        assert_eq!(s.view.cues.last().map(|c| c.1), Some(SlotCue::ItemOut));
+        assert_eq!(s.take_npc_close(), Some(90));
+        assert_eq!(items.cursor().map(|c| c.id), Some(43), "cancel never deletes the held cursor item");
+
+        // Server 0x58 action 6 emits Drop; action 7 emits Error.
+        assert!(s.open_npc(91, MenuEntry::AddSockets, 4000));
+        assert!(s.click(&items, 4500));
+        assert_eq!(s.accept(), Some(WireCommand::ItemService { npc: 91, item: 43 }));
+        assert_eq!(s.on_unit_action(&action(91, 6, 0), 4600), (true, None));
+        assert_eq!(s.view.cues.last().map(|c| c.1), Some(SlotCue::Drop));
+        assert_eq!(s.take_npc_close(), Some(91));
+
+        assert!(s.open_npc(92, MenuEntry::Personalize, 5000));
+        assert!(s.click(&items, 5500));
+        assert_eq!(s.accept(), Some(WireCommand::ItemService { npc: 92, item: 43 }));
+        assert_eq!(s.on_unit_action(&action(92, 7, 0), 5600), (true, None));
+        assert_eq!(s.view.cues.last().map(|c| c.1), Some(SlotCue::Error));
+        assert_eq!(s.take_npc_close(), Some(92));
     }
 }

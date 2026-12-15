@@ -195,6 +195,15 @@ pub struct TownRows {
     pub respec: bool,
     /// Cain's identify price while The Search for Cain is unfinished.
     pub identify_cost: Option<u32>,
+    /// The NPC's item service reward (Charsi Imbue, Larzuk Add Sockets, Anya Personalize) is already marked completed.
+    pub service_completed: bool,
+}
+
+/// The NPC's pending item-service quest reward, excluding rewards already marked completed (flag 0).
+pub fn pending_item_service(class: u16, record: Option<&d2_gs::quest_record::QuestRecord>) -> Option<ItemService> {
+    let service = d2_gs::npc_menu::item_service_of(class, record)?;
+    let completed = record.and_then(|r| r.flag(service.quest, COMPLETED)) == Some(true);
+    (!completed).then_some(service)
 }
 
 /// The runtime rows of `class` for this open. `unidentified`: [`unidentified_for_cain`].
@@ -217,7 +226,11 @@ pub fn town_rows(
         && !flag(QUEST_CAIN, REWARD_AWAITS)
         && unidentified > 0)
         .then(|| unidentified.saturating_mul(IDENTIFY_COST_PER_ITEM));
-    TownRows { travel, respec, identify_cost }
+    let service_completed = d2_gs::npc_menu::ITEM_SERVICES
+        .iter()
+        .find(|s| s.class == class)
+        .is_some_and(|s| flag(s.quest, COMPLETED));
+    TownRows { travel, respec, identify_cost, service_completed }
 }
 
 /// The view with the rows of this module; None when nothing changes.
@@ -258,8 +271,8 @@ fn amend_town(
         row.available = true;
         changed = true;
     }
-    // Insert the pending Imbue, Add Sockets or Personalize reward at its menu index.
-    if let Some(service) = service.filter(|s| s.class == view.class && !rows.iter().any(|r| r.entry == s.entry)) {
+    // Insert the pending Imbue, Add Sockets or Personalize reward at its menu index (suppressed once completed).
+    if let Some(service) = service.filter(|s| !town.service_completed && s.class == view.class && !rows.iter().any(|r| r.entry == s.entry)) {
         let at = service.index.min(rows.len());
         rows.insert(at, NpcMenuRow { entry: service.entry, string_id: service.entry.string_id(), available: true });
         changed = true;
@@ -715,5 +728,148 @@ mod tests {
             revive_text(HirelingDeath { name_string: 0xFFFF, revive_cost: 0 }, &strings),
             None,
         );
+    }
+
+    #[test]
+    fn consumed_item_service_rewards_are_suppressed_and_acts_i_to_v_rows_align() {
+        use d2_gs::npc_menu::{ITEM_SERVICES, menu_of};
+        let static_view = |class: u16| {
+            let entries = menu_of(class).unwrap_or_else(|| panic!("static menu for class {class}"));
+            view(class, entries)
+        };
+        let entries_of = |v: &NpcMenuView| v.rows.iter().map(|r| r.entry).collect::<Vec<_>>();
+
+        // 1. Consumed Charsi Imbue (q3), Larzuk Add Sockets (q35), and Anya Personalize (q38) stay disabled
+        //    once flag 0 (COMPLETED) is set, even if stale flag 1 lingers alongside it.
+        for service in ITEM_SERVICES {
+            let pending_rec = record(&[(service.quest, REWARD_AWAITS)]);
+            let completed_rec = record(&[(service.quest, COMPLETED)]);
+            let stale_both = record(&[(service.quest, COMPLETED), (service.quest, REWARD_AWAITS)]);
+            assert_eq!(pending_item_service(service.class, Some(&pending_rec)), Some(service));
+            assert_eq!(pending_item_service(service.class, Some(&completed_rec)), None);
+            assert_eq!(pending_item_service(service.class, Some(&stale_both)), None, "completed beats stale flag 1");
+
+            let base = static_view(service.class);
+            let pending_town = town_rows(service.class, Some(&pending_rec), true, 0, 0);
+            assert!(!pending_town.service_completed);
+            let shown = amend_town(&base, None, false, Some(service), false, false, pending_town).expect("pending row inserted");
+            assert_eq!(shown.rows[service.index].entry, service.entry);
+            assert!(shown.rows[service.index].available);
+
+            let done_town = town_rows(service.class, Some(&stale_both), true, 0, 0);
+            assert!(done_town.service_completed);
+            let suppressed = amend_town(&base, None, false, Some(service), false, false, done_town);
+            assert_eq!(suppressed, None, "completed service must not insert reward row");
+        }
+
+        // 2. Act I–V NPC row visibility matrix:
+        // Act I: Akara (148) Talk + Trade + Respec; Warriv (155) Talk + GoEast; Charsi (154) Talk + TradeRepair + Imbue;
+        //        Gheed (147) Talk + Trade + Gamble; Kashya (150) Talk + Resurrect + Hire; Cain (244) Talk + Identify.
+        let akara_rec = record(&[(QUEST_DEN, COMPLETED), (QUEST_RESPEC, REWARD_AWAITS)]);
+        let akara_open = amend_town(&static_view(148), None, false, None, false, false, town_rows(148, Some(&akara_rec), true, 0, 0)).unwrap();
+        assert_eq!((entries_of(&akara_open), akara_open.respec_at), (vec![MenuEntry::Talk, MenuEntry::Trade], Some(2)));
+        let warriv_a1 = amend_town(&static_view(155), None, false, None, false, false, town_rows(155, Some(&record(&[(QUEST_ANDARIEL, COMPLETED)])), true, 0, 0)).unwrap();
+        assert_eq!(entries_of(&warriv_a1), [MenuEntry::Talk, MenuEntry::GoEast]);
+        assert_eq!(entries_of(&static_view(147)), [MenuEntry::Talk, MenuEntry::Trade, MenuEntry::Gamble]);
+
+        // Act II: Warriv (175) Talk + GoWest; Meshif (210) Talk + SailEast; Greiz (198) Talk + Hire;
+        //         Fara (178) Talk + TradeRepair; Elzix (199) Talk + Trade + Gamble; Cain (245) Talk + Identify.
+        let warriv_a2 = amend_town(&static_view(175), None, false, None, false, false, TownRows::default()).unwrap();
+        assert_eq!(entries_of(&warriv_a2), [MenuEntry::Talk, MenuEntry::GoWest]);
+        assert!(warriv_a2.rows[1].available);
+        let meshif_a2 = amend_town(&static_view(210), None, false, None, false, false, town_rows(210, Some(&record(&[(QUEST_TOMBS, COMPLETED)])), true, 0, 0)).unwrap();
+        assert_eq!(entries_of(&meshif_a2), [MenuEntry::Talk, MenuEntry::SailEast]);
+        assert_eq!(entries_of(&static_view(198)), [MenuEntry::Talk, MenuEntry::Hire]);
+        assert_eq!(entries_of(&static_view(178)), [MenuEntry::Talk, MenuEntry::TradeRepair]);
+        assert_eq!(entries_of(&static_view(199)), [MenuEntry::Talk, MenuEntry::Trade, MenuEntry::Gamble]);
+
+        // Act III: Meshif (264) Talk + SailWest; Asheara (252) Talk + Resurrect + Hire + Trade;
+        //          Hratli (253) Talk + TradeRepair; Alkor (254) Talk + Trade + Gamble; Ormus (255) Talk + Trade.
+        let meshif_a3 = amend_town(&static_view(264), None, false, None, false, false, TownRows::default()).unwrap();
+        assert_eq!(entries_of(&meshif_a3), [MenuEntry::Talk, MenuEntry::SailWest]);
+        let dead = Some(HirelingDeath { name_string: 0x0D63, revive_cost: 2500 });
+        let asheara = amend_town(&static_view(252), revive_quote(dead, 252, true), false, None, true, false, TownRows::default()).unwrap();
+        assert_eq!(entries_of(&asheara), [MenuEntry::Talk, MenuEntry::ResurrectMerc, MenuEntry::Hire, MenuEntry::Trade]);
+        assert_eq!(entries_of(&static_view(253)), [MenuEntry::Talk, MenuEntry::TradeRepair]);
+        assert_eq!(entries_of(&static_view(254)), [MenuEntry::Talk, MenuEntry::Trade, MenuEntry::Gamble]);
+        assert_eq!(entries_of(&static_view(255)), [MenuEntry::Talk, MenuEntry::Trade]);
+
+        // Act IV: Tyrael (367) Talk + TravelToHarrogath + Resurrect; Halbu (257) TradeRepair only;
+        //         Jamella (405) Trade + Gamble; Cain (265) Talk + Identify.
+        let tyrael = amend_town(
+            &static_view(367),
+            revive_quote(dead, 367, true),
+            false,
+            None,
+            false,
+            false,
+            town_rows(367, Some(&record(&[(QUEST_TERRORS_END, COMPLETED)])), true, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(entries_of(&tyrael), [MenuEntry::Talk, MenuEntry::TravelToHarrogath, MenuEntry::ResurrectMerc]);
+        assert_eq!(entries_of(&static_view(257)), [MenuEntry::TradeRepair]);
+        assert_eq!(entries_of(&static_view(405)), [MenuEntry::Trade, MenuEntry::Gamble]);
+
+        // Act V: Larzuk (511) Talk + TradeRepair + AddSockets; Anya (512) Talk + Trade + Gamble + Personalize;
+        //        Qual-Kehk (515) Talk + Resurrect + Hire; Malah (513) Talk + Trade; Nihlathak (514) Talk + Gamble;
+        //        Cain (520) Talk + Identify (hidden when 0 unidentified).
+        let qualkehk = amend_town(&static_view(515), revive_quote(dead, 515, true), false, None, true, false, TownRows::default()).unwrap();
+        assert_eq!(entries_of(&qualkehk), [MenuEntry::Talk, MenuEntry::ResurrectMerc, MenuEntry::Hire]);
+        assert_eq!(entries_of(&static_view(513)), [MenuEntry::Talk, MenuEntry::Trade]);
+        assert_eq!(entries_of(&static_view(514)), [MenuEntry::Talk, MenuEntry::Gamble]);
+        for cain_class in [244u16, 245, 246, 265, 520] {
+            assert!(offers_identify(cain_class), "Cain class {cain_class} offers Identify");
+            let cain_unid = amend_town(&static_view(cain_class), None, false, None, false, true, town_rows(cain_class, Some(&record(&[])), true, 0, 2)).unwrap();
+            assert_eq!((entries_of(&cain_unid), cain_unid.identify_cost), (vec![MenuEntry::Talk, MenuEntry::IdentifyItems], Some(200)));
+            let cain_free = amend_town(&static_view(cain_class), None, false, None, false, true, town_rows(cain_class, Some(&record(&[(QUEST_CAIN, COMPLETED)])), true, 0, 2)).unwrap();
+            assert_eq!((entries_of(&cain_free), cain_free.identify_cost), (vec![MenuEntry::Talk, MenuEntry::IdentifyItems], None));
+            let cain_done = amend_town(&static_view(cain_class), None, false, None, false, false, town_rows(cain_class, Some(&record(&[(QUEST_CAIN, COMPLETED)])), true, 0, 0)).unwrap();
+            assert_eq!(entries_of(&cain_done), [MenuEntry::Talk], "Identify row hides immediately when 0 unid");
+        }
+    }
+
+    #[test]
+    fn cain_unidentified_count_tracks_inventory_and_carried_cube_only() {
+        use d2_items::items::{BodyLoc, InvPage, ItemAction, ItemBase, ItemBits, ItemCode, ItemFlags, ItemLocation, ItemMode, ItemPacket, ItemStop};
+        let mut items = crate::live_items::LiveItems::new(None);
+        items.set_player(1);
+        let add = |items: &mut crate::live_items::LiveItems, id: u32, code: &[u8; 4], page: InvPage, x: u8, flags: u32| {
+            let bits = ItemBits {
+                flags: Some(ItemFlags(flags)),
+                format: Some(101),
+                mode: Some(ItemMode::Stored),
+                location: Some(ItemLocation::Stored { body_loc: BodyLoc::None, x, y: 0, page: Some(page) }),
+                base: Some(ItemBase::Code(ItemCode(*code))),
+                stop: Some(ItemStop::Tables),
+                ..ItemBits::default()
+            };
+            items.apply(&ItemPacket { opcode: 0x9c, action: ItemAction::PutInContainer, length: 0, component: 0, item_id: id, owner: None, item: bits });
+        };
+        const UNID: u32 = ItemFlags::ITEM;
+        const ID: u32 = ItemFlags::ITEM | ItemFlags::IDENTIFIED;
+
+        // Unidentified item in Stash is ignored; unidentified item in Cube when Cube is in Stash is ignored.
+        add(&mut items, 1, b"rin ", InvPage::Stash, 0, UNID);
+        add(&mut items, 2, b"box ", InvPage::Stash, 2, ID);
+        add(&mut items, 3, b"amu ", InvPage::Cube, 0, UNID);
+        assert_eq!(unidentified_for_cain(&items), 0);
+        assert!(!has_unidentified_for_cain(&items));
+
+        // Moving Cube to Inventory Bag makes the unidentified item inside Cube count for Cain.
+        items.remove(2);
+        add(&mut items, 2, b"box ", InvPage::Inventory, 0, ID);
+        assert_eq!(unidentified_for_cain(&items), 1);
+        assert!(has_unidentified_for_cain(&items));
+
+        // Adding one unidentified + one identified item in Inventory Bag counts only the unidentified one.
+        add(&mut items, 4, b"axe ", InvPage::Inventory, 3, UNID);
+        add(&mut items, 5, b"cap ", InvPage::Inventory, 5, ID);
+        assert_eq!(unidentified_for_cain(&items), 2);
+
+        // Once server confirms items identified, Cain count drops to 0 immediately.
+        add(&mut items, 3, b"amu ", InvPage::Cube, 0, ID);
+        add(&mut items, 4, b"axe ", InvPage::Inventory, 3, ID);
+        assert_eq!(unidentified_for_cain(&items), 0);
+        assert!(!has_unidentified_for_cain(&items));
     }
 }

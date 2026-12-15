@@ -93,7 +93,7 @@ impl NpcServices {
     pub fn on_message(&mut self, message: &ServerMessage, facts: &Facts<'_>) -> bool {
         match message {
             ServerMessage::NpcWantsInteract(m) => {
-                if self.interacting == Some(m.unit_id) {
+                if m.unit_type == UNIT_MONSTER && self.interacting == Some(m.unit_id) {
                     return false;
                 }
                 self.alerts.retain(|a| (a.unit_type, a.unit_id) != (m.unit_type, m.unit_id));
@@ -222,5 +222,31 @@ mod tests {
         // AUTHORED monstats: the npc column.
         let t = NpcClasses::parse(b"Id\tnpc\nAkara\t1\nfallen1\t\n").unwrap();
         assert!(t.has("akara") && !t.has("Fallen1"));
+    }
+
+    #[test]
+    fn npc_exclamation_alert_preserves_same_guid_objects_and_clears_on_remove_or_act_reset() {
+        let world = ClientWorld::new("Sage");
+        let facts = Facts { world: &world, now_ms: 10 };
+        let mut n = NpcServices::default();
+        let alert = |n: &mut NpcServices, unit_type, unit_id| {
+            n.on_message(&ServerMessage::NpcWantsInteract(NpcWantsInteract { unit_type, unit_id }), &facts)
+        };
+        // Interacting with monster 5 suppresses monster 5's alert, but must not suppress object 5's alert.
+        n.on_interaction(5);
+        assert!(!alert(&mut n, UNIT_MONSTER, 5), "interacting NPC suppresses its own exclamation mark");
+        assert!(alert(&mut n, 2, 5), "object with same GUID keeps its alert");
+        assert!(alert(&mut n, UNIT_MONSTER, 6));
+        assert_eq!(n.alerts().len(), 2);
+
+        // Removing monster 6 clears only its alert.
+        assert!(n.on_removed(UNIT_MONSTER, 6));
+        assert_eq!(n.alerts().iter().map(|a| (a.unit_type, a.unit_id)).collect::<Vec<_>>(), [(2, 5)]);
+        assert!(!n.on_removed(UNIT_MONSTER, 6));
+
+        // Act reset clears all alerts and active interaction.
+        n.reset_act();
+        assert!(n.alerts().is_empty());
+        assert_eq!(n.interacting, None);
     }
 }

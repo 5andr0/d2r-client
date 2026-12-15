@@ -74,6 +74,10 @@ use super::vendor_buy_verify::BuyVerify;
 use super::vendor_repair::RepairCursor;
 use super::{Action, ItemView, VendorView};
 
+/// Cooldown (ms) before a Gamble Refresh button click in the same store open can fire again
+/// if a server reopen has not yet arrived (guards against rapid double-click spam).
+pub const GAMBLE_REFRESH_COOLDOWN_MS: u64 = 1_500;
+
 /// The installed one-button message box whose `Dismiss` label the refusal box borrows (module note).
 const DISMISSABLE_LAYOUT: &str = "dismissablemodalhd.json";
 
@@ -166,6 +170,8 @@ pub struct VendorPresenter {
     server_cursor: Option<u32>,
     /// A drop sale's press is held; its release buys nothing.
     drop_press: bool,
+    /// Gamble refresh already requested for `(opened, at)`: blocks double-clicks until reopen or cooldown expiry.
+    refresh_sent: Option<(u32, std::time::Instant)>,
 }
 
 /// The hovered item's shop lines (module note).
@@ -286,6 +292,13 @@ impl VendorPresenter {
         self.buy_verify.leave();
         self.repair_picked = false;
         self.repair_unshown = false;
+        self.refresh_sent = None;
+    }
+
+    fn refresh_in_flight(&self, opened: u32, now: std::time::Instant) -> bool {
+        self.refresh_sent.is_some_and(|(sent_open, at)| {
+            sent_open == opened && now.saturating_duration_since(at) < std::time::Duration::from_millis(GAMBLE_REFRESH_COOLDOWN_MS)
+        })
     }
 
     fn shown_view<'v>(&self, view: Option<&'v VendorView>) -> Option<&'v VendorView> {
@@ -348,6 +361,11 @@ impl VendorPresenter {
     /// The owner's pending item into the panel (module note): every frame, so tabs never drop it.
     fn sync_pending(&mut self, view: &VendorView) {
         self.panel.set_pending(view.pending());
+        let refresh_busy = view.mode == super::VendorMode::Gamble
+            && (self.refresh_in_flight(view.opened, std::time::Instant::now())
+                || view.notice.is_some()
+                || self.server_cursor.is_some());
+        self.panel.set_refresh_pending(refresh_busy);
     }
 
     /// The transaction box (module note): the owner's waiting text, or its refusal with one button.
@@ -637,7 +655,18 @@ impl VendorPresenter {
                 }
                 Action::VendorRepairAll { actor: offer.actor, opened }
             },
-            VendorAction::Refresh => Action::VendorRefresh { npc },
+            VendorAction::Refresh => {
+                if v.mode != super::VendorMode::Gamble
+                    || v.notice.is_some()
+                    || self.server_cursor.is_some()
+                    || self.refresh_in_flight(opened, std::time::Instant::now())
+                {
+                    return;
+                }
+                self.refresh_sent = Some((opened, std::time::Instant::now()));
+                self.panel.set_refresh_pending(true);
+                Action::VendorRefresh { npc }
+            }
             VendorAction::Close | VendorAction::BuyAsk { .. } => unreachable!("handled above"),
         });
     }
@@ -1166,5 +1195,42 @@ mod tests {
         p.modal_key(Some(&v), VerifyKeys { enter: false, escape: true });
         assert!(!p.repair.verifying() && p.take_requests().is_empty(), "Esc is No at any time");
         assert!(!p.needs_repair_redraw(), "cancelled confirmation needs no frame");
+    }
+
+    #[test]
+    fn gamble_refresh_blocks_double_clicks_cursor_items_and_non_gamble_modes() {
+        let mut p = VendorPresenter::default();
+        p.follow_open(Some((31, 1)));
+        let trade = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Trade) };
+        p.on_event(VendorAction::Refresh, Some(&trade));
+        assert!(p.take_requests().is_empty(), "Trade store ignores Refresh");
+
+        let mut gamble = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Gamble) };
+        // Holding an item on cursor or showing a transaction notice blocks Refresh.
+        p.set_server_cursor(Some(99));
+        p.on_event(VendorAction::Refresh, Some(&gamble));
+        assert!(p.take_requests().is_empty(), "cursor item blocks Gamble Refresh");
+        p.sync_pending(&gamble);
+        assert!(p.panel.refresh_pending());
+        p.set_server_cursor(None);
+
+        gamble.notice = Some(TradeNotice::Waiting { item: Some(5) });
+        p.on_event(VendorAction::Refresh, Some(&gamble));
+        assert!(p.take_requests().is_empty(), "waiting notice blocks Gamble Refresh");
+        gamble.notice = None;
+
+        // First Refresh succeeds and sets refresh_pending; immediate double-click is suppressed.
+        p.on_event(VendorAction::Refresh, Some(&gamble));
+        assert_eq!(p.take_requests(), [Action::VendorRefresh { npc: 31 }]);
+        assert!(p.panel.refresh_pending());
+        p.on_event(VendorAction::Refresh, Some(&gamble));
+        assert!(p.take_requests().is_empty(), "double-click in same open is ignored");
+
+        // Reopened Gamble store (opened = 2) clears the guard and allows a fresh Refresh.
+        let reopened = VendorView { npc: 31, opened: 2, ..VendorView::empty(VendorMode::Gamble) };
+        p.follow_open(Some((31, 2)));
+        assert!(!p.panel.refresh_pending());
+        p.on_event(VendorAction::Refresh, Some(&reopened));
+        assert_eq!(p.take_requests(), [Action::VendorRefresh { npc: 31 }]);
     }
 }

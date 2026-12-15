@@ -185,6 +185,8 @@ pub struct NpcMenuPresenter {
     npc_anchor: Option<[f32; 2]>,
     /// The server open whose respec confirm dialog replaces the menu (module note).
     confirm: Option<u32>,
+    /// True once the current respec confirm dialog has been drawn at least once (Enter confirms only after draw).
+    confirm_drawn: bool,
     /// The confirm dialog went back to the menu without a frame (Esc): its sound plays on the next draw.
     confirm_back_sound: bool,
 }
@@ -391,6 +393,7 @@ impl NpcMenuPresenter {
         self.shown = opened.filter(|o| Some(*o) != self.dismissed);
         if self.confirm.is_some() && (self.confirm != self.shown || view.is_some_and(|v| v.talk.is_some() || v.respec_at.is_none())) {
             self.confirm = None;
+            self.confirm_drawn = false;
         }
         if self.quest_finished.first().is_some_and(|l| Some(l.opened) != opened) {
             self.quest_finished.clear();
@@ -731,14 +734,44 @@ impl NpcMenuPresenter {
     fn open_confirm(&mut self, v: &NpcMenuView) {
         if v.respec_at.is_some() && v.talk.is_none() && !self.blocked {
             self.confirm = Some(v.opened);
+            self.confirm_drawn = false;
             self.hover = DialogState::default();
         }
+    }
+
+    /// True while Akara's respec confirmation dialog is actively replacing the menu for `view`.
+    pub fn is_confirming(&self, view: Option<&NpcMenuView>) -> bool {
+        self.confirm.is_some()
+            && self.confirm == view.map(|v| v.opened)
+            && self.confirm == self.shown
+            && !self.blocked
+            && view.is_some_and(|v| v.respec_at.is_some() && v.talk.is_none())
+    }
+
+    /// Enter / Escape handling for Akara's respec confirmation dialog. Escape always wins and returns to the
+    /// main menu without closing the NPC interaction; Enter confirms once the dialog has been drawn.
+    /// Returns true when the dialog consumed the key.
+    pub fn confirm_key(&mut self, view: Option<&NpcMenuView>, enter: bool, escape: bool) -> bool {
+        let Some(v) = view.filter(|_| self.is_confirming(view)) else {
+            return false;
+        };
+        if escape {
+            return self.back_from_confirm(Some(v));
+        }
+        if enter {
+            if self.confirm_drawn {
+                self.confirm_respec(v);
+            }
+            return true;
+        }
+        false
     }
 
     /// The respec confirm dialog: title 11168 "Reset Stat/Skill Points", then "ok" and "cancel" (module note).
     fn draw_confirm(&mut self, u: &mut Ui<'_>, v: &NpcMenuView) {
         let (Some(title), Some(ok), Some(cancel)) = (self.text(RESPEC_TEXT_ID), self.text(CONFIRM_OK_TEXT_ID), self.text(CONFIRM_CANCEL_TEXT_ID)) else {
             self.confirm = None;
+            self.confirm_drawn = false;
             return;
         };
         let rows = [DialogRow { text: ok.as_str(), enabled: true }, DialogRow { text: cancel.as_str(), enabled: true }];
@@ -750,12 +783,14 @@ impl NpcMenuPresenter {
         let anchor = dialog_anchor(self.npc_anchor, [u.w, u.h], u.scale);
         let drawn = panel::draw_dialog(u, l, &mut self.hover, anchor, Some(title.as_str()), &rows, !self.blocked);
         self.drawn = drawn.map(|d| d.rect);
+        self.confirm_drawn = drawn.is_some();
         let Some(d) = drawn.filter(|d| u.input.pressed && d.rect.contains(u.input.cursor)) else { return };
         u.consumed = true;
         match d.hovered.filter(|_| !self.blocked) {
             Some(0) => self.confirm_respec(v),
             Some(_) => {
                 self.confirm = None;
+                self.confirm_drawn = false;
                 self.hover = DialogState::default();
                 self.back_sound(u);
             }
@@ -766,6 +801,7 @@ impl NpcMenuPresenter {
     /// OK: the owner ends the interaction (client 0x30) and asks for the respec (client 0x38 action 0).
     fn confirm_respec(&mut self, v: &NpcMenuView) {
         self.confirm = None;
+        self.confirm_drawn = false;
         if self.chosen == Some(v.opened) {
             return;
         }
@@ -785,6 +821,7 @@ impl NpcMenuPresenter {
             return false;
         }
         self.confirm = None;
+        self.confirm_drawn = false;
         self.confirm_back_sound = true;
         self.hover = DialogState::default();
         true
@@ -984,6 +1021,19 @@ impl NpcMenuPresenter {
                 })
                 .collect();
         }
+        if self.confirm == Some(v.opened) {
+            let Some(l) = self.layouts.as_ref().and_then(|l| l.dialog.as_ref()) else { return Vec::new() };
+            let line_h = u.line_h(&l.list);
+            let gap = u.px(l.entry_gap);
+            let pad_top = u.px(l.padding[1]);
+            // Respec confirm always draws a title ("Reset Stat/Skill Points") above "ok" and "cancel".
+            let first_row_top = b.y + pad_top + line_h + gap;
+            let cx = b.x + b.w * 0.5;
+            return vec![
+                ("npc:confirm_ok".to_string(), [cx, first_row_top + line_h * 0.5]),
+                ("npc:confirm_cancel".to_string(), [cx, first_row_top + (line_h + gap) + line_h * 0.5]),
+            ];
+        }
         let rows = self.rows(v);
         let Some(l) = self.layouts.as_ref().and_then(|l| l.dialog.as_ref()) else { return Vec::new() };
         let line_h = u.line_h(&l.list);
@@ -1168,13 +1218,21 @@ mod tests {
         assert!(p.advance_quest(Some(&view)), "another unhandled line follows");
         assert!(p.is_open() && p.take_requests().is_empty());
         assert_eq!(p.current_quest_for_test(&[(line(2, 64), false), (line(2, 12), false)]), Some(line(2, 12)), "64 is put away");
-        // Skipping the final line closes this interaction once, even if the old open is still in the snapshot.
+        // Skipping the final line reopens Akara's menu (she has menu rows); a bare NPC with no rows closes once.
         assert!(!p.advance_quest(Some(&view)));
         p.follow(Some(&view));
-        assert!(!p.is_open() && !p.quest_shown());
+        assert!(p.is_open() && !p.quest_shown());
         assert!(!p.advance_quest(Some(&view)));
-        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
-        p.follow(Some(&akara(8)));
+        assert!(p.take_requests().is_empty());
+        let bare = NpcMenuView { rows: Vec::new(), respec_at: None, ..akara(8) };
+        let bare_line = |offer, text| QuestLine { actor, opened: bare.opened, offer, text };
+        p.follow(Some(&bare));
+        assert_eq!(p.current_quest_for_test(&[(bare_line(1, 64), false)]), Some(bare_line(1, 64)));
+        assert!(!p.advance_quest(Some(&bare)));
+        p.follow(Some(&bare));
+        assert!(!p.is_open() && !p.quest_shown());
+        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
+        p.follow(Some(&akara(9)));
         assert!(p.is_open());
     }
 
@@ -1743,6 +1801,34 @@ mod tests {
         p.block_input(true);
         p.open_confirm(&akara(6));
         assert_eq!(p.confirm, None);
+    }
+
+    #[test]
+    fn respec_confirm_key_handles_enter_after_draw_and_escape_priority() {
+        let mut p = town_presenter();
+        let v = akara(9);
+        p.follow(Some(&v));
+        assert!(!p.is_confirming(Some(&v)));
+        assert!(!p.confirm_key(Some(&v), true, false), "not confirming: Enter is not consumed");
+
+        // Opening confirm sets confirm_drawn=false: Enter is consumed without firing respec until drawn.
+        p.open_confirm(&v);
+        assert!(p.is_confirming(Some(&v)));
+        assert!(p.confirm_key(Some(&v), true, false));
+        assert!(p.is_confirming(Some(&v)) && p.take_requests().is_empty(), "undrawn confirm must ignore Enter");
+
+        // Escape wins over Enter and returns to the menu with back_sound, without closing the NPC.
+        p.confirm_drawn = true;
+        assert!(p.confirm_key(Some(&v), true, true));
+        assert!(!p.is_confirming(Some(&v)) && p.confirm_back_sound && p.is_open());
+        assert!(p.take_requests().is_empty());
+
+        // Enter after draw confirms respec once and hides the menu.
+        p.open_confirm(&v);
+        p.confirm_drawn = true;
+        assert!(p.confirm_key(Some(&v), true, false));
+        assert!(!p.is_confirming(Some(&v)) && !p.is_open());
+        assert_eq!(p.take_requests(), [Action::NpcRespec { npc: v.npc, opened: 9, talk_changes: 0 }]);
     }
 
     #[test]
