@@ -81,7 +81,7 @@ pub fn walk(
         target_h: 1080,
         floor_only: true,
     };
-    let lens = OrbitLens::new(&fit, composition, 1920, 1080, bounds.body)
+    let lens = OrbitLens::new(&fit, composition, 1920, 1080, bounds.body, bounds.head_joint)
         .ok_or_else(|| format!("{hd}: no Walk lens"))?;
     let (view, projection) = lens.camera(0., 0., 1.);
     Ok((

@@ -1125,8 +1125,9 @@ struct UnitGpu {
     hair: Option<Result<Hair, String>>,
     hair_drawn: bool,
     effects: Option<fx::EffectsGpu>,
-    /// This frame's transmission of a reused skill pass resolved over the actor's ambient
-    /// effects (the Hydra heads' HydraMissile); the composite multiplies it with the ambient one.
+    /// This frame's secondary transmission when two particle passes resolve over the same preview
+    /// HDR target (ambient actor effects with a timed timeline effect or a dedicated skill pass);
+    /// the composite multiplies it with the primary transmission.
     layered_transmission: Option<wgpu::TextureView>,
     timed_effects: Option<(Arc<fx::PreparedEffects>, fx::EffectsGpu)>,
     #[cfg(feature = "dlss-nr")]
@@ -1218,6 +1219,21 @@ struct Drawn {
 #[derive(Clone)]
 struct EffectComposite {
     transmission: Option<wgpu::TextureView>,
+}
+
+/// Combine up to two particle passes resolved onto the same preview HDR target (persistent
+/// actor effects plus a timed timeline effect or a dedicated skill pass). The first return value
+/// indicates whether Compact compositing needs weighted/additive effect blending and holds the
+/// primary transmission view; the second holds the layered transmission multiplied in binding 13
+/// when both passes produced transmission views.
+fn merge_effect_layers<T>(primary: Option<Option<T>>, secondary: Option<Option<T>>) -> (Option<Option<T>>, Option<T>) {
+    match (primary, secondary) {
+        (Some(Some(a)), Some(Some(b))) => (Some(Some(a)), Some(b)),
+        (Some(None), Some(Some(b))) => (Some(Some(b)), None),
+        (Some(a), Some(None)) | (Some(a), None) => (Some(a), None),
+        (None, Some(b)) => (Some(b), None),
+        (None, None) => (None, None),
+    }
 }
 
 /// The unit target: 16:9, since the retained lighting packets re-derive only to an extent of their own aspect
@@ -2870,7 +2886,7 @@ impl BestiaryView {
         } else {
             let lens_key = OrbitLensKey { serial: view.serial, backdrop, extent: (w, h), origin, strip: framing.strip, fit_epoch };
             if self.orbit_lens.as_ref().is_none_or(|(key, _)| *key != lens_key) {
-                self.orbit_lens = OrbitLens::new(&framing, composition, w, h, body_axis).map(|lens| (lens_key, lens));
+                self.orbit_lens = OrbitLens::new(&framing, composition, w, h, body_axis, focus_from_head).map(|lens| (lens_key, lens));
             }
             self.orbit_lens.as_ref().map(|(_, lens)| *lens)
         };
@@ -4326,123 +4342,115 @@ impl BestiaryView {
         } else { None };
         let effects = if let Some(layer) = joint {
             layer
-        } else if let Some(fx) = &g.effects && let Some(stats) = &mut ambient {
-            let transmission = fx.encode(&mut enc, &preview_frame, stats)?;
-            let draws = stats.weighted_draws + stats.additive_draws;
-            if draws > 0 && native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary original actor effects {} frame={} weighted={} additive={}", view.subject.label(), self.frame, stats.weighted_draws, stats.additive_draws);
-            }
-            let ambient_layer = (stage.is_some() && draws > 0).then_some(EffectComposite { transmission });
-            // Fallback when the joint frame is refused (different preview extents or reduced
-            // Transparency Quality levels): the reused skill's own pass resolves over the ambient
-            // effects in this order and the composite multiplies both transmissions (binding 13).
-            // Every other skill keeps the ambient draw.
-            if let Some((_, cast, _, preview)) = reuse.as_ref() && let Some(skill_stats) = reuse_draw.as_mut() {
-                let skill = preview.as_ref().ok_or("reused skill preview state")?.encode(&mut enc, &preview_frame, skill_stats)?;
-                if native_drag_trace() && self.frame % 8 == 0 {
-                    println!("906 bestiary reuse effects over ambient frame={} serial={} skill={} weighted={} additive={}",
-                        self.frame, view.serial, cast.name, skill_stats.weighted_draws, skill_stats.additive_draws);
+        } else {
+            let ambient_layer = if let Some(fx) = &g.effects && let Some(stats) = &mut ambient {
+                let transmission = fx.encode(&mut enc, &preview_frame, stats)?;
+                let draws = stats.weighted_draws + stats.additive_draws;
+                if draws > 0 && native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary original actor effects {} frame={} weighted={} additive={}", view.subject.label(), self.frame, stats.weighted_draws, stats.additive_draws);
                 }
-                match (ambient_layer, stage.is_some() && skill_stats.weighted_draws + skill_stats.additive_draws > 0) {
-                    (Some(ambient), true) => {
-                        g.layered_transmission = skill;
-                        Some(ambient)
+                (stage.is_some() && draws > 0).then_some(EffectComposite { transmission })
+            } else { None };
+            // Encode any active dedicated skill pass independently of ambient actor effects so
+            // monsters with persistent authored VFX still render their skill effects, and multiply
+            // both transmissions in Compact compositing when two passes draw on the same frame.
+            let skill_layer = if let Some((_, _, preview, _, _)) = skull.as_ref() && let Some(draw) = skull_draw.as_mut() {
+                let preview = preview.as_ref().ok_or("skull preview state")?;
+                preview.encode(&mut enc, &preview_frame, draw)?;
+                let (weighted, additive) = (draw.particles.weighted_draws, draw.particles.additive_draws);
+                if stage.is_some() && weighted + additive > 0 {
+                    if native_drag_trace() && self.frame % 8 == 0 {
+                        println!("906 bestiary Chaos effects frame={} serial={} weighted={weighted} additive={additive}", self.frame, view.serial);
                     }
-                    (None, true) => Some(EffectComposite { transmission: skill }),
-                    (ambient, false) => ambient,
-                }
-            } else { ambient_layer }
-        } else if timed_composite.is_some() {
-            timed_composite
-        } else if let Some((_, _, preview, _, _)) = skull.as_ref() && let Some(draw) = skull_draw.as_mut() {
-            let preview = preview.as_ref().ok_or("skull preview state")?;
-            preview.encode(&mut enc, &preview_frame, draw)?;
-            let (weighted, additive) = (draw.particles.weighted_draws, draw.particles.additive_draws);
-            if stage.is_some() && weighted + additive > 0 {
+                    Some(EffectComposite { transmission: preview.transmission() })
+                } else { None }
+            } else if let Some((_, _, _, _, preview)) = shaman.as_ref() && let Some(stats) = shaman_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Shaman preview state")?.encode(&mut enc, &preview_frame, stats)?;
                 if native_drag_trace() && self.frame % 8 == 0 {
-                    println!("906 bestiary Chaos effects frame={} serial={} weighted={weighted} additive={additive}", self.frame, view.serial);
+                    println!("906 bestiary Shaman effects frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
                 }
-                Some(EffectComposite { transmission: preview.transmission() })
-            } else { None }
-        } else if let Some((_, _, _, _, preview)) = shaman.as_ref() && let Some(stats) = shaman_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Shaman preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary Shaman effects frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, _, _, _, preview)) = glacial.as_ref() && let Some(stats) = glacial_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Glacial Spike preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary Glacial effects frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, cast, _, preview)) = reuse.as_ref() && let Some(stats) = reuse_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("reused skill preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary reuse effects frame={} serial={} skill={} weighted={} additive={}",
-                    self.frame, view.serial, cast.name, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, _, _, preview)) = succubus.as_ref() && let Some(stats) = succubus_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("projectile preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary Succubus effects frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, _, _, preview)) = frost_nova.as_ref() && let Some(stats) = frost_nova_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Frost Nova preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary Frost Nova effects frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, preview)) = curse.as_ref() && let Some(stats) = curse_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("curse preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary curse effects frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, _, _, preview)) = andariel.as_ref() && let Some(stats) = andariel_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Andariel preview absent")?.encode(&mut enc, &preview_frame, stats)?;
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0).then_some(EffectComposite { transmission })
-        } else if let Some((_,_,Some(preview)))=freeze.as_ref() && let Some(stats)=freeze_draw.as_mut() {
-            preview.gpu.encode(&mut enc,preview_frame.hdr,preview_frame.hdr_view,preview_frame.depth,None,stats).map_err(e)?;
-            (stage.is_some() && stats.weighted_draws+stats.additive_draws>0).then(||EffectComposite{transmission:preview.gpu.preview_transmission()})
-        } else if let Some((_, _, preview)) = duriel.as_ref() && let Some(stats) = duriel_draw.as_mut() {
-            let gpu = &preview.as_ref().ok_or("Duriel preview absent")?.gpu;
-            gpu.encode(&mut enc,preview_frame.hdr,preview_frame.hdr_view,preview_frame.depth,None,stats).map_err(e)?;
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then(|| EffectComposite { transmission: gpu.preview_transmission() })
-        } else if let Some((_, _, _, preview)) = mephisto.as_ref() && let Some(stats) = mephisto_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Mephisto preview absent")?.encode(&mut enc, &preview_frame, stats)?;
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0).then_some(EffectComposite { transmission })
-        } else if let Some((_, _, preview)) = inferno.as_ref() && let Some(stats) = inferno_draw.as_mut() {
-            let transmission = preview.as_ref().ok_or("Inferno preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 Bestiary Inferno frame={} serial={} weighted={} additive={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else if let Some((_, _, skill)) = diablo.as_ref() && let Some(stats) = diablo_draw.as_mut() {
-            let transmission = skill.preview.as_ref().ok_or("Diablo preview state")?.encode(&mut enc, &preview_frame, stats)?;
-            if native_drag_trace() && self.frame % 8 == 0 {
-                println!("906 bestiary Diablo effects frame={} serial={} weighted={} additive={} prison={}",
-                    self.frame, view.serial, stats.weighted_draws, stats.additive_draws, skill.prisons.drawn_last_frame);
-            }
-            (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
-                .then_some(EffectComposite { transmission })
-        } else { None };
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, _, _, _, preview)) = glacial.as_ref() && let Some(stats) = glacial_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Glacial Spike preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary Glacial effects frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, cast, _, preview)) = reuse.as_ref() && let Some(stats) = reuse_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("reused skill preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary reuse effects frame={} serial={} skill={} weighted={} additive={}",
+                        self.frame, view.serial, cast.name, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, _, _, preview)) = succubus.as_ref() && let Some(stats) = succubus_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("projectile preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary Succubus effects frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, _, _, preview)) = frost_nova.as_ref() && let Some(stats) = frost_nova_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Frost Nova preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary Frost Nova effects frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, preview)) = curse.as_ref() && let Some(stats) = curse_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("curse preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary curse effects frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, _, _, preview)) = andariel.as_ref() && let Some(stats) = andariel_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Andariel preview absent")?.encode(&mut enc, &preview_frame, stats)?;
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0).then_some(EffectComposite { transmission })
+            } else if let Some((_,_,Some(preview)))=freeze.as_ref() && let Some(stats)=freeze_draw.as_mut() {
+                preview.gpu.encode(&mut enc,preview_frame.hdr,preview_frame.hdr_view,preview_frame.depth,None,stats).map_err(e)?;
+                (stage.is_some() && stats.weighted_draws+stats.additive_draws>0).then(||EffectComposite{transmission:preview.gpu.preview_transmission()})
+            } else if let Some((_, _, preview)) = duriel.as_ref() && let Some(stats) = duriel_draw.as_mut() {
+                let gpu = &preview.as_ref().ok_or("Duriel preview absent")?.gpu;
+                gpu.encode(&mut enc,preview_frame.hdr,preview_frame.hdr_view,preview_frame.depth,None,stats).map_err(e)?;
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then(|| EffectComposite { transmission: gpu.preview_transmission() })
+            } else if let Some((_, _, _, preview)) = mephisto.as_ref() && let Some(stats) = mephisto_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Mephisto preview absent")?.encode(&mut enc, &preview_frame, stats)?;
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0).then_some(EffectComposite { transmission })
+            } else if let Some((_, _, preview)) = inferno.as_ref() && let Some(stats) = inferno_draw.as_mut() {
+                let transmission = preview.as_ref().ok_or("Inferno preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 Bestiary Inferno frame={} serial={} weighted={} additive={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else if let Some((_, _, skill)) = diablo.as_ref() && let Some(stats) = diablo_draw.as_mut() {
+                let transmission = skill.preview.as_ref().ok_or("Diablo preview state")?.encode(&mut enc, &preview_frame, stats)?;
+                if native_drag_trace() && self.frame % 8 == 0 {
+                    println!("906 bestiary Diablo effects frame={} serial={} weighted={} additive={} prison={}",
+                        self.frame, view.serial, stats.weighted_draws, stats.additive_draws, skill.prisons.drawn_last_frame);
+                }
+                (stage.is_some() && stats.weighted_draws + stats.additive_draws > 0)
+                    .then_some(EffectComposite { transmission })
+            } else { None };
+            let secondary = timed_composite.or(skill_layer);
+            let (primary, layered) = merge_effect_layers(
+                ambient_layer.map(|layer| layer.transmission),
+                secondary.map(|layer| layer.transmission),
+            );
+            g.layered_transmission = layered;
+            primary.map(|transmission| EffectComposite { transmission })
+        };
         // The original bloom reads the finished HDR scene, including emissive Chaos terrain in quiet frames.
         let spray = andariel.as_ref().is_some_and(|(_, cast, _, _)| cast.name == d2r_render::andariel::SPRAY);
         let bloom_stats = diablo_draw.as_ref().or(andariel_draw.as_ref().filter(|_| spray));
@@ -6357,9 +6365,10 @@ fn targeted_preview_camera(fit: &OrbitFit<'_>, w: u32, h: u32, yaw: f32, tilt_de
 
 impl OrbitLens {
     /// `axis`: the body centre of the reference pose ([`body_axis`]), relative to
-    /// `fit.origin`. With it the orbit turns about the body instead of the silhouette box.
-    fn new(fit: &OrbitFit<'_>, composition: FocusCrop<'_>, w: u32, h: u32, axis: Option<[f32; 3]>) -> Option<Self> {
-        let head = add(fit.stance, fit.focus);
+    /// `fit.origin`. With it the orbit turns about the body instead of the silhouette box,
+    /// and headless rigs keep zoom aimed at upper-body height on the same vertical axis.
+    fn new(fit: &OrbitFit<'_>, composition: FocusCrop<'_>, w: u32, h: u32, axis: Option<[f32; 3]>, head_joint: bool) -> Option<Self> {
+        let mut head = add(fit.stance, fit.focus);
         let reference = match composition {
             FocusCrop::Body(reference) => reference,
             _ => &[],
@@ -6372,6 +6381,9 @@ impl OrbitLens {
         let axis = axis.filter(|_| !reference.is_empty()).map(|axis| add(fit.origin, axis));
         if let Some(axis) = axis {
             body = [axis[0], body[1], axis[2]];
+            if !head_joint {
+                head = [axis[0], head[1], axis[2]];
+            }
         }
         // The widest zoom keeps the top ray below the horizon, even at the
         // shallow limit. A longer lens permits the same opening model scale.
@@ -6439,7 +6451,7 @@ fn framed_preview_camera(fit: &OrbitFit<'_>, composition: FocusCrop<'_>, w: u32,
     if matches!(composition, FocusCrop::Pair) {
         targeted_preview_camera(fit, w, h, yaw, tilt_deg, zoom)
     } else {
-        Some(OrbitLens::new(fit, composition, w, h, None)?.camera(yaw, tilt_deg, zoom))
+        Some(OrbitLens::new(fit, composition, w, h, None, true)?.camera(yaw, tilt_deg, zoom))
     }
 }
 
@@ -7205,7 +7217,7 @@ mod tests {
         let head = [1.3, 8.2, 0.2];
         let fit = OrbitFit { envelope: &reference, origin, stance: origin,
             focus: head, strip: 0.44, fill: FILL, target_h: 603, floor_only: true };
-        let lens = OrbitLens::new(&fit, FocusCrop::Body(&reference), 1072, 603, None).unwrap();
+        let lens = OrbitLens::new(&fit, FocusCrop::Body(&reference), 1072, 603, None, true).unwrap();
         assert_eq!(lens.pivot(2.), add(origin, head));
         assert_ne!(lens.pivot(1.), lens.pivot(2.));
         for zoom in [0.72, 1., 1.5, 3., 16.] {
@@ -7260,7 +7272,7 @@ mod tests {
             let fit = OrbitFit { envelope: &bounds.envelope, origin: [0.; 3], stance: actor.stance,
                 focus: std::array::from_fn(|i| bounds.focus[i] - actor.stance[i]), strip: 0.44,
                 fill: FILL, target_h: 603, floor_only: true };
-            let lens = OrbitLens::new(&fit, FocusCrop::Body(&bounds.reference), 1072, 603, None).unwrap();
+            let lens = OrbitLens::new(&fit, FocusCrop::Body(&bounds.reference), 1072, 603, None, bounds.head_joint).unwrap();
             let (view, p) = lens.camera(0., 0., 1.);
             assert!(projected_fill(&bounds.reference, fit.origin, &view, &p, fit.strip).unwrap().1.abs() < 0.001);
             assert_eq!(lens.pivot(3.), bounds.focus);
@@ -7818,6 +7830,31 @@ mod tests {
     fn bestiary_headless_focus_uses_the_first_upper_body_bounds() {
         let points = [[-3., 0., 0.], [4., 1., 6.], [-1., 4., 1.], [3., 6., 3.]];
         assert_eq!(upper_body_focus(points.into_iter(), [0.; 3]), [1., 5., 2.]);
+    }
+
+    #[test]
+    fn orbit_lens_keeps_headless_zoom_on_body_axis_and_preserves_head_joint() {
+        let origin = [10., 2., 20.];
+        let reference = [[-5., 0., -2.], [1., 6., 2.], [-4., 5., -1.], [2., 6., 1.]];
+        let focus = [-1.5, 5.5, 0.2];
+        let axis = [0.25, 3.0, -0.4];
+        let fit = OrbitFit { envelope: &reference, origin, stance: origin, focus, strip: 0.5, fill: FILL, target_h: 603, floor_only: true };
+        let headless = OrbitLens::new(&fit, FocusCrop::Body(&reference), 1072, 603, Some(axis), false).unwrap();
+        assert_eq!([headless.pivot(1.)[0], headless.pivot(1.)[2]], [origin[0] + axis[0], origin[2] + axis[2]]);
+        assert_eq!(headless.pivot(2.), [origin[0] + axis[0], origin[1] + focus[1], origin[2] + axis[2]]);
+        let headed = OrbitLens::new(&fit, FocusCrop::Body(&reference), 1072, 603, Some(axis), true).unwrap();
+        assert_eq!(headed.pivot(2.), add(origin, focus));
+    }
+
+    #[test]
+    fn merge_effect_layers_preserves_ambient_and_secondary_transmissions() {
+        assert_eq!(merge_effect_layers::<u32>(None, None), (None, None));
+        assert_eq!(merge_effect_layers(Some(Some(1)), None), (Some(Some(1)), None));
+        assert_eq!(merge_effect_layers(None, Some(Some(2))), (Some(Some(2)), None));
+        assert_eq!(merge_effect_layers(Some(Some(1)), Some(Some(2))), (Some(Some(1)), Some(2)));
+        assert_eq!(merge_effect_layers(Some(None), Some(Some(2))), (Some(Some(2)), None));
+        assert_eq!(merge_effect_layers(Some(Some(1)), Some(None)), (Some(Some(1)), None));
+        assert_eq!(merge_effect_layers::<u32>(Some(None), Some(None)), (Some(None), None));
     }
 
     #[test]
