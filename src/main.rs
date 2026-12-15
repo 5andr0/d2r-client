@@ -220,6 +220,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         std::process::exit(d2r_bestiary_view::stage::child_main(&args[1..]));
     }
     mods::initialize(&mods_config)?;
+    mods_ui::configure_runtime(&mods_config);
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("bestiary3d") {
         return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view

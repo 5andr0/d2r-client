@@ -1,0 +1,1032 @@
+//! Client persistence and UI adapter for the modular mod manager panel.
+//!
+//! Persists per-mod enable/disable overrides atomically to `<mods_dir>/mods-state.json`,
+//! respects `--no-mods`, translates live [`d2r_mod::ModManager`] state and [`d2r_mod::PatchLog`]
+//! provenance into [`d2r_ui::mods_panel::ModsPanelData`], and wires live toggle/reload actions
+//! through [`crate::mods`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use d2r_mod::{ModManager, ModManifest, ModSource, PatchConflictKind};
+use d2r_ui::mods_panel::{
+    ModEntryStatus, ModEntryView, ModKindFlags, ModsKey, ModsPanel, ModsPanelAction, ModsPanelData,
+    PatchOverlapEntry, PatchOverlapKind,
+};
+use d2r_ui::ui::Ui;
+use serde_json::{Map, Value};
+
+use crate::mods::{self, ModsStartupConfig};
+
+/// Filename inside `<mods_dir>` storing per-mod enable/disable overrides.
+pub const STATE_FILE_NAME: &str = "mods-state.json";
+const STATE_SCHEMA_VERSION: u64 = 1;
+
+static RUNTIME_UI_CONFIG: Mutex<Option<ModsStartupConfig>> = Mutex::new(None);
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Persisted per-mod enable/disable overrides stored in `<mods_dir>/mods-state.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersistedModsState {
+    pub enabled: BTreeMap<String, bool>,
+}
+
+impl PersistedModsState {
+    /// Parses a `mods-state.json` document into [`PersistedModsState`].
+    pub fn from_json_str(input: &str) -> Result<Self, String> {
+        let root: Value =
+            serde_json::from_str(input).map_err(|e| format!("invalid {STATE_FILE_NAME}: {e}"))?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| format!("invalid {STATE_FILE_NAME}: root must be a JSON object"))?;
+        if let Some(ver) = obj.get("version").and_then(Value::as_u64) {
+            if ver != STATE_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported {STATE_FILE_NAME} version {ver} (expected {STATE_SCHEMA_VERSION})"
+                ));
+            }
+        }
+        let mut enabled = BTreeMap::new();
+        if let Some(map_val) = obj.get("enabled") {
+            let map = map_val.as_object().ok_or_else(|| {
+                format!("invalid {STATE_FILE_NAME}: 'enabled' must be an object")
+            })?;
+            for (k, v) in map {
+                let flag = v.as_bool().ok_or_else(|| {
+                    format!("invalid {STATE_FILE_NAME}: enabled['{k}'] must be a boolean")
+                })?;
+                enabled.insert(k.clone(), flag);
+            }
+        }
+        Ok(Self { enabled })
+    }
+
+    /// Serializes [`PersistedModsState`] as pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        let mut enabled_map = Map::new();
+        for (k, v) in &self.enabled {
+            enabled_map.insert(k.clone(), Value::Bool(*v));
+        }
+        let mut root = Map::new();
+        root.insert(
+            "version".to_owned(),
+            Value::Number(STATE_SCHEMA_VERSION.into()),
+        );
+        root.insert("enabled".to_owned(), Value::Object(enabled_map));
+        serde_json::to_string_pretty(&Value::Object(root))
+            .map_err(|e| format!("failed to serialize {STATE_FILE_NAME}: {e}"))
+    }
+}
+
+/// Loads `<mods_dir>/mods-state.json`, returning default empty overrides if absent.
+pub fn load_state(mods_dir: &Path) -> Result<PersistedModsState, String> {
+    let path = mods_dir.join(STATE_FILE_NAME);
+    match fs::read_to_string(&path) {
+        Ok(raw) => PersistedModsState::from_json_str(&raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PersistedModsState::default()),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
+}
+
+/// Atomically writes `<mods_dir>/mods-state.json` via a synced staging file in the same directory.
+pub fn save_state_atomic(mods_dir: &Path, state: &PersistedModsState) -> Result<(), String> {
+    fs::create_dir_all(mods_dir)
+        .map_err(|e| format!("failed to create mods dir {}: {e}", mods_dir.display()))?;
+    let json = state.to_json_pretty()?;
+    let dest = mods_dir.join(STATE_FILE_NAME);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = mods_dir.join(format!(
+        "{STATE_FILE_NAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = File::create_new(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        atomic_replace(&tmp, &dest)
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to save {}: {err}", dest.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let src: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+    let dst: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 buffers for the call duration.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Records the client startup mod configuration and applies persisted `mods-state.json` overrides.
+///
+/// Respects `--no-mods`: when disabled, does not read or write `mods-state.json` and leaves the
+/// mod runtime untouched.
+pub fn configure_runtime(config: &ModsStartupConfig) {
+    {
+        let mut slot = RUNTIME_UI_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(config.clone());
+    }
+    if config.disabled {
+        return;
+    }
+    let Some(dir) = config.effective_dir() else {
+        return;
+    };
+    let persisted = match load_state(&dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("d2r-client: mods state warning: {err}");
+            return;
+        }
+    };
+    if persisted.enabled.is_empty() {
+        return;
+    }
+    let _ = mods::with_manager(|manager| {
+        let _ = apply_persisted_overrides(manager, &persisted);
+    });
+}
+
+/// Returns the active [`ModsStartupConfig`] recorded at startup (or default resolved config).
+pub fn current_config() -> ModsStartupConfig {
+    let slot = RUNTIME_UI_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot.clone().unwrap_or_default()
+}
+
+/// Applies persisted enable/disable overrides to `manager`, disabling wanted-off mods first and
+/// then enabling wanted-on mods. Returns any non-fatal errors encountered.
+pub fn apply_persisted_overrides(
+    manager: &mut ModManager,
+    persisted: &PersistedModsState,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    // Disable in reverse active order first so dependent mods deactivate cleanly.
+    let active_rev: Vec<String> = manager
+        .enabled_mods()
+        .iter()
+        .rev()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    for id in active_rev {
+        if persisted.enabled.get(&id) == Some(&false) {
+            if let Err(err) = manager.disable_mod(&id) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    // Enable any discovered mod whose persisted override is true.
+    let discovered: Vec<String> = manager
+        .statuses()
+        .into_iter()
+        .map(|s| s.id.as_str().to_owned())
+        .collect();
+    for id in discovered {
+        if persisted.enabled.get(&id) == Some(&true) && !manager.is_enabled(&id) {
+            if let Err(err) = manager.enable_mod(&id) {
+                errors.push(format!("{id}: {err}"));
+            }
+        }
+    }
+    errors
+}
+
+/// Builds a live [`ModsPanelData`] snapshot from the active client [`ModManager`] and `<mods_dir>`.
+pub fn build_panel_data() -> ModsPanelData {
+    let config = current_config();
+    let persisted = if config.disabled {
+        PersistedModsState::default()
+    } else {
+        config
+            .effective_dir()
+            .and_then(|dir| load_state(&dir).ok())
+            .unwrap_or_default()
+    };
+    let mut snapshot = None;
+    let _ = mods::with_manager(|manager| {
+        snapshot = Some(build_panel_data_for(&config, Some(manager), &persisted));
+    });
+    snapshot.unwrap_or_else(|| build_panel_data_for(&config, None, &persisted))
+}
+
+/// Pure snapshot builder combining optional runtime [`ModManager`] state, disk manifest inspection,
+/// and persisted overrides.
+pub fn build_panel_data_for(
+    config: &ModsStartupConfig,
+    manager: Option<&ModManager>,
+    persisted: &PersistedModsState,
+) -> ModsPanelData {
+    let effective_dir = config.effective_dir();
+    let mods_dir_label = effective_dir
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned());
+
+    if config.disabled {
+        return ModsPanelData {
+            mods_dir: mods_dir_label,
+            mods_disabled_by_flag: true,
+            entries: Vec::new(),
+            patch_overlaps: Vec::new(),
+        };
+    }
+
+    // Collect runtime active ranks and statuses.
+    let mut active_rank: HashMap<String, usize> = HashMap::new();
+    let mut active_ids: BTreeSet<String> = BTreeSet::new();
+    let mut runtime_statuses: HashMap<String, d2r_mod::ModStatus> = HashMap::new();
+    let mut patch_overlaps = Vec::new();
+
+    if let Some(mgr) = manager {
+        for (idx, id) in mgr.enabled_mods().iter().enumerate() {
+            let s = id.as_str().to_owned();
+            active_rank.insert(s.clone(), idx + 1);
+            active_ids.insert(s);
+        }
+        for st in mgr.statuses() {
+            runtime_statuses.insert(st.id.as_str().to_owned(), st);
+        }
+        patch_overlaps = mgr
+            .patch_log()
+            .conflicts()
+            .into_iter()
+            .map(|c| PatchOverlapEntry {
+                target: c.target,
+                previous_mod: c.previous_mod.as_str().to_owned(),
+                current_mod: c.current_mod.as_str().to_owned(),
+                kind: match c.kind {
+                    PatchConflictKind::Composed => PatchOverlapKind::Composed,
+                    PatchConflictKind::Override => PatchOverlapKind::Override,
+                },
+                previous_value: c.previous_value,
+                new_value: c.new_value,
+            })
+            .collect();
+    }
+
+    // Scan disk manifests so inactive, errored, or newly dropped mods also appear cleanly.
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut entries: Vec<ModEntryView> = Vec::new();
+
+    if let Some(dir) = effective_dir.as_deref().filter(|d| d.is_dir()) {
+        for disk in scan_disk_manifests(dir) {
+            match disk {
+                DiskManifestEntry::Parsed {
+                    dir: mod_dir,
+                    manifest,
+                    author,
+                } => {
+                    let id = manifest.id.clone();
+                    seen_ids.insert(id.clone());
+                    let is_active = active_ids.contains(&id);
+                    let wanted = persisted
+                        .enabled
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(manifest.enabled);
+                    let status = classify_status(
+                        is_active,
+                        wanted,
+                        &manifest.dependencies,
+                        &manifest.conflicts,
+                        &active_ids,
+                    );
+                    let kinds = ModKindFlags {
+                        data: manifest.has_data_layer(),
+                        wasm: manifest.wasm_module.is_some(),
+                        rust: manifest.builtin_plugin.is_some(),
+                    };
+                    let layer_summary = summarize_manifest_layers(&manifest);
+                    let source_label = mod_dir
+                        .file_name()
+                        .map(|n| format!("mods/{}/mod.toml", n.to_string_lossy()))
+                        .unwrap_or_else(|| mod_dir.to_string_lossy().into_owned());
+                    entries.push(ModEntryView {
+                        id: id.clone(),
+                        name: manifest.name,
+                        version: manifest.version,
+                        load_order: manifest.load_order,
+                        resolved_rank: active_rank.get(&id).copied(),
+                        enabled: is_active,
+                        kinds,
+                        status,
+                        description: manifest.description,
+                        author,
+                        source_label,
+                        dependencies: manifest.dependencies,
+                        conflicts: manifest.conflicts,
+                        layer_summary,
+                    });
+                }
+                DiskManifestEntry::Invalid { dir: mod_dir, error } => {
+                    let folder_name = mod_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown-mod".to_owned());
+                    seen_ids.insert(folder_name.clone());
+                    entries.push(ModEntryView {
+                        id: folder_name.clone(),
+                        name: folder_name.clone(),
+                        version: "?".to_owned(),
+                        load_order: i32::MAX / 2,
+                        resolved_rank: None,
+                        enabled: false,
+                        kinds: ModKindFlags::default(),
+                        status: ModEntryStatus::Error(error),
+                        description: "Manifest failed to parse; inspect mod.toml.".to_owned(),
+                        author: None,
+                        source_label: format!("mods/{folder_name}/mod.toml"),
+                        dependencies: Vec::new(),
+                        conflicts: Vec::new(),
+                        layer_summary: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Include native Rust or programmatic mods registered directly on ModManager (not on disk).
+    for (id, st) in runtime_statuses {
+        if seen_ids.contains(&id) {
+            continue;
+        }
+        let is_active = active_ids.contains(&id);
+        let (kinds, source_label, layer_summary) = match &st.source {
+            ModSource::NativePlugin => (
+                ModKindFlags {
+                    data: false,
+                    wasm: false,
+                    rust: true,
+                },
+                "Built-in Rust Plugin".to_owned(),
+                "native ModPlugin".to_owned(),
+            ),
+            ModSource::Manifest => (
+                ModKindFlags {
+                    data: true,
+                    wasm: false,
+                    rust: false,
+                },
+                "In-Memory Manifest".to_owned(),
+                "declarative manifest".to_owned(),
+            ),
+            ModSource::Directory(p) => (
+                ModKindFlags {
+                    data: true,
+                    wasm: false,
+                    rust: false,
+                },
+                p.to_string_lossy().into_owned(),
+                String::new(),
+            ),
+        };
+        entries.push(ModEntryView {
+            id: id.clone(),
+            name: st.name,
+            version: st.version,
+            load_order: st.load_order,
+            resolved_rank: active_rank.get(&id).copied(),
+            enabled: is_active,
+            kinds,
+            status: if is_active {
+                ModEntryStatus::Active
+            } else {
+                ModEntryStatus::Disabled
+            },
+            description: String::new(),
+            author: None,
+            source_label,
+            dependencies: Vec::new(),
+            conflicts: Vec::new(),
+            layer_summary,
+        });
+    }
+
+    // Sort: active mods first in exact resolved activation order, then inactive by (load_order, id).
+    entries.sort_by(|a, b| match (a.resolved_rank, b.resolved_rank) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.load_order.cmp(&b.load_order).then_with(|| a.id.cmp(&b.id)),
+    });
+
+    ModsPanelData {
+        mods_dir: mods_dir_label,
+        mods_disabled_by_flag: false,
+        entries,
+        patch_overlaps,
+    }
+}
+
+/// Live toggles a single mod in the client runtime and atomically persists `<mods_dir>/mods-state.json`.
+pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
+    let config = current_config();
+    if config.disabled {
+        return Err("Mods are disabled via --no-mods.".to_owned());
+    }
+    let Some(dir) = config.effective_dir() else {
+        return Err("No mods directory configured.".to_owned());
+    };
+
+    let mut persisted = load_state(&dir)?;
+    let outcome = mods::with_manager(|manager| toggle_mod_in_manager(manager, id, enable));
+
+    match outcome {
+        Some(Ok(msg)) => {
+            persisted.enabled.insert(id.to_owned(), enable);
+            save_state_atomic(&dir, &persisted)?;
+            Ok(msg)
+        }
+        Some(Err(err)) => {
+            // If the mod was just added on disk and not yet registered in the current ModManager,
+            // persist the desired toggle and perform a clean reload.
+            if err.contains("unknown mod") {
+                persisted.enabled.insert(id.to_owned(), enable);
+                save_state_atomic(&dir, &persisted)?;
+                return reload_mods();
+            }
+            Err(err)
+        }
+        None => {
+            // No ModManager existed yet (e.g. mods folder was empty at startup).
+            persisted.enabled.insert(id.to_owned(), enable);
+            save_state_atomic(&dir, &persisted)?;
+            reload_mods()
+        }
+    }
+}
+
+/// Toggles a mod on an arbitrary [`ModManager`] (used by both live runtime and isolated tests).
+pub fn toggle_mod_in_manager(
+    manager: &mut ModManager,
+    id: &str,
+    enable: bool,
+) -> Result<String, String> {
+    if enable {
+        manager
+            .enable_mod(id)
+            .map_err(|e| format!("Cannot enable '{id}': {e}"))?;
+        Ok(format!(
+            "Enabled '{id}' — live hooks active; reload game/world for table patches."
+        ))
+    } else {
+        let removed = manager
+            .disable_mod(id)
+            .map_err(|e| format!("Cannot disable '{id}': {e}"))?;
+        Ok(format!(
+            "Disabled '{id}' ({removed} live hook(s) deregistered)."
+        ))
+    }
+}
+
+/// Cleanly tears down active mods, re-scans `<mods_dir>`, re-initializes hooks, and re-applies
+/// persisted `mods-state.json` overrides.
+pub fn reload_mods() -> Result<String, String> {
+    let config = current_config();
+    if config.disabled {
+        return Err("Mods are disabled via --no-mods.".to_owned());
+    }
+    let Some(dir) = config.effective_dir() else {
+        return Err("No mods directory configured.".to_owned());
+    };
+
+    let persisted = load_state(&dir)?;
+    mods::shutdown("mods panel reload");
+
+    match mods::initialize(&config) {
+        Ok(_) => {
+            let mut override_errors = Vec::new();
+            let _ = mods::with_manager(|manager| {
+                override_errors = apply_persisted_overrides(manager, &persisted);
+            });
+            let data = build_panel_data();
+            let active = data.enabled_count();
+            let total = data.entries.len();
+            if override_errors.is_empty() {
+                Ok(format!(
+                    "Reloaded mods: {active} enabled / {total} discovered."
+                ))
+            } else {
+                Err(format!(
+                    "Reloaded ({active}/{total} enabled) with warnings: {}",
+                    override_errors.join("; ")
+                ))
+            }
+        }
+        Err(err) => Err(format!("Reload failed: {err}")),
+    }
+}
+
+/// Host-side controller owned by the Pause menu overlay to drive [`ModsPanel`].
+pub struct ModsWindowController {
+    panel: ModsPanel,
+    data: ModsPanelData,
+    last_viewport: [u32; 2],
+}
+
+impl Default for ModsWindowController {
+    fn default() -> Self {
+        Self {
+            panel: ModsPanel::default(),
+            data: ModsPanelData::default(),
+            last_viewport: [1920, 1080],
+        }
+    }
+}
+
+impl ModsWindowController {
+    pub fn is_open(&self) -> bool {
+        self.panel.is_open()
+    }
+
+    /// Opens the Mods panel and refreshes its snapshot from live runtime state.
+    pub fn open(&mut self) {
+        self.refresh();
+        self.panel.clear_status();
+        self.panel.open();
+    }
+
+    pub fn close(&mut self) {
+        self.panel.close();
+    }
+
+    pub fn force_close(&mut self) {
+        self.panel.close();
+    }
+
+    pub fn refresh(&mut self) {
+        self.data = build_panel_data();
+        self.panel.reconcile_selection(&self.data);
+    }
+
+    pub fn handle_key(&mut self, key: ModsKey) {
+        if let Some(action) = self.panel.handle_key(key, &self.data, self.last_viewport) {
+            self.apply_action(action);
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui<'_>) {
+        self.last_viewport = [ui.w.max(1.0) as u32, ui.h.max(1.0) as u32];
+        if let Some(action) = self.panel.draw(ui, &self.data) {
+            self.apply_action(action);
+        }
+    }
+
+    fn apply_action(&mut self, action: ModsPanelAction) {
+        match action {
+            ModsPanelAction::ToggleMod { id, enable } => match toggle_mod(&id, enable) {
+                Ok(msg) => {
+                    self.refresh();
+                    self.panel.set_status_info(msg);
+                }
+                Err(err) => {
+                    self.refresh();
+                    self.panel.set_status_error(err);
+                }
+            },
+            ModsPanelAction::Reload => match reload_mods() {
+                Ok(msg) => {
+                    self.refresh();
+                    self.panel.set_status_info(msg);
+                }
+                Err(err) => {
+                    self.refresh();
+                    self.panel.set_status_error(err);
+                }
+            },
+            ModsPanelAction::Close => {
+                self.panel.close();
+            }
+        }
+    }
+}
+
+enum DiskManifestEntry {
+    Parsed {
+        dir: PathBuf,
+        manifest: ModManifest,
+        author: Option<String>,
+    },
+    Invalid {
+        dir: PathBuf,
+        error: String,
+    },
+}
+
+fn scan_disk_manifests(mods_root: &Path) -> Vec<DiskManifestEntry> {
+    let Ok(read_dir) = fs::read_dir(mods_root) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = read_dir
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
+    let mut out = Vec::new();
+    for dir in subdirs {
+        let manifest_path = dir.join("mod.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        match fs::read_to_string(&manifest_path) {
+            Ok(raw) => {
+                let author = extract_toml_author(&raw);
+                match ModManifest::parse_toml(&raw) {
+                    Ok(manifest) => out.push(DiskManifestEntry::Parsed {
+                        dir,
+                        manifest,
+                        author,
+                    }),
+                    Err(err) => out.push(DiskManifestEntry::Invalid {
+                        dir,
+                        error: err.to_string(),
+                    }),
+                }
+            }
+            Err(err) => out.push(DiskManifestEntry::Invalid {
+                dir,
+                error: err.to_string(),
+            }),
+        }
+    }
+    out
+}
+
+/// Extracts an optional top-level `author = "..."` string from `mod.toml` before any `[table]` header.
+fn extract_toml_author(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "author" {
+            continue;
+        }
+        let val = rest.trim();
+        if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let unescaped = inner.replace("\\\"", "\"").replace("\\\\", "\\");
+            if !unescaped.trim().is_empty() {
+                return Some(unescaped);
+            }
+        } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            if !inner.trim().is_empty() {
+                return Some(inner.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn classify_status(
+    is_active: bool,
+    wanted: bool,
+    dependencies: &[String],
+    conflicts: &[String],
+    active_ids: &BTreeSet<String>,
+) -> ModEntryStatus {
+    if is_active {
+        return ModEntryStatus::Active;
+    }
+    if wanted {
+        for dep in dependencies {
+            if !active_ids.contains(dep) {
+                return ModEntryStatus::MissingDependency(dep.clone());
+            }
+        }
+        for conf in conflicts {
+            if active_ids.contains(conf) {
+                return ModEntryStatus::Conflict(conf.clone());
+            }
+        }
+    }
+    ModEntryStatus::Disabled
+}
+
+fn summarize_manifest_layers(manifest: &ModManifest) -> String {
+    let mut parts = Vec::new();
+    let t = manifest.data_patches.tables.len();
+    if t > 0 {
+        parts.push(if t == 1 {
+            "1 table patch".to_owned()
+        } else {
+            format!("{t} table patches")
+        });
+    }
+    let j = manifest.data_patches.json.len();
+    if j > 0 {
+        parts.push(if j == 1 {
+            "1 JSON patch".to_owned()
+        } else {
+            format!("{j} JSON patches")
+        });
+    }
+    let r = manifest.raw_overrides.len();
+    if r > 0 {
+        parts.push(if r == 1 {
+            "1 asset override".to_owned()
+        } else {
+            format!("{r} asset overrides")
+        });
+    }
+    let s = manifest.shader_overrides.len();
+    if s > 0 {
+        parts.push(if s == 1 {
+            "1 shader override".to_owned()
+        } else {
+            format!("{s} shader overrides")
+        });
+    }
+    if let Some(wasm) = &manifest.wasm_module {
+        parts.push(wasm.clone());
+    }
+    if let Some(builtin) = &manifest.builtin_plugin {
+        parts.push(format!("builtin:{builtin}"));
+    }
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2r_assets::mod_hooks::apply_asset_hooks_with;
+    use std::sync::Arc;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "d2r_mods_ui_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn persisted_state_round_trips_atomically_and_rejects_corrupt_json() {
+        let dir = unique_temp_dir("persist");
+
+        // Missing file loads cleanly as empty defaults.
+        let initial = load_state(&dir).expect("missing state returns default");
+        assert!(initial.enabled.is_empty());
+
+        let mut state = PersistedModsState::default();
+        state.enabled.insert("alpha-mod".to_owned(), true);
+        state.enabled.insert("beta-mod".to_owned(), false);
+        save_state_atomic(&dir, &state).expect("first atomic save");
+
+        // Overwrite atomically and verify no leftover temp files remain.
+        state.enabled.insert("gamma-mod".to_owned(), true);
+        save_state_atomic(&dir, &state).expect("second atomic save");
+
+        let loaded = load_state(&dir).expect("reload persisted state");
+        assert_eq!(loaded, state);
+
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec![STATE_FILE_NAME.to_owned()]);
+
+        // Corrupt JSON fails cleanly without panicking.
+        assert!(PersistedModsState::from_json_str("{not json").is_err());
+        assert!(PersistedModsState::from_json_str(r#"{"version": 99}"#).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_mods_flag_disables_panel_data_without_touching_disk() {
+        let dir = unique_temp_dir("nomods");
+        let cfg = ModsStartupConfig {
+            dir: Some(dir.clone()),
+            disabled: true,
+        };
+        let data = build_panel_data_for(&cfg, None, &PersistedModsState::default());
+        assert!(data.mods_disabled_by_flag);
+        assert!(data.entries.is_empty());
+        assert!(!dir.join(STATE_FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_snapshot_reports_patch_log_merges_overrides_and_statuses() {
+        let dir = unique_temp_dir("snapshot");
+        fs::create_dir_all(dir.join("mod-a")).unwrap();
+        fs::create_dir_all(dir.join("mod-b")).unwrap();
+        fs::create_dir_all(dir.join("mod-c-broken")).unwrap();
+        fs::create_dir_all(dir.join("mod-d-missing-dep")).unwrap();
+
+        fs::write(
+            dir.join("mod-a/mod.toml"),
+            r#"
+id = "mod-a"
+name = "Base Balance"
+version = "1.0.0"
+author = "Tester One"
+description = "Sets baseline maxdam and adds mindam."
+load_order = 10
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "maxdam"
+op = "set"
+value = "10"
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "mindam"
+op = "add"
+number = 2
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("mod-b/mod.toml"),
+            r#"
+id = "mod-b"
+name = "Extra Tuning"
+version = "1.1.0"
+author = "Tester Two"
+description = "Composes on maxdam and overrides mindam."
+load_order = 20
+dependencies = ["mod-a"]
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "maxdam"
+op = "add"
+number = 5
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "mindam"
+op = "set"
+value = "9"
+"#,
+        )
+        .unwrap();
+
+        fs::write(dir.join("mod-c-broken/mod.toml"), "id = [invalid toml").unwrap();
+
+        fs::write(
+            dir.join("mod-d-missing-dep/mod.toml"),
+            r#"
+id = "mod-d-missing-dep"
+name = "Needs Core"
+version = "0.1.0"
+load_order = 30
+dependencies = ["nonexistent-core"]
+"#,
+        )
+        .unwrap();
+
+        // Load mod-a and mod-b in an isolated manager and execute a TSV hook pass to populate PatchLog.
+        let hooks = Arc::new(d2r_mod::HookRegistry::new());
+        let mut manager = ModManager::new(hooks);
+        let m_a = ModManifest::load_from_file(&dir.join("mod-a/mod.toml")).unwrap();
+        let m_b = ModManifest::load_from_file(&dir.join("mod-b/mod.toml")).unwrap();
+        manager.register_manifest(m_a, Some(dir.join("mod-a"))).unwrap();
+        manager.register_manifest(m_b, Some(dir.join("mod-b"))).unwrap();
+        manager.enable_all().unwrap();
+
+        let raw = b"name\tcode\tmindam\tmaxdam\r\nHand Axe\thax\t3\t6\r\n".to_vec();
+        let (patched, modified) =
+            apply_asset_hooks_with(manager.hooks(), "data/global/excel/weapons.txt", raw);
+        assert!(modified);
+        let text = String::from_utf8(patched).unwrap();
+        assert!(text.contains("Hand Axe\thax\t9\t15"), "got: {text}");
+
+        let cfg = ModsStartupConfig {
+            dir: Some(dir.clone()),
+            disabled: false,
+        };
+        let data = build_panel_data_for(&cfg, Some(&manager), &PersistedModsState::default());
+
+        assert_eq!(data.enabled_count(), 2);
+        assert_eq!(data.entries.len(), 4);
+        assert_eq!(data.entries[0].id, "mod-a");
+        assert_eq!(data.entries[0].resolved_rank, Some(1));
+        assert_eq!(data.entries[0].author.as_deref(), Some("Tester One"));
+        assert!(data.entries[0].kinds.data);
+        assert_eq!(data.entries[1].id, "mod-b");
+        assert_eq!(data.entries[1].resolved_rank, Some(2));
+
+        let missing_dep = data
+            .entries
+            .iter()
+            .find(|e| e.id == "mod-d-missing-dep")
+            .unwrap();
+        assert_eq!(
+            missing_dep.status,
+            ModEntryStatus::MissingDependency("nonexistent-core".to_owned())
+        );
+
+        let broken = data
+            .entries
+            .iter()
+            .find(|e| e.id == "mod-c-broken")
+            .unwrap();
+        assert!(matches!(broken.status, ModEntryStatus::Error(_)));
+
+        // PatchLog captured both one clean Composed merge (maxdam: 10 -> 15) and one Override (mindam: 5 -> 9).
+        assert_eq!(data.patch_overlaps.len(), 2);
+        assert!(data.patch_overlaps.iter().any(|p| {
+            p.kind == PatchOverlapKind::Composed
+                && p.previous_mod == "mod-a"
+                && p.current_mod == "mod-b"
+                && p.previous_value == "10"
+                && p.new_value == "15"
+        }));
+        assert!(data.patch_overlaps.iter().any(|p| {
+            p.kind == PatchOverlapKind::Override
+                && p.previous_mod == "mod-a"
+                && p.current_mod == "mod-b"
+                && p.previous_value == "5"
+                && p.new_value == "9"
+        }));
+
+        // Live toggle disable -> enable cleanly deregisters and re-registers hooks.
+        let msg_off = toggle_mod_in_manager(&mut manager, "mod-b", false).unwrap();
+        assert!(msg_off.contains("Disabled 'mod-b'"));
+        assert!(!manager.is_enabled("mod-b"));
+        let msg_off_a = toggle_mod_in_manager(&mut manager, "mod-a", false).unwrap();
+        assert!(msg_off_a.contains("Disabled 'mod-a'"));
+        assert!(!manager.hooks().has_any_hooks());
+
+        let msg_on_a = toggle_mod_in_manager(&mut manager, "mod-a", true).unwrap();
+        assert!(msg_on_a.contains("Enabled 'mod-a'"));
+        assert!(manager.hooks().has_any_hooks());
+
+        // Persisted overrides apply cleanly onto manager.
+        let mut persisted = PersistedModsState::default();
+        persisted.enabled.insert("mod-a".to_owned(), false);
+        let errs = apply_persisted_overrides(&mut manager, &persisted);
+        assert!(errs.is_empty());
+        assert!(!manager.is_enabled("mod-a"));
+        assert!(!manager.hooks().has_any_hooks());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_toml_author_handles_quotes_and_stops_at_section_headers() {
+        let s = "id = \"x\"\nauthor = \"Jane \\\"Deckard\\\" Doe\"\n[data_patches]\nauthor = \"ignored\"\n";
+        assert_eq!(extract_toml_author(s).as_deref(), Some("Jane \"Deckard\" Doe"));
+
+        let s2 = "id = 'x'\n[data_patches]\nauthor = 'nested'\n";
+        assert_eq!(extract_toml_author(s2), None);
+    }
+}

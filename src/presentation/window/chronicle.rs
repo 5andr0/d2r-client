@@ -3,7 +3,8 @@
 use super::{Action, ElementState, Input, Key, MouseButton, NamedKey, Overlay, Screen, Snapshot, Ui, WindowEvent};
 use super::super::{ChronicleView, GameMode};
 use d2r_ui::chronicle::ChroniclePanel;
-use d2r_ui::pause::{garden_frame, GardenAction};
+use d2r_ui::mods_panel::ModsKey;
+use d2r_ui::pause::{garden_frame_with_mods, GardenAction};
 use d2r_ui::overlay::FrameOut;
 use d2r_ui::ui::UiState;
 
@@ -19,6 +20,7 @@ pub(super) struct Window {
     panel: ChroniclePanel,
     #[cfg(all(windows, feature = "world"))]
     filter: super::loot_filter::Panel,
+    mods: crate::mods_ui::ModsWindowController,
     widgets: UiState,
     pointer: Input,
 }
@@ -27,7 +29,7 @@ impl Window {
     fn is_open(&self) -> bool {
         #[cfg(all(windows, feature = "world"))]
         if self.filter.is_open() { return true; }
-        self.panel.is_open()
+        self.panel.is_open() || self.mods.is_open()
     }
 
     pub(super) fn open(&mut self, action: GardenAction) {
@@ -38,6 +40,7 @@ impl Window {
                 #[cfg(all(windows, feature = "world"))]
                 self.filter.open();
             }
+            GardenAction::Mods => self.mods.open(),
         }
     }
 
@@ -48,6 +51,7 @@ impl Window {
             Some(key) if chronicle && key == u16::from(b'C') => self.open(GardenAction::Chronicle),
             #[cfg(all(windows, feature = "world"))]
             Some(key) if key == u16::from(b'L') => self.open(GardenAction::LootFilter),
+            Some(key) if key == u16::from(b'M') => self.open(GardenAction::Mods),
             _ => return false,
         }
         true
@@ -67,6 +71,10 @@ impl Window {
             self.filter.close();
             self.reset_pointer();
         }
+        if self.mods.is_open() {
+            self.mods.close();
+            self.reset_pointer();
+        }
     }
 
     /// Pause is no longer the screen. Unlike Esc, which backs out of one child
@@ -76,6 +84,10 @@ impl Window {
         #[cfg(all(windows, feature = "world"))]
         if self.filter.is_open() {
             self.filter.dismiss();
+            self.reset_pointer();
+        }
+        if self.mods.is_open() {
+            self.mods.force_close();
             self.reset_pointer();
         }
     }
@@ -107,16 +119,38 @@ impl Window {
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } if event.state == ElementState::Pressed => {
                 if !*is_synthetic {
-                    match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Escape) if !event.repeat => self.close(),
-                        Key::Named(NamedKey::Backspace) => self.text("\u{8}"),
-                        Key::Named(NamedKey::Enter) => self.text("\n"),
-                        Key::Character(_) | Key::Named(NamedKey::Space) => {
-                            if let Some(text) = event.text.as_deref() {
-                                self.text(text);
+                    if self.mods.is_open() {
+                        match event.logical_key.as_ref() {
+                            Key::Named(NamedKey::Escape) if !event.repeat => {
+                                self.mods.handle_key(ModsKey::Escape);
+                                self.reset_pointer();
                             }
+                            Key::Named(NamedKey::ArrowUp) => self.mods.handle_key(ModsKey::Up),
+                            Key::Named(NamedKey::ArrowDown) => self.mods.handle_key(ModsKey::Down),
+                            Key::Named(NamedKey::PageUp) => self.mods.handle_key(ModsKey::PageUp),
+                            Key::Named(NamedKey::PageDown) => self.mods.handle_key(ModsKey::PageDown),
+                            Key::Named(NamedKey::Home) => self.mods.handle_key(ModsKey::Home),
+                            Key::Named(NamedKey::End) => self.mods.handle_key(ModsKey::End),
+                            Key::Named(NamedKey::Enter | NamedKey::Space) if !event.repeat => {
+                                self.mods.handle_key(ModsKey::Toggle);
+                            }
+                            Key::Character(c) if !event.repeat && c.eq_ignore_ascii_case("r") => {
+                                self.mods.handle_key(ModsKey::Reload);
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    } else {
+                        match event.logical_key.as_ref() {
+                            Key::Named(NamedKey::Escape) if !event.repeat => self.close(),
+                            Key::Named(NamedKey::Backspace) => self.text("\u{8}"),
+                            Key::Named(NamedKey::Enter) => self.text("\n"),
+                            Key::Character(_) | Key::Named(NamedKey::Space) => {
+                                if let Some(text) = event.text.as_deref() {
+                                    self.text(text);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 true
@@ -150,8 +184,12 @@ impl Window {
         #[cfg(all(windows, feature = "world"))] loot: &mut crate::loot::Runtime,
     ) -> (FrameOut, Option<Action>) {
         if !self.is_open() {
-            let (menu, selected) = garden_frame(cfg!(all(windows, feature = "world")), view.is_some(),
-                || overlay.frame(input, w, h));
+            let (menu, selected) = garden_frame_with_mods(
+                cfg!(all(windows, feature = "world")),
+                view.is_some(),
+                true,
+                || overlay.frame(input, w, h),
+            );
             if overlay.screen == Screen::Pause && let Some(action) = selected {
                 self.open(action);
             }
@@ -167,6 +205,9 @@ impl Window {
                     .filter(|_| !view.pending)
                     .map(|(kind, enabled)| Action::ChronicleReward { generation: view.generation, kind, enabled })
             })
+        } else if self.mods.is_open() {
+            self.mods.draw(&mut ui);
+            None
         } else {
             #[cfg(all(windows, feature = "world"))]
             if self.filter.draw(&mut ui, &mut loot.settings) {
@@ -185,6 +226,24 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use d2r_ui::pause::garden_frame;
+
+    #[test]
+    fn mods_pause_shortcut_and_close_work_independently() {
+        let mut window = Window::default();
+        assert!(!window.shortcut(Some(u16::from(b'M')), true, false, false));
+        assert!(!window.shortcut(Some(u16::from(b'M')), false, true, false));
+        assert!(window.shortcut(Some(u16::from(b'M')), false, false, false));
+        assert!(window.mods.is_open());
+        assert!(window.is_open());
+        window.close();
+        assert!(!window.mods.is_open());
+        assert!(!window.is_open());
+        window.open(GardenAction::Mods);
+        assert!(window.mods.is_open());
+        window.force_close();
+        assert!(!window.is_open());
+    }
 
     #[test]
     fn chronicle_pause_shortcut_ignores_modifiers_and_repeats() {
