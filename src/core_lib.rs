@@ -130,6 +130,8 @@ pub mod play {
     pub mod andariel_death;
     /// Act boss and signature quest boss death controls (Blood Raven, Duriel, Mephisto, Baal, Shenk, Izual).
     pub mod boss_deaths;
+    /// Act I-V scripted quest setpiece orchestration (VFX bursts, camera shakes, music stingers, vis events, audio).
+    pub mod quest_setpieces;
     pub(crate) mod realm_clone;
     pub mod cast_missile_sounds;
     pub mod remote_whirlwind; // other players' Whirlwind audio lifecycle

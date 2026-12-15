@@ -114,6 +114,8 @@ pub(crate) use d2r_client_core::play::monster_sounds;
 pub(crate) use d2r_client_core::play::andariel_death;
 /// Act boss and signature quest boss death controls (Blood Raven, Duriel, Mephisto, Baal, Shenk, Izual).
 pub(crate) use d2r_client_core::play::boss_deaths;
+/// Act I-V scripted quest setpiece orchestration (VFX bursts, shakes, music stingers, vis events, audio).
+pub(crate) use d2r_client_core::play::quest_setpieces;
 pub(crate) use d2r_client_core::play::cast_missile_sounds;
 pub(crate) use d2r_client_core::play::remote_whirlwind; // Other players' Whirlwind audio lifecycle
 /// A far unit press walks / runs there first (0x02 / 0x04), then its owner interacts.
@@ -1359,6 +1361,7 @@ struct Network {
     monster_sounds: monster_sounds::MonsterSounds,
     andariel_death: andariel_death::AndarielDeath,
     boss_deaths: boss_deaths::BossDeaths,
+    quest_setpieces: quest_setpieces::QuestSetpieces,
     cast_missile_sounds: cast_missile_sounds::CastMissileSounds,
     remote_whirlwind: remote_whirlwind::RemoteWhirlwind,
     hero_combat: impact_sounds::HeroCombatSounds,
@@ -1410,8 +1413,6 @@ struct Network {
     /// bytes of the current frame (`Session::next_world_frame`).
     wire: crate::wire::Wire,
     wire_frame: Vec<u8>,
-    cairn_event_serial: u64,
-    cairn_thunder_left: (u8, Instant),
     /// The Party screen's 0x5E requests: roster gate, one at a time (`d2_gs::party_roster::PartyRequests`;
     /// player-companions HOOK).
     party_requests: d2_gs::party_roster::PartyRequests,
@@ -5602,52 +5603,16 @@ impl Network {
                 let _ = self.session.send_waypoint(&command);
             }
         }
-        // S2C 0x89 scripted quest events (`CairnStonesPortal` 1,
-        // `PlaceHoradricStaff` 3, `HoradricForge` 14) trigger original D2R particle bursts + sound cues.
-        if let Some((serial, ev)) = self.wire.quests.last_event
-            && serial != self.cairn_event_serial
-        {
-            self.cairn_event_serial = serial;
-            match ev {
-                crate::wire::quest_events::QuestEvent::CairnStonesPortal => {
-                    #[cfg(feature = "world")]
-                    d2r_render::world_host::object_fx::trigger_cairn_stones_portal();
-                    self.sounds.play_resolved("cairn_success");
-                    self.cairn_thunder_left = (8, Instant::now());
-                }
-                crate::wire::quest_events::QuestEvent::PlaceHoradricStaff => {
-                    #[cfg(feature = "world")]
-                    d2r_render::world_host::object_fx::trigger_horadric_staff();
-                    self.sounds.play_resolved("quest_horadric_staff_spin");
-                    self.sounds.play_resolved("quest_horadric_staff_light");
-                }
-                crate::wire::quest_events::QuestEvent::RestoreTaintedSun => {
-                    #[cfg(feature = "world")]
-                    d2r_render::world_host::object_fx::trigger_tainted_sun();
-                    self.sounds.play_resolved("object_taintedsunaltar");
-                }
-                crate::wire::quest_events::QuestEvent::DiabloSpawn => {
-                    self.sounds.play_resolved("object_diabloseal");
-                    #[cfg(feature = "world")]
-                    {
-                        d2r_render::camera::shake::viewer::world_shown();
-                        d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::DIABLO_APPEARS, 0);
-                    }
-                }
-                crate::wire::quest_events::QuestEvent::HoradricForge => {
-                    #[cfg(feature = "world")]
-                    d2r_render::world_host::object_fx::trigger_hellforge_smash();
-                    self.sounds.play_resolved("quest_hellforge_smash");
-                    self.sounds.play_resolved("quest_radament_holybolt_1");
-                }
-                _ => {}
-            }
-        }
-        if self.cairn_thunder_left.0 > 0 && self.cairn_thunder_left.1 <= Instant::now() {
-            self.sounds.play_resolved("amazon_lightning_1");
-            self.cairn_thunder_left.0 -= 1;
-            self.cairn_thunder_left.1 = Instant::now() + Duration::from_millis(450);
-        }
+        // S2C 0x89 scripted quest setpiece events, vis events, camera shakes, stingers, and audio.
+        let now_ms = self.now_ms();
+        self.quest_setpieces.on_quest_event(self.wire.quests.last_event, &mut self.sounds, now_ms);
+        self.quest_setpieces.sync_vis_events(
+            crate::casts::hero_level(&self.world),
+            self.wire.quests.environment,
+            self.area_voice.picks().map(|p| p.as_slice()),
+            self.world.quests.game_flags(),
+            self.world.quest_record.as_ref(),
+        );
     }
 
     /// harro test driver (ZIP 47 stash chest, `stashbehind`): the stamped plan grid (`movement.planner`, the
@@ -8581,6 +8546,7 @@ impl Network {
             eprintln!("boss death {kind:?} unit {} spawn {died_spawn} at {now} ms", died_id.0);
             self.boss_deaths.start(&self.world.monsters, died_id, kind, now);
         }
+        self.quest_setpieces.on_world_event(event, &self.world.monsters, &mut self.sounds, now);
         // A suicide minion's confirmed death starts its explosion (overlay 204 `suicide_death`;
         // with unique modifier 33 the 426 / 427 / 428 missiles at 0.44 s). D2R_SUICIDE_FX=0 off.
         if andariel_death::suicide_on()
@@ -9340,6 +9306,7 @@ impl Network {
         self.monster_sounds.tick(&mut self.sounds, self.world.position, now);
         self.andariel_death.tick(&mut self.sounds, self.world.position, now); // Andariel death control sounds
         self.boss_deaths.tick(&mut self.sounds, self.world.position, now); // Boss death control sounds
+        self.quest_setpieces.tick(&mut self.sounds, self.world.position, now); // Quest setpiece cues & bounded loops
         // Starting an NPC Talk speech cancels any still-playing greeting voice so they never overlap.
         if matches!(
             self.npc_menu.talk_open().map(|t| t.state),
@@ -9461,6 +9428,7 @@ impl PlayNetwork {
                 monster_sounds: Default::default(),
                 andariel_death: Default::default(),
                 boss_deaths: Default::default(),
+                quest_setpieces: Default::default(),
                 cast_missile_sounds: Default::default(),
                 remote_whirlwind: Default::default(),
                 hero_combat: Default::default(),
@@ -9492,8 +9460,6 @@ impl PlayNetwork {
                 // With the join's difficulty and Expansion flag (the hire offer values).
                 wire: crate::wire::Wire::for_window(&party_game), // 0x01 arena flags for 0x65
                 wire_frame: Vec::new(),
-                cairn_event_serial: 0,
-                cairn_thunder_left: (0, Instant::now()),
                 party_requests: d2_gs::party_roster::PartyRequests::new(),
                 party_loot_requests: d2_gs::party_roster::PartyLootRequests::default(),
                 waypoint_views: WaypointViews::default(),
@@ -9828,14 +9794,6 @@ impl PlayNetwork {
                             net.wire.sigil_hits.drain(&mut net.sounds);
                             for name in net.wire.take_sounds() {
                                 net.sounds.play_resolved(&name);
-                            }
-                            // Play authentic CASC sounds for S2C 0x89 `QuestEvent` once per received serial.
-                            if net.wire_frame.first() == Some(&0x89)
-                                && let Some((_, quest_ev)) = net.wire.quests.last_event
-                            {
-                                for sound in monster_sounds::quest_event_sounds(quest_ev) {
-                                    net.sounds.play_resolved(sound);
-                                }
                             }
                             net.sync_stash_page(); // The trade page follows the 0x77 state
                             // 0xB0, the server ended the game connection: no leave is written.

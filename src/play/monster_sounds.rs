@@ -68,6 +68,7 @@ pub(crate) fn hireling_melee_swing(monstats_id: &str) -> Option<&'static str> {
 pub fn quest_event_sounds(event: crate::wire::quest_events::QuestEvent) -> &'static [&'static str] {
     use crate::wire::quest_events::QuestEvent as Q;
     match event {
+        Q::DenOfEvilLightReset => &["quest_raiders_light_shaft"],
         Q::CairnStonesPortal => &["cairn_success"],
         Q::PlaceHoradricStaff => &["quest_horadric_staff_light"],
         Q::RestoreTaintedSun => &["quest_tainted_sun_flash_1"],

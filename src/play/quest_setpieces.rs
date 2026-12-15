@@ -1,0 +1,567 @@
+//! Act I-V scripted quest setpiece orchestration in connected gameplay.
+//!
+//! Strictly grounded in installed D2R 3.4 game data (`objects.txt`, `missiles.txt`, `sounds.txt`,
+//! `vis_event_map.json`, `combined.timelines`) and 1.14d gameplay packets (`S2C 0x0E`, `0x51`,
+//! `0x53`, `0x89`, `0x28`/`0x29`/`0x5E`, monster death/cast events):
+//! - Act I: Cairn Stones lightning storm (`0x89` event 1, single `cairn_success` + storm thunder),
+//!   Den of Evil darkness (`VisEvent::DenOfEvil`) and clear light shaft (`0x89` event 0,
+//!   `FX_light_beams_missiles.particles` + `quest_raiders_light_shaft`).
+//! - Act II: Tainted Sun solar eclipse lighting (`0x53` `eclipse` -> `VisEvent::TaintedSun`),
+//!   Claw Viper Altar burst (`0x89` event 6, `quest_tainted_sun_flash_1` + bounded
+//!   `quest_tainted_sun_ball_1`), Horadric Staff orifice beam (`0x89` event 3, `music_quest_horadric`
+//!   stinger, `HORADRIC_STAFF` shake at 6000 ms, bounded `quest_horadric_staff_spin`,
+//!   `monster_lightning_1`, `quest_horadric_staff_light`).
+//! - Act III: Compelling Orb smash (`music_quest_compelling` stinger on monster `compellingorb`
+//!   death or object 404 mode 1/2).
+//! - Act IV: Hellforge anvil smash (`0x89` event 14, `music_quest_forge` stinger, `HELLFORGE` shake,
+//!   Soulstone shard + rising soul bursts, `quest_hellforge_smash` / `quest_radament_holybolt_1` /
+//!   `quest_hellforge_flash_1` / `quest_hellforge_soul_1`), Chaos Sanctuary Diablo spawn (`0x89`
+//!   event 12, `VisEvent::DiabloAppeared` crimson lighting, `DIABLO_APPEARS` shake,
+//!   `monster_diablo_taunt_1`).
+//! - Act V: Anya ice prison thaw (`0x89` event 16, `ANYA_CENTER` shake, `anya icemagic`/`anyasteam1`
+//!   burst, `quest_anyasteam` + `sorceress_glacialspike_1` + bounded `quest_anyaicevent`), Arreat
+//!   Summit Worldstone shake (`0x89` event 19, `WORLDSTONE` shake, `vfx_ancientbarb_ancientCore`,
+//!   `quest_ancients_statue` + bounded `quest_ancients_cloud`), Baal's Throne wave spawn impact cue
+//!   (`baal_summonflash` on skill 286 `Baal Monster Spawn`).
+//!
+//! Off switch: `D2R_QUEST_SETPIECES=0`.
+
+use std::collections::{HashMap, HashSet};
+
+use d2_gs::d2gs::{Position, WorldEvent};
+use d2_gs::monsters::{MonsterPacket, mode};
+use d2_gs::quest_record::QuestRecord;
+use d2_gs::skill_casts::CastPacket;
+
+use crate::monsters::MonsterRegistry;
+use crate::wire::quest_events::{Environment, QuestEvent};
+
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_QUEST_SETPIECES").map_or(true, |v| v.trim() != "0"))
+}
+
+const LEVEL_DEN_OF_EVIL: u16 = 8;
+const LEVEL_CHAOS_SANCTUARY: u16 = 108;
+const DEN_QUEST_INDEX: u8 = 1;
+const OBJECT_COMPELLING_ORB: u16 = 404;
+const SKILL_BAAL_MONSTER_SPAWN: u32 = 286;
+/// Horadric Staff orifice camera shake delay: client frame 150 at 25 Hz (6000 ms).
+#[cfg(feature = "world")]
+const HORADRIC_STAFF_SHAKE_DELAY_MS: u32 = 150 * 40;
+
+struct ScheduledCue {
+    at_ms: u64,
+    sound: &'static str,
+    pos: Option<[f32; 2]>,
+}
+
+struct BoundedLoop {
+    sound: &'static str,
+    pos: Option<[f32; 2]>,
+    from_ms: u64,
+    until_ms: u64,
+    voice: Option<(u64, String, String)>,
+    done: bool,
+}
+
+#[derive(Default)]
+pub struct QuestSetpieces {
+    last_event_serial: u64,
+    cues: Vec<ScheduledCue>,
+    loops: Vec<BoundedLoop>,
+    /// Tracked `CompellingOrb` (objects.txt 404) GUIDs in the current act.
+    compelling_orb_guids: HashSet<u32>,
+    /// Last known server subtile positions of quest objects keyed by objects.txt class id.
+    object_positions: HashMap<u16, [f32; 2]>,
+    compelling_stinger_fired: bool,
+    den_cleared: bool,
+    eclipse_seen: bool,
+    tainted_sun_vis: bool,
+    den_of_evil_vis: bool,
+    diablo_appeared_vis: bool,
+}
+
+impl QuestSetpieces {
+    /// Stops all active bounded looping voices and clears scheduled cues and act-scoped state.
+    pub fn reset_act(&mut self, sounds: &mut crate::item_sounds::ItemSounds) {
+        for lp in &mut self.loops {
+            if let Some((voice, ..)) = lp.voice.take() {
+                sounds.stop_voice(voice);
+            }
+        }
+        self.loops.clear();
+        self.cues.clear();
+        self.compelling_orb_guids.clear();
+        self.object_positions.clear();
+        self.eclipse_seen = false;
+        self.tainted_sun_vis = false;
+        self.den_of_evil_vis = false;
+        self.diablo_appeared_vis = false;
+        #[cfg(feature = "world")]
+        d2r_render::world_host::vis_event::clear_live();
+    }
+
+    /// Observe live `WorldEvent` packets (object spawns/mode updates, monster deaths, Baal wave casts).
+    pub fn on_world_event(
+        &mut self,
+        event: &WorldEvent,
+        monsters: &MonsterRegistry,
+        sounds: &mut crate::item_sounds::ItemSounds,
+        now_ms: u64,
+    ) {
+        if !on() {
+            return;
+        }
+        match event {
+            WorldEvent::ActLoaded { .. } => {
+                self.reset_act(sounds);
+            }
+            WorldEvent::Object(assign) => {
+                let pos = [f32::from(assign.position.x), f32::from(assign.position.y)];
+                self.object_positions.insert(assign.class, pos);
+                if assign.class == OBJECT_COMPELLING_ORB {
+                    self.compelling_orb_guids.insert(assign.guid);
+                }
+            }
+            WorldEvent::Cast(CastPacket::ObjectState { unit_type: 2, unit_id, anim_mode, .. }) => {
+                if self.compelling_orb_guids.contains(unit_id) && matches!(anim_mode, 1 | 2) {
+                    self.trigger_compelling_stinger();
+                }
+            }
+            WorldEvent::Cast(CastPacket::AtPoint { unit_type: 1, skill, x, y, .. }) if *skill == SKILL_BAAL_MONSTER_SPAWN => {
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + 700,
+                    sound: "baal_summonflash",
+                    pos: Some([f32::from(*x), f32::from(*y)]),
+                });
+            }
+            WorldEvent::Cast(CastPacket::OnUnit { unit_type: 1, unit_id, skill, .. }) if u32::from(*skill) == SKILL_BAAL_MONSTER_SPAWN => {
+                let pos = monsters
+                    .get(d2_gs::monsters::ServerUnitId(*unit_id))
+                    .map(|u| [f32::from(u.position.x), f32::from(u.position.y)]);
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + 700,
+                    sound: "baal_summonflash",
+                    pos,
+                });
+            }
+            WorldEvent::Monster(packet)
+                if !matches!(packet, MonsterPacket::Assign(_) | MonsterPacket::Removed { .. })
+                    && packet.modes().first() == Some(&mode::DEATH) =>
+            {
+                let Some(unit) = monsters.get(packet.unit_id()) else { return };
+                let mid = unit.class.id.as_deref().unwrap_or("");
+                if unit.class.class.0 == 366 || mid.eq_ignore_ascii_case("compellingorb") {
+                    self.trigger_compelling_stinger();
+                } else if unit.class.class.0 == 243 || mid.eq_ignore_ascii_case("diablo") {
+                    self.set_diablo_appeared_vis(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Process a newly received `S2C 0x89` `QuestEvent` once per serial.
+    pub fn on_quest_event(
+        &mut self,
+        last_event: Option<(u64, QuestEvent)>,
+        sounds: &mut crate::item_sounds::ItemSounds,
+        now_ms: u64,
+    ) {
+        if !on() {
+            return;
+        }
+        let Some((serial, ev)) = last_event else { return };
+        if serial == self.last_event_serial {
+            return;
+        }
+        self.last_event_serial = serial;
+
+        match ev {
+            QuestEvent::DenOfEvilLightReset => {
+                self.den_cleared = true;
+                self.set_den_of_evil_vis(false);
+                #[cfg(feature = "world")]
+                d2r_render::world_host::object_fx::trigger_den_of_evil_light();
+                sounds.play_resolved("quest_raiders_light_shaft");
+            }
+            QuestEvent::CairnStonesPortal => {
+                #[cfg(feature = "world")]
+                d2r_render::world_host::object_fx::trigger_cairn_stones_portal();
+                sounds.play_resolved("cairn_success");
+                let pos = self.object_positions.get(&17).copied();
+                for i in 0..14u64 {
+                    self.cues.push(ScheduledCue {
+                        at_ms: now_ms + i * 550,
+                        sound: "amazon_lightning_1",
+                        pos,
+                    });
+                }
+            }
+            QuestEvent::PlaceHoradricStaff => {
+                #[cfg(feature = "world")]
+                {
+                    d2r_render::world_host::object_fx::trigger_horadric_staff();
+                    d2r_render::camera::shake::viewer::world_shown();
+                    d2r_render::camera::shake::viewer::arm(
+                        d2r_render::camera::shake::HORADRIC_STAFF,
+                        HORADRIC_STAFF_SHAKE_DELAY_MS,
+                    );
+                }
+                let _ = d2r_audio::music::quest_fx(3);
+                let pos = self.object_positions.get(&152).copied();
+                self.loops.push(BoundedLoop {
+                    sound: "quest_horadric_staff_spin",
+                    pos,
+                    from_ms: now_ms,
+                    until_ms: now_ms + 9600,
+                    voice: None,
+                    done: false,
+                });
+                self.cues.push(ScheduledCue { at_ms: now_ms + 3500, sound: "monster_lightning_1", pos });
+                self.cues.push(ScheduledCue { at_ms: now_ms + 4000, sound: "quest_horadric_staff_light", pos });
+            }
+            QuestEvent::RestoreTaintedSun => {
+                self.set_tainted_sun_vis(false, false);
+                #[cfg(feature = "world")]
+                d2r_render::world_host::object_fx::trigger_tainted_sun();
+                let pos = self.object_positions.get(&149).copied();
+                sounds.play_resolved("quest_tainted_sun_flash_1");
+                self.loops.push(BoundedLoop {
+                    sound: "quest_tainted_sun_ball_1",
+                    pos,
+                    from_ms: now_ms + 200,
+                    until_ms: now_ms + 5000,
+                    voice: None,
+                    done: false,
+                });
+            }
+            QuestEvent::DiabloSpawn => {
+                self.set_diablo_appeared_vis(true);
+                sounds.play_resolved("monster_diablo_taunt_1");
+                #[cfg(feature = "world")]
+                {
+                    d2r_render::camera::shake::viewer::world_shown();
+                    d2r_render::camera::shake::viewer::arm(
+                        d2r_render::camera::shake::DIABLO_APPEARS,
+                        d2r_render::camera::shake::diablo_appears_delay_ms(),
+                    );
+                }
+            }
+            QuestEvent::HoradricForge => {
+                #[cfg(feature = "world")]
+                {
+                    d2r_render::world_host::object_fx::trigger_hellforge_smash();
+                    d2r_render::camera::shake::viewer::world_shown();
+                    d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::HELLFORGE, 0);
+                }
+                let _ = d2r_audio::music::quest_fx(14);
+                let pos = self.object_positions.get(&376).copied();
+                sounds.play_resolved("quest_hellforge_smash");
+                sounds.play_resolved("quest_radament_holybolt_1");
+                for offset_ms in [400u64, 1000, 1600] {
+                    self.cues.push(ScheduledCue { at_ms: now_ms + offset_ms, sound: "quest_hellforge_flash_1", pos });
+                }
+                for offset_ms in [800u64, 1800, 2800] {
+                    self.cues.push(ScheduledCue { at_ms: now_ms + offset_ms, sound: "quest_hellforge_soul_1", pos });
+                }
+            }
+            QuestEvent::FreeAnya => {
+                #[cfg(feature = "world")]
+                {
+                    d2r_render::world_host::object_fx::trigger_free_anya();
+                    d2r_render::camera::shake::viewer::world_shown();
+                    d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::ANYA_CENTER, 0);
+                }
+                let pos = self.object_positions.get(&558).copied();
+                sounds.play_resolved("quest_anyasteam");
+                for offset_ms in [400u64, 1200] {
+                    self.cues.push(ScheduledCue { at_ms: now_ms + offset_ms, sound: "sorceress_glacialspike_1", pos });
+                }
+                self.loops.push(BoundedLoop {
+                    sound: "quest_anyaicevent",
+                    pos,
+                    from_ms: now_ms,
+                    until_ms: now_ms + 5000,
+                    voice: None,
+                    done: false,
+                });
+            }
+            QuestEvent::NihlathakTransformation => {
+                sounds.play_resolved("quest_nihlathakdeath");
+            }
+            QuestEvent::WorldstoneShake => {
+                #[cfg(feature = "world")]
+                {
+                    d2r_render::world_host::object_fx::trigger_worldstone_shake();
+                    d2r_render::camera::shake::viewer::world_shown();
+                    d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::WORLDSTONE, 0);
+                }
+                let pos = self.object_positions.get(&546).copied();
+                sounds.play_resolved("quest_ancients_statue");
+                self.loops.push(BoundedLoop {
+                    sound: "quest_ancients_cloud",
+                    pos,
+                    from_ms: now_ms + 400,
+                    until_ms: now_ms + 6000,
+                    voice: None,
+                    done: false,
+                });
+            }
+            QuestEvent::GameEndCountdown | QuestEvent::NoHandler(_) | QuestEvent::Unknown(_) => {}
+        }
+    }
+
+    /// Synchronize level/quest visual events (`TaintedSun`, `DenOfEvil`, `DiabloAppeared`) with
+    /// confirmed server state (`0x53` `ActTimer`, level id, `0x28`/`0x29`/`0x5E` quest flags).
+    pub fn sync_vis_events(
+        &mut self,
+        level: Option<u16>,
+        environment: Option<Environment>,
+        picks: Option<&[u8]>,
+        game_flags: Option<&QuestRecord>,
+        player_record: Option<&QuestRecord>,
+    ) {
+        if !on() {
+            return;
+        }
+        // Act II Tainted Sun solar eclipse (`S2C 0x53`).
+        if let Some(env) = environment {
+            let instant = !self.eclipse_seen;
+            self.eclipse_seen = true;
+            self.set_tainted_sun_vis(env.eclipse, instant);
+        }
+
+        // Act I Den of Evil uncleared darkness (`VisEvent::DenOfEvil`).
+        let den_dark = level == Some(LEVEL_DEN_OF_EVIL)
+            && !self.den_cleared
+            && den_quest_uncleared(picks, game_flags, player_record);
+        self.set_den_of_evil_vis(den_dark);
+
+        // Act IV DiabloAppeared crimson shift ends if the player leaves Chaos Sanctuary.
+        if self.diablo_appeared_vis && level.is_some_and(|l| l != LEVEL_CHAOS_SANCTUARY) {
+            self.set_diablo_appeared_vis(false);
+        }
+    }
+
+    /// Advance due scheduled one-shot cues and bounded looping setpiece voices.
+    pub fn tick(
+        &mut self,
+        sounds: &mut crate::item_sounds::ItemSounds,
+        listener: Option<Position>,
+        now_ms: u64,
+    ) {
+        if self.cues.is_empty() && self.loops.is_empty() {
+            return;
+        }
+        let listener_pos = listener.map(|p| [f32::from(p.x), f32::from(p.y)]);
+
+        let mut remaining = Vec::with_capacity(self.cues.len());
+        for cue in self.cues.drain(..) {
+            if cue.at_ms <= now_ms {
+                match (cue.pos, listener_pos) {
+                    (Some(at), Some(here)) => sounds.play_at(cue.sound, at, here),
+                    _ => sounds.play_resolved(cue.sound),
+                }
+            } else {
+                remaining.push(cue);
+            }
+        }
+        self.cues = remaining;
+
+        for lp in &mut self.loops {
+            if lp.done || now_ms < lp.from_ms {
+                continue;
+            }
+            if now_ms >= lp.until_ms {
+                if let Some((voice, ..)) = lp.voice.take() {
+                    sounds.stop_voice(voice);
+                }
+                lp.done = true;
+            } else if let Some(here) = listener_pos {
+                let at = lp.pos.unwrap_or(here);
+                match &lp.voice {
+                    None => lp.voice = sounds.play_loop_at(lp.sound, at, here),
+                    Some((voice, member, path)) => {
+                        if !sounds.place_voice(*voice, member, path, at, here) {
+                            lp.voice = None;
+                        }
+                    }
+                }
+            }
+        }
+        self.loops.retain(|lp| !lp.done);
+    }
+
+    fn trigger_compelling_stinger(&mut self) {
+        if !self.compelling_stinger_fired {
+            self.compelling_stinger_fired = true;
+            let _ = d2r_audio::music::compelling_orb_died(true);
+        }
+    }
+
+    fn set_tainted_sun_vis(&mut self, active: bool, instant: bool) {
+        if self.tainted_sun_vis == active {
+            return;
+        }
+        self.tainted_sun_vis = active;
+        #[cfg(feature = "world")]
+        {
+            use d2r_map::vis_event::VisEvent::TaintedSun;
+            if active {
+                d2r_render::world_host::vis_event::request_start(TaintedSun, instant);
+            } else {
+                d2r_render::world_host::vis_event::request_stop(TaintedSun, instant);
+            }
+        }
+        #[cfg(not(feature = "world"))]
+        let _ = instant;
+    }
+
+    fn set_den_of_evil_vis(&mut self, active: bool) {
+        if self.den_of_evil_vis == active {
+            return;
+        }
+        self.den_of_evil_vis = active;
+        #[cfg(feature = "world")]
+        {
+            use d2r_map::vis_event::VisEvent::DenOfEvil;
+            if active {
+                d2r_render::world_host::vis_event::request_start(DenOfEvil, false);
+            } else {
+                d2r_render::world_host::vis_event::request_stop(DenOfEvil, false);
+            }
+        }
+    }
+
+    fn set_diablo_appeared_vis(&mut self, active: bool) {
+        if self.diablo_appeared_vis == active {
+            return;
+        }
+        self.diablo_appeared_vis = active;
+        #[cfg(feature = "world")]
+        {
+            use d2r_map::vis_event::VisEvent::DiabloAppeared;
+            if active {
+                d2r_render::world_host::vis_event::request_start(DiabloAppeared, false);
+            } else {
+                d2r_render::world_host::vis_event::request_stop(DiabloAppeared, false);
+            }
+        }
+    }
+}
+
+/// Whether the Den of Evil (quest index 1) is still uncleared in this game.
+pub fn den_quest_uncleared(
+    picks: Option<&[u8]>,
+    game_flags: Option<&QuestRecord>,
+    player_record: Option<&QuestRecord>,
+) -> bool {
+    // If 0x5E explicitly marks the quest unavailable (0), it is already cleared in this game.
+    if let Some(p) = picks
+        && p.get(usize::from(DEN_QUEST_INDEX)).copied() == Some(0)
+    {
+        return false;
+    }
+    if let Some(g) = game_flags
+        && (g.flag(DEN_QUEST_INDEX, 0) == Some(true) || g.flag(DEN_QUEST_INDEX, 13) == Some(true))
+    {
+        return false;
+    }
+    if let Some(r) = player_record
+        && (r.flag(DEN_QUEST_INDEX, 0) == Some(true) || r.flag(DEN_QUEST_INDEX, 1) == Some(true))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_events_schedule_cues_loops_and_stingers_once_per_serial() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+        let _ = d2r_audio::music::take_stinger_requests();
+
+        // Act II Horadric Staff: stinger + bounded spin loop + lightning/light cues.
+        qs.on_quest_event(Some((1, QuestEvent::PlaceHoradricStaff)), &mut sounds, 1000);
+        // Re-sending the same serial must be a no-op.
+        qs.on_quest_event(Some((1, QuestEvent::PlaceHoradricStaff)), &mut sounds, 1040);
+        let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
+        assert_eq!(stingers, vec!["horadric"]);
+        assert_eq!(qs.loops.len(), 1);
+        assert_eq!(qs.loops[0].sound, "quest_horadric_staff_spin");
+        assert_eq!(qs.cues.len(), 2);
+
+        // Act IV Hellforge: stinger + flash/soul cues.
+        qs.on_quest_event(Some((2, QuestEvent::HoradricForge)), &mut sounds, 2000);
+        let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
+        assert_eq!(stingers, vec!["forge"]);
+        assert!(qs.cues.iter().any(|c| c.sound == "quest_hellforge_flash_1"));
+        assert!(qs.cues.iter().any(|c| c.sound == "quest_hellforge_soul_1"));
+
+        // Act V FreeAnya & WorldstoneShake: bounded loops + staggered cues.
+        qs.on_quest_event(Some((3, QuestEvent::FreeAnya)), &mut sounds, 3000);
+        assert!(qs.loops.iter().any(|l| l.sound == "quest_anyaicevent"));
+        qs.on_quest_event(Some((4, QuestEvent::WorldstoneShake)), &mut sounds, 4000);
+        assert!(qs.loops.iter().any(|l| l.sound == "quest_ancients_cloud"));
+    }
+
+    #[test]
+    fn vis_events_track_tainted_sun_den_of_evil_and_diablo_spawn() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+        let picks = [1u8; 37];
+
+        // Entering uncleared Den of Evil enables DenOfEvil vis; 0x89 event 0 clears it.
+        qs.sync_vis_events(Some(LEVEL_DEN_OF_EVIL), None, Some(&picks), None, None);
+        assert!(qs.den_of_evil_vis);
+        qs.on_quest_event(Some((1, QuestEvent::DenOfEvilLightReset)), &mut sounds, 100);
+        assert!(!qs.den_of_evil_vis);
+        assert!(qs.den_cleared);
+
+        // Eclipse 0x53 toggles TaintedSun vis on and off.
+        qs.sync_vis_events(Some(40), Some(Environment { cycle_index: 2, ticks: 0, eclipse: true }), Some(&picks), None, None);
+        assert!(qs.tainted_sun_vis);
+        qs.sync_vis_events(Some(40), Some(Environment { cycle_index: 2, ticks: 0, eclipse: false }), Some(&picks), None, None);
+        assert!(!qs.tainted_sun_vis);
+
+        // DiabloSpawn turns on DiabloAppeared vis; leaving Chaos Sanctuary turns it off.
+        qs.on_quest_event(Some((2, QuestEvent::DiabloSpawn)), &mut sounds, 200);
+        assert!(qs.diablo_appeared_vis);
+        qs.sync_vis_events(Some(103), None, Some(&picks), None, None);
+        assert!(!qs.diablo_appeared_vis);
+    }
+
+    #[test]
+    fn compelling_orb_object_smash_requests_stinger_once() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+        let monsters = MonsterRegistry::default();
+        let _ = d2r_audio::music::take_stinger_requests();
+
+        let assign = WorldEvent::Object(d2_gs::world_objects::ObjectAssign {
+            guid: 77,
+            class: OBJECT_COMPELLING_ORB,
+            position: Position { x: 100, y: 100 },
+            mode: 0,
+            interact_type: 0,
+        });
+        qs.on_world_event(&assign, &monsters, &mut sounds, 100);
+        let smash = WorldEvent::Cast(CastPacket::ObjectState {
+            unit_type: 2,
+            unit_id: 77,
+            message: 3,
+            targetable: false,
+            anim_mode: 1,
+        });
+        qs.on_world_event(&smash, &monsters, &mut sounds, 200);
+        qs.on_world_event(&smash, &monsters, &mut sounds, 240);
+        let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
+        assert_eq!(stingers, vec!["compelling"]);
+    }
+}
