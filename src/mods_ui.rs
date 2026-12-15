@@ -29,10 +29,11 @@ const STATE_SCHEMA_VERSION: u64 = 1;
 static RUNTIME_UI_CONFIG: Mutex<Option<ModsStartupConfig>> = Mutex::new(None);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Persisted per-mod enable/disable overrides stored in `<mods_dir>/mods-state.json`.
+/// Persisted per-mod enable/disable and load-order overrides stored in `<mods_dir>/mods-state.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PersistedModsState {
     pub enabled: BTreeMap<String, bool>,
+    pub load_order: BTreeMap<String, i32>,
 }
 
 impl PersistedModsState {
@@ -62,7 +63,25 @@ impl PersistedModsState {
                 enabled.insert(k.clone(), flag);
             }
         }
-        Ok(Self { enabled })
+        let mut load_order = BTreeMap::new();
+        if let Some(order_val) = obj.get("load_order") {
+            let map = order_val.as_object().ok_or_else(|| {
+                format!("invalid {STATE_FILE_NAME}: 'load_order' must be an object")
+            })?;
+            for (k, v) in map {
+                let raw = v.as_i64().ok_or_else(|| {
+                    format!("invalid {STATE_FILE_NAME}: load_order['{k}'] must be an integer")
+                })?;
+                let order = i32::try_from(raw).map_err(|_| {
+                    format!("invalid {STATE_FILE_NAME}: load_order['{k}'] out of i32 range")
+                })?;
+                load_order.insert(k.clone(), order);
+            }
+        }
+        Ok(Self {
+            enabled,
+            load_order,
+        })
     }
 
     /// Serializes [`PersistedModsState`] as pretty-printed JSON.
@@ -77,6 +96,13 @@ impl PersistedModsState {
             Value::Number(STATE_SCHEMA_VERSION.into()),
         );
         root.insert("enabled".to_owned(), Value::Object(enabled_map));
+        if !self.load_order.is_empty() {
+            let mut order_map = Map::new();
+            for (k, &v) in &self.load_order {
+                order_map.insert(k.clone(), Value::Number(v.into()));
+            }
+            root.insert("load_order".to_owned(), Value::Object(order_map));
+        }
         serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|e| format!("failed to serialize {STATE_FILE_NAME}: {e}"))
     }
@@ -228,9 +254,11 @@ pub fn apply_persisted_overrides(
     errors
 }
 
-/// Builds a live [`ModsPanelData`] snapshot from the active client [`ModManager`] and `<mods_dir>`.
+/// Builds a live [`ModsPanelData`] snapshot from the active client [`ModManager`], `<mods_dir>`,
+/// and captured load/Wasm diagnostics.
 pub fn build_panel_data() -> ModsPanelData {
     let config = current_config();
+    let diagnostics = mods::diagnostics_snapshot();
     let persisted = if config.disabled {
         PersistedModsState::default()
     } else {
@@ -241,9 +269,16 @@ pub fn build_panel_data() -> ModsPanelData {
     };
     let mut snapshot = None;
     let _ = mods::with_manager(|manager| {
-        snapshot = Some(build_panel_data_for(&config, Some(manager), &persisted));
+        snapshot = Some(build_panel_data_with_diagnostics(
+            &config,
+            Some(manager),
+            &persisted,
+            &diagnostics,
+        ));
     });
-    snapshot.unwrap_or_else(|| build_panel_data_for(&config, None, &persisted))
+    snapshot.unwrap_or_else(|| {
+        build_panel_data_with_diagnostics(&config, None, &persisted, &diagnostics)
+    })
 }
 
 /// Pure snapshot builder combining optional runtime [`ModManager`] state, disk manifest inspection,
@@ -252,6 +287,22 @@ pub fn build_panel_data_for(
     config: &ModsStartupConfig,
     manager: Option<&ModManager>,
     persisted: &PersistedModsState,
+) -> ModsPanelData {
+    build_panel_data_with_diagnostics(
+        config,
+        manager,
+        persisted,
+        &mods::ModDiagnosticsSnapshot::default(),
+    )
+}
+
+/// Pure snapshot builder combining optional runtime [`ModManager`] state, disk manifest inspection,
+/// persisted overrides, and captured load/Wasm runtime diagnostics.
+pub fn build_panel_data_with_diagnostics(
+    config: &ModsStartupConfig,
+    manager: Option<&ModManager>,
+    persisted: &PersistedModsState,
+    diagnostics: &mods::ModDiagnosticsSnapshot,
 ) -> ModsPanelData {
     let effective_dir = config.effective_dir();
     let mods_dir_label = effective_dir
@@ -264,6 +315,7 @@ pub fn build_panel_data_for(
             mods_disabled_by_flag: true,
             entries: Vec::new(),
             patch_overlaps: Vec::new(),
+            startup_diagnostics: Vec::new(),
         };
     }
 
@@ -320,13 +372,29 @@ pub fn build_panel_data_for(
                         .get(&id)
                         .copied()
                         .unwrap_or(manifest.enabled);
-                    let status = classify_status(
+                    let mut status = classify_status(
                         is_active,
                         wanted,
                         &manifest.dependencies,
                         &manifest.conflicts,
                         &active_ids,
                     );
+                    if !is_active
+                        && matches!(status, ModEntryStatus::Disabled)
+                        && let Some(load_err) = diagnostics.load_errors.get(&id)
+                    {
+                        status = ModEntryStatus::Error(load_err.clone());
+                    }
+                    let effective_load_order = persisted
+                        .load_order
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(manifest.load_order);
+                    let runtime_errors = diagnostics
+                        .runtime_errors
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
                     let kinds = ModKindFlags {
                         data: manifest.has_data_layer(),
                         wasm: manifest.wasm_module.is_some(),
@@ -341,7 +409,7 @@ pub fn build_panel_data_for(
                         id: id.clone(),
                         name: manifest.name,
                         version: manifest.version,
-                        load_order: manifest.load_order,
+                        load_order: effective_load_order,
                         resolved_rank: active_rank.get(&id).copied(),
                         enabled: is_active,
                         kinds,
@@ -352,6 +420,7 @@ pub fn build_panel_data_for(
                         dependencies: manifest.dependencies,
                         conflicts: manifest.conflicts,
                         layer_summary,
+                        runtime_errors,
                     });
                 }
                 DiskManifestEntry::Invalid { dir: mod_dir, error } => {
@@ -375,6 +444,7 @@ pub fn build_panel_data_for(
                         dependencies: Vec::new(),
                         conflicts: Vec::new(),
                         layer_summary: String::new(),
+                        runtime_errors: Vec::new(),
                     });
                 }
             }
@@ -420,12 +490,14 @@ pub fn build_panel_data_for(
             id: id.clone(),
             name: st.name,
             version: st.version,
-            load_order: st.load_order,
+            load_order: persisted.load_order.get(&id).copied().unwrap_or(st.load_order),
             resolved_rank: active_rank.get(&id).copied(),
             enabled: is_active,
             kinds,
             status: if is_active {
                 ModEntryStatus::Active
+            } else if let Some(load_err) = diagnostics.load_errors.get(&id) {
+                ModEntryStatus::Error(load_err.clone())
             } else {
                 ModEntryStatus::Disabled
             },
@@ -435,6 +507,11 @@ pub fn build_panel_data_for(
             dependencies: Vec::new(),
             conflicts: Vec::new(),
             layer_summary,
+            runtime_errors: diagnostics
+                .runtime_errors
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
         });
     }
 
@@ -451,6 +528,7 @@ pub fn build_panel_data_for(
         mods_disabled_by_flag: false,
         entries,
         patch_overlaps,
+        startup_diagnostics: diagnostics.startup_warnings.clone(),
     }
 }
 
@@ -469,6 +547,7 @@ pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
 
     match outcome {
         Some(Ok(msg)) => {
+            mods::clear_mod_errors(id);
             persisted.enabled.insert(id.to_owned(), enable);
             save_state_atomic(&dir, &persisted)?;
             Ok(msg)
@@ -481,6 +560,9 @@ pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
                 save_state_atomic(&dir, &persisted)?;
                 return reload_mods();
             }
+            if enable {
+                mods::record_mod_load_error(id, &err);
+            }
             Err(err)
         }
         None => {
@@ -489,6 +571,68 @@ pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
             save_state_atomic(&dir, &persisted)?;
             reload_mods()
         }
+    }
+}
+
+/// Computes normalized, strictly increasing load-order overrides after moving `id` by `delta`.
+pub fn compute_reordered_load_orders(
+    entries: &[ModEntryView],
+    id: &str,
+    delta: i32,
+) -> Result<BTreeMap<String, i32>, String> {
+    if delta == 0 {
+        return Err("No load-order change requested.".to_owned());
+    }
+    let Some(idx) = entries.iter().position(|e| e.id == id) else {
+        return Err(format!("Cannot reorder unknown mod '{id}'."));
+    };
+    let target = if delta < 0 {
+        if idx == 0 {
+            return Err(format!("'{id}' is already first in load order."));
+        }
+        idx - 1
+    } else {
+        if idx + 1 >= entries.len() {
+            return Err(format!("'{id}' is already last in load order."));
+        }
+        idx + 1
+    };
+
+    let mut ordered_ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    ordered_ids.swap(idx, target);
+
+    let mut load_order = BTreeMap::new();
+    for (pos, mod_id) in ordered_ids.into_iter().enumerate() {
+        load_order.insert(mod_id.to_owned(), ((pos as i32) + 1) * 10);
+    }
+    Ok(load_order)
+}
+
+/// Persists a load-order move (`delta < 0` earlier, `delta > 0` later) to `mods-state.json`
+/// and cleanly reloads active mods so hook priorities and PatchLog winner order update immediately.
+pub fn reorder_mod(id: &str, delta: i32) -> Result<String, String> {
+    let config = current_config();
+    if config.disabled {
+        return Err("Mods are disabled via --no-mods.".to_owned());
+    }
+    let Some(dir) = config.effective_dir() else {
+        return Err("No mods directory configured.".to_owned());
+    };
+
+    let data = build_panel_data();
+    let new_orders = compute_reordered_load_orders(&data.entries, id, delta)?;
+    let mut persisted = load_state(&dir)?;
+    for (mod_id, order) in new_orders {
+        persisted.load_order.insert(mod_id, order);
+    }
+    save_state_atomic(&dir, &persisted)?;
+
+    let direction = if delta < 0 { "earlier" } else { "later" };
+    match reload_mods() {
+        Ok(_) => Ok(format!(
+            "Moved '{id}' {direction} in load order — live hooks reloaded; table patches apply on next world reload."
+        )),
+        Err(err) => Err(format!("Saved new load order for '{id}', but reload reported: {err}")),
     }
 }
 
@@ -515,37 +659,39 @@ pub fn toggle_mod_in_manager(
     }
 }
 
-/// Cleanly tears down active mods, re-scans `<mods_dir>`, re-initializes hooks, and re-applies
-/// persisted `mods-state.json` overrides.
+/// Cleanly tears down active mods, re-scans `<mods_dir>`, re-applies persisted `mods-state.json`
+/// enable/disable and load-order overrides, and re-initializes hooks.
 pub fn reload_mods() -> Result<String, String> {
     let config = current_config();
     if config.disabled {
         return Err("Mods are disabled via --no-mods.".to_owned());
     }
-    let Some(dir) = config.effective_dir() else {
+    if config.effective_dir().is_none() {
         return Err("No mods directory configured.".to_owned());
-    };
+    }
 
-    let persisted = load_state(&dir)?;
     mods::shutdown("mods panel reload");
 
     match mods::initialize(&config) {
         Ok(_) => {
-            let mut override_errors = Vec::new();
-            let _ = mods::with_manager(|manager| {
-                override_errors = apply_persisted_overrides(manager, &persisted);
-            });
             let data = build_panel_data();
             let active = data.enabled_count();
             let total = data.entries.len();
-            if override_errors.is_empty() {
+            let diag = mods::diagnostics_snapshot();
+            if diag.load_errors.is_empty() && diag.startup_warnings.is_empty() {
                 Ok(format!(
                     "Reloaded mods: {active} enabled / {total} discovered."
                 ))
             } else {
+                let mut problems: Vec<String> = diag
+                    .load_errors
+                    .iter()
+                    .map(|(id, err)| format!("{id}: {err}"))
+                    .collect();
+                problems.extend(diag.startup_warnings);
                 Err(format!(
-                    "Reloaded ({active}/{total} enabled) with warnings: {}",
-                    override_errors.join("; ")
+                    "Reloaded ({active}/{total} enabled) with errors: {}",
+                    problems.join("; ")
                 ))
             }
         }
@@ -617,6 +763,18 @@ impl ModsWindowController {
                 }
                 Err(err) => {
                     self.refresh();
+                    self.panel.set_status_error(err);
+                }
+            },
+            ModsPanelAction::MoveMod { id, delta } => match reorder_mod(&id, delta) {
+                Ok(msg) => {
+                    self.refresh();
+                    self.panel.select_id(&self.data, &id);
+                    self.panel.set_status_info(msg);
+                }
+                Err(err) => {
+                    self.refresh();
+                    self.panel.select_id(&self.data, &id);
                     self.panel.set_status_error(err);
                 }
             },
@@ -769,6 +927,14 @@ fn summarize_manifest_layers(manifest: &ModManifest) -> String {
             "1 asset override".to_owned()
         } else {
             format!("{r} asset overrides")
+        });
+    }
+    let l = manifest.localization_overrides.len();
+    if l > 0 {
+        parts.push(if l == 1 {
+            "1 string override".to_owned()
+        } else {
+            format!("{l} string overrides")
         });
     }
     let s = manifest.shader_overrides.len();
@@ -1028,5 +1194,90 @@ dependencies = ["nonexistent-core"]
 
         let s2 = "id = 'x'\n[data_patches]\nauthor = 'nested'\n";
         assert_eq!(extract_toml_author(s2), None);
+    }
+
+    #[test]
+    fn persisted_state_load_order_round_trips_and_stays_backwards_compatible() {
+        let legacy_json = r#"{"version": 1, "enabled": {"alpha": true}}"#;
+        let parsed = PersistedModsState::from_json_str(legacy_json).expect("legacy v1 parses");
+        assert_eq!(parsed.enabled.get("alpha"), Some(&true));
+        assert!(parsed.load_order.is_empty());
+
+        let mut state = PersistedModsState::default();
+        state.enabled.insert("mod-a".to_owned(), true);
+        state.load_order.insert("mod-b".to_owned(), 10);
+        state.load_order.insert("mod-a".to_owned(), 20);
+        let serialized = state.to_json_pretty().expect("serialize with load_order");
+        let reparsed = PersistedModsState::from_json_str(&serialized).expect("reparse load_order");
+        assert_eq!(reparsed, state);
+    }
+
+    #[test]
+    fn reorder_and_wasm_diagnostics_surface_into_panel_data() {
+        let dir = unique_temp_dir("reorder_diag");
+        fs::create_dir_all(dir.join("mod-a")).unwrap();
+        fs::create_dir_all(dir.join("mod-b")).unwrap();
+
+        fs::write(
+            dir.join("mod-a/mod.toml"),
+            "id = \"mod-a\"\nname = \"Mod A\"\nload_order = 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("mod-b/mod.toml"),
+            "id = \"mod-b\"\nname = \"Mod B\"\nload_order = 0\nwasm_module = \"mod.wasm\"\n",
+        )
+        .unwrap();
+
+        let cfg = ModsStartupConfig {
+            dir: Some(dir.clone()),
+            disabled: false,
+        };
+        let mut diag = mods::ModDiagnosticsSnapshot::default();
+        diag.load_errors.insert(
+            "mod-b".to_owned(),
+            "Wasm fuel exhausted for mod 'mod-b' (budget: 10000000)".to_owned(),
+        );
+        diag.runtime_errors.insert(
+            "mod-a".to_owned(),
+            vec!["[item.tooltip_build] wasm mod 'mod-a' d2r_mod_invoke trapped: unreachable".to_owned()],
+        );
+        diag.startup_warnings
+            .push("invalid mods-state.json: using defaults".to_owned());
+
+        let data = build_panel_data_with_diagnostics(
+            &cfg,
+            None,
+            &PersistedModsState::default(),
+            &diag,
+        );
+        assert_eq!(data.entries.len(), 2);
+        assert_eq!(data.entries[0].id, "mod-a");
+        assert_eq!(data.entries[1].id, "mod-b");
+        assert_eq!(
+            data.entries[1].status,
+            ModEntryStatus::Error(
+                "Wasm fuel exhausted for mod 'mod-b' (budget: 10000000)".to_owned()
+            )
+        );
+        assert_eq!(data.entries[0].runtime_errors.len(), 1);
+        assert_eq!(data.startup_diagnostics.len(), 1);
+
+        // Even when both mods started with load_order = 0, moving mod-b up produces distinct
+        // persisted load orders with mod-b (#10) ahead of mod-a (#20).
+        let new_orders = compute_reordered_load_orders(&data.entries, "mod-b", -1).unwrap();
+        assert_eq!(new_orders.get("mod-b"), Some(&10));
+        assert_eq!(new_orders.get("mod-a"), Some(&20));
+
+        let mut persisted = PersistedModsState::default();
+        persisted.load_order = new_orders;
+        let reordered_data =
+            build_panel_data_with_diagnostics(&cfg, None, &persisted, &diag);
+        assert_eq!(reordered_data.entries[0].id, "mod-b");
+        assert_eq!(reordered_data.entries[0].load_order, 10);
+        assert_eq!(reordered_data.entries[1].id, "mod-a");
+        assert_eq!(reordered_data.entries[1].load_order, 20);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

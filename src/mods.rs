@@ -3,16 +3,18 @@
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use d2r_assets::mod_hooks::GameFilesAssetReader;
 use d2_mod::{
-    HookPoint, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload, LifecycleFrameTick,
-    LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup,
-    LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload, LifecycleWorldLeave,
-    LifecycleWorldLeavePayload, ModManager, ModResult, PluginId,
+    DispatchReport, HookPoint, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload,
+    LifecycleFrameTick, LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload,
+    LifecycleStartup, LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload,
+    LifecycleWorldLeave, LifecycleWorldLeavePayload, LogLevel, ModError, ModLogger, ModManager,
+    ModManifest, ModResult, PluginId,
 };
 use d2r_ui::item_tooltip::{Line as TooltipLine, Tint as TooltipTint};
 
@@ -21,8 +23,112 @@ pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
 /// Environment variable disabling mod loading (`1`, `true`, `yes`).
 pub const MODS_DISABLE_ENV: &str = "D2R_NO_MODS";
 
+const MAX_RUNTIME_ERRORS_PER_MOD: usize = 8;
+
+/// Snapshot of captured mod load, initialization, and runtime/Wasm errors for UI diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModDiagnosticsSnapshot {
+    /// Per-mod fatal load/init errors (manifest parse, missing `.wasm`, Wasm init trap/OOF, etc.).
+    pub load_errors: BTreeMap<String, String>,
+    /// Per-mod runtime errors captured from hook dispatch (`FuelExhausted`, traps) or error logs.
+    pub runtime_errors: BTreeMap<String, Vec<String>>,
+    /// General startup warnings (e.g. missing explicit `--mods-dir`, invalid `mods-state.json`).
+    pub startup_warnings: Vec<String>,
+}
+
 static CLIENT_MOD_MANAGER: Mutex<Option<ModManager>> = Mutex::new(None);
 static ACTIVE_STARTUP_CONFIG: Mutex<Option<ModsStartupConfig>> = Mutex::new(None);
+static MOD_DIAGNOSTICS: Mutex<ModDiagnosticsSnapshot> = Mutex::new(ModDiagnosticsSnapshot {
+    load_errors: BTreeMap::new(),
+    runtime_errors: BTreeMap::new(),
+    startup_warnings: Vec::new(),
+});
+
+struct ClientModLogger;
+
+impl ModLogger for ClientModLogger {
+    fn log(&self, plugin_id: &str, level: LogLevel, message: &str) {
+        eprintln!("[mod:{plugin_id}] {}: {message}", level.label());
+        if level == LogLevel::Error {
+            record_mod_runtime_error(plugin_id, message.to_owned());
+        }
+    }
+}
+
+/// Returns a cloned snapshot of all captured mod load, startup, and runtime/Wasm diagnostics.
+pub fn diagnostics_snapshot() -> ModDiagnosticsSnapshot {
+    MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Clears all captured process-wide mod diagnostics (called at the start of [`initialize`]).
+pub fn clear_diagnostics() {
+    let mut diag = MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    diag.load_errors.clear();
+    diag.runtime_errors.clear();
+    diag.startup_warnings.clear();
+}
+
+/// Records a per-mod load/init failure so the Mods panel surfaces it cleanly alongside stderr.
+pub fn record_mod_load_error(mod_id: &str, message: impl Into<String>) {
+    let msg = message.into();
+    eprintln!("d2r-client: mod '{mod_id}' failed to load: {msg}");
+    let mut diag = MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    diag.load_errors.insert(mod_id.to_owned(), msg);
+}
+
+/// Records a per-mod runtime/Wasm error (deduplicated and bounded per mod).
+pub fn record_mod_runtime_error(mod_id: &str, message: impl Into<String>) {
+    let msg = message.into();
+    let mut diag = MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = diag.runtime_errors.entry(mod_id.to_owned()).or_default();
+    if list.iter().any(|existing| existing == &msg) {
+        return;
+    }
+    if list.len() >= MAX_RUNTIME_ERRORS_PER_MOD {
+        list.remove(0);
+    }
+    list.push(msg);
+}
+
+/// Clears captured load and runtime errors for a single mod (e.g. after clean re-enable/disable).
+pub fn clear_mod_errors(mod_id: &str) {
+    let mut diag = MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    diag.load_errors.remove(mod_id);
+    diag.runtime_errors.remove(mod_id);
+}
+
+/// Records a general startup warning surfaced in the Mods panel status band.
+pub fn record_startup_warning(message: impl Into<String>) {
+    let msg = message.into();
+    eprintln!("d2r-client: mods warning: {msg}");
+    let mut diag = MOD_DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !diag.startup_warnings.iter().any(|existing| existing == &msg) {
+        diag.startup_warnings.push(msg);
+    }
+}
+
+/// Records isolated callback/Wasm errors from a [`DispatchReport`] to both stderr and Mods panel
+/// diagnostics (`Wasm fuel exhausted`, `d2r_mod_invoke trapped`, JSON decode failures, etc.).
+pub fn record_dispatch_errors(report: &DispatchReport) {
+    for err in &report.errors {
+        let detail = format!("[{}] {}", err.hook_id, err.message);
+        eprintln!("d2r-client: mod hook error in {}: {detail}", err.plugin_id);
+        record_mod_runtime_error(err.plugin_id.as_str(), detail);
+    }
+}
 
 /// Mod flags to forward when spawning a locally embedded `d2-server` process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,19 +183,45 @@ impl ServerModArgs {
 }
 
 /// Resolves the [`ServerModArgs`] for the current client process state.
+///
+/// Validates that a resolved `--mods-dir` actually exists on disk (so an absent directory does
+/// not abort `d2-server` startup with `NotFound`) and absolutizes relative paths so the spawned
+/// server sees the exact same directory regardless of working directory.
 pub fn active_server_mod_args() -> ServerModArgs {
     let config = ACTIVE_STARTUP_CONFIG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_default();
+        .unwrap_or_else(|| ModsStartupConfig {
+            dir: None,
+            disabled: env_disables_mods(),
+        });
     let env_dir = std::env::var(MODS_DIR_ENV)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let has_active_mods = with_manager(|m| !m.enabled_mods().is_empty()).unwrap_or(false);
-    ServerModArgs::resolve(&config, env_dir.as_deref(), has_active_mods)
+    match ServerModArgs::resolve(&config, env_dir.as_deref(), has_active_mods) {
+        ServerModArgs::ModsDir(dir) => {
+            if !dir.is_dir() {
+                eprintln!(
+                    "d2r-client: skipping --mods-dir forwarding to d2-server (directory not found: {})",
+                    dir.display()
+                );
+                return ServerModArgs::None;
+            }
+            let resolved = if dir.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&dir))
+                    .unwrap_or(dir)
+            } else {
+                dir
+            };
+            ServerModArgs::ModsDir(resolved)
+        }
+        other => other,
+    }
 }
 
 /// Startup configuration parsed from CLI flags and environment variables.
@@ -146,11 +278,14 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
             }
             let path = args.remove(i + 1);
             args.remove(i);
+            if path.trim().is_empty() {
+                return Err("--mods-dir requires a non-empty directory path".to_owned());
+            }
             cfg.dir = Some(PathBuf::from(path));
             continue;
         }
         if let Some(rest) = args[i].strip_prefix("--mods-dir=") {
-            if rest.is_empty() {
+            if rest.trim().is_empty() {
                 return Err("--mods-dir= requires a non-empty directory path".to_owned());
             }
             cfg.dir = Some(PathBuf::from(rest));
@@ -164,9 +299,14 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
 
 /// Initializes the process-wide client [`ModManager`] from `config`.
 ///
-/// Returns the resolved load order of enabled mods. When disabled or when no enabled mods exist
-/// in the mods directory, returns `Ok(Vec::new())` without registering any hooks.
+/// Applies persisted enable/disable and load-order overrides from `<mods_dir>/mods-state.json`
+/// before activating mods, isolates per-mod manifest/Wasm/dependency errors so healthy mods still
+/// load, and records all failures into [`diagnostics_snapshot`] for the Mods overlay panel.
+///
+/// When disabled or when no mods exist in the mods directory, returns `Ok(Vec::new())` without
+/// registering any hooks.
 pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
+    clear_diagnostics();
     {
         let mut cfg_slot = ACTIVE_STARTUP_CONFIG
             .lock()
@@ -177,25 +317,49 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
         return Ok(Vec::new());
     };
     if !mods_dir.is_dir() {
+        let explicit = config.dir.is_some()
+            || std::env::var(MODS_DIR_ENV)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        if explicit {
+            record_startup_warning(format!(
+                "Configured mods directory does not exist: {}",
+                mods_dir.display()
+            ));
+        }
         return Ok(Vec::new());
     }
+
+    let persisted = match crate::mods_ui::load_state(&mods_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            record_startup_warning(err);
+            crate::mods_ui::PersistedModsState::default()
+        }
+    };
 
     let hooks = Arc::clone(d2_mod::global_hooks());
     let mut manager = ModManager::new(Arc::clone(&hooks));
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
+    manager.set_logger(Arc::new(ClientModLogger));
 
-    let discovered = manager.discover_dir(&mods_dir)?;
-    if discovered.is_empty() {
+    let (discovered_count, enabled, load_errors) =
+        discover_and_enable_resilient(&mut manager, &mods_dir, &persisted)?;
+    for (mod_id, err) in load_errors {
+        record_mod_load_error(&mod_id, err);
+    }
+
+    if discovered_count == 0 {
         return Ok(Vec::new());
     }
 
-    let enabled = manager.enable_all()?;
     if !enabled.is_empty() {
         let mut payload = LifecycleStartupPayload {
             mods_dir: Some(mods_dir.to_string_lossy().into_owned()),
             enabled_mods: enabled.iter().map(|id| id.as_str().to_owned()).collect(),
         };
-        hooks.dispatch::<LifecycleStartup>(&mut payload);
+        let report = hooks.dispatch::<LifecycleStartup>(&mut payload);
+        record_dispatch_errors(&report);
         eprintln!(
             "d2r-client: loaded {} mod(s) from {}: {}",
             enabled.len(),
@@ -211,6 +375,106 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     Ok(enabled)
 }
 
+/// Discovers mods in `mods_dir`, applies persisted `enabled` and `load_order` overrides onto each
+/// manifest prior to registration, and activates healthy mods in deterministic topological order
+/// while isolating individual manifest, Wasm, dependency, or conflict failures.
+pub(crate) fn discover_and_enable_resilient(
+    manager: &mut ModManager,
+    mods_dir: &Path,
+    persisted: &crate::mods_ui::PersistedModsState,
+) -> ModResult<(usize, Vec<PluginId>, Vec<(String, String)>)> {
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(mods_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
+    let mut discovered_count = 0usize;
+    let mut load_errors: Vec<(String, String)> = Vec::new();
+    let mut wanted: Vec<(i32, String)> = Vec::new();
+
+    for dir in subdirs {
+        let manifest_path = dir.join("mod.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        discovered_count += 1;
+        let folder_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown-mod".to_owned());
+
+        let mut manifest = match ModManifest::load_from_file(&manifest_path) {
+            Ok(m) => m,
+            Err(err) => {
+                load_errors.push((folder_name, err.to_string()));
+                continue;
+            }
+        };
+        if let Some(&flag) = persisted.enabled.get(&manifest.id) {
+            manifest.enabled = flag;
+        }
+        if let Some(&order) = persisted.load_order.get(&manifest.id) {
+            manifest.load_order = order;
+        }
+        let id = manifest.id.clone();
+        let is_wanted = manifest.enabled;
+        let order = manifest.load_order;
+
+        match manager.register_manifest(manifest, Some(dir)) {
+            Ok(_) => {
+                if is_wanted {
+                    wanted.push((order, id));
+                }
+            }
+            Err(err) => {
+                load_errors.push((id, err.to_string()));
+            }
+        }
+    }
+
+    if wanted.is_empty() {
+        return Ok((discovered_count, Vec::new(), load_errors));
+    }
+
+    // Fast path: all wanted mods satisfy dependencies, conflicts, and Wasm init cleanly.
+    if let Ok(enabled) = manager.enable_all() {
+        return Ok((discovered_count, enabled, load_errors));
+    }
+
+    // Isolated fallback: activate healthy mods in deterministic `(load_order, id)` topological
+    // passes so a single broken Wasm module or missing dependency never blocks sibling mods.
+    wanted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut pending: Vec<String> = wanted.into_iter().map(|(_, id)| id).collect();
+    loop {
+        let mut progressed = false;
+        let mut next_pending = Vec::new();
+        for id in pending {
+            match manager.enable_mod(&id) {
+                Ok(()) => progressed = true,
+                Err(ModError::MissingDependency { .. }) => {
+                    next_pending.push(id);
+                }
+                Err(err) => {
+                    load_errors.push((id, err.to_string()));
+                }
+            }
+        }
+        pending = next_pending;
+        if !progressed || pending.is_empty() {
+            break;
+        }
+    }
+    for id in pending {
+        if let Err(err) = manager.enable_mod(&id) {
+            load_errors.push((id, err.to_string()));
+        }
+    }
+
+    let enabled = manager.enabled_mods().to_vec();
+    Ok((discovered_count, enabled, load_errors))
+}
+
 /// Dispatches `lifecycle.shutdown` and disables all active mods cleanly on process exit.
 pub fn shutdown(reason: &str) {
     let mut slot = CLIENT_MOD_MANAGER
@@ -223,7 +487,8 @@ pub fn shutdown(reason: &str) {
         let mut payload = LifecycleShutdownPayload {
             reason: reason.to_owned(),
         };
-        manager.hooks().dispatch::<LifecycleShutdown>(&mut payload);
+        let report = manager.hooks().dispatch::<LifecycleShutdown>(&mut payload);
+        record_dispatch_errors(&report);
         manager.disable_all();
     }
 }
@@ -322,6 +587,9 @@ pub fn apply_item_tooltip_hooks_with<'a>(
         lines: lines.iter().map(|line| line.text.to_string()).collect(),
     };
     let report = hooks.dispatch::<ItemTooltipBuild>(&mut payload);
+    if !report.errors.is_empty() {
+        record_dispatch_errors(&report);
+    }
     if report.invoked == 0 {
         return;
     }
@@ -412,7 +680,10 @@ impl WorldLifecycleTracker {
         if let Some(prev) = self.active_area {
             if hooks.has_hooks(LifecycleWorldLeave::ID) {
                 let mut payload = LifecycleWorldLeavePayload { area_id: prev };
-                hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+                let report = hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+                if !report.errors.is_empty() {
+                    record_dispatch_errors(&report);
+                }
             }
         }
         self.active_area = area_id;
@@ -423,7 +694,10 @@ impl WorldLifecycleTracker {
                     act,
                     difficulty,
                 };
-                hooks.dispatch::<LifecycleWorldEnter>(&mut payload);
+                let report = hooks.dispatch::<LifecycleWorldEnter>(&mut payload);
+                if !report.errors.is_empty() {
+                    record_dispatch_errors(&report);
+                }
             }
         }
     }
@@ -460,7 +734,10 @@ impl WorldLifecycleTracker {
             frame_index: self.frame_index,
             dt_seconds,
         };
-        hooks.dispatch::<LifecycleFrameTick>(&mut payload);
+        let report = hooks.dispatch::<LifecycleFrameTick>(&mut payload);
+        if !report.errors.is_empty() {
+            record_dispatch_errors(&report);
+        }
     }
 
     /// Fires `lifecycle.world_leave` if a world area is currently active and clears active state.
@@ -474,7 +751,10 @@ impl WorldLifecycleTracker {
         let hooks = d2_mod::global_hooks();
         if hooks.has_hooks(LifecycleWorldLeave::ID) {
             let mut payload = LifecycleWorldLeavePayload { area_id: prev };
-            hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+            let report = hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+            if !report.errors.is_empty() {
+                record_dispatch_errors(&report);
+            }
         }
     }
 
@@ -485,7 +765,10 @@ impl WorldLifecycleTracker {
         };
         if hooks.has_hooks(LifecycleWorldLeave::ID) {
             let mut payload = LifecycleWorldLeavePayload { area_id: prev };
-            hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+            let report = hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+            if !report.errors.is_empty() {
+                record_dispatch_errors(&report);
+            }
         }
     }
 }
@@ -530,6 +813,12 @@ mod tests {
 
         let mut missing = vec!["--mods-dir".to_owned()];
         assert!(take_startup_flags(&mut missing).is_err());
+
+        let mut blank = vec!["--mods-dir".to_owned(), "   ".to_owned()];
+        assert!(take_startup_flags(&mut blank).is_err());
+
+        let mut blank_eq = vec!["--mods-dir=   ".to_owned()];
+        assert!(take_startup_flags(&mut blank_eq).is_err());
     }
 
     #[test]
@@ -1363,5 +1652,290 @@ number = 4
         tracker.on_frame_tick_with(&hooks, t0 + Duration::from_millis(32));
         tracker.on_world_leave_with(&hooks);
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    /// Builds a real Core Wasm module whose `d2r_mod_init` traps (`unreachable`) or loops until fuel exhaustion.
+    fn build_wasm_trapping_init(infinite_loop: bool) -> Vec<u8> {
+        const I32: u8 = 0x7F;
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 2);
+        sec.extend_from_slice(&wasm_func_type(&[I32], &[I32])); // 0 alloc
+        sec.extend_from_slice(&wasm_func_type(&[], &[])); // 1 init
+        wasm_section(&mut wasm, 1, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 2);
+        wasm_uleb(&mut sec, 0);
+        wasm_uleb(&mut sec, 1);
+        wasm_section(&mut wasm, 3, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 1);
+        wasm_section(&mut wasm, 5, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        wasm_name(&mut sec, "memory");
+        sec.push(0x02);
+        wasm_uleb(&mut sec, 0);
+        for (name, idx) in [("d2r_mod_alloc", 0u32), ("d2r_mod_init", 1)] {
+            wasm_name(&mut sec, name);
+            sec.push(0x00);
+            wasm_uleb(&mut sec, idx);
+        }
+        wasm_section(&mut wasm, 7, &sec);
+
+        let code_alloc = wasm_code_body(&[], &[0x41, 0x00]);
+        let init_body: &[u8] = if infinite_loop {
+            &[0x03, 0x40, 0x0C, 0x00, 0x0B] // loop { br 0 }
+        } else {
+            &[0x00] // unreachable trap
+        };
+        let code_init = wasm_code_body(&[], init_body);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 2);
+        sec.extend_from_slice(&code_alloc);
+        sec.extend_from_slice(&code_init);
+        wasm_section(&mut wasm, 10, &sec);
+
+        wasm
+    }
+
+    /// Builds a real Core Wasm module that registers on `hook_name` and exhausts fuel inside `d2r_mod_invoke`.
+    fn build_wasm_fuel_exhaust_invoke(hook_name: &str) -> Vec<u8> {
+        const I32: u8 = 0x7F;
+        const I64: u8 = 0x7E;
+        let hook_bytes = hook_name.as_bytes();
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 4);
+        sec.extend_from_slice(&wasm_func_type(&[I32; 5], &[I64])); // 0 register_hook
+        sec.extend_from_slice(&wasm_func_type(&[I32], &[I32])); // 1 alloc
+        sec.extend_from_slice(&wasm_func_type(&[], &[])); // 2 init
+        sec.extend_from_slice(&wasm_func_type(&[I32; 3], &[I64])); // 3 invoke
+        wasm_section(&mut wasm, 1, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        wasm_name(&mut sec, "d2r_host");
+        wasm_name(&mut sec, "register_hook");
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 0);
+        wasm_section(&mut wasm, 2, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        wasm_uleb(&mut sec, 1);
+        wasm_uleb(&mut sec, 2);
+        wasm_uleb(&mut sec, 3);
+        wasm_section(&mut wasm, 3, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 1);
+        wasm_section(&mut wasm, 5, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 4);
+        wasm_name(&mut sec, "memory");
+        sec.push(0x02);
+        wasm_uleb(&mut sec, 0);
+        for (name, idx) in [("d2r_mod_alloc", 1u32), ("d2r_mod_init", 2), ("d2r_mod_invoke", 3)] {
+            wasm_name(&mut sec, name);
+            sec.push(0x00);
+            wasm_uleb(&mut sec, idx);
+        }
+        wasm_section(&mut wasm, 7, &sec);
+
+        let mut body_alloc = vec![0x41];
+        wasm_sleb_i32(&mut body_alloc, 512);
+        let code_alloc = wasm_code_body(&[], &body_alloc);
+
+        let mut body_init = Vec::new();
+        for v in [0i32, hook_bytes.len() as i32, 0, 0, 1] {
+            body_init.push(0x41);
+            wasm_sleb_i32(&mut body_init, v);
+        }
+        body_init.extend_from_slice(&[0x10, 0x00, 0x1A]);
+        let code_init = wasm_code_body(&[], &body_init);
+
+        // invoke: loop { br 0 } followed by i64.const 0
+        let code_invoke = wasm_code_body(&[], &[0x03, 0x40, 0x0C, 0x00, 0x0B, 0x42, 0x00]);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        sec.extend_from_slice(&code_alloc);
+        sec.extend_from_slice(&code_init);
+        sec.extend_from_slice(&code_invoke);
+        wasm_section(&mut wasm, 10, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        sec.push(0x41);
+        wasm_sleb_i32(&mut sec, 0);
+        sec.push(0x0B);
+        wasm_uleb(&mut sec, hook_bytes.len() as u32);
+        sec.extend_from_slice(hook_bytes);
+        wasm_section(&mut wasm, 11, &sec);
+
+        wasm
+    }
+
+    #[test]
+    fn resilient_discovery_isolates_wasm_init_traps_and_applies_persisted_load_order() {
+        let tmp = std::env::temp_dir().join(format!(
+            "d2r_client_resilient_mod_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("mod-alpha")).unwrap();
+        std::fs::create_dir_all(tmp.join("mod-beta")).unwrap();
+        std::fs::create_dir_all(tmp.join("mod-wasm-trap")).unwrap();
+        std::fs::create_dir_all(tmp.join("mod-wasm-oof")).unwrap();
+
+        std::fs::write(
+            tmp.join("mod-alpha/mod.toml"),
+            r#"
+id = "mod-alpha"
+name = "Alpha"
+load_order = 10
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "maxdam"
+op = "set"
+value = "10"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("mod-beta/mod.toml"),
+            r#"
+id = "mod-beta"
+name = "Beta"
+load_order = 20
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "maxdam"
+op = "set"
+value = "25"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("mod-wasm-trap/mod.toml"),
+            "id = \"mod-wasm-trap\"\nname = \"Trap\"\nload_order = 5\nwasm_module = \"trap.wasm\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("mod-wasm-trap/trap.wasm"),
+            build_wasm_trapping_init(false),
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("mod-wasm-oof/mod.toml"),
+            "id = \"mod-wasm-oof\"\nname = \"OOF\"\nload_order = 6\nwasm_module = \"oof.wasm\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("mod-wasm-oof/oof.wasm"),
+            build_wasm_trapping_init(true),
+        )
+        .unwrap();
+
+        // Persist reversed load order: beta (#5) runs before alpha (#50), so alpha wins!
+        let mut persisted = crate::mods_ui::PersistedModsState::default();
+        persisted.load_order.insert("mod-beta".to_owned(), 5);
+        persisted.load_order.insert("mod-alpha".to_owned(), 50);
+
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        manager.set_wasm_limits(d2_mod::WasmLimits {
+            init_fuel: 5_000,
+            ..d2_mod::WasmLimits::default()
+        });
+
+        let (discovered, enabled, errors) =
+            discover_and_enable_resilient(&mut manager, &tmp, &persisted).unwrap();
+        assert_eq!(discovered, 4);
+        assert_eq!(
+            enabled.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+            vec!["mod-beta", "mod-alpha"]
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|(id, msg)| id == "mod-wasm-trap" && msg.contains("trapped")),
+            "expected init trap error, got {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|(id, msg)| id == "mod-wasm-oof" && msg.to_ascii_lowercase().contains("fuel")),
+            "expected init fuel error, got {errors:?}"
+        );
+
+        let raw = b"name\tcode\tmaxdam\r\nHand Axe\thax\t6\r\n".to_vec();
+        let (patched, modified) =
+            apply_asset_hooks_with(manager.hooks(), "data/global/excel/weapons.txt", raw);
+        assert!(modified);
+        let text = String::from_utf8(patched).unwrap();
+        assert!(text.contains("Hand Axe\thax\t10"), "expected alpha (order 50) to win over beta (order 5): {text}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wasm_runtime_fuel_exhaustion_is_recorded_in_diagnostics_without_breaking_tooltips() {
+        use d2_mod::{PluginMetadata, WasmLimits, WasmPlugin};
+
+        clear_mod_errors("wasm-oof-tooltip");
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-oof-tooltip", "OOF Tooltip", "1.0.0"),
+                build_wasm_fuel_exhaust_invoke("item.tooltip_build"),
+                WasmLimits {
+                    fuel_per_call: 2_000,
+                    ..WasmLimits::default()
+                },
+            )))
+            .unwrap();
+        manager.enable_all().unwrap();
+
+        let mut lines = vec![TooltipLine::new("Hand Axe", TooltipTint::Default)];
+        apply_item_tooltip_hooks_with(&hooks, "hax", "Hand Axe", 2, &mut lines);
+        assert_eq!(lines.len(), 1);
+
+        let snap = diagnostics_snapshot();
+        let errs = snap
+            .runtime_errors
+            .get("wasm-oof-tooltip")
+            .expect("expected runtime fuel error to be captured");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("item.tooltip_build") && e.to_ascii_lowercase().contains("fuel")),
+            "unexpected runtime errors: {errs:?}"
+        );
+
+        clear_mod_errors("wasm-oof-tooltip");
+        manager.disable_all();
     }
 }
