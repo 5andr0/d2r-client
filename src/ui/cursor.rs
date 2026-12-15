@@ -31,7 +31,7 @@ use std::sync::{Once, OnceLock};
 use std::time::Instant;
 
 use d2r_ui::assets::Sheet;
-use d2r_ui::hand_cursor::{height_at, load, Animation, Art, FRAMES};
+use d2r_ui::hand_cursor::{height_at, load, Animation, Art, CursorMode, FRAMES};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{CustomCursor, Window};
@@ -107,11 +107,69 @@ pub fn resample(sheet: &Sheet, frame: usize, size: [u32; 2]) -> Vec<u8> {
     out
 }
 
+/// Frame inputs that decide the active custom cursor visual mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorContext {
+    /// True when an overlay screen (Pause Menu, Options, Bestiary) or modal (Gold Drop, Notice, NPC Menu,
+    /// Vendor Verify dialog) holds input; always restores the normal hand pointer.
+    pub modal_or_overlay: bool,
+    /// True when carrying an item on the server cursor or a panel's local carry.
+    pub carrying_item: bool,
+    /// True while the smith's single-item Repair cursor is active (pre-confirmation).
+    pub vendor_repair: bool,
+    /// Active item-targeting cursor frame from `S2C 0x3F` (e.g. `0` = Identify Scroll / Tome).
+    pub identify_cursor: Option<u32>,
+    /// True while an NPC vendor shop is open.
+    pub vendor_open: bool,
+    /// True when the open vendor allows selling (Trade / Repair, never Gamble).
+    pub vendor_can_sell: bool,
+    /// True while Ctrl is held for Ctrl+Left-Click vendor selling.
+    pub ctrl_held: bool,
+    /// True when hovering a sellable bag item while the vendor is open.
+    pub vendor_hover_inventory: bool,
+    /// True when hovering a store item while the vendor is open.
+    pub vendor_hover_store: bool,
+}
+
+/// Resolves the active [`CursorMode`] in priority order:
+/// 1. Overlay / modal -> `Hand` (always visible for menus and dialogs).
+/// 2. Carried item -> `CarriedItem` (centered on hotspot).
+/// 3. Vendor Repair -> `VendorRepair` (`buysell.sprite` frame 1).
+/// 4. Identify Scroll/Tome targeting -> `Identify(frame)` (`buysell.sprite` frame 0).
+/// 5. Vendor Sell (`Ctrl` over sellable bag item in non-Gamble store) -> `VendorSell` (`buysell.sprite` frame 3).
+/// 6. Vendor Buy (hovering store item) -> `VendorBuy` (`buysell.sprite` frame 4).
+/// 7. Normal gameplay -> `Hand`.
+pub fn resolve_cursor_mode(ctx: CursorContext) -> CursorMode {
+    if ctx.modal_or_overlay {
+        return CursorMode::Hand;
+    }
+    if ctx.carrying_item {
+        return CursorMode::CarriedItem;
+    }
+    if ctx.vendor_repair {
+        return CursorMode::VendorRepair;
+    }
+    if let Some(frame) = ctx.identify_cursor {
+        return CursorMode::Identify(frame);
+    }
+    if ctx.vendor_open {
+        if ctx.vendor_can_sell && ctx.ctrl_held && ctx.vendor_hover_inventory {
+            return CursorMode::VendorSell;
+        }
+        if ctx.vendor_hover_store {
+            return CursorMode::VendorBuy;
+        }
+    }
+    CursorMode::Hand
+}
+
 /// The window's hand cursor (module note).
 pub struct HandCursor {
     animation: Animation,
     focused: bool,
-    /// The frame draws a held item in place of the pointer (UI.inventory-cursor.hide-native-while-held).
+    /// Active cursor visual mode (normal hand, carried item, repair, identify, sell, buy).
+    mode: CursorMode,
+    /// The frame draws a held item or special cursor in place of the pointer.
     item_pointer: bool,
     /// The visibility last given to the window.
     visible: bool,
@@ -125,6 +183,7 @@ impl Default for HandCursor {
         Self {
             animation: Animation::new(Instant::now()),
             focused: true,
+            mode: CursorMode::Hand,
             item_pointer: false,
             visible: true,
             shown: None,
@@ -171,7 +230,25 @@ impl HandCursor {
 
     /// The frame draws an item in place of the ordinary pointer (the held item is the pointer while carried).
     pub fn set_item_pointer(&mut self, item_pointer: bool) {
-        self.item_pointer = item_pointer;
+        self.set_mode(if item_pointer { CursorMode::CarriedItem } else { CursorMode::Hand });
+    }
+
+    /// Sets the active cursor visual mode and updates whether the native pointer stays hidden.
+    pub fn set_mode(&mut self, mode: CursorMode) {
+        self.mode = mode;
+        self.item_pointer = mode.hides_native_pointer();
+    }
+
+    /// Returns the active cursor visual mode.
+    pub fn mode(&self) -> CursorMode {
+        self.mode
+    }
+
+    /// Restores the normal animated hand cursor cleanly (e.g. on game leave, disconnect, or mode teardown).
+    pub fn reset(&mut self, now: Instant) {
+        self.mode = CursorMode::Hand;
+        self.item_pointer = false;
+        self.animation = Animation::new(now);
     }
 
     /// Whether the window shows a pointer: hidden while focused and carrying an item.
@@ -332,4 +409,61 @@ mod tests {
         assert!(c.pointer_visible());
     }
 
+    #[test]
+    fn cursor_mode_transitions_and_teardown_restore_hand_pointer() {
+        let start = Instant::now();
+        let mut c = HandCursor::default();
+        assert_eq!(c.mode(), CursorMode::Hand);
+        assert!(c.pointer_visible());
+
+        // Normal gameplay -> Hand.
+        let base = CursorContext::default();
+        assert_eq!(resolve_cursor_mode(base), CursorMode::Hand);
+
+        // Vendor Buy while hovering store item.
+        let buy = CursorContext { vendor_open: true, vendor_hover_store: true, ..base };
+        assert_eq!(resolve_cursor_mode(buy), CursorMode::VendorBuy);
+        c.set_mode(resolve_cursor_mode(buy));
+        assert!(!c.pointer_visible());
+
+        // Vendor Sell while holding Ctrl over sellable bag item (not Gamble).
+        let sell = CursorContext {
+            vendor_open: true,
+            vendor_can_sell: true,
+            ctrl_held: true,
+            vendor_hover_inventory: true,
+            ..base
+        };
+        assert_eq!(resolve_cursor_mode(sell), CursorMode::VendorSell);
+        // Gamble store never switches to Sell cursor.
+        assert_eq!(resolve_cursor_mode(CursorContext { vendor_can_sell: false, ..sell }), CursorMode::Hand);
+
+        // Identify scroll/tome overrides store hover.
+        let identify = CursorContext { identify_cursor: Some(0), ..buy };
+        assert_eq!(resolve_cursor_mode(identify), CursorMode::Identify(0));
+
+        // Vendor Repair overrides Identify and store hover.
+        let repair = CursorContext { vendor_repair: true, ..identify };
+        assert_eq!(resolve_cursor_mode(repair), CursorMode::VendorRepair);
+
+        // Carried item overrides Repair/Identify/Vendor.
+        let carry = CursorContext { carrying_item: true, ..repair };
+        assert_eq!(resolve_cursor_mode(carry), CursorMode::CarriedItem);
+
+        // Overlay or modal (Pause, Options, Confirmation Dialog) always restores Hand.
+        let modal = CursorContext { modal_or_overlay: true, ..carry };
+        assert_eq!(resolve_cursor_mode(modal), CursorMode::Hand);
+
+        // Game leave / disconnect teardown restores Hand, pointer visibility, and clears held buttons.
+        c.observe(
+            &WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left },
+            start,
+        );
+        c.set_mode(CursorMode::VendorRepair);
+        assert!(!c.pointer_visible());
+        c.reset(start + FRAME * 5);
+        assert_eq!(c.mode(), CursorMode::Hand);
+        assert!(c.pointer_visible());
+        assert_eq!(c.hand_pose(start + FRAME * 5), (0, 0), "teardown clears held press animation");
+    }
 }

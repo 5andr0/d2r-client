@@ -722,6 +722,10 @@ pub struct CursorItemView {
     pub size: Option<[u8; 2]>,
     /// Resolved HD inventory picture, as [`ItemView::art`]; None: UNRESOLVED, the label is drawn in the box.
     pub art: Option<String>,
+    /// True when the carried item has the Ethereal flag (drawn translucent on the cursor).
+    pub ethereal: bool,
+    /// Confirmed stack / tome / key quantity of the carried item, if stackable.
+    pub quantity: Option<u32>,
 }
 
 /// The character's belt as the server reported it.

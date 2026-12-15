@@ -126,6 +126,11 @@ impl HirelingPresenter {
         self.panel.set_unusable_fill(fill);
     }
 
+    /// Per-item ethereal translucency and quantity badges for merc equipment this frame.
+    pub fn set_item_visuals(&mut self, visuals: d2r_ui::inventory::ItemVisuals) {
+        self.panel.set_item_visuals(visuals);
+    }
+
     pub fn is_open(&self) -> bool {
         self.panel.is_open()
     }

@@ -301,6 +301,26 @@ fn held_panel_free(both_panels_open: bool, over_panel: bool, over_hud: bool, act
     }
 }
 
+/// Item IDs from an item slice that are broken (`ItemFlags::BROKEN` or `durability == 0 / max > 0`,
+/// excluding indestructible items) or have an unmet Str/Dex/Level/Class requirement.
+fn unusable_slice_ids(
+    items: &[super::ItemView],
+    reqs: Option<&crate::item_requirements::RequirementsView>,
+) -> Vec<u32> {
+    items
+        .iter()
+        .filter(|it| {
+            let indestructible = model::item_is_indestructible(&it.hover);
+            let broken = !indestructible
+                && (it.hover.broken == Some(true)
+                    || matches!(it.hover.durability, super::HoverField::Value(c) if c.current <= 0 && c.max > 0));
+            let unmet = reqs.is_some_and(|r| r.has_unmet(it.id));
+            broken || unmet
+        })
+        .map(|it| it.id)
+        .collect()
+}
+
 /// Item IDs in the player's inventory or paperdoll that
 /// are broken (`ItemFlags::BROKEN` or `durability == 0 / max > 0`) or have an unmet Str/Dex/Level/Class requirement.
 fn unusable_item_ids(
@@ -308,16 +328,7 @@ fn unusable_item_ids(
     reqs: Option<&crate::item_requirements::RequirementsView>,
 ) -> Vec<u32> {
     let Some(inv) = inv else { return Vec::new() };
-    inv.items
-        .iter()
-        .filter(|it| {
-            let broken = it.hover.broken == Some(true)
-                || matches!(it.hover.durability, super::HoverField::Value(c) if c.current == 0 && c.max > 0);
-            let unmet = reqs.is_some_and(|r| r.has_unmet(it.id));
-            broken || unmet
-        })
-        .map(|it| it.id)
-        .collect()
+    unusable_slice_ids(&inv.items, reqs)
 }
 
 /// Mark unusable stash items with the same fill as [`unusable_item_ids`].
@@ -326,13 +337,13 @@ fn unusable_stash_item_ids(
     reqs: Option<&crate::item_requirements::RequirementsView>,
 ) -> Vec<u32> {
     let Some(stash) = stash else { return Vec::new() };
-    let view = super::InventoryView { size: stash.size, items: stash.items.clone() };
-    unusable_item_ids(Some(&view), reqs)
+    unusable_slice_ids(&stash.items, reqs)
 }
 
 /// Maps equipped items in durability
 /// slots (head, torso, belt, boots, gloves, left/right arms) to their `(DurabilityPart, DurabilityBand)` using the
-/// `hudwarningshd.json` thresholds (`<= 25%` remaining or `>= medium_frac` damaged -> Yellow; `0` / broken -> Red).
+/// `hudwarningshd.json` thresholds (`<= 25%` remaining or `>= medium_frac` damaged -> Yellow; `0` / broken -> Red),
+/// excluding indestructible items (both native and socketed, e.g. Zod rune).
 /// Always includes the 5 core body silhouette parts (`Head`, `Torso`, `Belt`, `Gloves`, `Feet`) as grey `Undamaged`
 /// when intact or empty so damaged/broken pieces never float without the retail knight silhouette (`hud::durability_warning`
 /// still renders nothing unless at least one piece is `Damaged` or `Broken`).
@@ -342,11 +353,9 @@ fn equipped_durability_parts(
     medium_frac: f32,
     high_frac: f32,
 ) -> Vec<(d2r_ui::hud::DurabilityPart, d2r_ui::hud::DurabilityBand)> {
-    use d2r_ui::hud::{DurabilityBand, DurabilityPart};
+    use d2r_ui::hud::{DurabilityBand, DurabilityPart, durability_band};
     use d2r_ui::inventory::{Location, body_loc};
 
-    // Match both retail `hudwarningshd.json` (0.8) and classic <=25% warning threshold (0.75).
-    let warn_frac = medium_frac.min(0.75);
     let mut out = vec![
         (DurabilityPart::Torso, DurabilityBand::Undamaged),
         (DurabilityPart::Belt, DurabilityBand::Undamaged),
@@ -382,22 +391,19 @@ fn equipped_durability_parts(
             }
             _ => continue,
         };
-        let band = if item.hover.broken == Some(true) {
-            DurabilityBand::Broken
-        } else if let super::HoverField::Value(c) = item.hover.durability
-            && c.max > 0
-        {
-            let damaged = (c.max - c.current).max(0) as f32 / c.max as f32;
-            if c.current == 0 || damaged >= high_frac {
-                DurabilityBand::Broken
-            } else if damaged >= warn_frac {
-                DurabilityBand::Damaged
-            } else {
-                DurabilityBand::Undamaged
-            }
-        } else {
-            DurabilityBand::Undamaged
+        let indestructible = model::item_is_indestructible(&item.hover);
+        let (current, max) = match item.hover.durability {
+            super::HoverField::Value(c) => (c.current, c.max),
+            _ => (0, 0),
         };
+        let band = durability_band(
+            current,
+            max,
+            item.hover.broken == Some(true),
+            indestructible,
+            medium_frac,
+            high_frac,
+        );
         if let Some(existing) = out.iter_mut().find(|(p, _)| *p == part) {
             existing.1 = band;
         } else {
@@ -2348,6 +2354,8 @@ impl UiState {
         self.chat_window.close_trade_children();
         self.chat_window.reset_scroll();
         self.close_panels();
+        self.vendor.cancel_repair();
+        self.ui.cursor.reset(Instant::now());
         self.waypoint.reset();
         self.ui.automap.reset_session();
         self.door_hover = Default::default();
@@ -4661,16 +4669,60 @@ impl App {
         let held = bind_confirmed_cursor(ui.snapshot.cursor_item.as_ref(), &mut ui.panel, &mut ui.stash, &mut ui.cube);
         // The placement feedback: the panels record the verdict every frame; they draw it only with a style.
         ui.panel.set_feedback_style(PLACEMENT_FEEDBACK_STYLE);
+        let act_id = ui.snapshot.world_identity.map(|world| world.act);
         if ui.stash.is_open() {
-            ui.stash.follow_act_palette(&ui.overlay.assets, ui.snapshot.world_identity.map(|world| world.act));
+            ui.stash.follow_act_palette(&ui.overlay.assets, act_id);
         }
-        // Use the act palette for bag, slot and stash cell fills.
-        ui.panel.follow_act_palette(&ui.overlay.assets, ui.snapshot.world_identity.map(|world| world.act));
+        if ui.cube.is_open() {
+            ui.cube.follow_act_palette(&ui.overlay.assets, act_id);
+        }
+        if ui.vendor.is_open() {
+            ui.vendor.follow_act_palette(&ui.overlay.assets, act_id);
+        }
+        // Use the act palette for bag, slot, stash, cube and vendor cell fills.
+        ui.panel.follow_act_palette(&ui.overlay.assets, act_id);
         ui.hireling.set_unusable_fill(ui.panel.fills().map(|fills| fills.unusable));
         ui.stash.set_red_items(if ui.stash.is_open() {
             unusable_stash_item_ids(stash_view, item_requirements.as_deref())
         } else {
             Vec::new()
+        });
+        ui.stash.set_item_visuals(if ui.stash.is_open() {
+            stash_view.map_or_else(Default::default, |s| model::item_visuals(&s.items))
+        } else {
+            Default::default()
+        });
+        ui.cube.set_red_items(if ui.cube.is_open() {
+            ui.snapshot
+                .cube
+                .as_deref()
+                .map_or_else(Vec::new, |c| unusable_slice_ids(&c.items, item_requirements.as_deref()))
+        } else {
+            Vec::new()
+        });
+        ui.cube.set_item_visuals(if ui.cube.is_open() {
+            ui.snapshot.cube.as_deref().map_or_else(Default::default, |c| model::item_visuals(&c.items))
+        } else {
+            Default::default()
+        });
+        ui.vendor.set_red_items(if ui.vendor.is_open() {
+            ui.snapshot
+                .vendor
+                .as_deref()
+                .filter(|v| v.mode != d2r_ui::vendor_panel::VendorMode::Gamble)
+                .map_or_else(Vec::new, |v| {
+                    let items: Vec<_> = v.items.iter().map(|s| s.item.clone()).collect();
+                    unusable_slice_ids(&items, item_requirements.as_deref())
+                })
+        } else {
+            Vec::new()
+        });
+        ui.vendor.set_item_visuals(if ui.vendor.is_open() {
+            ui.snapshot.vendor.as_deref().map_or_else(Default::default, |v| {
+                model::item_visuals(v.items.iter().map(|s| &s.item))
+            })
+        } else {
+            Default::default()
         });
         let selected = stash_inv.as_ref().and_then(|s| {
             let id = ui.stash.selected_item(s)?;
@@ -4678,7 +4730,16 @@ impl App {
         });
         let cross = ui.page_carry.filter(|_| held.is_none() && !gold_was_open && !ui.panel.has_selection()
             && ui.snapshot.item_targeting.is_none() && selected.is_none());
-        let cross_item = cross.and_then(|c| c.item(bank.as_deref()?, target?)).map(model::panel_item);
+        let cross_view = cross.and_then(|c| c.item(bank.as_deref()?, target?));
+        let cross_item = cross_view.map(model::panel_item);
+        let cross_visual = cross_view.map(|v| {
+            let ethereal = v.hover.ethereal == Some(true);
+            let quantity = match v.hover.quantity {
+                super::HoverField::Value(c) if c.current >= 0 => u32::try_from(c.current).ok(),
+                _ => None,
+            };
+            d2r_ui::inventory::ItemVisual { ethereal, quantity }
+        });
         ui.page_carry = cross.filter(|_| cross_item.is_some());
         let stash_carrying = cross_item.is_some() || stash_inv.as_ref().is_some_and(|s| ui.stash.carrying(s));
         // ui: a cube item on the cursor blocks the inventory like the stash's (the cube panel hit-tests it).
@@ -4804,6 +4865,14 @@ impl App {
         } else {
             ui.panel.set_red_items(Vec::new());
         }
+        ui.panel.set_item_visuals(if !fast_frame || ui.panel.is_open() {
+            ui.snapshot
+                .inventory
+                .as_deref()
+                .map_or_else(Default::default, |inv| model::item_visuals(&inv.items))
+        } else {
+            Default::default()
+        });
         if merc_equip_parity_on() && (!fast_frame || ui.hireling.is_open()) {
             ui.hireling.set_red_items(hireling_unusable_item_ids(
                 ui.snapshot.hireling.as_deref(),
@@ -4812,6 +4881,14 @@ impl App {
         } else {
             ui.hireling.set_red_items(Vec::new());
         }
+        ui.hireling.set_item_visuals(if !fast_frame || ui.hireling.is_open() {
+            ui.snapshot
+                .hireling
+                .as_deref()
+                .map_or_else(Default::default, |h| model::item_visuals(&h.equipment))
+        } else {
+            Default::default()
+        });
         let usable = |id: u32| parts.usable(id);
         let panel_input = PanelInput { secondary_pressed, usable: &usable };
         let tree_state = (!(lazy_ui || fast_frame) || (ui.tree.open && ui.tree_layout.is_some() && ui.tables.skill_tree().is_some()))
@@ -4846,6 +4923,7 @@ impl App {
         let belt_state = belt.state();
         let belt_boxes = belt_state.boxes;
         let mut lower = model::lower_hud(&ui.snapshot, &ui.tables, &belt, &ui.belt_labels, open);
+        lower.belt_counts = belt.column_counts(ui.belt_panel.open);
         lower.running = ui.moves.run_lock; // The Run button shows the Run Lock
         let (show_life_orb_text, show_mana_orb_text) = ui.overlay.options.store.read().map_or((false, false), |s| {
             use d2r_ui::options::store::gameplay::ids::{SHOW_LIFE_ORB_TEXT, SHOW_MANA_ORB_TEXT};
@@ -5058,6 +5136,11 @@ impl App {
             || world_modal(gold_was_open, notice_modal, npc_menu_was);
         let ui_targeting_cursor = ui.snapshot.item_targeting
             .map(|_| u32::from(ui.snapshot.item_targeting_cursor.unwrap_or(0)));
+        let held_visual = ui.snapshot.cursor_item.as_ref().map(|c| d2r_ui::inventory::ItemVisual {
+            ethereal: c.ethereal,
+            quantity: c.quantity,
+        });
+        let mut frame_cursor_mode = d2r_ui::hand_cursor::CursorMode::Hand;
         trace::mark(trace::Mark::UiCustomStart);
         let label_panel_shift = panel_focus_from_base(ui.last_panel_shift);
         let corpse_skill_active = {
@@ -6108,20 +6191,39 @@ impl App {
                     }
                 }
             }
-            let special_cursor = (identify_ux_on() && held.is_none() && speech_options_input.is_none()).then(|| {
-                if vendor.repair_active() {
-                    Some(1u32) // buysell.sprite frame 1 = Repair anvil/hammer
-                } else {
-                    ui_targeting_cursor
-                }
-            }).flatten();
             let page_cursor = cross_item.filter(|_| !notice_modal).map(|i| CursorItem {
                 id: i.id, label: i.label, icon: i.icon, size: Some(i.size),
             });
-            draw_confirmed_cursor(u, held.as_ref().filter(|_| !slotted).or(page_cursor.as_ref()));
-            if let Some(frame) = special_cursor {
-                draw_special_cursor(u, frame);
-            }
+            let active_cursor_item = held.as_ref().filter(|_| !slotted).or(page_cursor.as_ref());
+            let active_cursor_visual = if held.as_ref().filter(|_| !slotted).is_some() {
+                held_visual.unwrap_or_default()
+            } else {
+                cross_visual.unwrap_or_default()
+            };
+            let carrying_any = active_cursor_item.is_some()
+                || panel.selected_item(&inventory).is_some()
+                || stash_inv.as_ref().is_some_and(|s| stash.carrying(s))
+                || cube.carrying(cube_view.as_deref());
+            let vendor_can_sell = vendor_view
+                .as_deref()
+                .is_some_and(|v| v.mode != d2r_ui::vendor_panel::VendorMode::Gamble);
+            frame_cursor_mode = crate::ui::cursor::resolve_cursor_mode(crate::ui::cursor::CursorContext {
+                modal_or_overlay: speech_options_input.is_some()
+                    || gold_was_open
+                    || notice_modal
+                    || npc_menu.is_open()
+                    || vendor.verifying(),
+                carrying_item: carrying_any,
+                vendor_repair: identify_ux_on() && vendor.repair_active(),
+                identify_cursor: identify_ux_on().then_some(ui_targeting_cursor).flatten(),
+                vendor_open: vendor.is_open(),
+                vendor_can_sell,
+                ctrl_held: vendor_input.ctrl,
+                vendor_hover_inventory: vendor.hovered_inventory(),
+                vendor_hover_store: vendor.hovered_store(),
+            });
+            draw_confirmed_cursor_styled(u, active_cursor_item, active_cursor_visual);
+            draw_special_cursor(u, frame_cursor_mode);
             if let Some(drawn) = drawn_quest.as_mut() {
                 // Ui::finish appends the top layer after the ordinary list.
                 let base = u.list.quads.len();
@@ -6418,15 +6520,28 @@ impl App {
         // Read before the panel events below borrow the whole window state (the world click path's carry check).
         let held_id = held.map(|item| item.id);
         let carrying = held_id.is_some() || ui.panel.selected_item(&inventory).is_some() || stash_carrying || cube_carrying;
-        // UI.inventory-cursor.hide-native-while-held: the drawn item is the pointer; a release can change a panel's
-        // local carry during this frame.
-        let item_pointer = (held_id.is_some() && !slotted)
+        // UI.inventory-cursor.hide-native-while-held: the drawn item or special buysell sprite is the pointer;
+        // a release can change a panel's local carry during this frame.
+        let post_carry = (held_id.is_some() && !slotted)
             || ui.panel.selected_item(&inventory).is_some()
             || ui.page_carry.is_some()
             || stash_inv.as_ref().is_some_and(|stash| ui.stash.carrying(stash))
-            || ui.cube.carrying(ui.snapshot.cube.as_deref())
-            || (identify_ux && (ui.vendor.repair_active() || ui.snapshot.item_targeting.is_some()));
-        ui.ui.cursor.set_item_pointer(speech_options_input.is_none() && item_pointer);
+            || ui.cube.carrying(ui.snapshot.cube.as_deref());
+        let final_cursor_mode = if speech_options_input.is_some()
+            || gold_was_open
+            || notice_modal
+            || ui.npc_menu.is_open()
+            || ui.vendor.verifying()
+        {
+            d2r_ui::hand_cursor::CursorMode::Hand
+        } else if post_carry {
+            d2r_ui::hand_cursor::CursorMode::CarriedItem
+        } else if frame_cursor_mode == d2r_ui::hand_cursor::CursorMode::CarriedItem {
+            d2r_ui::hand_cursor::CursorMode::Hand
+        } else {
+            frame_cursor_mode
+        };
+        ui.ui.cursor.set_mode(final_cursor_mode);
         // The locally carried panel item and where it is (the world drop below): the inventory's selection, else the
         // stash's (a stash cell).
         ui.bag_pick = ui.panel.selected_item(&inventory).and_then(|id| {
@@ -13885,27 +14000,28 @@ fn identify_ux_on() -> bool {
     std::env::var("D2R_IDENTIFY_UX").map_or(true, |v| v.trim() != "0")
 }
 
-/// draws the original HD Repair / Identify cursor frame from `buysell.sprite`
-/// onto `ui.top` at the pointer position (visible both live and in GPU dumps).
-fn draw_special_cursor(ui: &mut d2r_ui::ui::Ui<'_>, frame: u32) {
-    let cursor = ui.input.cursor;
-    if cursor[0] < 0. || cursor[1] < 0. {
-        return;
-    }
-    const SHEET: &str = "cursor/buysell";
-    let at = [cursor[0] - ui.px(16.), cursor[1] - ui.px(16.)];
-    std::mem::swap(&mut ui.list, &mut ui.top);
-    ui.image(SHEET, frame, at, [1.; 4]);
-    std::mem::swap(&mut ui.list, &mut ui.top);
+/// Draws the active HD Repair / Identify / Sell / Buy cursor frame from `buysell.sprite`
+/// onto `ui.top` aligned to the sprite's `(12, 13)` hotspot.
+fn draw_special_cursor(ui: &mut d2r_ui::ui::Ui<'_>, mode: d2r_ui::hand_cursor::CursorMode) {
+    let _ = d2r_ui::hand_cursor::draw_special(ui, mode);
 }
 
-fn draw_confirmed_cursor(ui: &mut d2r_ui::ui::Ui<'_>, item: Option<&CursorItem<'_>>) {
+fn draw_confirmed_cursor_styled(
+    ui: &mut d2r_ui::ui::Ui<'_>,
+    item: Option<&CursorItem<'_>>,
+    visual: d2r_ui::inventory::ItemVisual,
+) {
     if item.is_some() {
         // Ui::finish appends this list after the main list, including any HUD tooltip already on top.
         std::mem::swap(&mut ui.list, &mut ui.top);
-        let _ = cursor_item::draw(ui, item);
+        let _ = cursor_item::draw_styled(ui, item, visual);
         std::mem::swap(&mut ui.list, &mut ui.top);
     }
+}
+
+#[cfg(test)]
+fn draw_confirmed_cursor(ui: &mut d2r_ui::ui::Ui<'_>, item: Option<&CursorItem<'_>>) {
+    draw_confirmed_cursor_styled(ui, item, d2r_ui::inventory::ItemVisual::default());
 }
 
 fn world_pressed(input: &Input, size: [f32; 2]) -> bool {
@@ -14132,8 +14248,9 @@ mod confirmed_cursor_tests {
         let cap = CursorItemView {
             id: 101, label: "Cap".into(), size: Some([2, 2]),
             art: Some(format!("data/hd/global/ui/{cap_icon}.sprite")),
+            ethereal: false, quantity: None,
         };
-        let unresolved = CursorItemView { id: 102, label: String::new(), size: None, art: None };
+        let unresolved = CursorItemView { id: 102, label: String::new(), size: None, art: None, ethereal: false, quantity: None };
         let cube_layout = CubeLayout::load(&assets).unwrap();
         let (w, h) = (1920, 1080);
         let scale = h as f32 / LAYOUT_HEIGHT;
@@ -14848,6 +14965,62 @@ mod world_drop_tests {
     fn durability_warning_hides_when_right_panel_open() {
         assert!(show_durability_warning(false), "visible on clear HUD and left-panel-only views");
         assert!(!show_durability_warning(true), "hidden when Inventory or Skill Tree covers right side");
+    }
+
+    #[test]
+    fn indestructible_equipped_gear_excluded_from_durability_warning_and_red_tint() {
+        use crate::presentation::{
+            HoverCount, HoverField, HoverSocketProperties, HoverSocketPropertySource, HoverStat,
+            HoverStatLists, InventoryView, ItemHover, ItemView,
+        };
+        use d2r_assets::item_catalog::STAT_ITEM_INDESCTRUCTIBLE;
+        use d2r_ui::hud::{DurabilityBand, DurabilityPart};
+        use d2r_ui::inventory::{Location, body_loc};
+
+        let ind_helm = ItemView {
+            id: 21,
+            label: "Crown of Ages".into(),
+            art: None,
+            size: [2, 2],
+            location: Location::Equipment(body_loc::HEAD),
+            usable: false,
+            hover: ItemHover {
+                broken: Some(true),
+                durability: HoverField::Value(HoverCount { current: 0, max: 50, max_final: true }),
+                stats: HoverField::Value(HoverStatLists {
+                    base: vec![HoverStat { id: STAT_ITEM_INDESCTRUCTIBLE, param: 0, value: 1 }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let zod_armor = ItemView {
+            id: 22,
+            label: "Ethereal Sacred Armor".into(),
+            art: None,
+            size: [2, 3],
+            location: Location::Equipment(body_loc::TORSO),
+            usable: false,
+            hover: ItemHover {
+                ethereal: Some(true),
+                durability: HoverField::Value(HoverCount { current: 1, max: 31, max_final: true }),
+                socket_properties: HoverField::Value(vec![HoverSocketProperties {
+                    id: 90,
+                    source: HoverSocketPropertySource::FixedTable,
+                    stats: vec![HoverStat { id: STAT_ITEM_INDESCTRUCTIBLE, param: 0, value: 1 }],
+                }]),
+                ..Default::default()
+            },
+        };
+        let inv = InventoryView { size: [10, 4], items: vec![ind_helm, zod_armor] };
+        assert!(unusable_item_ids(Some(&inv), None).is_empty(), "indestructible items are never flagged broken/red");
+        let parts = equipped_durability_parts(&inv, &Tables::default(), 0.8, 1.0);
+        assert!(
+            parts.iter().all(|&(_, band)| band == DurabilityBand::Undamaged),
+            "indestructible items (native or Zod-socketed) must stay Undamaged: {parts:?}"
+        );
+        assert!(parts.contains(&(DurabilityPart::Head, DurabilityBand::Undamaged)));
+        assert!(parts.contains(&(DurabilityPart::Torso, DurabilityBand::Undamaged)));
     }
 
     #[test]

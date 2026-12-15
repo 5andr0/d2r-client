@@ -2219,8 +2219,15 @@ impl LiveItems {
             .filter(|item| item.place == Place::Cursor && self.is_local(item))
             .and_then(|item| self.resolve_view(item, Location::Bag { column: 0, row: 0 }, &mut notes));
         let view = match view {
-            Some(v) => CursorItemView { id, label: v.label, size: Some(v.size), art: v.art },
-            None => CursorItemView { id, label: String::new(), size: None, art: None },
+            Some(v) => {
+                let ethereal = v.hover.ethereal == Some(true);
+                let quantity = match v.hover.quantity {
+                    HoverField::Value(c) if c.current >= 0 => u32::try_from(c.current).ok(),
+                    _ => None,
+                };
+                CursorItemView { id, label: v.label, size: Some(v.size), art: v.art, ethereal, quantity }
+            }
+            None => CursorItemView { id, label: String::new(), size: None, art: None, ethereal: false, quantity: None },
         };
         for note in notes {
             self.note(note);
@@ -3930,7 +3937,7 @@ Odd	odd	1	1	x
         assert_eq!(l.cursor_view(), None, "empty server cursor");
         let on_cursor = |c: &[u8; 4]| bits(F, ItemMode::OnCursor, stored(0, 0, None), code(c));
         l.apply(&world(ItemAction::GroundToCursor, 101, on_cursor(b"cap ")));
-        let cap = CursorItemView { id: 101, label: "Cap".into(), size: Some([2, 2]), art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()) };
+        let cap = CursorItemView { id: 101, label: "Cap".into(), size: Some([2, 2]), art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()), ethereal: false, quantity: None };
         assert_eq!(l.cursor_view(), Some(cap));
         // The server places it: cleared.
         l.apply(&world(ItemAction::PutInContainer, 101, bits(F, ItemMode::Stored, stored(4, 0, Some(InvPage::Inventory)), code(b"cap "))));
@@ -4039,12 +4046,12 @@ Odd	odd	1	1	x
         let mut l = live();
         // Crown: catalog row and size, no stored HD picture -> art None (the window draws the name in the box).
         l.apply(&world(ItemAction::GroundToCursor, 120, bits(F, ItemMode::OnCursor, stored(0, 0, None), code(b"crn "))));
-        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 120, label: "Crown".into(), size: Some([2, 2]), art: None }));
+        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 120, label: "Crown".into(), size: Some([2, 2]), art: None, ethereal: false, quantity: None }));
         assert!(l.take_notes().iter().any(|n| n.contains("crn") && n.contains("UNRESOLVED")));
         // No inventory size in its row: published by id only, nothing drawn at the pointer.
         l.apply(&world(ItemAction::PutInContainer, 120, bits(F, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"crn "))));
         l.apply(&world(ItemAction::GroundToCursor, 121, bits(F, ItemMode::OnCursor, stored(0, 0, None), code(b"odd "))));
-        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 121, label: String::new(), size: None, art: None }));
+        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 121, label: String::new(), size: None, art: None, ethereal: false, quantity: None }));
     }
 
     #[test]

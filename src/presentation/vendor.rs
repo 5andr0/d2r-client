@@ -204,6 +204,36 @@ impl VendorPresenter {
         self.panel.is_open() && self.repair.active() && !self.repair.verifying()
     }
 
+    /// True while a vendor confirmation modal (Repair or Buy verify) is open.
+    pub fn verifying(&self) -> bool {
+        self.repair.verifying() || self.buy_verify.verifying()
+    }
+
+    /// True when the last drawn vendor frame hovered a store item.
+    pub fn hovered_store(&self) -> bool {
+        self.panel.is_open() && matches!(self.panel.hovered(), Some(d2r_ui::vendor_panel::VendorHover::Store { .. }))
+    }
+
+    /// True when the last drawn vendor frame hovered a sellable inventory bag item.
+    pub fn hovered_inventory(&self) -> bool {
+        self.panel.is_open() && matches!(self.panel.hovered(), Some(d2r_ui::vendor_panel::VendorHover::Inventory { .. }))
+    }
+
+    /// Follow the confirmed act palette for vendor store cell fills.
+    pub fn follow_act_palette(&mut self, assets: &Assets, act: Option<u8>) {
+        self.panel.follow_act_palette(assets, act);
+    }
+
+    /// Store items drawn with the unusable crimson backdrop this frame.
+    pub fn set_red_items(&mut self, ids: Vec<u32>) {
+        self.panel.set_red_items(ids);
+    }
+
+    /// Per-item ethereal translucency and quantity badges for store items this frame.
+    pub fn set_item_visuals(&mut self, visuals: d2r_ui::inventory::ItemVisuals) {
+        self.panel.set_item_visuals(visuals);
+    }
+
     /// exits the smith's single-item Repair cursor cleanly (e.g. on Escape) without closing the shop.
     pub fn cancel_repair(&mut self) -> bool {
         if self.repair_active() {

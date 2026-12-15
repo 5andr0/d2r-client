@@ -614,7 +614,7 @@ mod tests {
             inventory: Some(inv.into()),
             bag_move_births: Some(births),
             bag_belt_cursor_empty: held.is_none(),
-            cursor_item: held.map(|id| CursorItemView { id, label: format!("item {id}"), size: None, art: None }),
+            cursor_item: held.map(|id| CursorItemView { id, label: format!("item {id}"), size: None, art: None, ethereal: false, quantity: None }),
             bag_drop_birth: held.map(|id| BagBirth { player: 1, id, spawn: 1, cell: [0, 0] }.into()),
             ..Default::default()
         }

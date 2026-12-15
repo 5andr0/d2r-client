@@ -140,7 +140,7 @@ fn hand_ctrl_click_routes_installed_item_panels() {
     ui.shift = true;
     assert!(ground.target(ui, SIZE, SIZE).is_err());
     ui.shift = false;
-    ui.snapshot.cursor_item = Some(CursorItemView { id: 33, label: "Held".into(), size: Some([1, 1]), art: None });
+    ui.snapshot.cursor_item = Some(CursorItemView { id: 33, label: "Held".into(), size: Some([1, 1]), art: None, ethereal: false, quantity: None });
     assert!(ground.target(ui, SIZE, SIZE).is_err());
     ui.snapshot.cursor_item = None;
     app.hand_ctrl_press(full);

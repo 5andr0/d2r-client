@@ -157,6 +157,21 @@ impl CubePresenter {
         self.panel.set_feedback_style(style);
     }
 
+    /// Follow the confirmed act palette for cube stored/unusable/hover cell fills.
+    pub fn follow_act_palette(&mut self, assets: &Assets, act: Option<u8>) {
+        self.panel.follow_act_palette(assets, act);
+    }
+
+    /// Cube items drawn with the unusable crimson backdrop this frame.
+    pub fn set_red_items(&mut self, ids: Vec<u32>) {
+        self.panel.set_red_items(ids);
+    }
+
+    /// Per-item ethereal translucency and quantity badges for cube items this frame.
+    pub fn set_item_visuals(&mut self, visuals: d2r_ui::inventory::ItemVisuals) {
+        self.panel.set_item_visuals(visuals);
+    }
+
     /// True while a cube item is carried (never while the view is display only).
     pub fn carrying(&self, view: Option<&CubeView>) -> bool {
         self.panel.is_open() && view.is_some_and(|v| self.panel.carrying(&CubeParts::new(v).inventory()))

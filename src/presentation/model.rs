@@ -384,6 +384,7 @@ pub fn lower_hud<'a>(snapshot: &Snapshot, tables: &'a Tables, belt: &BeltParts<'
         belt_hotkeys: std::array::from_fn(|column| {
             belt.state().item(column as u8).and(belt_keys[column].as_deref())
         }),
+        belt_counts: belt.column_counts(false),
         left_panel_open: panels.left,
         right_panel_open: panels.right,
         ..Default::default()
@@ -413,6 +414,21 @@ impl<'a> BeltParts<'a> {
             let slot = column as u8;
             debug_assert!(slot < COLUMNS);
             self.items.iter().find(|i| i.slot == slot).and_then(|i| i.icon).map(|sheet| Icon { sheet, frame: 0 })
+        })
+    }
+
+    /// Number of potions stacked in each belt column when the belt is closed and the column holds > 1 potion.
+    pub fn column_counts(&self, belt_open: bool) -> [Option<u8>; 4] {
+        if belt_open {
+            return [None; 4];
+        }
+        let state = self.state();
+        let rows = state.rows();
+        std::array::from_fn(|column| {
+            let count = (0..rows)
+                .filter(|&row| state.item(column as u8 + row * COLUMNS).is_some())
+                .count() as u8;
+            (count > 1).then_some(count)
         })
     }
 }
@@ -554,6 +570,46 @@ impl<'a> InventoryParts<'a> {
 /// A published item as a shared panel item (the bag's picture rule).
 pub fn panel_item(i: &ItemView) -> Item<'_> {
     Item { id: i.id, label: &i.label, size: i.size, location: i.location, icon: i.art.as_deref().and_then(item_icon) }
+}
+
+/// Builds per-item visual state (ethereal translucency and stack/tome/key quantity badge) for a panel's items.
+pub fn item_visuals<'a>(items: impl IntoIterator<Item = &'a ItemView>) -> d2r_ui::inventory::ItemVisuals {
+    let mut out = d2r_ui::inventory::ItemVisuals::new();
+    for item in items {
+        let ethereal = item.hover.ethereal == Some(true);
+        let quantity = match item.hover.quantity {
+            super::HoverField::Value(c) if c.current >= 0 => u32::try_from(c.current).ok(),
+            _ => None,
+        };
+        if ethereal || quantity.is_some() {
+            out.insert(item.id, d2r_ui::inventory::ItemVisual { ethereal, quantity });
+        }
+    }
+    out
+}
+
+/// True when an item carries `STAT_ITEM_INDESCTRUCTIBLE` (152) > 0 on its own stat lists or socketed fillers
+/// (e.g. a Zod rune), so it must never trigger low-durability or broken-equipment warnings.
+pub fn item_is_indestructible(hover: &super::ItemHover) -> bool {
+    const STAT_INDESTRUCTIBLE: u16 = d2r_assets::item_catalog::STAT_ITEM_INDESCTRUCTIBLE;
+    let own = match &hover.stats {
+        super::HoverField::Value(lists) => lists
+            .base
+            .iter()
+            .chain(&lists.runeword)
+            .any(|s| s.id == STAT_INDESTRUCTIBLE && s.value > 0),
+        _ => false,
+    };
+    if own {
+        return true;
+    }
+    match &hover.socket_properties {
+        super::HoverField::Value(sockets) => sockets
+            .iter()
+            .flat_map(|s| &s.stats)
+            .any(|s| s.id == STAT_INDESTRUCTIBLE && s.value > 0),
+        _ => false,
+    }
 }
 
 /// The one per-item resolver of the socket pictures, for every panel whose original widget has a
@@ -1637,5 +1693,89 @@ mod tests {
         assert_eq!(exp_fill(&s99), None, "level 99: the empty track only");
         assert!(exp_fill(&snapshot(98, Some(total))).is_some_and(|w| w > 0.), "level 98: a fill");
         assert_eq!(exp_fill(&snapshot(1, Some(0))), None, "fresh level 1: the empty track only");
+    }
+
+    #[test]
+    fn item_visuals_extract_ethereal_and_quantity_and_indestructible_detects_own_and_zod_socket() {
+        use crate::presentation::{HoverCount, HoverField, HoverSocketProperties, HoverSocketPropertySource, HoverStat, HoverStatLists, ItemHover};
+        use d2r_assets::item_catalog::STAT_ITEM_INDESCTRUCTIBLE;
+        use d2r_ui::inventory::ItemVisual;
+
+        let eth_tome = ItemView {
+            id: 1,
+            label: "Tome of Town Portal".into(),
+            size: [1, 2],
+            location: Location::Bag { column: 0, row: 0 },
+            art: None,
+            usable: true,
+            hover: ItemHover {
+                ethereal: Some(true),
+                quantity: HoverField::Value(HoverCount { current: 20, max: 20, max_final: true }),
+                ..Default::default()
+            },
+        };
+        let empty_tome = ItemView {
+            id: 2,
+            label: "Tome of Identify".into(),
+            size: [1, 2],
+            location: Location::Bag { column: 1, row: 0 },
+            art: None,
+            usable: true,
+            hover: ItemHover {
+                quantity: HoverField::Value(HoverCount { current: 0, max: 20, max_final: true }),
+                ..Default::default()
+            },
+        };
+        let plain = ItemView {
+            id: 3,
+            label: "Cap".into(),
+            size: [2, 2],
+            location: Location::Bag { column: 2, row: 0 },
+            art: None,
+            usable: false,
+            hover: Default::default(),
+        };
+        let visuals = item_visuals([&eth_tome, &empty_tome, &plain]);
+        assert_eq!(visuals.get(&1), Some(&ItemVisual { ethereal: true, quantity: Some(20) }));
+        assert_eq!(visuals.get(&2), Some(&ItemVisual { ethereal: false, quantity: Some(0) }));
+        assert_eq!(visuals.get(&3), None);
+
+        // Indestructible via native affix.
+        let own_ind = ItemHover {
+            stats: HoverField::Value(HoverStatLists {
+                base: vec![HoverStat { id: STAT_ITEM_INDESCTRUCTIBLE, param: 0, value: 1 }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(item_is_indestructible(&own_ind));
+        // Indestructible via socketed Zod rune.
+        let zod_ind = ItemHover {
+            socket_properties: HoverField::Value(vec![HoverSocketProperties {
+                id: 99,
+                source: HoverSocketPropertySource::FixedTable,
+                stats: vec![HoverStat { id: STAT_ITEM_INDESCTRUCTIBLE, param: 0, value: 1 }],
+            }]),
+            ..Default::default()
+        };
+        assert!(item_is_indestructible(&zod_ind));
+        assert!(!item_is_indestructible(&ItemHover::default()));
+    }
+
+    #[test]
+    fn belt_column_counts_report_stacked_columns_only_when_closed() {
+        let t = sample();
+        let belt = BeltView {
+            equipped: Some("lbl".into()), // 8 boxes = 2 rows
+            items: vec![
+                crate::presentation::BeltItemView { id: 1, slot: 0, label: "P".into(), art: None },
+                crate::presentation::BeltItemView { id: 2, slot: 4, label: "P".into(), art: None },
+                crate::presentation::BeltItemView { id: 3, slot: 1, label: "P".into(), art: None },
+            ],
+            tips: Vec::new(),
+        };
+        let parts = BeltParts::new(Some(&belt), &t);
+        assert_eq!(parts.column_counts(false), [Some(2), None, None, None]);
+        assert_eq!(parts.column_counts(true), [None, None, None, None]);
     }
 }
