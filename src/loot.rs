@@ -1,6 +1,6 @@
 //! Window-side presentation of confirmed ground items. Filtering never changes item state.
 use crate::ground_pick::{GroundItemView, GroundKey};
-use d2r_mod::HookPoint as _;
+use d2_mod::HookPoint as _;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -83,14 +83,14 @@ fn rarity_to_quality(rarity: Option<&str>) -> u8 {
 
 impl Decision {
     fn evaluate(settings: &store::Settings, facts: &Facts) -> Self {
-        let hooks = d2r_mod::has_global_hooks().then(|| d2r_mod::global_hooks().as_ref());
+        let hooks = d2_mod::has_global_hooks().then(|| d2_mod::global_hooks().as_ref());
         Self::evaluate_with_hooks(settings, facts, hooks)
     }
 
     fn evaluate_with_hooks(
         settings: &store::Settings,
         facts: &Facts,
-        hooks: Option<&d2r_mod::HookRegistry>,
+        hooks: Option<&d2_mod::HookRegistry>,
     ) -> Self {
         let mut outcome = if settings.advanced_enabled {
             let plugin = settings.plugin.as_ref().and_then(|plugin| plugin.evaluate(facts));
@@ -103,9 +103,9 @@ impl Decision {
             .unwrap_or_else(|| !settings.enabled || settings.native.visible(facts));
 
         if let Some(registry) = hooks
-            && registry.has_hooks(d2r_mod::LootEvaluate::ID)
+            && registry.has_hooks(d2_mod::LootEvaluate::ID)
         {
-            let mut payload = d2r_mod::LootEvaluatePayload {
+            let mut payload = d2_mod::LootEvaluatePayload {
                 item_code: facts.code.clone(),
                 item_name: facts.name.clone(),
                 quality: rarity_to_quality(facts.rarity.as_deref()),
@@ -119,7 +119,7 @@ impl Decision {
                 highlight_color: outcome.color.clone(),
                 sound_cue: outcome.sound.clone(),
             };
-            let report = registry.dispatch::<d2r_mod::LootEvaluate>(&mut payload);
+            let report = registry.dispatch::<d2_mod::LootEvaluate>(&mut payload);
             if report.invoked > 0 {
                 visible = payload.visible;
                 outcome.glow = payload.glow;
@@ -207,20 +207,20 @@ impl Runtime {
         facts: Option<&BTreeMap<GroundKey, Facts>>,
         now: Instant,
     ) {
-        let hooks = d2r_mod::has_global_hooks().then(|| d2r_mod::global_hooks().as_ref());
+        let hooks = d2_mod::has_global_hooks().then(|| d2_mod::global_hooks().as_ref());
         self.update_with_hooks(items, facts, now, hooks);
     }
 
-    /// Evaluates ground items against loot settings and an explicit [`d2r_mod::HookRegistry`].
+    /// Evaluates ground items against loot settings and an explicit [`d2_mod::HookRegistry`].
     pub fn update_with_hooks(
         &mut self,
         items: &[GroundItemView],
         facts: Option<&BTreeMap<GroundKey, Facts>>,
         now: Instant,
-        hooks: Option<&d2r_mod::HookRegistry>,
+        hooks: Option<&d2_mod::HookRegistry>,
     ) {
         self.alerts.retain(|(start, _)| now.saturating_duration_since(*start) < ALERT_DURATION);
-        let loot_hook_count = hooks.map_or(0, |h| h.hook_count(d2r_mod::LootEvaluate::ID));
+        let loot_hook_count = hooks.map_or(0, |h| h.hook_count(d2_mod::LootEvaluate::ID));
         if loot_hook_count != self.last_loot_hook_count {
             self.decisions.clear();
             self.last_loot_hook_count = loot_hook_count;

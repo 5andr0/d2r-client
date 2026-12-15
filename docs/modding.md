@@ -1,6 +1,6 @@
 # Mod System Architecture & Developer Guide
 
-The mod system (`d2r-mod` in `d2r-engine`, wired into `d2r-assets` and `d2r-client`) provides three
+The mod system (`d2-mod` in `d2-proto`, shared across `d2r-engine`, `d2r-client`, and `d2-server`) provides three
 composable tiers that share a single deterministic callback registry (`HookRegistry`):
 
 1. **Data-Driven Patches (`mod.toml`)** — declarative keyed patches for Excel `.txt` tables, JSON
@@ -25,8 +25,24 @@ By default, `d2r-client` looks for `<mod-dir>/mod.toml` packages under:
 - Default user directory: `<config_root>/mods` (e.g. `%LOCALAPPDATA%\D2RES\mods` on Windows)
 
 Pass `--no-mods` (or set `D2R_NO_MODS=1`) to disable mod loading completely. When no mods are
-installed or enabled, `d2r_mod::has_global_hooks()` short-circuits via a single relaxed atomic load
+installed or enabled, `d2_mod::has_global_hooks()` short-circuits via a single relaxed atomic load
 so unmodded runs pay zero serialization and zero allocation overhead.
+
+### Shared Client + Embedded `d2-server` Forwarding
+
+For local TCP/IP and Play sessions hosted through the embedded `d2-server` (`serve-control`),
+`d2r-client` automatically keeps server mods in lockstep with the client:
+
+- When `--mods-dir <PATH>` or `D2R_MODS_DIR` is explicitly configured, or when active mods are
+  loaded from the default `<config_root>/mods` folder, `d2r-client` forwards `--mods-dir <PATH>`
+  to the spawned `d2-server`.
+- When `--no-mods` (or `D2R_NO_MODS=1`) is set, `d2r-client` forwards `--no-mods` to `d2-server`.
+- On unmodded default launches (no explicit flag/env and zero active mods), `d2r-client` appends no
+  extra mod flags to `d2-server`.
+
+Both processes point at the same `mods/` directory: each side compiles identical merged Excel `.txt`
+tables (`asset.read_raw`, `table.parse_tsv`) across `--data legacy`, `--data d2r`, and `--d2r` and
+dispatches its own client or server hooks over the standard 1.14d wire protocol.
 
 ---
 
@@ -182,25 +198,25 @@ Practical limits of `wasmi` (interpreter vs JIT):
 ### Writing a Zero-Dependency Rust Wasm Mod
 
 A complete, copy-pasteable `wasm32-unknown-unknown` guest mod template lives in
-`d2r-engine/crates/d2r-mod/examples/wasm_guest_mod.rs`. It bundles the `d2r_host` FFI bindings,
+`d2-proto/crates/d2-mod/examples/wasm_guest_mod.rs`. It bundles the `d2r_host` FFI bindings,
 `d2r_mod_alloc`/`d2r_mod_dealloc`, return-value packing helpers, and example callbacks on
 `table.parse_tsv`, `loot.evaluate`, `localization.resolve`, plus emitting a custom inter-mod hook
 (`"mod:example.loot_scored"`). Compile it directly with no third-party dependencies:
 
 ```text
 rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -O \
-    crates/d2r-mod/examples/wasm_guest_mod.rs -o mod.wasm
+    crates/d2-mod/examples/wasm_guest_mod.rs -o mod.wasm
 ```
 
 ---
 
 ## Tier 3: Native Rust `ModPlugin` Crates
 
-Implement `d2r_mod::ModPlugin` for zero-serialization hooks, hot-path gameplay/rendering code, or
+Implement `d2_mod::ModPlugin` for zero-serialization hooks, hot-path gameplay/rendering code, or
 bundled toggleable plugins:
 
 ```rust
-use d2r_mod::{HookFlow, ModContext, ModPlugin, ModResult, Phase, PluginMetadata, TableParseTsv};
+use d2_mod::{HookFlow, ModContext, ModPlugin, ModResult, Phase, PluginMetadata, TableParseTsv};
 
 pub struct CustomBalancePlugin;
 
@@ -230,11 +246,11 @@ by `builtin_plugin = "<name>"` in `mod.toml` with zero runtime overhead when dis
 
 ## Adding New Hooks in 1 Line (`define_hooks!`)
 
-Use `d2r_mod::define_hooks!` in any engine or client crate to add new hookable points without
+Use `d2_mod::define_hooks!` in any engine, client, or server crate to add new hookable points without
 writing per-function callback registries:
 
 ```rust
-use d2r_mod::define_hooks;
+use d2_mod::define_hooks;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,7 +267,7 @@ define_hooks! {
 Then dispatch in one line at the call site:
 
 ```rust
-d2r_mod::global_hooks().dispatch::<SkillCast>(&mut payload);
+d2_mod::global_hooks().dispatch::<SkillCast>(&mut payload);
 ```
 
 Both native Rust plugins (`ctx.register_hook::<SkillCast, _>(...)`) and `wasmi` guests
@@ -259,8 +275,8 @@ Both native Rust plugins (`ctx.register_hook::<SkillCast, _>(...)`) and `wasmi` 
 
 ### Built-In Hook Catalog & JSON Payload Schemas
 
-All 12 built-in hooks are wired live in `d2r-engine` and `d2r-client` behind the zero-overhead
-`d2r_mod::has_global_hooks()` fast path:
+All 12 built-in `d2-mod` hooks are wired live in `d2r-engine` and `d2r-client` behind the zero-overhead
+`d2_mod::has_global_hooks()` fast path:
 
 | Hook ID | Rust Marker | Wired Seam | Purpose |
 | --- | --- | --- | --- |
@@ -300,7 +316,7 @@ All 12 built-in hooks are wired live in `d2r-engine` and `d2r-client` behind the
 Mods can expose their own hooks so Mod B (Rust or `wasmi` Wasm) can extend Mod A without touching
 engine or client code:
 
-- Hook IDs follow the `"mod:<namespace>.<event>"` convention validated by `d2r_mod::is_custom_hook_id`.
+- Hook IDs follow the `"mod:<namespace>.<event>"` convention validated by `d2_mod::is_custom_hook_id`.
 - **Native Rust plugins** can register with `ctx.register_json_hook("mod:economy.price_calc", ...)`
   (or `ctx.register_serialized_hook` / typed `define_hooks!`) and emit events via
   `ctx.dispatch_json("mod:economy.price_calc", &mut value)` or
@@ -313,11 +329,36 @@ engine or client code:
 
 ---
 
-## Client vs. Server Scope (`d2-server` Parity Note)
+## Authoritative Server Hooks (`d2-server`)
 
-The game server (`d2-server`, legacy 1.14d rules) owns authoritative combat, resource balances,
-drops, and hit outcomes. Client-side table hooks (`table.parse_tsv`, `asset.parse_json`,
-`item.tooltip_build`, `loot.evaluate`, `shader.resolve_wgsl`) control client presentation,
-tooltips, audio/visual overrides, and offline/presentation tables. Because `d2r-mod` has zero
-graphics or client dependencies, `d2-server` can adopt the exact same `d2r-mod` crate and
-`table.parse_tsv` / gameplay hooks in its own repository to keep server and client mods in lockstep.
+The game server (`d2-server`, legacy 1.14d rules and `--d2r` mode) uses the exact same `d2-mod`
+crate from `d2-proto` and owns authoritative combat, resource balances, drops, experience, skill
+casts, and Horadric Cube transmutations. Pass `--mods-dir PATH` (or `--no-mods`) to any `d2-server`
+subcommand (`serve-tcpip`, `serve-control`, `serve-realm`, `serve-character`, `check-data`) — or
+launch a local game through `d2r-client`, which forwards `--mods-dir` / `--no-mods` automatically.
+
+In addition to `asset.read_raw`, `table.parse_tsv` (run ahead of `.txt` -> `.bin` compilation),
+and lifecycle hooks (`lifecycle.startup`, `lifecycle.shutdown`, `lifecycle.world_enter`,
+`lifecycle.world_leave`, `lifecycle.frame_tick`), `d2-server` exposes five authoritative gameplay
+hooks behind the same `d2_mod::has_global_hooks()` zero-overhead fast path:
+
+| Hook ID | Fired At | Mutable Fields & Cancel Effect |
+| --- | --- | --- |
+| `server.drop.roll` | Start of treasure-class drop roll | Mutate `magic_find`, `forced_quality`, `max_items`, `extra_picks`; cancel suppresses the drop without drawing seeds |
+| `server.combat.hit` | After defensive reduction, before life loss | Mutate `phys`, `fire`, `light`, `cold`, `mag`, `pois`, `dmg_total`; cancel negates the hit before life or leech apply |
+| `server.unit.killed` | On monster kill experience award | Mutate `base_experience`; cancel suppresses XP gain |
+| `server.skill.cast` | Start of unit skill cast | Mutate `skill_level`; cancel refuses the cast |
+| `server.cube.transmute` | After Horadric Cube recipe match, before output spawn | Inspect `recipe_index` and `input_codes`; cancel blocks the transmute cleanly without consuming inputs |
+
+#### Exact Server Hook JSON Payload Schemas (Wasm & Serialized Callbacks)
+
+- `server.drop.roll`: `{"treasure_class": u32, "difficulty": u8, "expansion": bool, "magic_find": i32, "forced_quality": i32, "max_items": i32, "extra_picks": i32}`
+- `server.combat.hit`: `{"attacker_guid": u32, "attacker_kind": u8, "victim_guid": u32, "victim_kind": u8, "victim_class": i32, "phys": i32, "fire": i32, "light": i32, "cold": i32, "mag": i32, "pois": i32, "dmg_total": i32, "hit_flags": u32}`
+- `server.unit.killed`: `{"attacker_guid": u32, "killer_guid": u32, "victim_guid": u32, "victim_class": i32, "victim_level": i32, "base_experience": i32}`
+- `server.skill.cast`: `{"caster_guid": u32, "caster_kind": u8, "skill_id": i32, "skill_level": i32}`
+- `server.cube.transmute`: `{"player_class": u8, "player_level": i32, "difficulty": u8, "recipe_index": usize, "input_codes": ["...", ...]}`
+
+Client-side hooks (`asset.parse_json`, `item.tooltip_build`, `loot.evaluate`, `localization.resolve`,
+`shader.resolve_wgsl`) remain presentation-only, while shared `[[data_patches.tables]]` and Wasm
+`table.parse_tsv` hooks keep client display tables and server gameplay tables in lockstep over the
+existing 1.14d wire protocol.

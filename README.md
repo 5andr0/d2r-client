@@ -95,7 +95,8 @@ tool live in the [d2-proto](https://github.com/5andr0/d2-proto) repository.
 layouts are generated there from the TOML specs under `spec/` (`cargo xtask gen`).
 
 The production client and launcher (`tools/d2r-realm`) disable defaults on `d2-gs` and `d2-bnet` and select
-only `client` (C->S encoders and S->C decoders). The engine has no d2-proto dependency. Realm protocol
+only `client` (C->S encoders and S->C decoders). The engine depends on `d2-proto` only for the shared `d2-mod`
+crate (no wire protocol crates). Realm protocol
 choices such as the MCP ladder type of the lobby's `LadderChoice` stay in this repository.
 
 - The optional `wire-raw-send` diagnostic enables `d2-gs/server` to validate raw console frames.

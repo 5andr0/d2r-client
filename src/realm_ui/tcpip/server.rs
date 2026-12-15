@@ -45,7 +45,12 @@ pub(in crate::realm_ui) struct ServerConfig {
 
 /// The data source is independent of the rules. Check the effective config on
 /// every spawn, including respawns and overrides from the environment.
-fn server_args(config: &ServerConfig, d2r: bool, shared_stash: bool) -> Result<Vec<String>, String> {
+fn server_args(
+    config: &ServerConfig,
+    d2r: bool,
+    shared_stash: bool,
+    mods: &crate::mods::ServerModArgs,
+) -> Result<Vec<String>, String> {
     if shared_stash && !d2r {
         return Err("--shared-stash requires --d2r".into());
     }
@@ -53,8 +58,15 @@ fn server_args(config: &ServerConfig, d2r: bool, shared_stash: bool) -> Result<V
         return Err("--d2r requires --server-data d2r".into());
     }
     let dir = config.data_dir.display().to_string();
-    if ["--d2r", "--shared-stash"].iter().any(|&flag| dir == flag || config.data == flag) {
+    let reserved = ["--d2r", "--shared-stash", "--mods-dir", "--no-mods"];
+    if reserved.iter().any(|&flag| dir == flag || config.data == flag) {
         return Err("invalid server data path or source".into());
+    }
+    if let crate::mods::ServerModArgs::ModsDir(mods_dir) = mods {
+        let mods_str = mods_dir.display().to_string();
+        if mods_str.trim().is_empty() || reserved.iter().any(|&flag| mods_str == flag) {
+            return Err("invalid server mods directory".into());
+        }
     }
     let mut args = vec!["serve-control".into(), "--data-dir".into(), dir, "--data".into(), config.data.clone()];
     if d2r {
@@ -63,6 +75,7 @@ fn server_args(config: &ServerConfig, d2r: bool, shared_stash: bool) -> Result<V
             args.push("--shared-stash".into());
         }
     }
+    mods.push_cli_args(&mut args);
     Ok(args)
 }
 
@@ -915,7 +928,8 @@ impl Launch for Spawner {
 
     fn launch(&mut self) -> Result<(Child, Receiver<Output>), String> {
         let config = &self.0;
-        let args = server_args(config, crate::ruleset::d2r(), crate::ruleset::shared_stash())?;
+        let mod_args = crate::mods::active_server_mod_args();
+        let args = server_args(config, crate::ruleset::d2r(), crate::ruleset::shared_stash(), &mod_args)?;
         eprintln!("tcpip-ui: starting the warm game server {} {}", config.exe.display(), args.join(" "));
         let mut command = OsCommand::new(&config.exe);
         crate::realm_ui::without_launcher_env(&mut command);

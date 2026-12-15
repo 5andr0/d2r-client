@@ -1,14 +1,14 @@
 //! Client mod runtime wiring (`--mods-dir`, `D2R_MODS_DIR`, `<config_root>/mods`).
 //!
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
-//! [`d2r_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
+//! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use d2r_assets::mod_hooks::GameFilesAssetReader;
-use d2r_mod::{
+use d2_mod::{
     HookPoint, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload, LifecycleFrameTick,
     LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup,
     LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload, LifecycleWorldLeave,
@@ -22,6 +22,75 @@ pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
 pub const MODS_DISABLE_ENV: &str = "D2R_NO_MODS";
 
 static CLIENT_MOD_MANAGER: Mutex<Option<ModManager>> = Mutex::new(None);
+static ACTIVE_STARTUP_CONFIG: Mutex<Option<ModsStartupConfig>> = Mutex::new(None);
+
+/// Mod flags to forward when spawning a locally embedded `d2-server` process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServerModArgs {
+    /// Pass no extra flags (default unmodded launch; stays compatible with older servers).
+    #[default]
+    None,
+    /// Pass `--no-mods` to explicitly disable server-side mod loading.
+    NoMods,
+    /// Pass `--mods-dir <dir>` so the embedded server loads the same mods folder as the client.
+    ModsDir(PathBuf),
+}
+
+impl ServerModArgs {
+    /// Resolves which mod CLI flags to forward to a locally spawned `d2-server`.
+    ///
+    /// - When `--no-mods` / `D2R_NO_MODS` is set, forwards `--no-mods`.
+    /// - When `--mods-dir` or `D2R_MODS_DIR` was explicitly supplied, forwards `--mods-dir <dir>`.
+    /// - When using the default `<config_root>/mods` folder, forwards `--mods-dir <dir>` only
+    ///   when active mods are loaded so unmodded default launches pass no extra flags.
+    pub fn resolve(
+        config: &ModsStartupConfig,
+        env_mods_dir: Option<&Path>,
+        has_active_mods: bool,
+    ) -> Self {
+        if config.disabled {
+            return Self::NoMods;
+        }
+        if let Some(dir) = &config.dir {
+            return Self::ModsDir(dir.clone());
+        }
+        if let Some(dir) = env_mods_dir {
+            return Self::ModsDir(dir.to_path_buf());
+        }
+        if has_active_mods && let Some(dir) = config.effective_dir() {
+            return Self::ModsDir(dir);
+        }
+        Self::None
+    }
+
+    /// Appends the resolved `d2-server` CLI flags (`--no-mods` or `--mods-dir <dir>`).
+    pub fn push_cli_args(&self, args: &mut Vec<String>) {
+        match self {
+            Self::None => {}
+            Self::NoMods => args.push("--no-mods".into()),
+            Self::ModsDir(dir) => {
+                args.push("--mods-dir".into());
+                args.push(dir.display().to_string());
+            }
+        }
+    }
+}
+
+/// Resolves the [`ServerModArgs`] for the current client process state.
+pub fn active_server_mod_args() -> ServerModArgs {
+    let config = ACTIVE_STARTUP_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    let env_dir = std::env::var(MODS_DIR_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let has_active_mods = with_manager(|m| !m.enabled_mods().is_empty()).unwrap_or(false);
+    ServerModArgs::resolve(&config, env_dir.as_deref(), has_active_mods)
+}
 
 /// Startup configuration parsed from CLI flags and environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,6 +167,12 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
 /// Returns the resolved load order of enabled mods. When disabled or when no enabled mods exist
 /// in the mods directory, returns `Ok(Vec::new())` without registering any hooks.
 pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
+    {
+        let mut cfg_slot = ACTIVE_STARTUP_CONFIG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *cfg_slot = Some(config.clone());
+    }
     let Some(mods_dir) = config.effective_dir() else {
         return Ok(Vec::new());
     };
@@ -105,7 +180,7 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
         return Ok(Vec::new());
     }
 
-    let hooks = Arc::clone(d2r_mod::global_hooks());
+    let hooks = Arc::clone(d2_mod::global_hooks());
     let mut manager = ModManager::new(Arc::clone(&hooks));
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
 
@@ -163,7 +238,7 @@ pub fn with_manager<R>(f: impl FnOnce(&mut ModManager) -> R) -> Option<R> {
 
 /// Loads mods from `mods_dir` into a fresh isolated [`ModManager`] (useful for tooling and tests).
 pub fn load_isolated(mods_dir: &Path) -> ModResult<ModManager> {
-    let hooks = Arc::new(d2r_mod::HookRegistry::new());
+    let hooks = Arc::new(d2_mod::HookRegistry::new());
     let mut manager = ModManager::new(hooks);
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
     manager.discover_dir(mods_dir)?;
@@ -219,10 +294,10 @@ pub fn apply_item_tooltip_hooks<'a>(
     quality: u8,
     lines: &mut Vec<TooltipLine<'a>>,
 ) {
-    if !d2r_mod::has_global_hooks() {
+    if !d2_mod::has_global_hooks() {
         return;
     }
-    apply_item_tooltip_hooks_with(d2r_mod::global_hooks(), item_code, item_name, quality, lines);
+    apply_item_tooltip_hooks_with(d2_mod::global_hooks(), item_code, item_name, quality, lines);
 }
 
 /// Runs `item.tooltip_build` hooks from an explicit [`HookRegistry`] over assembled tooltip lines.
@@ -265,7 +340,7 @@ pub fn apply_item_tooltip_hooks_with<'a>(
 /// `lifecycle.world_leave`, and `lifecycle.frame_tick`.
 ///
 /// When no hooks are registered, [`on_frame_tick`] and [`on_world_snapshot`] short-circuit via a
-/// single relaxed atomic check (`d2r_mod::has_global_hooks()`) with zero locks or allocations.
+/// single relaxed atomic check (`d2_mod::has_global_hooks()`) with zero locks or allocations.
 #[derive(Debug)]
 pub struct WorldLifecycleTracker {
     active_area: Option<u32>,
@@ -281,7 +356,7 @@ impl Default for WorldLifecycleTracker {
 }
 
 impl WorldLifecycleTracker {
-    /// Creates a tracker wired to the process-wide [`d2r_mod::global_hooks`] registry.
+    /// Creates a tracker wired to the process-wide [`d2_mod::global_hooks`] registry.
     pub const fn new() -> Self {
         Self {
             active_area: None,
@@ -316,11 +391,11 @@ impl WorldLifecycleTracker {
         if area_id == self.active_area {
             return;
         }
-        if !d2r_mod::has_global_hooks() {
+        if !d2_mod::has_global_hooks() {
             self.active_area = area_id;
             return;
         }
-        self.on_world_snapshot_with(d2r_mod::global_hooks(), area_id, act, difficulty);
+        self.on_world_snapshot_with(d2_mod::global_hooks(), area_id, act, difficulty);
     }
 
     /// Explicit-registry variant of [`Self::on_world_snapshot`].
@@ -361,10 +436,10 @@ impl WorldLifecycleTracker {
             .replace(now)
             .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
         self.frame_index = self.frame_index.wrapping_add(1);
-        if !d2r_mod::has_global_hooks() {
+        if !d2_mod::has_global_hooks() {
             return;
         }
-        self.dispatch_frame_tick_with(d2r_mod::global_hooks(), dt_seconds);
+        self.dispatch_frame_tick_with(d2_mod::global_hooks(), dt_seconds);
     }
 
     /// Explicit-registry variant of [`Self::on_frame_tick`].
@@ -393,10 +468,10 @@ impl WorldLifecycleTracker {
         let Some(prev) = self.active_area.take() else {
             return;
         };
-        if !d2r_mod::has_global_hooks() {
+        if !d2_mod::has_global_hooks() {
             return;
         }
-        let hooks = d2r_mod::global_hooks();
+        let hooks = d2_mod::global_hooks();
         if hooks.has_hooks(LifecycleWorldLeave::ID) {
             let mut payload = LifecycleWorldLeavePayload { area_id: prev };
             hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
@@ -465,6 +540,69 @@ mod tests {
         };
         let loaded = initialize(&missing).expect("missing dir should be a no-op");
         assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn server_mod_args_forward_only_when_explicit_or_active() {
+        // Default unmodded config with no active mods passes zero extra flags.
+        let default_cfg = ModsStartupConfig::default();
+        assert_eq!(
+            ServerModArgs::resolve(&default_cfg, None, false),
+            ServerModArgs::None
+        );
+        let mut args = vec!["serve-control".to_owned()];
+        ServerModArgs::None.push_cli_args(&mut args);
+        assert_eq!(args, vec!["serve-control"]);
+
+        // Explicit --no-mods forwards --no-mods even if a dir was also specified.
+        let disabled_cfg = ModsStartupConfig {
+            dir: Some(PathBuf::from("C:/D2Mods")),
+            disabled: true,
+        };
+        let resolved_no_mods = ServerModArgs::resolve(
+            &disabled_cfg,
+            Some(Path::new("C:/EnvMods")),
+            true,
+        );
+        assert_eq!(resolved_no_mods, ServerModArgs::NoMods);
+        let mut no_mods_args = vec!["serve-control".to_owned()];
+        resolved_no_mods.push_cli_args(&mut no_mods_args);
+        assert_eq!(no_mods_args, vec!["serve-control", "--no-mods"]);
+
+        // Explicit CLI --mods-dir takes precedence over env and forwards even with 0 active mods.
+        let explicit_cfg = ModsStartupConfig {
+            dir: Some(PathBuf::from("C:/CustomMods")),
+            disabled: false,
+        };
+        let resolved_cli = ServerModArgs::resolve(
+            &explicit_cfg,
+            Some(Path::new("C:/EnvMods")),
+            false,
+        );
+        assert_eq!(
+            resolved_cli,
+            ServerModArgs::ModsDir(PathBuf::from("C:/CustomMods"))
+        );
+        let mut cli_args = vec!["serve-control".to_owned()];
+        resolved_cli.push_cli_args(&mut cli_args);
+        assert_eq!(
+            cli_args,
+            vec!["serve-control", "--mods-dir", "C:/CustomMods"]
+        );
+
+        // Explicit D2R_MODS_DIR forwards --mods-dir.
+        assert_eq!(
+            ServerModArgs::resolve(&default_cfg, Some(Path::new("C:/EnvMods")), false),
+            ServerModArgs::ModsDir(PathBuf::from("C:/EnvMods"))
+        );
+
+        // Default folder forwards --mods-dir when active mods are loaded.
+        if let Some(expected_default) = default_cfg.effective_dir() {
+            assert_eq!(
+                ServerModArgs::resolve(&default_cfg, None, true),
+                ServerModArgs::ModsDir(expected_default)
+            );
+        }
     }
 
     #[test]
@@ -843,8 +981,8 @@ number = 4
         messages: Mutex<Vec<(String, String)>>,
     }
 
-    impl d2r_mod::ModLogger for TestLogger {
-        fn log(&self, plugin_id: &str, _level: d2r_mod::LogLevel, message: &str) {
+    impl d2_mod::ModLogger for TestLogger {
+        fn log(&self, plugin_id: &str, _level: d2_mod::LogLevel, message: &str) {
             self.messages
                 .lock()
                 .unwrap()
@@ -854,7 +992,7 @@ number = 4
 
     #[test]
     fn localization_resolve_client_strings_rust_and_wasm_with_teardown() {
-        use d2r_mod::{
+        use d2_mod::{
             HookFlow, LocalizationResolve, ModContext, ModPlugin, Phase, PluginMetadata,
             WasmLimits, WasmPlugin,
         };
@@ -916,7 +1054,7 @@ number = 4
         use std::collections::BTreeMap;
 
         use d2_items::items::{ItemAction, ItemMode};
-        use d2r_mod::{
+        use d2_mod::{
             HookFlow, LootEvaluate, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits,
             WasmPlugin,
         };
@@ -1029,7 +1167,7 @@ number = 4
 
     #[test]
     fn item_tooltip_build_rust_and_wasm_modify_and_preserve_tints() {
-        use d2r_mod::{
+        use d2_mod::{
             HookFlow, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits, WasmPlugin,
         };
 
@@ -1102,7 +1240,7 @@ number = 4
     fn lifecycle_world_enter_leave_and_frame_tick_rust_and_wasm() {
         use std::time::Duration;
 
-        use d2r_mod::{
+        use d2_mod::{
             HookFlow, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits, WasmPlugin,
         };
 

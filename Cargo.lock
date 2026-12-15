@@ -557,6 +557,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2-mod"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "wasmi",
+]
+
+[[package]]
 name = "d2-mpq"
 version = "0.1.0"
 dependencies = [
@@ -597,7 +608,7 @@ version = "0.1.0"
 dependencies = [
  "byteorder",
  "casc-reader",
- "d2r-mod",
+ "d2-mod",
  "flate2",
  "md-5 0.10.6",
  "serde",
@@ -679,6 +690,7 @@ dependencies = [
  "d2-compat",
  "d2-gs",
  "d2-items",
+ "d2-mod",
  "d2-save",
  "d2-tables",
  "d2r-assets",
@@ -687,7 +699,6 @@ dependencies = [
  "d2r-cinema",
  "d2r-game",
  "d2r-map",
- "d2r-mod",
  "d2r-modules",
  "d2r-render",
  "d2r-stage-scene",
@@ -727,17 +738,6 @@ dependencies = [
  "structured-zstd",
  "thiserror 2.0.21",
  "twox-hash",
-]
-
-[[package]]
-name = "d2r-mod"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml",
- "wasmi",
 ]
 
 [[package]]
@@ -871,12 +871,12 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "d2-mod",
  "d2r-animation",
  "d2r-assets",
  "d2r-bestiary",
  "d2r-game",
  "d2r-map",
- "d2r-mod",
  "d2r-motion",
  "d2r-particles",
  "d2r-quality",
@@ -1074,9 +1074,9 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
+ "d2-mod",
  "d2r-assets",
  "d2r-bestiary",
- "d2r-mod",
  "d2r-options",
  "png",
  "serde",

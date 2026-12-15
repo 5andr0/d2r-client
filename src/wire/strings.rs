@@ -66,8 +66,8 @@ impl ClassicStrings {
         crate::mods::resolve_localized(key, LANGUAGE, self.key(key))
     }
 
-    /// Resolves `key` through an explicit [`d2r_mod::HookRegistry`]'s `localization.resolve` hooks.
-    pub fn resolve_key_with(&self, hooks: &d2r_mod::HookRegistry, key: &str) -> Option<String> {
+    /// Resolves `key` through an explicit [`d2_mod::HookRegistry`]'s `localization.resolve` hooks.
+    pub fn resolve_key_with(&self, hooks: &d2_mod::HookRegistry, key: &str) -> Option<String> {
         crate::mods::resolve_localized_with(hooks, key, LANGUAGE, self.key(key))
     }
 

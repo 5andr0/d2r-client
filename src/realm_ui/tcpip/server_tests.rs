@@ -250,37 +250,65 @@ fn quiet(_: Waiting) {}
 
 #[test]
 fn the_command_line_and_the_game_name() {
+    use crate::mods::ServerModArgs;
     let config = ServerConfig { exe: "d2-server.exe".into(), data: "d2r".into(), data_dir: "C:/Games/D2R".into(), ready_timeout: Duration::from_secs(1) };
-    assert_eq!(server_args(&config, crate::ruleset::d2r(), false).unwrap().join(" "), "serve-control --data-dir C:/Games/D2R --data d2r");
+    assert_eq!(server_args(&config, crate::ruleset::d2r(), false, &ServerModArgs::None).unwrap().join(" "), "serve-control --data-dir C:/Games/D2R --data d2r");
     assert_eq!(game_name("A very long hero name"), "Averylongherona");
     assert_eq!(game_name(""), "TCPIP");
 }
 
 #[test]
 fn d2r_host_switch_is_explicit_and_independent_of_the_data_source() {
+    use crate::mods::ServerModArgs;
     let mut config = ServerConfig {
         exe: "d2-server.exe".into(),
         data: "d2r".into(),
         data_dir: "C:/Game Data".into(),
         ready_timeout: Duration::from_secs(1),
     };
+    let none = ServerModArgs::None;
     let classic = ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r"];
-    assert_eq!(server_args(&config, false, false).unwrap(), classic);
-    assert_eq!(server_args(&config, true, false).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--d2r"]);
-    assert_eq!(server_args(&config, true, true).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--d2r", "--shared-stash"]);
-    assert!(server_args(&config, false, true).is_err());
+    assert_eq!(server_args(&config, false, false, &none).unwrap(), classic);
+    assert_eq!(server_args(&config, true, false, &none).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--d2r"]);
+    assert_eq!(server_args(&config, true, true, &none).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--d2r", "--shared-stash"]);
+    assert!(server_args(&config, false, true, &none).is_err());
     config.data = "--shared-stash".into();
-    assert!(server_args(&config, false, false).is_err());
+    assert!(server_args(&config, false, false, &none).is_err());
     config.data = "legacy".into();
-    assert_eq!(server_args(&config, false, false).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "legacy"]);
-    assert!(server_args(&config, true, false).is_err());
+    assert_eq!(server_args(&config, false, false, &none).unwrap(), ["serve-control", "--data-dir", "C:/Game Data", "--data", "legacy"]);
+    assert!(server_args(&config, true, false, &none).is_err());
     config.data = "--d2r".into();
-    assert!(server_args(&config, false, false).is_err());
+    assert!(server_args(&config, false, false, &none).is_err());
     config.data = "d2r".into();
     config.data_dir = "--shared-stash".into();
-    assert!(server_args(&config, true, false).is_err());
+    assert!(server_args(&config, true, false, &none).is_err());
     config.data_dir = "--d2r".into();
-    assert!(server_args(&config, false, false).is_err());
+    assert!(server_args(&config, false, false, &none).is_err());
+}
+
+#[test]
+fn mod_flags_forward_to_embedded_server_only_when_configured() {
+    use crate::mods::ServerModArgs;
+    let config = ServerConfig {
+        exe: "d2-server.exe".into(),
+        data: "d2r".into(),
+        data_dir: "C:/Game Data".into(),
+        ready_timeout: Duration::from_secs(1),
+    };
+    assert_eq!(
+        server_args(&config, false, false, &ServerModArgs::None).unwrap(),
+        ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r"]
+    );
+    assert_eq!(
+        server_args(&config, false, false, &ServerModArgs::NoMods).unwrap(),
+        ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--no-mods"]
+    );
+    assert_eq!(
+        server_args(&config, true, true, &ServerModArgs::ModsDir("C:/D2 Mods".into())).unwrap(),
+        ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r", "--d2r", "--shared-stash", "--mods-dir", "C:/D2 Mods"]
+    );
+    assert!(server_args(&config, false, false, &ServerModArgs::ModsDir("".into())).is_err());
+    assert!(server_args(&config, false, false, &ServerModArgs::ModsDir("--no-mods".into())).is_err());
 }
 
 #[test]

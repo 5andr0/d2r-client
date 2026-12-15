@@ -58,9 +58,9 @@ GITHUB_HTTPS = f"https://github.com/{OWNER}/"
 # What each code repository builds against (manifest pins; d2r-client pins d2-proto once it uses it).
 CONSUMES = {
     "d2r-client": ("d2r-engine", "d2-proto", CASC_READER_REPO),
-    "d2r-es": ("d2r-engine", CASC_READER_REPO),
+    "d2r-es": ("d2r-engine", "d2-proto", CASC_READER_REPO),
     "d2-server": ("d2-proto",),
-    "d2r-engine": (CASC_READER_REPO,),
+    "d2r-engine": ("d2-proto", CASC_READER_REPO),
     "d2-proto": (),
     CASC_READER_REPO: (),
 }

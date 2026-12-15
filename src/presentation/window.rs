@@ -12940,7 +12940,7 @@ fn build_item_tooltip_lines<'a>(
             tables.shields.fill(&item.hover, viewer_class, &mut facts);
         }
     }
-    let mut lines = if d2r_mod::has_global_hooks() {
+    let mut lines = if d2_mod::has_global_hooks() {
         let mod_lookup = |key: &str| {
             let base = item_lookup(key);
             crate::mods::resolve_localized(key, crate::wire::strings::LANGUAGE, base.as_deref())
@@ -12962,7 +12962,7 @@ fn build_item_tooltip_lines<'a>(
     if item.hover.identified == Some(true) && let Some(set) = item.hover.set_membership.as_ref() {
         lines.extend(set_roster_lines(set, ui_strings));
     }
-    if d2r_mod::has_global_hooks() {
+    if d2_mod::has_global_hooks() {
         let item_code = item
             .hover
             .base_code

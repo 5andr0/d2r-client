@@ -30,13 +30,14 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["std", "park
 [dependencies]
 # d2-proto: the client direction only (C->S encoders, S->C decoders). The server direction (S->C encoders, C->S
 # decoders, `d2gs_send`) is for tests only, through [dev-dependencies]; the release exe never carries it.
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964", default-features = false, features = ["client"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964", default-features = false, features = ["client"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14", default-features = false, features = ["client"] }
 # gambling prices: the 1.14d gameplay values of the item tables (the legacy server prices by them)
-d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964" }
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964" }
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964" }
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
 d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec" }
 d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec" }
 d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec", features = ["device"] }
@@ -44,7 +45,6 @@ d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b23585
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
 d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec", features = ["gpu", "device"] }
 d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec" } # The client module root (Bestiary catalogue)
-d2r-mod = { git = "https://github.com/5andr0/d2r-engine", rev = "2ec431f369b2358539a53577975282afc56a81ec" } # Modular mod system (data patches, wasmi Wasm runtime, Rust plugins)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
@@ -71,8 +71,8 @@ rusty_alloc = { version = "=2.7.0", optional = true }
 
 [dev-dependencies]
 # tests: both directions (round trips, S->C test frames) and the recorded frame fixtures
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964", features = ["client", "server"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "399e4063f0343a1ce9fdc9482d5402b55c861964", features = ["client", "server", "fixtures"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14", features = ["client", "server", "fixtures"] }
 # The crate under rusty_alloc-api (already in the graph, same version and patch), for the allocator tests
 # that look at its heap registry (`rusty_alloc::init`): a heap left behind by an ended thread stays registered.
 rusty_alloc = "=2.7.0"

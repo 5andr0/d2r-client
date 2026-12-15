@@ -1,7 +1,7 @@
 //! Client persistence and UI adapter for the modular mod manager panel.
 //!
 //! Persists per-mod enable/disable overrides atomically to `<mods_dir>/mods-state.json`,
-//! respects `--no-mods`, translates live [`d2r_mod::ModManager`] state and [`d2r_mod::PatchLog`]
+//! respects `--no-mods`, translates live [`d2_mod::ModManager`] state and [`d2_mod::PatchLog`]
 //! provenance into [`d2r_ui::mods_panel::ModsPanelData`], and wires live toggle/reload actions
 //! through [`crate::mods`].
 
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use d2r_mod::{ModManager, ModManifest, ModSource, PatchConflictKind};
+use d2_mod::{ModManager, ModManifest, ModSource, PatchConflictKind};
 use d2r_ui::mods_panel::{
     ModEntryStatus, ModEntryView, ModKindFlags, ModsKey, ModsPanel, ModsPanelAction, ModsPanelData,
     PatchOverlapEntry, PatchOverlapKind,
@@ -270,7 +270,7 @@ pub fn build_panel_data_for(
     // Collect runtime active ranks and statuses.
     let mut active_rank: HashMap<String, usize> = HashMap::new();
     let mut active_ids: BTreeSet<String> = BTreeSet::new();
-    let mut runtime_statuses: HashMap<String, d2r_mod::ModStatus> = HashMap::new();
+    let mut runtime_statuses: HashMap<String, d2_mod::ModStatus> = HashMap::new();
     let mut patch_overlaps = Vec::new();
 
     if let Some(mgr) = manager {
@@ -934,7 +934,7 @@ dependencies = ["nonexistent-core"]
         .unwrap();
 
         // Load mod-a and mod-b in an isolated manager and execute a TSV hook pass to populate PatchLog.
-        let hooks = Arc::new(d2r_mod::HookRegistry::new());
+        let hooks = Arc::new(d2_mod::HookRegistry::new());
         let mut manager = ModManager::new(hooks);
         let m_a = ModManifest::load_from_file(&dir.join("mod-a/mod.toml")).unwrap();
         let m_b = ModManifest::load_from_file(&dir.join("mod-b/mod.toml")).unwrap();
