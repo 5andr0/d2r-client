@@ -499,21 +499,15 @@ impl NpcMenuPresenter {
     }
 
     /// Whether dismissing the last type-0 speech line should reopen the NPC menu instead of closing the interaction.
-    /// Retail D2R reopens the NPC menu after an NPC's first-meeting introduction speech (e.g. Warriv, Kashya) and
-    /// closes the interaction without showing the menu after quest speech (e.g. Akara's Den of Evil).
+    /// Always reopens the NPC talk menu after speech whenever the NPC has menu rows.
     fn reopen_menu_after_speech(&self, view: Option<&NpcMenuView>) -> bool {
         let Some(v) = view else { return false };
-        if v.rows.is_empty() && v.respec_at.is_none() {
-            return false;
-        }
-        !self.quest_finished.is_empty()
-            && self.quest_finished.iter().all(|l| is_npc_intro_speech(v.class, l.text))
+        (!v.rows.is_empty() || v.respec_at.is_some()) && !self.quest_finished.is_empty()
     }
 
     /// A mouse click (inside or outside the subtitle panel) dismisses the held type-0 speech line (the click is
-    /// consumed). Returns true when the next frame will show another line. After the last line:
-    /// - an NPC's first-meeting introduction speech keeps the interaction open so the NPC menu shows next;
-    /// - a quest speech (or an NPC with no menu rows) cancels the interaction (client 0x30) without showing the menu.
+    /// consumed). Returns true when the next frame will show another line. After the last line, keeps the
+    /// interaction open so the NPC talk menu appears next (cancelling via client 0x30 only if the NPC has no rows).
     pub fn advance_quest(&mut self, view: Option<&NpcMenuView>) -> bool {
         match self.put_away_quest(true) {
             Some(true) => true,
@@ -530,9 +524,9 @@ impl NpcMenuPresenter {
     }
 
     /// Esc or Clear Screen while a type-0 speech line is shown: puts the line away and advances to any remaining line.
-    /// After the last line, reopens the NPC menu for an NPC's first-meeting introduction speech (e.g. Warriv, Kashya)
-    /// and cancels the interaction without showing the menu for quest speech (e.g. Akara's Den of Evil) or an NPC
-    /// with no menu rows. Returns true when the key was taken (a line was shown); the caller then closes nothing else.
+    /// After the last line, keeps the interaction open so the NPC talk menu appears next (cancelling via client 0x30
+    /// only if the NPC has no menu rows). Returns true when the key was taken (a line was shown); the caller then
+    /// closes nothing else.
     pub fn skip_quest_by_key(&mut self, view: Option<&NpcMenuView>) -> bool {
         if !self.quest_shown() {
             return false;
@@ -1024,29 +1018,6 @@ fn same_text(a: &QuestLine, b: &QuestLine) -> bool {
     a.actor == b.actor && a.opened == b.opened && a.text == b.text
 }
 
-/// Whether `string_id` is a first-meeting introduction line of town NPC `class` (as opposed to a quest
-/// assignment, update or reward speech). Side/quest-only NPCs (flag 0 in `NPC_MENUS`) and NPCs without
-/// a Talk row never reopen a town menu after speech.
-fn is_npc_intro_speech(class: u16, string_id: u16) -> bool {
-    let has_town_talk = d2_gs::npc_menu::NPC_MENUS
-        .iter()
-        .find(|&&(c, _, _)| c == class)
-        .is_some_and(|&(_, entries, flag)| flag != 0 && entries.contains(&MenuEntry::Talk));
-    if !has_town_talk {
-        return false;
-    }
-    let matches_record = |record: &d2_gs::npc_menu::talk::TalkRecord| -> bool {
-        if !record.introduction {
-            return false;
-        }
-        let intro_prefix = record.lines.iter().take_while(|l| l.key.contains("Intro"));
-        let class_intro = record.class_intro.and_then(|(_, idx)| record.lines.get(usize::from(idx)));
-        intro_prefix.chain(class_intro).any(|l| l.string == string_id)
-    };
-    d2_gs::npc_menu::talk::talk_of_all_acts(class).is_some_and(matches_record)
-        || d2_gs::npc_menu::talk::talk_of(class).is_some_and(matches_record)
-}
-
 #[cfg(test)]
 mod tests {
     //! AUTHORED views, strings and candidates (no game data): the requests the menu hands to the game state owner.
@@ -1226,7 +1197,7 @@ mod tests {
         };
 
         // 1. Akara initial quest speech (Sorceress pair [12, 64] and non-Sorceress pair [64, 11]):
-        //    Esc advances line 1 -> line 2, then closes without showing the NPC menu.
+        //    Esc advances line 1 -> line 2, then reopens the NPC talk menu.
         for (opened, pair) in [(7, [12u16, 64]), (8, [64, 11])] {
             let view = akara(opened);
             let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
@@ -1238,13 +1209,13 @@ mod tests {
             assert!(p.skip_quest_by_key(Some(&view)), "first line put away");
             assert!(p.is_open() && p.take_requests().is_empty() && p.take_cancels().is_empty());
             assert_eq!(p.current_quest_for_test(&[(line(2, pair[0]), false), (line(2, pair[1]), false)]), Some(line(2, pair[1])));
-            assert!(p.skip_quest_by_key(Some(&view)), "last line of quest speech closes without menu");
+            assert!(p.skip_quest_by_key(Some(&view)), "last line reopens talk menu");
             p.follow(Some(&view));
-            assert!(!p.is_open() && !p.quest_shown(), "Akara quest speech must close without reopening menu");
-            assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+            assert!(p.is_open() && !p.quest_shown(), "Akara speech must reopen talk menu");
+            assert!(p.take_requests().is_empty() && p.take_cancels().is_empty());
         }
 
-        // 2. Akara quest-only speech (Den of Evil 64 / Den reward 76): outside click & Esc both close without menu.
+        // 2. Akara quest speech (Den of Evil 64 / Den reward 76): outside click & Esc both reopen talk menu.
         for (opened, text, by_key) in [(9, 64u16, true), (10, 64, false), (11, 76, true), (12, 76, false)] {
             let view = akara(opened);
             let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
@@ -1258,8 +1229,8 @@ mod tests {
                 assert!(!p.advance_quest(Some(&view)));
             }
             p.follow(Some(&view));
-            assert!(!p.is_open() && !p.quest_shown(), "quest text {text} (by_key={by_key}) must close without menu");
-            assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+            assert!(p.is_open() && !p.quest_shown(), "quest text {text} (by_key={by_key}) must reopen menu");
+            assert!(p.take_requests().is_empty() && p.take_cancels().is_empty());
         }
 
         // 3. Warriv (155: 0/1) & Kashya (150: 24/25) first-meeting intros:
@@ -1308,41 +1279,6 @@ mod tests {
         assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
         p.follow(Some(&bare));
         assert!(!p.is_open());
-    }
-
-    #[test]
-    fn intro_speech_classifier_distinguishes_town_intros_from_quests_and_gossip() {
-        // Act I-V town NPC first-meeting intros
-        for (class, text) in [
-            (155, 0), (155, 1),         // Warriv Act I
-            (148, 11), (148, 12),       // Akara
-            (150, 24), (150, 25),       // Kashya
-            (154, 36), (154, 37),       // Charsi
-            (147, 45), (147, 46),       // Gheed
-            (175, 215), (176, 221),     // Warriv Act II, Atma
-            (201, 253), (253, 465),     // Jerhyn, Hratli
-            (367, 664),                 // Tyrael Act IV
-            (513, 20037), (513, 20038), (513, 20039), // Malah dual class intros
-            (514, 20053), (514, 20054), (514, 20055), // Nihlathak dual class intros
-            (515, 20065), (515, 20066), (515, 20067), // Qual-Kehk dual class intros
-        ] {
-            assert!(is_npc_intro_speech(class, text), "expected intro for class {class} text {text}");
-        }
-        // Quest speeches, gossip lines, non-talk NPCs, and side/quest-only NPCs
-        for (class, text) in [
-            (148, 64), (148, 76),       // Akara Den of Evil init & reward
-            (148, 13),                  // Akara gossip
-            (155, 2),                   // Warriv gossip
-            (150, 26),                  // Kashya gossip
-            (150, 2400),                // arbitrary quest string id
-            (146, 54),                  // Tristram Cain (side NPC)
-            (257, 263),                 // Halbu (no Talk row)
-            (405, 664),                 // Jamella (no Talk row)
-            (527, 20014),               // iced Anya (side NPC)
-            (537, 20014),               // Ancient statue (side NPC)
-        ] {
-            assert!(!is_npc_intro_speech(class, text), "expected non-intro for class {class} text {text}");
-        }
     }
 
     #[test]
