@@ -98,8 +98,8 @@ SERVER_NOTICES = {
     "notices/d2-server/NOTICE.md": "3e91f97b4ab299aef142240d8eabcdafad727b42daf22e08dfac09d18e5ea9e4",
     "notices/d2-proto/NOTICE.md": "6cd79cd289b2347b374aebae55046228133ab519cf40cb4d25cd9cd7ac69cd3b",
     "notices/casc-reader-rs/NOTICE.md": "1d71464e2db2f82225aca92cbc32824a596e195564d3c816894d046b56527409",
-    "crates.txt": "823b18940e8b43b41fd739912aacb0578127609348c4697cad8486935fdd55fc",
-    "crate-licences.txt": "0ca20e2123e1b3773284c9408623e6c6b0c8e12001b3f32eafc9c0cc2fcb1843",
+    "crates.txt": "7901e13cc9dce18a607de51f5d23f56bb297e29d5fd74446fb261190cac82582",
+    "crate-licences.txt": "ce0f6c55253d263de8f7cb7fd151da3563f568c0c034990d0a8d589372f8b3fe",
 }
 
 
