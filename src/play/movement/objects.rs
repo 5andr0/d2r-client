@@ -151,8 +151,13 @@ impl ServerObjects {
 
     fn blocks(rows: &ObjectRows, o: &Object, now: u64) -> bool {
         let Some((row, operate)) = rows.row(o.record) else { return false };
-        let opened = o.mode == MODE_OPERATING && !row.is_door && operate.opens && o.opens_at.is_some_and(|at| now >= at);
+        let opened = o.mode == MODE_OPERATING && operate.opens && o.opens_at.is_some_and(|at| now >= at);
         row.blocks_in_mode(usize::from(if opened { MODE_OPENED } else { o.mode }))
+    }
+
+    fn opens_at(rows: &ObjectRows, record: u16, mode: u8, now: u64) -> Option<u64> {
+        let (_, op) = rows.row(record)?;
+        (mode == MODE_OPERATING && op.opens).then(|| now + (op.frames + 1) * FRAME_MS)
     }
 
     /// 0x51 assignments, 0x0E modes, removals and a new act or an unload.
@@ -169,7 +174,8 @@ impl ServerObjects {
             }
             WorldEvent::Object(a) => {
                 let Some(rows) = self.rows() else { return };
-                let mut o = Object { record: a.class, at: [a.position.x, a.position.y], mode: a.mode, opens_at: None, blocks: false };
+                let opens_at = Self::opens_at(&rows, a.class, a.mode, now);
+                let mut o = Object { record: a.class, at: [a.position.x, a.position.y], mode: a.mode, opens_at, blocks: false };
                 o.blocks = Self::blocks(&rows, &o, now);
                 if self.objects.insert(a.guid, o) != Some(o) {
                     self.revision += 1;
@@ -180,7 +186,7 @@ impl ServerObjects {
                 let Some(o) = self.objects.get_mut(unit_id) else { return };
                 let Ok(mode) = u8::try_from(*anim_mode) else { return };
                 o.mode = mode;
-                o.opens_at = (mode == MODE_OPERATING).then(|| now + (rows.row(o.record).map_or(0, |(_, op)| op.frames) + 1) * FRAME_MS);
+                o.opens_at = Self::opens_at(&rows, o.record, mode, now);
                 let blocks = Self::blocks(&rows, o, now);
                 if blocks != o.blocks {
                     eprintln!("move: object {unit_id} record {} at {:?} mode {mode}: {}", o.record, o.at, if blocks { "blocks" } else { "free" });
@@ -209,7 +215,7 @@ impl ServerObjects {
             }
             let blocks = Self::blocks(&rows, o, now);
             // the end is applied once: the mode 2 answer stays
-            if rows.row(o.record).is_some_and(|(row, op)| op.opens && !row.is_door) {
+            if rows.row(o.record).is_some_and(|(_, op)| op.opens) {
                 o.mode = MODE_OPENED;
             }
             o.opens_at = None;
@@ -412,5 +418,48 @@ mod tests {
         let walled = crate::play::movement::tests::planner(|x, y| (x, y) == (5000, 5005));
         s.observe(&state(3, 2), 200);
         assert!(!open(&s.planner(Some(walled), 200).unwrap(), [5000, 5005]));
+    }
+
+    /// Doors with HasCollision1 = 1 (such as Act I wooden doors and Act II tomb doors) that enter
+    /// mode 1 (operating) via 0x0E or stream in mode 1 via 0x51 must transition to mode 2 and free
+    /// their collision after FrameCnt1 + 1 frames instead of remaining permanently blocked.
+    #[test]
+    fn an_operating_door_or_streamed_operating_object_frees_after_its_frames() {
+        let head = "Class\tName\tSizeX\tSizeY\tHasCollision0\tHasCollision1\tHasCollision2\tHasCollision3\tHasCollision4\tHasCollision5\tHasCollision6\tHasCollision7\tIsDoor\tBlocksVis\tBlockMissile\tSubClass\tMode2\tFrameCnt1";
+        let text = [
+            head,
+            "tomb_door\tDoor\t1\t3\t1\t1\t0\t1\t0\t0\t0\t0\t1\t1\t1\t0\t1\t8",
+            "gate\tGate\t3\t3\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t1\t4",
+        ]
+        .join("\r\n");
+        let rows = ObjectRows::parse(text.as_bytes()).unwrap();
+        let base = base();
+        let mut s = ServerObjects::with_rows(rows);
+
+        // Door starts closed (mode 0), then receives 0x0E mode 1 (operating).
+        s.observe(&assign(11, 0, 0, [5000, 5005]), 0);
+        assert!(!open(&s.planner(Some(base.clone()), 0).unwrap(), [5000, 5005]));
+        s.observe(&state(11, 1), 1_000);
+        assert!(!open(&s.planner(Some(base.clone()), 1_000 + 8 * 40).unwrap(), [5000, 5005]), "still opening at FrameCnt1");
+        assert!(open(&s.planner(Some(base.clone()), 1_000 + 9 * 40).unwrap(), [5000, 5005]), "freed after FrameCnt1 + 1 frames");
+
+        // Closing cancels any pending opening timer and blocks immediately.
+        s.observe(&state(11, 0), 2_000);
+        assert!(!open(&s.planner(Some(base.clone()), 2_000).unwrap(), [5000, 5005]));
+        s.observe(&state(11, 1), 2_100);
+        s.observe(&state(11, 0), 2_140);
+        assert!(!open(&s.planner(Some(base.clone()), 5_000).unwrap(), [5000, 5005]), "re-closed door stays blocked");
+
+        // Explicit 0x0E mode 2 frees a door immediately without waiting for FrameCnt1.
+        s.observe(&state(11, 2), 5_100);
+        assert!(open(&s.planner(Some(base.clone()), 5_100).unwrap(), [5000, 5005]));
+
+        // A door or operated gate streamed via 0x51 already in mode 1 opens after FrameCnt1 + 1 frames.
+        s.observe(&assign(12, 0, 1, [5010, 5005]), 6_000);
+        s.observe(&assign(13, 1, 1, [5020, 5005]), 6_000);
+        assert!(!open(&s.planner(Some(base.clone()), 6_000 + 4 * 40).unwrap(), [5020, 5005]));
+        assert!(open(&s.planner(Some(base.clone()), 6_000 + 5 * 40).unwrap(), [5020, 5005]), "streamed operating gate freed");
+        assert!(!open(&s.planner(Some(base.clone()), 6_000 + 8 * 40).unwrap(), [5010, 5005]));
+        assert!(open(&s.planner(Some(base.clone()), 6_000 + 9 * 40).unwrap(), [5010, 5005]), "streamed operating door freed");
     }
 }

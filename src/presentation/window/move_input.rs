@@ -685,19 +685,32 @@ impl MoveInput {
     /// clear or promote a later offer. A completed route cannot seed another successor.
     pub fn finish_ground_write(&mut self, offer: GroundRouteOffer, result: GroundWriteResult) {
         if let Some(state) = &mut self.ground_route && !state.written && state.offer == offer {
-            if matches!(result, GroundWriteResult::Written { end, run } if (end, run) == (offer.end, offer.run)) {
-                state.written = true;
-                self.denied_streak = 0;
-            } else {
-                self.ground_route = None;
-                // Nothing was written, so nothing may deduplicate against it.
-                // A write to another end (Play's range policy) is a write: the cadence goes on.
-                if keep_offer() && matches!(result, GroundWriteResult::Denied) && self.denied_streak < DENIED_RETRIES {
-                    self.denied_streak += 1;
-                    self.last_endpoint = None;
-                    self.last_attempt = None;
-                    if move_input_trace() {
-                        eprintln!("move: denied-retry ms={} streak={} leg={:?}", self.now_ms(), self.denied_streak, offer.leg);
+            match result {
+                GroundWriteResult::Written { end, run } if (end, run) == (offer.end, offer.run) => {
+                    state.written = true;
+                    self.denied_streak = 0;
+                }
+                GroundWriteResult::Written { end, run } => {
+                    // Play wrote a redirected or range-clamped endpoint (such as a doorway
+                    // pass-through, corner slide, or room-reach clamp): keep cadence and
+                    // deduplicate against the actual written endpoint so held movement can
+                    // chain smoothly onto the full cursor target on the next cadence tick.
+                    self.ground_route = None;
+                    self.denied_streak = 0;
+                    if let Some((from, _, _)) = self.last_endpoint {
+                        self.last_endpoint = Some((from, end, run));
+                    }
+                }
+                GroundWriteResult::Denied => {
+                    self.ground_route = None;
+                    // Nothing was written, so nothing may deduplicate against it.
+                    if keep_offer() && self.denied_streak < DENIED_RETRIES {
+                        self.denied_streak += 1;
+                        self.last_endpoint = None;
+                        self.last_attempt = None;
+                        if move_input_trace() {
+                            eprintln!("move: denied-retry ms={} streak={} leg={:?}", self.now_ms(), self.denied_streak, offer.leg);
+                        }
                     }
                 }
             }
@@ -1694,5 +1707,85 @@ mod tests {
             assert_eq!(route_origin_with([fx, fz], true), Some(rounded));
             assert_eq!(route_origin_with([fx, fz], false), Some(Position { x: 21, y: 30 }));
         }
+    }
+
+    /// When Play redirects or clamps a held move (for example through a doorway choke or room-reach clamp),
+    /// `finish_ground_write` updates endpoint deduplication to the actual written target so held movement
+    /// continues seamlessly on the next cadence tick instead of stalling on `unchanged-endpoint`.
+    #[test]
+    fn redirected_or_clamped_ground_write_chains_seamlessly_during_hold() {
+        let keys = GameKeys::defaults();
+        let owner = GroundPress { edge: 3, player: 1, placement_epoch: 2, assignment: 4 };
+        let live = |pressed| GroundButtonFrame { live: Some(owner), pressed_edge: pressed };
+        let start = Position { x: 5022, y: 5032 };
+        let doorway_exit = Position { x: 5022, y: 5029 };
+        let goal = Position { x: 5020, y: 5024 };
+        let plan = |p: Position| Some(GroundEndpoint { end: p, reached: Some(true), detour: false });
+        let mut m = MoveInput::new(true);
+
+        let press = MoveFrame {
+            free_press: true,
+            left_down: true,
+            over_world: true,
+            cursor_ground: Some([5020., 5024.]),
+            focus: Some([5022., 5032.]),
+            ..Default::default()
+        };
+        let (action, offer) = m
+            .frame_with_ground_route(0, press, &keys, Some(start), live(Some(3)), plan)
+            .expect("initial press");
+        assert_eq!(action, Action::Move { target: goal, run: true });
+        let offer = offer.expect("ground offer");
+
+        // Play redirected the doorway-clipping ray onto the pass-through cell `(5022, 5029)`.
+        m.finish_ground_write(offer, GroundWriteResult::Written { end: doorway_exit, run: true });
+
+        // After RESEND_MS while still running through the doorway, the same cursor target must
+        // commit cleanly instead of being deduplicated against the un-redirected `offer.end`.
+        let held = MoveFrame {
+            free_press: false,
+            moving: true,
+            focus: Some([5022., 5030.]),
+            ..press
+        };
+        let (next_action, _) = m
+            .frame_with_ground_route(RESEND_MS, held, &keys, Some(Position { x: 5022, y: 5030 }), live(None), plan)
+            .expect("held move continues to full cursor target past doorway");
+        assert_eq!(next_action, Action::Move { target: goal, run: true });
+        assert_eq!(m.frame_reason, "move-selected");
+    }
+
+    /// Stamina exhaustion during a held run switches to walk at the next cadence tick and recovery
+    /// switches back to run without freezing held movement.
+    #[test]
+    fn held_move_transitions_cleanly_across_stamina_exhaustion_and_recovery() {
+        let keys = GameKeys::defaults();
+        let mut m = MoveInput::new(true);
+        let goal = Position { x: 5020, y: 5000 };
+        let press = MoveFrame {
+            free_press: true,
+            left_down: true,
+            over_world: true,
+            cursor_ground: Some([5020., 5000.]),
+            focus: Some([5000., 5000.]),
+            ..Default::default()
+        };
+        assert_eq!(m.frame(0, press, &keys), Some(Action::Move { target: goal, run: true }));
+
+        let exhausted = MoveFrame {
+            free_press: false,
+            moving: true,
+            no_stamina: true,
+            focus: Some([5004., 5000.]),
+            ..press
+        };
+        assert_eq!(m.frame(RESEND_MS, exhausted, &keys), Some(Action::Move { target: goal, run: false }));
+
+        let recovered = MoveFrame {
+            no_stamina: false,
+            focus: Some([5007., 5000.]),
+            ..exhausted
+        };
+        assert_eq!(m.frame(2 * RESEND_MS, recovered, &keys), Some(Action::Move { target: goal, run: true }));
     }
 }

@@ -769,6 +769,8 @@ struct Request {
     /// 0x95 / 0x96 during it re-anchors on the server's point and glides the difference out (module notes "Whirlwind
     /// travel", "Charge travel").
     spin: bool,
+    /// Effective base walk/run speed (subtiles/s) active when this segment was anchored; 0 when unset or skill travel.
+    base_speed: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1512,6 +1514,15 @@ impl MovementLane {
         self.stats = stats;
     }
 
+    /// Update stamina and movement stats and immediately re-anchor any active walk/run segment at `now`
+    /// so speed transitions (such as stamina exhaustion or chill) continue smoothly without snapping.
+    pub fn set_body_at(&mut self, stamina_zero: bool, stats: locomotion::SpeedStats, now: u64) {
+        self.stamina_zero = stamina_zero;
+        self.stats = stats;
+        self.refresh_travel_speed(now);
+        self.refresh_finishing_gait(now);
+    }
+
     /// The speed stats of the other player units (`others::OthersTracker::set_item_speeds`); `speed(unit id, class)`
     /// are the unit's item and state stat totals and weapon speed (`others::unit_speed`), `revisions` the items
     /// and the other units' states revisions.
@@ -1622,7 +1633,8 @@ impl MovementLane {
             self.request = None;
         } else {
             self.live_stop_cell = None;
-            self.request = Some(Request { from, start, target, run, sent_ms: carried.unwrap_or(now), path, confirmed: nil && carried.is_none(), written_point: None, route, leap: false, speed: 0., spin: false });
+            let base_speed = self.speed(run).unwrap_or(0.);
+            self.request = Some(Request { from, start, target, run, sent_ms: carried.unwrap_or(now), path, confirmed: nil && carried.is_none(), written_point: None, route, leap: false, speed: 0., spin: false, base_speed });
         }
         self.sent_moves += 1;
         self.counted_request(now);
@@ -1653,7 +1665,7 @@ impl MovementLane {
         self.anchor = Some((point(from), now));
         self.display_confirmed_ground = false;
         self.trace_replaced_point(now, RequestPath::Unit, None);
-        self.request = Some(Request { from, start: point(from), target: from, run, sent_ms: now, path: RequestPath::Unit, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false });
+        self.request = Some(Request { from, start: point(from), target: from, run, sent_ms: now, path: RequestPath::Unit, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0. });
         self.sent_moves += 1;
         self.counted_request(now);
         Ok(if run { MoveCommand::RunToUnit { unit_type, unit_id } } else { MoveCommand::WalkToUnit { unit_type, unit_id } })
@@ -1942,9 +1954,10 @@ impl MovementLane {
         self.unit_walk_expiry = false;
         self.live_stop_cell = None;
         // nothing is sent and nothing is awaited (`confirmed`)
+        let base_speed = self.speed(run).unwrap_or(0.);
         self.request = found.map(|(from, route)| Request {
             from, written_point: None, start: drawn, target, run, sent_ms: now,
-            path: RequestPath::Point, confirmed: true, route, leap: false, speed: 0., spin: false,
+            path: RequestPath::Point, confirmed: true, route, leap: false, speed: 0., spin: false, base_speed,
         });
         let how = if self.request.is_some() { "the hero walks there" } else { "no path from the drawn hero, it stands" };
         self.write_log(format!("move: classic {now} 0x0D walk order (message {message:#04x}) to {}: drawn {}, {how}", at_text(target), xy(Some(drawn))));
@@ -2074,13 +2087,13 @@ impl MovementLane {
     /// point the drawn hero stops on and the waypoints before it. `D2R_WALK_STEP_STOP=0` turns the stop off.
     fn server_route(&mut self, from: Position, start: [f32; 2], target: Position, run: bool, now: u64) -> (Position, Position, Via) {
         let velocity = if d2r_game::walk_step::walk_step_stop_on() { self.motion(true, run).map_or(0, |m| m.path_velocity) } else { 0 };
-        self.server_route_walk(from, start, target, WALK_PATH_MASK, WALK_PATH_MASK, velocity, now)
+        self.server_route_walk(from, start, target, WALK_PATH_MASK, WALK_PATH_MASK, velocity, true, now)
     }
 
     /// [`Self::server_route`] with the path's move-test mask ([`WALK_PATH_MASK`], [`WHIRLWIND_PATH_MASK`]). The other
     /// units ([`units`]) count for a mask with the unit presence bit.
     fn server_route_masked(&mut self, from: Position, start: [f32; 2], target: Position, mask: u16, now: u64) -> (Position, Via) {
-        let (_, end, via) = self.server_route_walk(from, start, target, mask, mask, 0, now);
+        let (_, end, via) = self.server_route_walk(from, start, target, mask, mask, 0, false, now);
         (end, via)
     }
 
@@ -2088,7 +2101,7 @@ impl MovementLane {
     /// the path's last point is the end). Returns the point to send, the drawn end and the waypoints before it.
     /// `step_mask` is the move-test mask of the steps along the path (a walk's own mask; [`WHIRLWIND_STEP_MASK`]).
     #[allow(clippy::too_many_arguments)]
-    fn server_route_walk(&mut self, from: Position, start: [f32; 2], target: Position, mask: u16, step_mask: u16, velocity: i32, now: u64) -> (Position, Position, Via) {
+    fn server_route_walk(&mut self, from: Position, start: [f32; 2], target: Position, mask: u16, step_mask: u16, velocity: i32, is_walk: bool, now: u64) -> (Position, Position, Via) {
         let Some(planner) = self.planner.as_ref() else { return (target, target, Via::default()) };
         let unit = self.unit_target;
         let mut units = if mask & UNIT_PRESENCE_BIT != 0 { self.units.presence_without(now, unit.and_then(|u| u.presence)) } else { Vec::new() };
@@ -2133,25 +2146,57 @@ impl MovementLane {
                 }
             }
         }
-        // When a straight ray accepted by `ray_trace`
-        // clips a 1-subtile doorway jamb during `walk_step`, redirect the sent point to the pass-through cell
-        // across that doorway (verified clean with zero step stop) so both client and server walk through the doorway.
+        // When a path clips a doorway jamb during `walk_step` (1-cell or 2-cell doorway/passage/staircase),
+        // or stalls with zero progress (`stand == cell`) on an obstacle corner, redirect the sent point
+        // to a verified clean cell with zero step stop so both client and server clear the obstacle cleanly.
         if strict
             && unit.is_none()
+            && is_walk
             && doorway_choke_on()
             && let Some((p, Some(stop))) = &found
-            && p.route == d2r_game::path::PlayerRoute::Toward
             && let Some(closed) = stop.closed
         {
             let stand = stop.stand;
-            let cands = planner.doorway_choke_targets(cell, goal, closed, mask, &units);
+            let mut cands = planner.doorway_choke_targets(cell, goal, closed, mask, &units);
+            if cands.is_empty() {
+                cands = wide_doorway_choke_targets(planner, cell, goal, closed, mask, &units);
+            }
+            let from_doorway = !cands.is_empty();
+            if cands.is_empty() && stand == cell {
+                cands = corner_slide_targets(planner, cell, goal, closed, mask, &units);
+            }
             if let Some((cand, clean)) = cands.into_iter().filter(|&c| c != cell && c != stand).find_map(|cand| {
                 let res = run(cand)?;
-                (res.1.is_none() && res.0.points.last() == Some(&cand)).then_some((cand, res))
+                (res.1.is_none() && !res.0.points.is_empty() && res.0.points.last() == Some(&cand)).then_some((cand, res))
             }) {
-                self.doorway_chokes += 1;
+                if from_doorway {
+                    self.doorway_chokes += 1;
+                }
                 if move_trace_on() {
-                    eprintln!("move: trace {now} doorway choke: straight ray from {cell:?} to {goal:?} clipped jamb {closed:?} (stand {stand:?}); redirected through doorway to {cand:?}");
+                    let kind = if from_doorway { "doorway choke" } else { "corner slide" };
+                    eprintln!("move: trace {now} {kind}: {:?} path from {cell:?} to {goal:?} clipped {closed:?} (stand {stand:?}); redirected to {cand:?}", p.route);
+                }
+                sent = Some(cand);
+                found = Some(clean);
+            }
+        }
+        // When an ordinary walk/run to a distinct goal returned no path (`NoPath`), project a blocked
+        // target onto the nearest reachable walkable tile advancing toward the click, or use a verified
+        // corner leg around a blocking fence/tent/wall face.
+        if strict
+            && unit.is_none()
+            && is_walk
+            && cell != goal
+            && let Some((p, _)) = &found
+            && p.points.is_empty()
+        {
+            let cands = no_path_recovery_targets(planner, cell, goal, mask, &units);
+            if let Some((cand, clean)) = cands.into_iter().filter(|&c| c != cell).find_map(|cand| {
+                let res = run(cand)?;
+                (res.1.is_none() && !res.0.points.is_empty() && res.0.points.last() == Some(&cand)).then_some((cand, res))
+            }) {
+                if move_trace_on() {
+                    eprintln!("move: trace {now} obstacle recovery: no direct path from {cell:?} to {goal:?}; redirected to {cand:?}");
                 }
                 sent = Some(cand);
                 found = Some(clean);
@@ -2254,7 +2299,8 @@ impl MovementLane {
             self.anchor = Some((at, now));
         }
         self.ground.accepted = None;
-        self.request = Some(Request { start: at, run, sent_ms: now, route: Self::via_ahead(&r, at), ..r });
+        let base_speed = self.speed(run).unwrap_or(0.);
+        self.request = Some(Request { start: at, run, sent_ms: now, route: Self::via_ahead(&r, at), base_speed, ..r });
         Some(command)
     }
 
@@ -2284,6 +2330,17 @@ impl MovementLane {
         self.placement_epoch == epoch
     }
 
+    fn clear_stale_walk_state(&mut self) {
+        self.npc_walk = false;
+        self.unit_walk_expiry = false;
+        self.step_stop_request = false;
+        self.live_checked = None;
+        self.live_stop_cell = None;
+        self.planless = None;
+        self.replan = None;
+        self.pace = 1.;
+    }
+
     fn retire_placement(&mut self) {
         self.ground.retire_assignment();
         self.placement_epoch += 1;
@@ -2297,6 +2354,7 @@ impl MovementLane {
         self.unanswered_at = None;
         self.last_resync = None;
         self.last_request_ms = None;
+        self.clear_stale_walk_state();
     }
 
     /// After `ClientWorld::apply` (and the [`local_position`] override): the confirmed position of this pass.
@@ -2455,10 +2513,16 @@ impl MovementLane {
             // eMoveType 0 without a previous target: the 0x95 / 0x96 tolerance of the hero's mode
             LocalMessage::Update => {
                 if self.sync(server, now, None) == Sync::Blend {
-                    // The drawn hero moves onto the server point
+                    // The drawn hero moves onto the server point; end an already-arrived request so it
+                    // does not restart walking from the rebased server point.
                     self.confirmed = Some((server, now));
                     self.anchor = Some((point(server), now));
                     self.drift = None;
+                    if self.request.is_some_and(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(&r))) {
+                        self.ground.retire_assignment();
+                        self.request = None;
+                        self.clear_stale_walk_state();
+                    }
                 }
             }
             // eMoveType 1
@@ -2500,17 +2564,20 @@ impl MovementLane {
             self.request = None;
             self.drift = None;
             self.anchor = Some((drawn, now));
+            self.clear_stale_walk_state();
         }
         if message == LocalMessage::Neutral {
             self.ground.retire_assignment();
             self.drift = None;
             self.anchor = Some((drawn, now));
+            self.clear_stale_walk_state();
             let off = |own: f32, theirs: u16| (own.round() - f32::from(theirs)).abs() > NEUTRAL_WALK_SUBTILES;
+            let base_speed = self.speed(false).unwrap_or(0.);
             // HOST POLICY: the local walk is a straight line at the walk speed; nothing is sent and nothing is
             // awaited (`confirmed`: the server already stands there)
             self.request = (off(drawn[0], server.x) || off(drawn[1], server.y)).then_some(Request {
                 from: server, written_point: None, start: drawn, target: server, run: false, sent_ms: now,
-                path: RequestPath::Point, confirmed: true, route: Via::default(), leap: false, speed: 0., spin: false,
+                path: RequestPath::Point, confirmed: true, route: Via::default(), leap: false, speed: 0., spin: false, base_speed,
             });
         }
     }
@@ -2688,8 +2755,34 @@ impl MovementLane {
                             }
                         }
                     }
+                    let rtt = self.round_trip();
+                    // A tolerated 0x96 with target_offset [0, 0] arriving less than one RTT after an
+                    // unconfirmed point request was sent predates the server receiving that command;
+                    // do not let the previous leg's arrival kill the new move or snap backward.
+                    if !late
+                        && !r.confirmed
+                        && p != r.target
+                        && r.path == RequestPath::Point
+                        && !r.leap
+                        && !r.spin
+                        && sync == Sync::Keep
+                        && rtt > 0
+                        && now.saturating_sub(r.sent_ms) < rtt
+                        && matches!(event, WorldEvent::WalkVerified { target_offset: [0, 0], .. })
+                    {
+                        self.request = Some(r);
+                        self.anchor = anchor;
+                        self.verifies_tolerated += 1;
+                        if move_trace_on() {
+                            eprintln!(
+                                "move: trace {now} stale in-flight 0x96 server {} offset [0, 0] ({} ms < rtt {rtt} ms): keeping active request to {}",
+                                at_text(p), now.saturating_sub(r.sent_ms), at_text(r.target)
+                            );
+                        }
+                        return;
+                    }
                     r.confirmed = true;
-                    // gate-wsk 1210 (module note "Server stood short"): a travel 0x96 whose offset says the server's
+                    // Module note "Server stood short": a travel 0x96 whose offset says the server's
                     // path target is its own point: the server's hero stands short of the request
                     let stood = stood_short_on() && !late && p != r.target && r.path == RequestPath::Point && !r.leap && !r.spin
                         && matches!(event, WorldEvent::WalkVerified { target_offset: [0, 0], .. });
@@ -2698,8 +2791,12 @@ impl MovementLane {
                             at_text(p), at_text(r.target), xy(drawn_before)));
                     }
                     // End prediction on arrival, reassignment, a late verify or an early stop.
-                    let done = p == r.target || matches!(event, WorldEvent::Position { .. }) || late || stood;
+                    let is_reassign = matches!(event, WorldEvent::Position { .. });
+                    let done = p == r.target || is_reassign || late || stood;
                     self.request = (!done).then_some(r);
+                    if is_reassign {
+                        self.clear_stale_walk_state();
+                    }
                     if self.strict && tolerated && matches!(sync, Sync::Report(_)) && self.predict && r.path == RequestPath::Point {
                         // The report goes out, the drawn path stays
                         self.drift = None;
@@ -2808,6 +2905,8 @@ impl MovementLane {
                         self.sync_reported = None;
                         self.syncs_sent -= 1;
                     }
+                } else if matches!(event, WorldEvent::Position { .. }) {
+                    self.clear_stale_walk_state();
                 } else if sync == Sync::Blend && target_offset == Some([0, 0]) {
                     // A stopped walk verify outside tolerance has no active route to blend.
                     // Keep the new server anchor and retire any drift from the old stop.
@@ -2830,6 +2929,11 @@ impl MovementLane {
                 self.confirmed = Some((p, now));
                 self.anchor = Some((point(p), now));
                 self.drift = None;
+                if self.request.is_some_and(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(&r))) {
+                    self.ground.retire_assignment();
+                    self.request = None;
+                    self.clear_stale_walk_state();
+                }
             } else {
                 self.rebase(p, now);
             }
@@ -2965,7 +3069,13 @@ impl MovementLane {
 
     /// The request's ground speed: a skill travel's own speed, else its gait.
     fn request_speed(&self, r: &Request) -> Option<f32> {
-        if r.leap { Some(r.speed) } else { Some(self.speed(r.run)? * self.pace) }
+        if r.leap {
+            Some(r.speed)
+        } else if r.base_speed > 0. {
+            Some(r.base_speed * self.pace)
+        } else {
+            Some(self.speed(r.run)? * self.pace)
+        }
     }
 
     /// Predict a point Whirlwind (151) from `now` along the walk route to `target` in subtiles.
@@ -3010,11 +3120,11 @@ impl MovementLane {
         self.trace_replaced_point(now, RequestPath::Point, Some(target));
         // Stop drawn skill travel at the strict route's endpoint even when it falls short of the target.
         let velocity = if travel_step_stop_on() { velocity } else { 0 };
-        let (_, target, route) = self.server_route_walk(from, start, target, mask, step_mask, velocity, now);
+        let (_, target, route) = self.server_route_walk(from, start, target, mask, step_mask, velocity, false, now);
         if move_trace_on() {
             eprintln!("move: trace {now} {label}: server {} drawn {} to {} at {speed:.3} subtiles/s", at_text(from), xy(Some(start)), at_text(target));
         }
-        self.request = Some(Request { from, start, target, run: false, sent_ms: now, path: RequestPath::Point, confirmed: false, written_point: None, route, leap: true, speed: speed, spin: true });
+        self.request = Some(Request { from, start, target, run: false, sent_ms: now, path: RequestPath::Point, confirmed: false, written_point: None, route, leap: true, speed: speed, spin: true, base_speed: 0. });
         Ok(())
     }
 
@@ -3119,7 +3229,7 @@ impl MovementLane {
         if move_trace_on() {
             eprintln!("move: trace {now} leap: server {} drawn {} to {} lift at {lift}", at_text(from), xy(Some(start)), at_text(target));
         }
-        self.request = Some(Request { from, start, target, run: true, sent_ms: lift, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: true, speed: LEAP_SUBTILES_PER_SECOND, spin: false });
+        self.request = Some(Request { from, start, target, run: true, sent_ms: lift, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: true, speed: LEAP_SUBTILES_PER_SECOND, spin: false, base_speed: 0. });
         Ok(())
     }
 
@@ -3134,6 +3244,47 @@ impl MovementLane {
         };
         let path = PredictedPath { from, since_ms, to, speed: motion.subtiles_per_second, via, ..PredictedPath::default() };
         Some((path, motion))
+    }
+
+    /// Re-anchor an active walk/run path when stamina exhaustion/recovery or speed stats change
+    /// its effective travel speed so the drawn hero continues smoothly from its current point.
+    fn refresh_travel_speed(&mut self, now: u64) {
+        let Some(r) = self.request.filter(|r| r.path == RequestPath::Point && !r.leap && !r.spin) else {
+            return;
+        };
+        let Some(new_speed) = self.speed(r.run) else { return };
+        if r.base_speed <= 0. {
+            if let Some(req) = self.request.as_mut() {
+                req.base_speed = new_speed;
+            }
+            return;
+        }
+        if (r.base_speed - new_speed).abs() <= 1e-4 {
+            return;
+        }
+        if self.finishing_gait().is_some() {
+            if let Some(req) = self.request.as_mut() {
+                req.base_speed = new_speed;
+            }
+            return;
+        }
+        let end = point(r.target);
+        let at = self.stride_position(now);
+        let still_travelling = now < r.sent_ms.saturating_add(self.travel_ms(&r))
+            && at.is_some_and(|p| (p[0] - end[0]).hypot(p[1] - end[1]) > END_SLACK);
+        if still_travelling && let Some(at) = at {
+            self.anchor = Some((at, now));
+            self.drift = None;
+            self.request = Some(Request {
+                start: at,
+                sent_ms: now,
+                route: Self::via_ahead(&r, at),
+                base_speed: new_speed,
+                ..r
+            });
+        } else if let Some(req) = self.request.as_mut() {
+            req.base_speed = new_speed;
+        }
     }
 
     /// The tick receives the confirmed body state after a verify may have cached the outgoing gait.
@@ -3399,6 +3550,7 @@ impl MovementLane {
     /// Once per pass: the keepalive and the resync (module note).
     pub fn tick(&mut self, player: Option<u32>, now: u64) -> Outgoing {
         self.live_step_stop(now);
+        self.refresh_travel_speed(now);
         self.refresh_finishing_gait(now);
         let unanswered = self.sync_fallbacks;
         let resyncs = self.resyncs;
@@ -3468,6 +3620,8 @@ impl MovementLane {
                 }
                 self.ground.accepted = None;
                 self.request = None;
+                let npc_expiry = self.npc_walk || self.unit_walk_expiry;
+                self.clear_stale_walk_state();
                 if move_trace_on() {
                     let server = self.confirmed.map(|(p, _)| p).map_or("none".to_owned(), at_text);
                     if let Some(id) = r.written_point {
@@ -3476,7 +3630,7 @@ impl MovementLane {
                     eprintln!("move: trace {now} request expired: target {}, confirmed {}, server {server}, resting {}", at_text(r.target), r.confirmed, xy(self.resting()));
                 }
                 let quiet = self.last_resync.is_none_or(|t| now.saturating_sub(t) >= RESYNC_INTERVAL_MS);
-                if (self.npc_walk || self.unit_walk_expiry) && npc_walk_no_end_sync_on() {
+                if npc_expiry && npc_walk_no_end_sync_on() {
                     // A 0x5F can interrupt the server's 0x02 / 0x04 approach and cancel the interaction.
                     // Keep the drawn end and wait for the next server position.
                     if move_trace_on() {
@@ -3559,6 +3713,201 @@ impl MovementLane {
             arrived_after_ms,
         }
     }
+}
+
+fn planner_cell(planner: &d2r_game::click_path::WalkPlanner, a: [u16; 2]) -> d2r_game::path::Cell {
+    [(i64::from(a[0]) - planner.origin[0]) as i32, (i64::from(a[1]) - planner.origin[1]) as i32]
+}
+
+fn planner_act(planner: &d2r_game::click_path::WalkPlanner, c: d2r_game::path::Cell) -> Option<[u16; 2]> {
+    Some([
+        u16::try_from(i64::from(c[0]) + planner.origin[0]).ok()?,
+        u16::try_from(i64::from(c[1]) + planner.origin[1]).ok()?,
+    ])
+}
+
+fn unit_occupancy(planner: &d2r_game::click_path::WalkPlanner, units: &[([u16; 2], bool)]) -> d2r_game::path::Occupancy {
+    use d2r_game::path::{Occupancy, UnitSize, mask};
+    let mut presence = Occupancy::default();
+    for &(at, big) in units {
+        presence.add_unit(
+            planner_cell(planner, at),
+            if big { UnitSize::Small } else { UnitSize::None },
+            mask::NO_PATH,
+        );
+    }
+    presence
+}
+
+/// Detect a 2-subtile-wide doorway, staircase, or bridge neck whose jamb `closed` was clipped during
+/// `walk_step` and return pass-through cells across the passage toward `goal`.
+fn wide_doorway_choke_targets(
+    planner: &d2r_game::click_path::WalkPlanner,
+    from: [u16; 2],
+    goal: [u16; 2],
+    closed: [u16; 2],
+    move_mask: u16,
+    units: &[([u16; 2], bool)],
+) -> Vec<[u16; 2]> {
+    use d2r_game::path::{Cell, PLAYER_SIZE, WithUnits, blocked};
+    let presence = unit_occupancy(planner, units);
+    let grid = WithUnits { base: &*planner.grid, units: &presence, ignore: None };
+    let (fc, gc, cc) = (planner_cell(planner, from), planner_cell(planner, goal), planner_cell(planner, closed));
+    let open = |c: Cell| !blocked(&grid, c, PLAYER_SIZE, move_mask);
+    let mut out = Vec::new();
+    for [dx, dz] in [[-1, 0], [1, 0], [0, -1], [0, 1]] {
+        let c1 = [cc[0] + dx, cc[1] + dz];
+        let c2 = [c1[0] + dx, c1[1] + dz];
+        let opp = [c2[0] + dx, c2[1] + dz];
+        if !open(c1) || !open(c2) || open(opp) {
+            continue;
+        }
+        let passage = if dx != 0 { 1usize } else { 0usize };
+        let open_sides = |c: Cell| {
+            let mut m = c;
+            m[passage] -= 1;
+            let mut p = c;
+            p[passage] += 1;
+            open(m) && open(p)
+        };
+        if !open_sides(c1) || !open_sides(c2) {
+            continue;
+        }
+        let sgn = (gc[passage] - fc[passage]).signum();
+        if sgn == 0 || (gc[passage] - c1[passage]) * sgn <= 0 {
+            continue;
+        }
+        let mut far1 = c1;
+        far1[passage] += sgn;
+        let mut far2 = c2;
+        far2[passage] += sgn;
+        for cand in [far1, far2, c1, c2] {
+            if cand != fc && open(cand) && let Some(act) = planner_act(planner, cand) && !out.contains(&act) {
+                out.push(act);
+            }
+        }
+    }
+    out
+}
+
+/// Candidate slide targets around an obstacle corner when `walk_step` stalled with zero progress
+/// (`stand == from`) on `closed`. Prefers smooth forward-progressing cells closer to `goal`.
+fn corner_slide_targets(
+    planner: &d2r_game::click_path::WalkPlanner,
+    from: [u16; 2],
+    goal: [u16; 2],
+    closed: [u16; 2],
+    move_mask: u16,
+    units: &[([u16; 2], bool)],
+) -> Vec<[u16; 2]> {
+    use d2r_game::path::{Cell, PLAYER_SIZE, WithUnits, blocked};
+    let presence = unit_occupancy(planner, units);
+    let grid = WithUnits { base: &*planner.grid, units: &presence, ignore: None };
+    let (fc, gc, _cc) = (planner_cell(planner, from), planner_cell(planner, goal), planner_cell(planner, closed));
+    let (gdx, gdy) = (i64::from(gc[0] - fc[0]), i64::from(gc[1] - fc[1]));
+    let base_d2 = gdx * gdx + gdy * gdy;
+    let open = |c: Cell| !blocked(&grid, c, PLAYER_SIZE, move_mask);
+    let mut ranked: Vec<(bool, i64, i64, Cell)> = Vec::new();
+    for dy in -3..=3_i32 {
+        for dx in -3..=3_i32 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let c = [fc[0] + dx, fc[1] + dy];
+            if !open(c) {
+                continue;
+            }
+            let dot = i64::from(dx) * gdx + i64::from(dy) * gdy;
+            let lateral_clear = dot == 0
+                && dx.abs().max(dy.abs()) == 1
+                && open([c[0] + gdx.signum() as i32, c[1] + gdy.signum() as i32]);
+            if dot <= 0 && !lateral_clear {
+                continue;
+            }
+            let (rx, ry) = (i64::from(gc[0] - c[0]), i64::from(gc[1] - c[1]));
+            let d2 = rx * rx + ry * ry;
+            let cross = (i64::from(dx) * gdy - i64::from(dy) * gdx).abs();
+            ranked.push((d2 >= base_d2, d2, cross, c));
+        }
+    }
+    ranked.sort_unstable_by_key(|&(not_closer, d2, cross, _)| (not_closer, d2, cross));
+    let mut out = Vec::new();
+    for (_, _, _, c) in ranked.into_iter().take(16) {
+        if let Some(act) = planner_act(planner, c) && !out.contains(&act) {
+            out.push(act);
+        }
+    }
+    out
+}
+
+/// Recovery targets when `player_path` returned `NoPath` for `from != goal`:
+/// - When `goal` is blocked, project onto the nearest open walkable cell making strictly positive
+///   forward progress along `from -> goal` (prevents stalling when clicking/holding into fences,
+///   tents, staircase walls, or bridge railings without veering sideways on head-on wall clicks).
+/// - When `goal` is open on the far side of a wall face, try a verified corner leg around the wall.
+fn no_path_recovery_targets(
+    planner: &d2r_game::click_path::WalkPlanner,
+    from: [u16; 2],
+    goal: [u16; 2],
+    move_mask: u16,
+    units: &[([u16; 2], bool)],
+) -> Vec<[u16; 2]> {
+    use d2r_game::path::{Cell, PLAYER_ASTAR_RADIUS, PLAYER_SIZE, WithUnits, blocked};
+    let presence = unit_occupancy(planner, units);
+    let grid = WithUnits { base: &*planner.grid, units: &presence, ignore: None };
+    let (fc, gc) = (planner_cell(planner, from), planner_cell(planner, goal));
+    let (gdx, gdy) = (i64::from(gc[0] - fc[0]), i64::from(gc[1] - fc[1]));
+    let open = |c: Cell| !blocked(&grid, c, PLAYER_SIZE, move_mask);
+    let mut out = Vec::new();
+    if !open(gc) {
+        let mut ranked: Vec<(i64, i64, Cell)> = Vec::new();
+        let mut consider = |c: Cell| {
+            if c == fc || !open(c) {
+                return;
+            }
+            let (dx, dy) = (i64::from(c[0] - fc[0]), i64::from(c[1] - fc[1]));
+            let dot = dx * gdx + dy * gdy;
+            if dot <= 0 {
+                return;
+            }
+            let (rx, ry) = (i64::from(gc[0] - c[0]), i64::from(gc[1] - c[1]));
+            let d2 = rx * rx + ry * ry;
+            ranked.push((d2, -dot, c));
+        };
+        for dy in -6..=6_i32 {
+            for dx in -6..=6_i32 {
+                if dx * dx + dy * dy <= 36 {
+                    consider([gc[0] + dx, gc[1] + dy]);
+                }
+            }
+        }
+        for dy in -3..=3_i32 {
+            for dx in -3..=3_i32 {
+                if dx != 0 || dy != 0 {
+                    consider([fc[0] + dx, fc[1] + dy]);
+                }
+            }
+        }
+        ranked.sort_unstable_by_key(|&(d2, neg_dot, _)| (d2, neg_dot));
+        for (_, _, c) in ranked.into_iter().take(16) {
+            if let Some(act) = planner_act(planner, c) && !out.contains(&act) {
+                out.push(act);
+            }
+        }
+        return out;
+    }
+    let d2 = gdx * gdx + gdy * gdy;
+    let r2 = i64::from(PLAYER_ASTAR_RADIUS * PLAYER_ASTAR_RADIUS);
+    if d2 <= r2 {
+        if let Some((corner, _)) = d2r_game::click_path::wall_corner_leg(&grid, fc, gc)
+            && let Some(act) = planner_act(planner, corner)
+        {
+            out.push(act);
+        }
+    } else if let Some(leg) = planner.far_detour_leg(from, goal) {
+        out.push(leg);
+    }
+    out
 }
 
 /// The headless live check (`D2R_MOVE_SCRIPT`).
@@ -4007,7 +4356,7 @@ pub mod tests {
         let from = at(4327, 5760);
         verify(&mut l, from, 121_000);
         let req = |l: &mut MovementLane| {
-            l.request = Some(Request { from, start: point(from), target: at(4370, 5692), run: false, sent_ms: 121_508, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false });
+            l.request = Some(Request { from, start: point(from), target: at(4370, 5692), run: false, sent_ms: 121_508, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0. });
         };
         req(&mut l);
         l.npc_walk = true;
@@ -6645,5 +6994,207 @@ pub mod tests {
         verify(&mut l, target, t_late + 300);
         let drawn_final = l.predicted(t_late + 350).unwrap();
         assert_eq!(drawn_final, [4796.0, 5666.0]);
+    }
+
+    /// A 2-subtile-wide doorway, bridge neck, or staircase whose jamb is clipped by a straight ray
+    /// redirects cleanly to a verified pass-through cell across the passage with zero step stop.
+    #[test]
+    fn wide_doorway_or_staircase_jamb_clip_redirects_cleanly() {
+        // Horizontal wall at z = 5020 with a 4-raw-cell opening x = 5020..=5023 -> 2 player-walkable
+        // cells (5021, 5020) and (5022, 5020) flanked by blocked jambs (5020, 5020) and (5023, 5020).
+        // Ray (5021, 5022) -> (5019, 5014) has px=3, py=9 so ray_trace skips (5020, 5020) while
+        // walk_step clips jamb (5020, 5020) on frame 4.
+        let passage = planner(|x, y| y == 5020 && !(5020..=5023).contains(&x));
+        let mut l = MovementLane { strict: true, planner: Some(passage), ..lane() };
+        let from = at(5021, 5022);
+        let across = at(5019, 5014);
+        verify(&mut l, from, 0);
+        let cmd = l.request_move(across, true, Some(ME), Some(from), 100).unwrap();
+        let MoveCommand::Run(sent) = cmd else { panic!("expected run command, got {cmd:?}") };
+        assert_eq!((l.doorway_chokes, l.step_stops), (1, 0), "wide doorway redirect must clear jamb cleanly");
+        assert_eq!(sent, at(5021, 5019), "sent target passes cleanly across the 2-cell doorway");
+        assert_eq!(l.request.unwrap().target, sent);
+    }
+
+    /// Corner-slide recovery picks forward-progressing open cells around a blocking corner and
+    /// routes cleanly past a wall corner when direct `player_path` stalls (`NoPath` beyond A* radius).
+    #[test]
+    fn corner_slide_and_far_wall_corner_recovery_advance_past_obstacle() {
+        // Corner obstacle: fence along y == 5008 for x <= 5007 (closes (5007, 5009) and (5008, 5008)).
+        let fence = planner(|x, y| y == 5008 && x <= 5007);
+        let from = [5008u16, 5009];
+        let goal = [4988u16, 5007];
+        let slides = corner_slide_targets(&fence, from, goal, [5007, 5009], WALK_PATH_MASK, &[]);
+        assert!(!slides.is_empty(), "corner_slide_targets finds open slide cells past the fence corner");
+        assert!(slides.iter().all(|&c| fence.server_path(c, c).is_some()), "every slide candidate is open");
+        assert!(slides.iter().any(|&c| c[0] < from[0] && c[1] > from[1]), "slides around the south-west corner: {slides:?}");
+
+        // Standing on the corner at (5008, 5009) and clicking 20 subtiles past the fence (beyond 18-subtile A*):
+        // source player_path returns NoPath("no free step"), so recovery routes around the corner instead of stalling.
+        let mut l = MovementLane { strict: true, planner: Some(fence), ..lane() };
+        let start = at(from[0], from[1]);
+        verify(&mut l, start, 0);
+        let cmd = l.request_move(at(goal[0], goal[1]), true, Some(ME), Some(start), 100).unwrap();
+        let MoveCommand::Run(sent) = cmd else { panic!("expected run command, got {cmd:?}") };
+        assert_ne!(sent, start, "must route around fence corner instead of stalling");
+        assert_eq!(l.step_stops, 0);
+    }
+
+    /// Clicking or holding diagonally into a blocked camp fence/tent projects onto the nearest
+    /// reachable walkable tile advancing along the obstacle, whereas clicking strictly head-on into
+    /// an infinite flat wall does not veer sideways.
+    #[test]
+    fn blocked_fence_click_projects_diagonally_without_head_on_veer() {
+        // Solid fence along x <= 5000 (blocks x == 5001 for SMALL footprint). Hero stands at (5002, 5000).
+        let fence = planner(|x, _| x <= 5000);
+        let hero = at(5002, 5000);
+
+        // Angled click into the fence (5000, 5001): prepare_blocked_target hits hero -> projects south along fence.
+        let mut l = MovementLane { strict: true, planner: Some(fence.clone()), ..lane() };
+        verify(&mut l, hero, 0);
+        let cmd = l.request_move(at(5000, 5001), true, Some(ME), Some(hero), 100).unwrap();
+        let MoveCommand::Run(sent) = cmd else { panic!("expected run command, got {cmd:?}") };
+        assert_eq!(sent.x, 5002, "stays on open side of fence: {sent:?}");
+        assert!(sent.y > hero.y, "slides south along fence in click direction: {sent:?}");
+        assert_eq!(l.step_stops, 0);
+
+        // Head-on perpendicular click straight into the flat wall (4999, 5000): no sideways veer.
+        let mut head_on = MovementLane { strict: true, planner: Some(fence), ..lane() };
+        verify(&mut head_on, hero, 0);
+        let cmd = head_on.request_move(at(4999, 5000), true, Some(ME), Some(hero), 100).unwrap();
+        assert_eq!(cmd, MoveCommand::Run(hero), "head-on flat wall click stays put");
+    }
+
+    /// Clicking an open tile behind a finite camp fence while standing on the wall face (where
+    /// source Toward + 200-node A* return NoPath) takes a verified corner leg around the fence.
+    #[test]
+    fn wall_face_click_across_finite_fence_takes_corner_leg() {
+        // Matches the finite wall geometry: wall at x = 5012, y <= 5018; hero at wall face (5014, 5009).
+        let wall = planner(|x, y| x == 5012 && y <= 5018);
+        let face = at(5014, 5009);
+        let outside = at(5010, 5009);
+        let mut l = MovementLane { strict: true, planner: Some(wall), ..lane() };
+        verify(&mut l, face, 0);
+        let cmd = l.request_move(outside, true, Some(ME), Some(face), 100).unwrap();
+        let MoveCommand::Run(sent) = cmd else { panic!("expected run command, got {cmd:?}") };
+        assert_ne!(sent, face, "must route around fence end instead of stalling at wall face");
+        assert!(sent.y >= 5018, "corner leg clears the south end of the fence: {sent:?}");
+        assert_eq!(l.step_stops, 0);
+    }
+
+    /// Stamina exhaustion (Run -> Walk) and recovery (Walk -> Run) mid-travel re-anchor the active
+    /// path at the current drawn point with zero backward or forward position snap.
+    #[test]
+    fn stamina_exhaustion_and_recovery_mid_run_preserve_continuous_position() {
+        let mut l = MovementLane { strict: true, ..lane() };
+        let start = at(5000, 5000);
+        let target = at(5035, 5000);
+        verify(&mut l, start, 0);
+        l.request_move(target, true, Some(ME), Some(start), 0).unwrap();
+
+        // After 1000 ms of running at 14.0625 subtiles/s, hero is around x = 5014.06.
+        let before_exhaust = l.predicted(1000).unwrap();
+        assert!(before_exhaust[0] > 5013.5 && before_exhaust[0] < 5014.5, "{before_exhaust:?}");
+
+        // Stamina hits 0 at t = 1000 ms (either via set_body + tick or set_body_at): zero snap!
+        l.set_body(true, locomotion::SpeedStats::default());
+        l.tick(Some(ME), 1000);
+        let at_exhaust = l.predicted(1000).unwrap();
+        assert!(
+            (at_exhaust[0] - before_exhaust[0]).abs() < 1e-3 && (at_exhaust[1] - before_exhaust[1]).abs() < 1e-3,
+            "stamina exhaustion must not snap backward: {before_exhaust:?} -> {at_exhaust:?}"
+        );
+
+        // Next 1000 ms advances at walk speed (~9.375 subtiles/s), not run speed (~14.0625).
+        let after_walk = l.predicted(2000).unwrap();
+        let walked = after_walk[0] - at_exhaust[0];
+        assert!((walked - 9.375).abs() < 0.25, "expected ~9.375 walk advance, got {walked:.3}");
+
+        // Stamina recovers at t = 2000 ms: zero forward jump, then resumes run speed!
+        l.set_body_at(false, locomotion::SpeedStats::default(), 2000);
+        let at_recover = l.predicted(2000).unwrap();
+        assert!(
+            (at_recover[0] - after_walk[0]).abs() < 1e-3,
+            "stamina recovery must not jump forward: {after_walk:?} -> {at_recover:?}"
+        );
+        let after_run = l.predicted(2500).unwrap();
+        let ran = after_run[0] - at_recover[0];
+        assert!((ran - 14.0625 * 0.5).abs() < 0.25, "expected ~7.03 run advance, got {ran:.3}");
+    }
+
+    /// A stale in-flight `0x96` WalkVerified (`target_offset == [0, 0]`) from a previous leg arriving
+    /// less than one RTT after a brand-new held run was sent must not kill the new request or snap
+    /// the hero backward, while a genuine server stop arriving after >= 1 RTT still settles cleanly.
+    #[test]
+    fn stale_in_flight_zero_offset_verify_does_not_kill_new_held_move() {
+        let mut l = MovementLane { strict: true, classic: true, drift_correct: true, ..lane() };
+        l.heartbeat.last_round_trip_ms = Some(150);
+        let p0 = at(5000, 5000);
+        let p1 = at(5010, 5000);
+        let p2 = at(5025, 5000);
+        verify(&mut l, p0, 0);
+        l.request_move(p1, true, Some(ME), Some(p0), 0).unwrap();
+        let leg1_end = l.arrival_ms().unwrap();
+
+        // Drawn hero reaches p1 and held mouse immediately sends leg 2 (p1 -> p2).
+        l.request_move(p2, true, Some(ME), Some(p0), leg1_end).unwrap();
+        assert!(l.moving());
+
+        // 50 ms later (< 150 ms RTT), leg 1's arrival 0x96 at p1 with offset [0, 0] arrives.
+        let t_stale = leg1_end + 50;
+        let drawn_before = l.predicted(t_stale).unwrap();
+        let stale_verify = WorldEvent::WalkVerified { position: p1, stamina: 50, target_offset: [0, 0] };
+        l.observe(&stale_verify, Some(p1), Some(ME), t_stale);
+        assert!(l.moving(), "stale in-flight 0x96 from leg 1 must not kill leg 2");
+        assert!(!l.request.unwrap().confirmed, "stale 0x96 must not falsely mark leg 2 confirmed");
+        assert_eq!(l.predicted(t_stale), Some(drawn_before), "no backward snap on stale 0x96");
+        assert!(l.predicted(t_stale + 400).unwrap()[0] > drawn_before[0] + 4.0, "hero continues running leg 2");
+
+        // After >= RTT (e.g. 300 ms into leg 2), a genuine early server stop with [0, 0] still ends the run.
+        let t_stop = leg1_end + 300;
+        let stop_pos = at(5014, 5000);
+        let genuine_stop = WorldEvent::WalkVerified { position: stop_pos, stamina: 50, target_offset: [0, 0] };
+        l.observe(&genuine_stop, Some(stop_pos), Some(ME), t_stop);
+        assert!(!l.moving(), "genuine early server stop after >= RTT must end the request");
+    }
+
+    /// A local `S2C 0x15` reassign cleanly clears stale walk/NPC/pace/step-stop state, and a late
+    /// disagreeing `0x95` Vitals / `0x16` UnitUpdates ends an already-arrived request instead of
+    /// restarting a zombie walk from the server point back to the stale target.
+    #[test]
+    fn server_reassign_and_late_vitals_disagreement_clear_stale_walk_state_without_oscillation() {
+        let mut l = MovementLane { strict: true, sync_blend: true, ..lane() };
+        l.set_plan_collision(Some(planner(|_, _| false)), 0);
+        let start = at(5000, 5000);
+        let target = at(5020, 5000);
+        verify(&mut l, start, 0);
+
+        // Start an NPC unit walk so npc_walk & unit_walk_expiry are armed, then simulate a 0x15 reassign.
+        let npc = UnitTarget { presence: Some(99), at: at(5015, 5000), size: 2, own: None };
+        l.request_unit_walk(super::super::approach_core::UNIT_MONSTER, 99, npc, at(5015, 5000), true, Some(ME), Some(start), 100).unwrap();
+        assert!(l.approaching_npc());
+        l.pace = 0.88;
+        l.step_stop_request = true;
+        let reassigned = at(5004, 5000);
+        l.observe(&WorldEvent::Position { unit_type: 0, id: ME, position: reassigned }, Some(reassigned), Some(ME), 200);
+        assert!(!l.moving());
+        assert!(!l.approaching_npc(), "0x15 reassign must clear stale npc_walk flag");
+        assert!(!l.step_stop_request, "0x15 reassign must clear stale step_stop_request");
+        assert_eq!(l.pace, 1.0, "0x15 reassign must reset pace to 1.0");
+        assert_eq!(l.predicted(200), Some(point(reassigned)));
+
+        // Start a walk that finishes locally at arrival, then receives a late disagreeing 0x95 Vitals.
+        l.request_move(target, true, Some(ME), Some(reassigned), 300).unwrap();
+        let late = l.arrival_ms().unwrap() + 100;
+        let server_behind = at(5010, 5000);
+        l.observe(
+            &WorldEvent::Vitals { life: 50, mana: 20, stamina: 50, position: server_behind },
+            Some(server_behind),
+            Some(ME),
+            late,
+        );
+        assert!(!l.moving(), "late disagreeing 0x95 must end the finished request instead of restarting it");
+        assert_eq!(l.predicted(late), Some(point(server_behind)));
+        assert_eq!(l.predicted(late + 500), Some(point(server_behind)), "no zombie walk oscillating back toward old target");
     }
 }
