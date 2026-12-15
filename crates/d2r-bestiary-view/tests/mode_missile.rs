@@ -10,7 +10,7 @@
 use d2r_bestiary_view::bestiary_view::mode_missile_seam as seam;
 
 /// The families of `bestiary_mode_missile` with their mode, rig and missile column.
-const FAMILIES: [(&str, usize, &str, &str); 13] = [
+const FAMILIES: [(&str, usize, &str, &str); 14] = [
     ("Corrupt archer arrow", 5, "A1", "cr_archer1"),
     ("Skeleton archer arrow", 9, "A1", "sk_archer1"),
     ("Skeleton archer ice arrow", 2, "A1", "sk_archer1"),
@@ -24,6 +24,7 @@ const FAMILIES: [(&str, usize, &str, &str); 13] = [
     ("Quill rat spike", 8, "A2", "quillrat1"),
     ("Afflicted lightning", 10, "A2", "bighead1"),
     ("Hollow One breath", 9, "A2", "unraveler1"),
+    ("Water Watcher goo", 3, "A1", "tentaclehead1"),
 ];
 
 #[test]
@@ -51,8 +52,10 @@ fn mode_missile_entries_and_activity_choice() {
     assert_eq!(seam::mode_choice("quillrat7", "A2").map(|e| e.rig), Some("quillrat1".into()));
     assert_eq!(seam::mode_choice("quillrat7", "A1"), None);
     assert_eq!(seam::mode_choice("bighead10", "A2").map(|e| e.rig), Some("bighead1".into()));
-    // Skill archers keep their named skill previews; the potion slingers and the Water Watchers stay withheld.
-    assert_eq!(seam::mode_choice("tentaclehead3", "A1"), None);
+    let watcher = seam::mode_choice("tentaclehead3", "A1").expect("tentaclehead3 A1");
+    assert_eq!((watcher.rig.as_str(), watcher.label.as_str()), ("tentaclehead1", "Water Watcher goo"));
+    assert_eq!(seam::mode_choice("tentaclehead1", "A2"), None);
+    // Skill archers keep their named skill previews; the potion slingers stay withheld.
     assert_eq!(seam::mode_choice("cr_archer6", "A1"), None);
     assert_eq!(seam::mode_choice("slinger5", "A1"), None);
     assert_eq!(seam::mode_choice("slinger6", "A1"), None);

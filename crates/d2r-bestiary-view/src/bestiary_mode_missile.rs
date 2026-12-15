@@ -32,11 +32,12 @@
 //!   time on its socket with the socket rotation (gameplay monfx clip rule, attachToEntity
 //!   true); a zero authored duration is a natural one-shot (accepted Summoner Glacial Spike rule).
 //!
-//! Still withheld:
 //! - the Water Watcher heads tentaclehead1..3 A1 (tentaclegoo): their attack1 clip spawns
-//!   FX_tentacle_splash, whose layer 1 renderer 0 is a lit Diablo_Uber billboard (mode 5) that the
-//!   prepared and direct particle packs refuse ("unsupported lit billboard"); the goo without its
-//!   authored splash would be an incomplete preview;
+//!   FX_tentacle_splash on root (plane-aligned mode-5 FastLit Diablo_Uber billboards on layers 1
+//!   and 3 plus a mode-5 FastLit atlas on layer 6), admitted by both the prepared and direct
+//!   particle packs with original `plane_lit` vertex normals/tangents.
+//!
+//! Still withheld:
 //! - the potion slingers slinger5 and 6 (pantherpotorange / pantherpotgreen). The Diablo II Data
 //!   File Guide (Missiles.txt, pCltHitFunc 3 and 28) describes the oil and gas children. Exact
 //!   gas disc placement and the HD flight path remain unresolved. The hero's throw uses
@@ -90,7 +91,7 @@ const A1: (&str, UnitMode) = ("A1", UnitMode::Attack1);
 const A2: (&str, UnitMode) = ("A2", UnitMode::Attack2);
 
 /// (monstats ids, mode, rig, label).
-const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 13] = [
+const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 14] = [
     (&["cr_archer1", "cr_archer2", "cr_archer3", "cr_archer4", "cr_archer5"], A1, "cr_archer1", "Corrupt archer arrow"),
     (&["sk_archer1", "sk_archer2", "sk_archer3", "sk_archer4", "sk_archer5", "sk_archer6", "sk_archer8", "sk_archer10", "sk_archer11"],
         A1, "sk_archer1", "Skeleton archer arrow"),
@@ -113,6 +114,7 @@ const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 13] = [
         A2, "bighead1", "Afflicted lightning"),
     (&["unraveler1", "unraveler2", "unraveler3", "unraveler4", "unraveler5", "unraveler6", "unraveler7", "unraveler8", "unraveler9"],
         A2, "unraveler1", "Hollow One breath"),
+    (&["tentaclehead1", "tentaclehead2", "tentaclehead3"], A1, "tentaclehead1", "Water Watcher goo"),
 ];
 
 /// The hosted plain missile attack of `monster` in picker mode `mode`, if any.
