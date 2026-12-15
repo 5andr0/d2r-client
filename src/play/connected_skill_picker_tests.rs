@@ -854,8 +854,6 @@ fn starter_network(session: Session, world: ClientWorld) -> Box<Network> {
         wire: crate::wire::Wire::for_window(&party_game),
         wire_frame: Vec::new(),
         difficulty_scaling: None,
-        cairn_event_serial: 0,
-        cairn_thunder_left: (0, Instant::now()),
         party_requests: d2_gs::party_roster::PartyRequests::new(),
         party_loot_requests: d2_gs::party_roster::PartyLootRequests::default(),
         waypoint_views: WaypointViews::default(),
