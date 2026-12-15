@@ -3,6 +3,8 @@
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
+pub mod ragdoll_physics;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -297,14 +299,84 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
     Ok(cfg)
 }
 
+/// Registers all compiled-in client-only Tier 3 [`d2_mod::ModPlugin`] factories on `manager`.
+pub fn register_client_builtins(manager: &mut ModManager) {
+    manager.builtins_mut().register(ragdoll_physics::MOD_ID, || {
+        Box::new(ragdoll_physics::RagdollPhysicsPlugin::default())
+    });
+}
+
+fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
+    if manifest.builtin_plugin.is_some() {
+        return;
+    }
+    if let Some(plugin) = raw_toml.and_then(ragdoll_physics::extract_toml_client_plugin) {
+        manifest.builtin_plugin = Some(plugin);
+    } else if manifest.id == ragdoll_physics::MOD_ID {
+        manifest.builtin_plugin = Some(ragdoll_physics::MOD_ID.to_owned());
+    }
+}
+
+fn apply_bundled_env_override(manifest: &mut ModManifest) {
+    if manifest.id == ragdoll_physics::MOD_ID {
+        match ragdoll_physics::env_override() {
+            ragdoll_physics::EnvOverride::ForceDisabled => manifest.enabled = false,
+            ragdoll_physics::EnvOverride::ForceEnabled { .. } => manifest.enabled = true,
+            ragdoll_physics::EnvOverride::Unset => {}
+        }
+    }
+}
+
+fn register_bundled_showcase_mods(
+    manager: &mut ModManager,
+    persisted: &crate::mods_ui::PersistedModsState,
+    wanted: &mut Vec<(i32, String)>,
+    load_errors: &mut Vec<(String, String)>,
+) {
+    let already_registered = manager
+        .statuses()
+        .iter()
+        .any(|s| s.id.as_str() == ragdoll_physics::MOD_ID);
+    if already_registered {
+        return;
+    }
+    match ragdoll_physics::bundled_manifest() {
+        Ok(mut manifest) => {
+            bind_client_plugin_if_needed(&mut manifest, Some(ragdoll_physics::BUNDLED_MANIFEST_TOML));
+            if let Some(&flag) = persisted.enabled.get(&manifest.id) {
+                manifest.enabled = flag;
+            }
+            if let Some(&order) = persisted.load_order.get(&manifest.id) {
+                manifest.load_order = order;
+            }
+            apply_bundled_env_override(&mut manifest);
+            let id = manifest.id.clone();
+            let is_wanted = manifest.enabled;
+            let order = manifest.load_order;
+            match manager.register_manifest(manifest, None) {
+                Ok(_) => {
+                    if is_wanted {
+                        wanted.push((order, id));
+                    }
+                }
+                Err(err) => load_errors.push((id, err.to_string())),
+            }
+        }
+        Err(err) => {
+            load_errors.push((ragdoll_physics::MOD_ID.to_owned(), err.to_string()));
+        }
+    }
+}
+
 /// Initializes the process-wide client [`ModManager`] from `config`.
 ///
 /// Applies persisted enable/disable and load-order overrides from `<mods_dir>/mods-state.json`
 /// before activating mods, isolates per-mod manifest/Wasm/dependency errors so healthy mods still
 /// load, and records all failures into [`diagnostics_snapshot`] for the Mods overlay panel.
 ///
-/// When disabled or when no mods exist in the mods directory, returns `Ok(Vec::new())` without
-/// registering any hooks.
+/// Registers bundled client-only showcase mods (default disabled unless toggled in `mods-state.json`
+/// or enabled via `D2R_RAGDOLL_PHYSICS`) so they appear in the Mods panel immediately while keeping
+/// zero overhead and zero active hooks on unmodded runs.
 pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     clear_diagnostics();
     {
@@ -316,7 +388,9 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     let Some(mods_dir) = config.effective_dir() else {
         return Ok(Vec::new());
     };
-    if !mods_dir.is_dir() {
+
+    let dir_exists = mods_dir.is_dir();
+    if !dir_exists {
         let explicit = config.dir.is_some()
             || std::env::var(MODS_DIR_ENV)
                 .ok()
@@ -327,15 +401,18 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
                 mods_dir.display()
             ));
         }
-        return Ok(Vec::new());
     }
 
-    let persisted = match crate::mods_ui::load_state(&mods_dir) {
-        Ok(s) => s,
-        Err(err) => {
-            record_startup_warning(err);
-            crate::mods_ui::PersistedModsState::default()
+    let persisted = if dir_exists {
+        match crate::mods_ui::load_state(&mods_dir) {
+            Ok(s) => s,
+            Err(err) => {
+                record_startup_warning(err);
+                crate::mods_ui::PersistedModsState::default()
+            }
         }
+    } else {
+        crate::mods_ui::PersistedModsState::default()
     };
 
     let hooks = Arc::clone(d2_mod::global_hooks());
@@ -343,9 +420,27 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
     manager.set_logger(Arc::new(ClientModLogger));
     manager.set_net_sender(crate::play::mod_net::global_sender());
+    register_client_builtins(&mut manager);
 
-    let (discovered_count, enabled, load_errors) =
-        discover_and_enable_resilient(&mut manager, &mods_dir, &persisted)?;
+    let (mut discovered_count, mut enabled, mut load_errors) = if dir_exists {
+        discover_and_enable_resilient(&mut manager, &mods_dir, &persisted)?
+    } else {
+        (0usize, Vec::new(), Vec::new())
+    };
+    let mut bundled_wanted = Vec::new();
+    let before_bundled = manager.statuses().len();
+    register_bundled_showcase_mods(&mut manager, &persisted, &mut bundled_wanted, &mut load_errors);
+    if manager.statuses().len() > before_bundled {
+        discovered_count += manager.statuses().len() - before_bundled;
+    }
+    if !bundled_wanted.is_empty() {
+        let extra = activate_wanted_resilient(&mut manager, bundled_wanted, &mut load_errors);
+        for id in extra {
+            if !enabled.contains(&id) {
+                enabled.push(id);
+            }
+        }
+    }
     for (mod_id, err) in load_errors {
         record_mod_load_error(&mod_id, err);
     }
@@ -405,19 +500,28 @@ pub(crate) fn discover_and_enable_resilient(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown-mod".to_owned());
 
-        let mut manifest = match ModManifest::load_from_file(&manifest_path) {
+        let raw_toml = match std::fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(err) => {
+                load_errors.push((folder_name, err.to_string()));
+                continue;
+            }
+        };
+        let mut manifest = match ModManifest::parse_toml(&raw_toml) {
             Ok(m) => m,
             Err(err) => {
                 load_errors.push((folder_name, err.to_string()));
                 continue;
             }
         };
+        bind_client_plugin_if_needed(&mut manifest, Some(&raw_toml));
         if let Some(&flag) = persisted.enabled.get(&manifest.id) {
             manifest.enabled = flag;
         }
         if let Some(&order) = persisted.load_order.get(&manifest.id) {
             manifest.load_order = order;
         }
+        apply_bundled_env_override(&mut manifest);
         let id = manifest.id.clone();
         let is_wanted = manifest.enabled;
         let order = manifest.load_order;
@@ -434,13 +538,22 @@ pub(crate) fn discover_and_enable_resilient(
         }
     }
 
+    let enabled = activate_wanted_resilient(manager, wanted, &mut load_errors);
+    Ok((discovered_count, enabled, load_errors))
+}
+
+fn activate_wanted_resilient(
+    manager: &mut ModManager,
+    mut wanted: Vec<(i32, String)>,
+    load_errors: &mut Vec<(String, String)>,
+) -> Vec<PluginId> {
     if wanted.is_empty() {
-        return Ok((discovered_count, Vec::new(), load_errors));
+        return Vec::new();
     }
 
     // Fast path: all wanted mods satisfy dependencies, conflicts, and Wasm init cleanly.
     if let Ok(enabled) = manager.enable_all() {
-        return Ok((discovered_count, enabled, load_errors));
+        return enabled;
     }
 
     // Isolated fallback: activate healthy mods in deterministic `(load_order, id)` topological
@@ -472,8 +585,7 @@ pub(crate) fn discover_and_enable_resilient(
         }
     }
 
-    let enabled = manager.enabled_mods().to_vec();
-    Ok((discovered_count, enabled, load_errors))
+    manager.enabled_mods().to_vec()
 }
 
 /// Dispatches `lifecycle.shutdown` and disables all active mods cleanly on process exit.
@@ -507,6 +619,7 @@ pub fn load_isolated(mods_dir: &Path) -> ModResult<ModManager> {
     let hooks = Arc::new(d2_mod::HookRegistry::new());
     let mut manager = ModManager::new(hooks);
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
+    register_client_builtins(&mut manager);
     manager.discover_dir(mods_dir)?;
     manager.enable_all()?;
     Ok(manager)

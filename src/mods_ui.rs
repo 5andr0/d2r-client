@@ -363,6 +363,7 @@ pub fn build_panel_data_with_diagnostics(
                     dir: mod_dir,
                     manifest,
                     author,
+                    client_plugin,
                 } => {
                     let id = manifest.id.clone();
                     seen_ids.insert(id.clone());
@@ -398,9 +399,17 @@ pub fn build_panel_data_with_diagnostics(
                     let kinds = ModKindFlags {
                         data: manifest.has_data_layer(),
                         wasm: manifest.wasm_module.is_some(),
-                        rust: manifest.builtin_plugin.is_some(),
+                        rust: manifest.builtin_plugin.is_some() || client_plugin.is_some(),
                     };
-                    let layer_summary = summarize_manifest_layers(&manifest);
+                    let mut layer_summary = summarize_manifest_layers(&manifest);
+                    if manifest.builtin_plugin.is_none()
+                        && let Some(cp) = &client_plugin
+                    {
+                        if !layer_summary.is_empty() {
+                            layer_summary.push_str(", ");
+                        }
+                        layer_summary.push_str(&format!("client:{cp}"));
+                    }
                     let source_label = mod_dir
                         .file_name()
                         .map(|n| format!("mods/{}/mod.toml", n.to_string_lossy()))
@@ -457,34 +466,55 @@ pub fn build_panel_data_with_diagnostics(
             continue;
         }
         let is_active = active_ids.contains(&id);
-        let (kinds, source_label, layer_summary) = match &st.source {
-            ModSource::NativePlugin => (
+        let bundled = mods::ragdoll_physics::bundled_display_meta(&id);
+        let (kinds, source_label, layer_summary, description, author) = if let Some(meta) = bundled {
+            (
                 ModKindFlags {
                     data: false,
                     wasm: false,
                     rust: true,
                 },
-                "Built-in Rust Plugin".to_owned(),
-                "native ModPlugin".to_owned(),
-            ),
-            ModSource::Manifest => (
-                ModKindFlags {
-                    data: true,
-                    wasm: false,
-                    rust: false,
-                },
-                "In-Memory Manifest".to_owned(),
-                "declarative manifest".to_owned(),
-            ),
-            ModSource::Directory(p) => (
-                ModKindFlags {
-                    data: true,
-                    wasm: false,
-                    rust: false,
-                },
-                p.to_string_lossy().into_owned(),
-                String::new(),
-            ),
+                meta.source_label,
+                meta.layer_summary,
+                meta.description,
+                Some(meta.author),
+            )
+        } else {
+            match &st.source {
+                ModSource::NativePlugin => (
+                    ModKindFlags {
+                        data: false,
+                        wasm: false,
+                        rust: true,
+                    },
+                    "Built-in Rust Plugin".to_owned(),
+                    "native ModPlugin".to_owned(),
+                    String::new(),
+                    None,
+                ),
+                ModSource::Manifest => (
+                    ModKindFlags {
+                        data: true,
+                        wasm: false,
+                        rust: false,
+                    },
+                    "In-Memory Manifest".to_owned(),
+                    "declarative manifest".to_owned(),
+                    String::new(),
+                    None,
+                ),
+                ModSource::Directory(p) => (
+                    ModKindFlags {
+                        data: true,
+                        wasm: false,
+                        rust: false,
+                    },
+                    p.to_string_lossy().into_owned(),
+                    String::new(),
+                    String::new(),
+                    None,
+                ),
+            }
         };
         entries.push(ModEntryView {
             id: id.clone(),
@@ -501,8 +531,8 @@ pub fn build_panel_data_with_diagnostics(
             } else {
                 ModEntryStatus::Disabled
             },
-            description: String::new(),
-            author: None,
+            description,
+            author,
             source_label,
             dependencies: Vec::new(),
             conflicts: Vec::new(),
@@ -800,6 +830,7 @@ enum DiskManifestEntry {
         dir: PathBuf,
         manifest: ModManifest,
         author: Option<String>,
+        client_plugin: Option<String>,
     },
     Invalid {
         dir: PathBuf,
@@ -826,11 +857,13 @@ fn scan_disk_manifests(mods_root: &Path) -> Vec<DiskManifestEntry> {
         match fs::read_to_string(&manifest_path) {
             Ok(raw) => {
                 let author = extract_toml_author(&raw);
+                let client_plugin = mods::ragdoll_physics::extract_toml_client_plugin(&raw);
                 match ModManifest::parse_toml(&raw) {
                     Ok(manifest) => out.push(DiskManifestEntry::Parsed {
                         dir,
                         manifest,
                         author,
+                        client_plugin,
                     }),
                     Err(err) => out.push(DiskManifestEntry::Invalid {
                         dir,
@@ -1277,6 +1310,48 @@ dependencies = ["nonexistent-core"]
         assert_eq!(reordered_data.entries[0].load_order, 10);
         assert_eq!(reordered_data.entries[1].id, "mod-a");
         assert_eq!(reordered_data.entries[1].load_order, 20);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_ragdoll_physics_mod_appears_in_panel_and_toggles_cleanly() {
+        let dir = unique_temp_dir("ragdoll_panel");
+        let hooks = Arc::new(d2_mod::HookRegistry::new());
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        mods::register_client_builtins(&mut manager);
+
+        let mut manifest = mods::ragdoll_physics::bundled_manifest().unwrap();
+        manifest.builtin_plugin = Some(mods::ragdoll_physics::MOD_ID.to_owned());
+        manager.register_manifest(manifest, None).unwrap();
+
+        let cfg = ModsStartupConfig {
+            dir: Some(dir.clone()),
+            disabled: false,
+        };
+        let off_data = build_panel_data_for(&cfg, Some(&manager), &PersistedModsState::default());
+        assert_eq!(off_data.entries.len(), 1);
+        let entry = &off_data.entries[0];
+        assert_eq!(entry.id, mods::ragdoll_physics::MOD_ID);
+        assert_eq!(entry.version, "0.1.0");
+        assert!(!entry.enabled);
+        assert!(entry.kinds.rust);
+        assert_eq!(entry.author.as_deref(), Some("Sanctuary Forge"));
+        assert!(!hooks.has_any_hooks());
+
+        let msg_on = toggle_mod_in_manager(&mut manager, mods::ragdoll_physics::MOD_ID, true).unwrap();
+        assert!(msg_on.contains("Enabled"));
+        assert!(mods::ragdoll_physics::is_active());
+        assert!(hooks.has_any_hooks());
+
+        let on_data = build_panel_data_for(&cfg, Some(&manager), &PersistedModsState::default());
+        assert_eq!(on_data.enabled_count(), 1);
+        assert!(on_data.entries[0].enabled);
+
+        let msg_off = toggle_mod_in_manager(&mut manager, mods::ragdoll_physics::MOD_ID, false).unwrap();
+        assert!(msg_off.contains("Disabled"));
+        assert!(!mods::ragdoll_physics::is_active());
+        assert!(!hooks.has_any_hooks());
 
         let _ = fs::remove_dir_all(&dir);
     }

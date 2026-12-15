@@ -478,3 +478,46 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
   status (`Error` / `Wasm Err`), and the right-hand **WASM / RUNTIME ERRORS** callout.
 - **Reload Mods**: click **RELOAD MODS** (or press **`R`**) after editing a `mod.toml` or replacing
   a `.wasm` file on disk to tear down and re-initialize mods cleanly without restarting the client.
+
+---
+
+## Bundled Showcase Mod: Ragdoll & World Physics (`ragdoll-physics`)
+
+`d2r-client` bundles a clean-room Tier 3 presentation showcase mod (`mods/ragdoll-physics/mod.toml`,
+version `0.1.0`, `target = "client"`, `client_plugin = "ragdoll-physics"`). It is **off by default**
+so unmodded runs keep zero runtime overhead and untouched animations, and can be enabled anytime:
+
+- **In-Game Mods Panel**: press **`Esc` -> Mods** (or **`M`**), select **Ragdoll & World Physics**,
+  and click **ENABLE** (persists to `<mods_dir>/mods-state.json`; clicking **DISABLE** immediately
+  resets active ragdolls, recoil springs, vortices, and prop offsets and restores normal animations).
+- **Environment Override**: set `D2R_RAGDOLL_PHYSICS=1` (or `true` / `yes`) to force-enable at launch,
+  `D2R_RAGDOLL_PHYSICS=0` (or `false`) to force-disable, or a numeric scale like
+  `D2R_RAGDOLL_PHYSICS=1.5` (`0.1..=3.0`) to tune impulse/recoil intensity.
+- **Offline TCP/IP & Online Realm Safe**: 100% client-side visual presentation over the standard
+  1.14d wire protocol. Server-authoritative corpse tiles remain intact for Necromancer and Barbarian
+  corpse targeting, and `mods/ragdoll-physics/mod.toml` uses `client_plugin` rather than a
+  server-required `builtin_plugin` so `d2-server --mods-dir` loads shared `mods/` folders cleanly.
+
+### Reusable Presentation Physics Inter-Mod Hooks
+
+When `ragdoll-physics` is enabled, any other Rust or Wasm mod can drive the client presentation
+force-field bus via custom `"mod:*"` hooks:
+
+| Custom Hook ID | JSON Payload Fields | Effect |
+| --- | --- | --- |
+| `mod:physics.impulse` | `origin: [x,y,z]`, `direction?: [x,y,z]`, `radius`, `strength`, `upward_lift?`, `torque?`, `ttl_s?` | Emits a radial or directional blast that wakes sleeping ragdoll corpses and tilts/scatters nearby props |
+| `mod:physics.vortex` | `id?`, `origin: [x,y,z]`, `velocity?: [x,y,z]`, `radius`, `swirl_strength`, `inward_pull?`, `upward_lift?`, `remaining_s`, `owner_unit?` | Spawns or updates a tangential swirl + lift vortex field |
+| `mod:physics.config` | Any subset of `gravity`, `impulse_scale`, `air_damping`, `ground_restitution`, `ground_friction`, `wall_restitution`, `max_corpse_drift_hd`, `hit_recoil_scale`, `prop_reaction_scale`, `wind_strength` | Live-patches presentation physics tuning parameters (clamped to safe finite bounds) |
+| `mod:physics.corpse_landing` | `unit_id: u64`, `world_x: f32`, `world_y: f32` (or `world_z`) | Smoothly converges an airborne/swirling ragdoll corpse onto the server's authoritative landing coordinates and marks it grounded/targetable |
+
+### Modded Server Corpse-Transport Protocol (`0xEC` Channel)
+
+On modded TCP/IP or 3.4 realms running the `d2-server` `ragdoll-physics` companion, corpses thrown
+by blasts or swirled by Whirlwind/Tornado are synchronized with zero per-tick traffic via three
+compact sub-opcodes (`CorpseTransportMessage` in `src/mods/ragdoll_physics.rs`):
+
+- `0x01` **S2C `CorpseAirborne`** (8 bytes): `[0x01][unit_id: u32 LE][impulse_kind: u8 (1=WW, 2=Tornado, 3=Blast)][flight_ticks: u16 LE]` — marks the corpse airborne (ignored by client hover/pick while flying).
+- `0x02` **S2C `CorpseLanded`** (13 bytes): `[0x02][unit_id: u32 LE][x: i32 LE][y: i32 LE]` — sent once on touch-down; smoothly converges the ragdoll onto the server's authoritative landing tile and restores targeting.
+- `0x03` **C2S `RequestCorpseTransport`** (15 bytes): `[0x03][unit_id: u32 LE][target_x: i32 LE][target_y: i32 LE][flight_ticks: u16 LE]` — client transport request envelope.
+
+

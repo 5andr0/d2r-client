@@ -1,0 +1,11 @@
+id = "ragdoll-physics"
+name = "Ragdoll & World Physics"
+version = "0.1.0"
+author = "Sanctuary Forge"
+target = "client"
+client_plugin = "ragdoll-physics"
+description = "Client-side articulated skeleton death ragdolls, directional hit-lean recoil, spell blast/vortex force fields, and reactive world scenery. Pure visual presentation; server-authoritative corpse tiles remain intact."
+load_order = 50
+enabled = false
+dependencies = []
+conflicts = []
