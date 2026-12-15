@@ -1745,7 +1745,8 @@ fn open_output(caps: [usize; 2]) -> Result<(Shared, Option<Output>), String> {
         d2r_render::world_host::scene_hooks::install_hostless_emitters(d2r_bestiary_view::audio::emitters_host); // Install world emitters.
         d2r_render::world_host::scene_hooks::install_hostless_object_mode(d2r_bestiary_view::audio::object_mode); // Include bonfire and brazier loops.
         d2r_bestiary_view::audio::prewarm_tables(); // Overlap static table loads with world open
-        // Install height-layer surface footstep maps AND hostless connected-client hero footstep hook.
+        // Share the single packed LayerMap between footprint VFX and footstep audio (no duplicate decode).
+        d2r_render::footprint::layers::enable_shared_consumer();
         d2r_render::world_host::height_layers::install(d2r_render::world_host::height_layers::HeightLayerHooks {
             prepare: |k, b, s| d2r_bestiary_view::audio::prepare_window_layers(k, b, s).map(|p| Box::new(p) as d2r_render::world_host::height_layers::PreparedLayers),
             note: |k, b, s| d2r_bestiary_view::audio::note_window_layers(k, b, s),
