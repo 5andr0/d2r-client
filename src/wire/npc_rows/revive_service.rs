@@ -34,6 +34,7 @@ pub struct ReviveService {
     pending: Option<Pending>,
     stopped: Option<ReviveOwner>,
     refused: Option<u8>,
+    timed_out: bool,
 }
 
 impl ReviveService {
@@ -48,11 +49,24 @@ impl ReviveService {
     pub fn sent(&mut self, owner: ReviveOwner, quote: HirelingDeath, now: u64) {
         self.pending = Some(Pending { owner, quote, deadline: now.saturating_add(60_000), reply: Reply::Assignment });
         self.refused = None;
+        self.timed_out = false;
     }
 
     /// The result code of a refusal that ended the wait, once. The caller lets the same row ask again.
     pub fn take_refused(&mut self) -> Option<u8> {
         self.refused.take()
+    }
+
+    /// True once when the local 60-second wait deadline retired an unanswered request on the still-open menu,
+    /// so the caller can re-arm the Resurrect row instead of leaving it disabled.
+    pub fn take_timed_out(&mut self) -> bool {
+        std::mem::take(&mut self.timed_out)
+    }
+
+    /// Installed `ui.json` key (without leading `@`) for a `0x2A` revive refusal code.
+    pub fn refusal_message_key(code: u8) -> &'static str {
+        d2r_ui::vendor_panel::transaction::message_key(code)
+            .map_or("TransactionResults9", |k| k.strip_prefix('@').unwrap_or(k))
     }
 
     pub fn observe(&mut self, owner: Option<ReviveOwner>, now: u64, event: Option<&WorldEvent>) {
@@ -65,8 +79,13 @@ impl ReviveService {
             self.stopped = Some(owner);
         }
         let Some(pending) = self.pending.as_mut() else { return };
-        if owner != Some(pending.owner) || self.stopped == owner || now >= pending.deadline {
+        if owner != Some(pending.owner) || self.stopped == owner {
             self.pending = None;
+            return;
+        }
+        if now >= pending.deadline {
+            self.pending = None;
+            self.timed_out = true;
             return;
         }
         match (pending.reply, event) {
@@ -178,8 +197,14 @@ mod tests {
         s.sent(owner(1), QUOTE, 100);
         s.observe(Some(owner(1)), 60_099, None);
         assert!(s.waiting(owner(1)));
+        assert!(!s.take_timed_out());
         s.observe(Some(owner(1)), 60_100, None);
         assert!(!s.waiting(owner(1)), "60 s deadline");
+        assert!(s.take_timed_out(), "timeout reported once so the caller can rearm the row");
+        assert!(!s.take_timed_out());
+
+        assert_eq!(ReviveService::refusal_message_key(12), "TransactionResults10");
+        assert_eq!(ReviveService::refusal_message_key(9), "TransactionResults9");
 
         s.sent(owner(1), QUOTE, 0);
         s.observe(Some(owner(2)), 1, None);

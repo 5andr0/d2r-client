@@ -8158,6 +8158,22 @@ impl Network {
         Ok(())
     }
 
+    fn finish_revive_observe(&mut self, now: u64) {
+        if let Some(code) = self.npc_revive.take_refused() {
+            eprintln!("npc menu: Resurrect refused with 0x2A result {code}");
+            self.revive_requests.rearm();
+            let key = crate::wire::npc_rows::revive_service::ReviveService::refusal_message_key(code);
+            if let Some(text) = crate::wire::strings::ClassicStrings::installed().key(key) {
+                self.wire.log.push_local_notice(text, 1, now);
+                self.wire.bump_for_notice();
+            }
+        }
+        if self.npc_revive.take_timed_out() {
+            eprintln!("npc menu: Resurrect wait timed out; rearming row");
+            self.revive_requests.rearm();
+        }
+    }
+
     fn stop_npc_greeting(&mut self) {
         if let Some(voice) = self.npc_greeting.take().and_then(|cue| cue.voice) {
             self.sounds.stop_voice(voice);
@@ -8168,8 +8184,11 @@ impl Network {
     /// server repeats the event while the player stays next to the NPC. Options -> NPC Speech `TextOnly` is silent;
     /// an open NPC window's own greeting is not interrupted (HOST POLICY).
     fn npc_approach_greeting(&mut self, npc: u32) {
-        let Some(class) = self.world.monsters.get(d2_gs::monsters::ServerUnitId(npc)).map(|u| u.class.class.0) else {
-            eprintln!("clientwire: approach greeting for unknown npc {npc}: silent");
+        let Some(class) = self.world.monsters.get(d2_gs::monsters::ServerUnitId(npc))
+            .filter(|u| u.alive())
+            .map(|u| u.class.class.0)
+        else {
+            eprintln!("clientwire: approach greeting for unknown or dead npc {npc}: silent");
             return;
         };
         let Some(row) = crate::wire::greeting::approach_greeting_row(class) else {
@@ -8505,6 +8524,7 @@ impl Network {
             self.retire_npc_services(npc);
         }
         self.follow_npc_greeting(Some(event));
+        self.sounds.follow_npc_service(&self.world);
         self.wire.observe_hire_menu(&self.world, &self.npc_menu);
         charged_skills::on_item_event(&mut self.world, event);
         // The class for the world host's player avatar; a 0x5A refusal of a sent cast.
@@ -8911,6 +8931,8 @@ impl Network {
                 } else if unit_type == 1 && event == crate::wire::greeting::NPC_APPROACH_GREETING_EVENT {
                     // ui: the NPC arrived at the quest player (server `_PlayerNpcInteraction`, greeting.rs).
                     self.npc_approach_greeting(id);
+                } else if self.sounds.npc_service_event(unit_type, id, event, &self.world) {
+                    // Nonlocal NPC service audio (Akara heal/cure 0x2C event 10) scoped to confirmed actor.
                 } else if self.full_bag_refusal.take_event(unit_type == 0 && self.world.player_id == Some(id), event, self.now_ms()) {
                     // The server's can't-carry event after its full-bag refusal: voice, [Game] line, 2 s.
                     self.full_bag_speech();
@@ -8991,10 +9013,7 @@ impl Network {
         };
         Self::ui_done(done);
         self.npc_revive.observe(self.revive_owner(), now, Some(event));
-        if let Some(code) = self.npc_revive.take_refused() {
-            eprintln!("npc menu: Resurrect refused with 0x2A result {code}");
-            self.revive_requests.rearm();
-        }
+        self.finish_revive_observe(now);
         Ok(())
     }
 
@@ -9017,6 +9036,7 @@ impl Network {
     fn tick(&mut self) {
         let now = self.now_ms();
         self.npc_revive.observe(self.revive_owner(), now, None);
+        self.finish_revive_observe(now);
         // Keepalive ping and resync (`movement`).
         self.movement_context();
         let moves = self.movement.tick(self.world.player_id, now);
@@ -9097,6 +9117,7 @@ impl Network {
         self.tick_fire_bolt(now);
         self.tick_left_ground_hold(now);
         self.follow_npc_greeting(None);
+        self.sounds.follow_npc_service(&self.world);
         // Stop continuous channels (`Inferno`/`Arctic Blast`/`Whirlwind`) cleanly on death, stun
         // (`states.txt` 21 `stunned`), or entering town (e.g. Town Portal).
         let channel_blocked = self.movement.life != movement::LifeState::Alive

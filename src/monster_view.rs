@@ -330,8 +330,11 @@ pub struct ActorSync {
     observed_aim: HashMap<ServerUnitId, (u32, Option<u8>)>,
     /// Drawn-versus-server samples (`monster_motion::Drift`).
     pub drift: crate::monster_motion::Drift,
-    /// realm-live 1211: the plan collision a `0x67` walk is routed on (`monster_motion` "Route around obstacles").
+    /// Plan collision grid used to route `0x67` walks and guard against wall-stuck interpolation.
     planner: Option<d2r_game::click_path::WalkPlanner>,
+    /// Set when a fresh collision grid replaces `planner`, so live actors whose drawn position
+    /// wandered into a wall before the grid loaded snap to their confirmed walkable coordinate.
+    planner_changed: bool,
 }
 
 impl ActorSync {
@@ -354,6 +357,7 @@ impl ActorSync {
             _ => false,
         };
         if !same {
+            self.planner_changed = planner.is_some();
             self.planner = planner;
         }
     }
@@ -477,7 +481,13 @@ impl ActorSync {
         if let Some(path) = prev.and_then(|p| p.path).filter(|_| point.is_some()) {
             drift.sample(&path, server, now_ms, u.id.0);
         }
-        let from = motion::start_point(prev.map(|p| p.drawn(now_ms)), server, point, prev.map_or(u.mode, |p| p.mode));
+        let mut from = motion::start_point(prev.map(|p| p.drawn(now_ms)), server, point, prev.map_or(u.mode, |p| p.mode));
+        if u.position != (Position { x: 0, y: 0 })
+            && let Some(planner) = self.planner.as_ref()
+            && motion::blocked_drawn_with_walkable_server(planner, from, server, u.class.size_x)
+        {
+            from = server;
+        }
         // A 0x68 chase aims at where its target is drawn now and ends within range (`monster_motion` "Chase").
         let chase = match (u.destination, u.aim, u.steps) {
             (None, Some(Aim::Unit(t)), Some(steps)) if motion::chase_on() => self.chase_size(t, registry).zip(u.class.size_x).map(|sizes| motion::Chase {
@@ -577,13 +587,45 @@ impl ActorSync {
         self.sync_with_jabs(registry, now_ms, &BTreeMap::new())
     }
 
+    /// Snap any live actor whose drawn coordinate lies inside a blocked wall cell onto its confirmed
+    /// walkable server coordinate once a fresh collision grid arrives (e.g. after Harrogath loads).
+    fn recover_wall_stuck_actors(&mut self, now_ms: u64, delta: &mut ActorDelta) {
+        let Some(planner) = self.planner.as_ref() else { return };
+        let mut recovered = false;
+        for (key, actor) in self.actors.iter_mut() {
+            if actor.hireling_jab.is_some() || actor.subtile == [0., 0.] {
+                continue;
+            }
+            let drawn = actor.drawn(now_ms);
+            if crate::monster_motion::blocked_drawn_with_walkable_server(planner, drawn, actor.subtile, actor.class.size_x) {
+                actor.stand = actor.subtile;
+                if let Some(path) = actor.path.as_mut() {
+                    path.from = actor.subtile;
+                    path.since_ms = now_ms;
+                    path.corners = crate::monster_motion::Corners::NONE;
+                }
+                if !delta.changed.contains(key) {
+                    delta.changed.push(*key);
+                }
+                recovered = true;
+            }
+        }
+        if recovered {
+            delta.changed.sort();
+        }
+    }
+
     /// A cast can change just its caster's input without changing the registry revision.
     pub(crate) fn sync_with_jabs(&mut self, registry: &MonsterRegistry, now_ms: u64, jabs: &BTreeMap<ActorKey, HirelingJab>) -> ActorDelta {
         let mut delta = ActorDelta::default();
         let jabs_changed = &self.hireling_jabs != jabs;
+        let planner_changed = std::mem::take(&mut self.planner_changed);
         if self.revision == Some(registry.revision()) && !jabs_changed {
+            if planner_changed {
+                self.recover_wall_stuck_actors(now_ms, &mut delta);
+            }
             self.reaim(registry, now_ms, &mut delta);
-            self.corners(now_ms, &mut delta); // realm-live 1211
+            self.corners(now_ms, &mut delta);
             return delta;
         }
         self.revision = Some(registry.revision());
@@ -640,8 +682,11 @@ impl ActorSync {
         delta.changed.sort();
         self.actors = next;
         self.drift = drift;
+        if planner_changed {
+            self.recover_wall_stuck_actors(now_ms, &mut delta);
+        }
         self.reaim(registry, now_ms, &mut delta);
-        self.corners(now_ms, &mut delta); // realm-live 1211
+        self.corners(now_ms, &mut delta);
         delta
     }
 
@@ -1504,6 +1549,125 @@ mod tests {
         reg.apply_position(ServerUnitId(1), Position { x: 4020, y: 5012 });
         sync.sync_with_jabs(&reg, 400, &jabs);
         assert_eq!(sync.get(key).unwrap().drawn(400), [4020., 5012.], "0x15 teleport must override stale HirelingJab root");
+    }
+
+    /// A hireling whose interpolated drawn position enters a blocked Harrogath wall cell must snap
+    /// to a valid walkable server coordinate on `0x6D` Stop or when the town collision grid loads,
+    /// while normal walkable interpolation inside `arrival_threshold` remains untouched.
+    #[test]
+    fn wall_stuck_hireling_snaps_to_walkable_confirmed_coordinate() {
+        let hireling_registry = || {
+            let monstats = "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tVelocity\n\
+                act2hire\t338\tact2hire\tHireling\tact2hire\tMH\t1\t6\n";
+            let monstats2 = "Id\tSizeX\tisSel\talSel\tnoSel\tshiftSel\tcorpseSel\n\
+                act2hire\t2\t1\t0\t0\t0\t0\n";
+            let strings = br#"[{"Key":"Hireling","enUS":"Desert Mercenary"}]"#;
+            let hd = br#"{"act2hire":"act2hire"}"#;
+            let mut files = HashMap::new();
+            files.insert(cat::MONSTATS, monstats.as_bytes().to_vec());
+            files.insert(cat::MONSTATS2, monstats2.as_bytes().to_vec());
+            files.insert(cat::STRINGS, strings.to_vec());
+            files.insert(cat::HD_MONSTERS, hd.to_vec());
+            let entities = HashSet::from([EntityFolder::Enemy.path("act2hire")]);
+            MonsterRegistry::new(Some(Arc::new(MonsterCatalog::load(&Fake(files, entities), "enUS"))))
+        };
+
+        let (w, h) = (40u32, 40u32);
+        let mut flags = vec![0u16; (w * h) as usize];
+        // Vertical wall along x = 5104 (local x = 14) across y = 5000..5040.
+        for y in 0..h {
+            flags[(y * w + 14) as usize] = d2r_game::path::mask::WALL;
+        }
+        let grid = d2r_game::walkability::CollisionGrid {
+            width: w,
+            height: h,
+            flags,
+            known: vec![1; (w * h) as usize],
+            sha256: String::new(),
+        };
+        let planner = d2r_game::click_path::WalkPlanner {
+            grid: std::sync::Arc::new(grid),
+            origin: [5090, 5000],
+        };
+
+        // Case 1: Walk started before the planner loaded drifts into the wall, and a confirmed
+        // walkable 0x6D Stop (only 3 subtiles away, inside arrival_threshold=15) snaps out of the wall.
+        let mut reg = hireling_registry();
+        let mut sync = ActorSync::new();
+        feed(&mut reg, &assign(7, 338, 5100, 5020, 128, mode::NEUTRAL));
+        sync.sync(&reg, 0);
+        reg.apply(&MonsterPacket::Move {
+            id: ServerUnitId(7),
+            action: 1,
+            position: Position { x: 5104, y: 5020 },
+            steps_or_distance: 0,
+            hit_class: 0,
+            path_type: 0,
+            velocity_percent: 100,
+            max_distance_or_life: 128,
+        });
+        sync.sync(&reg, 0);
+        let key = ActorKey { id: ServerUnitId(7), spawn: 1 };
+        let at_wall = sync.get(key).unwrap().drawn(2000);
+        assert!((at_wall[0] - 5104.).abs() < 0.01, "expected drawn inside wall, got {at_wall:?}");
+
+        sync.set_planner(Some(planner.clone()));
+        reg.apply(&MonsterPacket::Stop {
+            id: ServerUnitId(7),
+            position: Position { x: 5101, y: 5020 },
+            life: Life128(128),
+        });
+        sync.sync(&reg, 2000);
+        assert_eq!(
+            sync.get(key).unwrap().drawn(2000),
+            [5101., 5020.],
+            "0x6D Stop at walkable floor must snap hireling out of blocked wall cell",
+        );
+
+        // Case 2: Drawn is already resting in the wall cell while server position is on walkable floor,
+        // and no new packet arrives when the Harrogath planner finishes loading.
+        let mut reg2 = hireling_registry();
+        let mut sync2 = ActorSync::new();
+        feed(&mut reg2, &assign(8, 338, 5100, 5020, 128, mode::NEUTRAL));
+        sync2.sync(&reg2, 0);
+        reg2.apply(&MonsterPacket::Move {
+            id: ServerUnitId(8),
+            action: 1,
+            position: Position { x: 5104, y: 5020 },
+            steps_or_distance: 0,
+            hit_class: 0,
+            path_type: 0,
+            velocity_percent: 100,
+            max_distance_or_life: 128,
+        });
+        sync2.sync(&reg2, 0);
+        let key2 = ActorKey { id: ServerUnitId(8), spawn: 1 };
+        reg2.apply(&MonsterPacket::Stop {
+            id: ServerUnitId(8),
+            position: Position { x: 5101, y: 5020 },
+            life: Life128(128),
+        });
+        sync2.sync(&reg2, 2000);
+        assert!((sync2.get(key2).unwrap().drawn(2000)[0] - 5104.).abs() < 0.01);
+        sync2.set_planner(Some(planner.clone()));
+        let delta = sync2.sync(&reg2, 2050);
+        assert!(delta.changed.contains(&key2), "wall recovery must emit an actor Update");
+        assert_eq!(sync2.get(key2).unwrap().drawn(2050), [5101., 5020.]);
+
+        // Case 3: Both drawn and server are walkable within arrival_threshold -> smoothing still keeps drawn.
+        let mut reg3 = hireling_registry();
+        let mut sync3 = ActorSync::new();
+        sync3.set_planner(Some(planner));
+        feed(&mut reg3, &assign(9, 338, 5098, 5020, 128, mode::NEUTRAL));
+        sync3.sync(&reg3, 0);
+        let key3 = ActorKey { id: ServerUnitId(9), spawn: 1 };
+        reg3.apply(&MonsterPacket::Stop {
+            id: ServerUnitId(9),
+            position: Position { x: 5100, y: 5020 },
+            life: Life128(128),
+        });
+        sync3.sync(&reg3, 100);
+        assert_eq!(sync3.get(key3).unwrap().drawn(100), [5098., 5020.], "walkable smoothing stays unchanged");
     }
 }
 
