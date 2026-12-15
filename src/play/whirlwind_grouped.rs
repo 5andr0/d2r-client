@@ -87,6 +87,7 @@ fn audio_fixture_net(session: Session, world: ClientWorld, sounds: ItemSounds) -
         // With the join's difficulty and Expansion flag (the hire offer values).
         wire: crate::wire::Wire::for_window(&party_game), // 0x01 arena flags for 0x65
         wire_frame: Vec::new(),
+        difficulty_scaling: None,
         cairn_event_serial: 0,
         cairn_thunder_left: (0, Instant::now()),
         party_requests: d2_gs::party_roster::PartyRequests::new(),

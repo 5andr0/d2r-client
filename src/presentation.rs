@@ -166,6 +166,8 @@ pub struct Snapshot {
     /// (game flags message, `d2_gs::d2gs::Session::flags`); None: not confirmed, the resistance boxes stay
     /// blank.
     pub difficulty: Option<usize>,
+    /// Active monster difficulty scaling requested for this session (`Auto` or `Custom(1..=8)`).
+    pub difficulty_scaling: Option<crate::wire::chat_input::PlayersScaling>,
     pub expansion: Option<bool>,
     /// Explicit stat TOTALS per resistance box, fire, cold, lightning, poison (`character_panel::resistance`: the
     /// resistance and its maximum-resistance stat, base + items + skills + states). Default: all unknown. Never filled
@@ -1184,6 +1186,9 @@ pub enum Action {
     /// buttons, hire, merc and NPC services, item moves; `crate::wire::commands::WireCommand`). The game state
     /// owner checks it against the confirmed state (`Wire::command`) before it is sent.
     Wire(crate::wire::commands::WireCommand),
+    /// Change monster difficulty scaling (`/players <1..8>` or automatic player-count scaling).
+    /// Routed through the session's dedicated scaling hook (`0x15` chat on 1.14d, ready for native D2R opcodes).
+    SetDifficultyScaling(crate::wire::chat_input::PlayersScaling),
     /// Explicit test driver: one frame of a held cast after its press, or release of that cast. The held
     /// command (0x08..=0x11) through `casts::CastGuard::plan_held`, or the end of the held cast.
     CastHeld(crate::casts::HeldStep),
@@ -2000,6 +2005,7 @@ pub fn offline_snapshot() -> Snapshot {
         cube,
         // Offline: no server game flags and no totals producer, so the resistance boxes stay blank.
         difficulty: None,
+        difficulty_scaling: None,
         expansion: None,
         resistance_totals: Default::default(),
         stat_totals: Vec::new(),

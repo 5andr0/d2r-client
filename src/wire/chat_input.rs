@@ -47,6 +47,104 @@ pub fn chat_commands_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_CHAT_COMMANDS").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Parsed `/players` monster difficulty scaling target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayersScaling {
+    /// Automatic scaling matching actual player count (`/players auto`, `/players 0`, `/players reset`).
+    Auto,
+    /// Custom player-count scaling (`1..=8`).
+    Custom(u8),
+}
+
+impl PlayersScaling {
+    /// Canonical 1.14d chat command text sent over D2GS C2S `0x15` (`WireCommand::Say`).
+    pub fn chat_command_text(self) -> &'static str {
+        match self {
+            Self::Auto => "/players auto",
+            Self::Custom(1) => "/players 1",
+            Self::Custom(2) => "/players 2",
+            Self::Custom(3) => "/players 3",
+            Self::Custom(4) => "/players 4",
+            Self::Custom(5) => "/players 5",
+            Self::Custom(6) => "/players 6",
+            Self::Custom(7) => "/players 7",
+            Self::Custom(8) => "/players 8",
+            Self::Custom(_) => "/players 1",
+        }
+    }
+
+    /// Encode as a 1.14d D2GS `0x15` chat `Say` command.
+    pub fn wire_chat_command(self) -> WireCommand {
+        let text = ChatMessage::new(self.chat_command_text())
+            .expect("canonical /players command is valid ASCII within chat limit");
+        WireCommand::Say { text }
+    }
+
+    /// Custom player count (`1..=8`), or `None` when automatic scaling is active.
+    pub fn custom_count(self) -> Option<u8> {
+        match self {
+            Self::Auto => None,
+            Self::Custom(n) if (1..=8).contains(&n) => Some(n),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Local status notice shown when switching difficulty scaling.
+    pub fn notice_text(self) -> String {
+        match self {
+            Self::Auto => "Difficulty scaling set to automatic (match actual player count).".into(),
+            Self::Custom(1) => "Difficulty scaling set to 1 player.".into(),
+            Self::Custom(n) => format!("Difficulty scaling set to {n} players."),
+        }
+    }
+}
+
+/// Classification of a typed `/players` slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayersCommand {
+    Set(PlayersScaling),
+    Usage,
+    Invalid,
+}
+
+pub const PLAYERS_USAGE: &str = "Correct usage: /players <1-8|auto|0|reset>";
+pub const PLAYERS_INVALID: &str = "Invalid player scaling. Use /players <1-8|auto|0|reset>.";
+
+/// Parse `/players <1..8>`, `/players1`..`/players8`, `/players auto`, `/players 0`, `/players reset`,
+/// and reject missing/out-of-range/malformed arguments cleanly.
+pub fn parse_players_command(typed: &str) -> Option<PlayersCommand> {
+    let line = typed.trim_start_matches(' ');
+    const CMD: &str = "/players";
+    if !starts_with_ignore_case(line, CMD) {
+        return None;
+    }
+    let tail = &line[CMD.len()..];
+    if tail.is_empty() {
+        return Some(PlayersCommand::Usage);
+    }
+    let first = tail.as_bytes()[0];
+    let arg = if first == b' ' || first == b'\t' {
+        let trimmed = tail.trim();
+        if trimmed.is_empty() {
+            return Some(PlayersCommand::Usage);
+        }
+        trimmed
+    } else if tail.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        tail
+    } else {
+        return None;
+    };
+    if arg.eq_ignore_ascii_case("auto") || arg.eq_ignore_ascii_case("reset") || arg == "0" {
+        return Some(PlayersCommand::Set(PlayersScaling::Auto));
+    }
+    if let Ok(n) = arg.parse::<u8>() {
+        if (1..=8).contains(&n) {
+            return Some(PlayersCommand::Set(PlayersScaling::Custom(n)));
+        }
+    }
+    Some(PlayersCommand::Invalid)
+}
+
 /// Parsed local client slash commands handled directly by the presentation/HUD layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientCommand {
@@ -55,9 +153,12 @@ pub enum ClientCommand {
     Help,
     Reply { text: String },
     ReplyUsage,
+    SetPlayers(PlayersScaling),
+    PlayersUsage,
+    PlayersInvalid,
 }
 
-/// Recognize local slash commands (`/fps`, `/framerate`, `/nopickup`, `/help`, `/?`, `/r`, `/reply`).
+/// Recognize local slash commands (`/fps`, `/framerate`, `/nopickup`, `/help`, `/?`, `/r`, `/reply`, `/players`).
 pub fn parse_client_command(typed: &str) -> Option<ClientCommand> {
     let line = typed.trim_start_matches(' ');
     if line.is_empty() {
@@ -71,6 +172,13 @@ pub fn parse_client_command(typed: &str) -> Option<ClientCommand> {
     }
     if line.eq_ignore_ascii_case("/help") || line == "/?" {
         return Some(ClientCommand::Help);
+    }
+    if let Some(players) = parse_players_command(line) {
+        return Some(match players {
+            PlayersCommand::Set(scaling) => ClientCommand::SetPlayers(scaling),
+            PlayersCommand::Usage => ClientCommand::PlayersUsage,
+            PlayersCommand::Invalid => ClientCommand::PlayersInvalid,
+        });
     }
     for cmd in ["/reply", "/r"] {
         if starts_with_ignore_case(line, cmd) && matches!(line.as_bytes().get(cmd.len()), None | Some(b' ')) {
@@ -130,6 +238,13 @@ pub fn parse_line(typed: &str, in_roster: impl Fn(&str) -> bool) -> Result<ChatL
 
 /// Step 4: a line starting with `/`.
 fn command_line(line: &str, in_roster: impl Fn(&str) -> bool) -> Result<ChatLine, Refusal> {
+    if let Some(players) = parse_players_command(line) {
+        return Ok(match players {
+            PlayersCommand::Set(scaling) => ChatLine::Send(scaling.wire_chat_command()),
+            PlayersCommand::Usage => ChatLine::Usage(PLAYERS_USAGE.into()),
+            PlayersCommand::Invalid => ChatLine::Usage(PLAYERS_INVALID.into()),
+        });
+    }
     for command in WHISPER_COMMANDS {
         if !starts_with_ignore_case(line, command) || !matches!(line.as_bytes().get(command.len()), None | Some(b' ')) {
             continue;
@@ -246,5 +361,71 @@ mod tests {
         assert_eq!(parse_client_command("/r   "), Some(ClientCommand::ReplyUsage));
         assert_eq!(parse_client_command("/ring hello"), None);
         assert_eq!(parse_client_command("hello"), None);
+    }
+
+    #[test]
+    fn players_command_parses_custom_auto_reset_zero_and_invalid_inputs() {
+        for n in 1u8..=8 {
+            let spaced = format!("/players {n}");
+            let compact = format!("/players{n}");
+            let upper = format!("  /PLAYERS   {n}  ");
+            for input in [&spaced, &compact, &upper] {
+                assert_eq!(
+                    parse_players_command(input),
+                    Some(PlayersCommand::Set(PlayersScaling::Custom(n))),
+                    "{input:?}"
+                );
+                assert_eq!(
+                    parse_client_command(input),
+                    Some(ClientCommand::SetPlayers(PlayersScaling::Custom(n))),
+                    "{input:?}"
+                );
+                assert_eq!(
+                    parse_line(input, roster),
+                    Ok(ChatLine::Send(WireCommand::Say {
+                        text: ChatMessage::new(&format!("/players {n}")).unwrap(),
+                    })),
+                    "{input:?}"
+                );
+            }
+            assert_eq!(PlayersScaling::Custom(n).custom_count(), Some(n));
+        }
+
+        for auto_input in ["/players auto", "/players AUTO", "/players 0", "/players0", "/players reset", "  /PLAYERS   ReSeT  "] {
+            assert_eq!(
+                parse_players_command(auto_input),
+                Some(PlayersCommand::Set(PlayersScaling::Auto)),
+                "{auto_input:?}"
+            );
+            assert_eq!(
+                parse_client_command(auto_input),
+                Some(ClientCommand::SetPlayers(PlayersScaling::Auto)),
+                "{auto_input:?}"
+            );
+            assert_eq!(
+                parse_line(auto_input, roster),
+                Ok(ChatLine::Send(WireCommand::Say {
+                    text: ChatMessage::new("/players auto").unwrap(),
+                })),
+                "{auto_input:?}"
+            );
+        }
+        assert_eq!(PlayersScaling::Auto.custom_count(), None);
+
+        for usage_input in ["/players", "/PLAYERS", "  /players   "] {
+            assert_eq!(parse_players_command(usage_input), Some(PlayersCommand::Usage), "{usage_input:?}");
+            assert_eq!(parse_client_command(usage_input), Some(ClientCommand::PlayersUsage), "{usage_input:?}");
+            assert_eq!(parse_line(usage_input, roster), Ok(ChatLine::Usage(PLAYERS_USAGE.into())), "{usage_input:?}");
+        }
+
+        for bad_input in ["/players 9", "/players9", "/players 10", "/players -1", "/players abc", "/players 4 5"] {
+            assert_eq!(parse_players_command(bad_input), Some(PlayersCommand::Invalid), "{bad_input:?}");
+            assert_eq!(parse_client_command(bad_input), Some(ClientCommand::PlayersInvalid), "{bad_input:?}");
+            assert_eq!(parse_line(bad_input, roster), Ok(ChatLine::Usage(PLAYERS_INVALID.into())), "{bad_input:?}");
+        }
+
+        assert_eq!(parse_players_command("/playerslist"), None);
+        assert_eq!(parse_client_command("/playerslist"), None);
+        assert_eq!(parse_line("/playerslist", roster), Ok(ChatLine::Realm("/playerslist".into())));
     }
 }

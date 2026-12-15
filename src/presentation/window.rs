@@ -615,12 +615,24 @@ fn hireling_unusable_item_ids(
         .collect()
 }
 
-/// Top-right Automap info lines in classic/D2R 1.14d order (Game Name, Difficulty, Area Name),
-/// with negotiated Terror Zone text drawn separately in its own installed style.
+/// Top-right Automap info lines in classic/D2R 1.14d order (Game Name, Difficulty, optional custom
+/// Players scaling, Area Name), with negotiated Terror Zone text drawn separately in its own installed style.
+#[cfg_attr(not(test), allow(dead_code))]
 fn automap_top_right_lines(
     game_name: Option<&str>,
     difficulty: Option<usize>,
     level_name: Option<&str>,
+) -> Vec<String> {
+    automap_top_right_lines_with_scaling(game_name, difficulty, level_name, None)
+}
+
+/// Top-right game description lines including a `Players: X` line when custom player-count
+/// scaling (`1..=8`) is active, and hiding it when automatic scaling is active (`None`).
+fn automap_top_right_lines_with_scaling(
+    game_name: Option<&str>,
+    difficulty: Option<usize>,
+    level_name: Option<&str>,
+    custom_players: Option<u8>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(name) = game_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -634,10 +646,40 @@ fn automap_top_right_lines(
     }) {
         lines.push(diff.to_string());
     }
+    if let Some(players) = custom_players.filter(|n| (1..=8).contains(n)) {
+        lines.push(format!("Players: {players}"));
+    }
     if let Some(area) = level_name.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push(area.to_string());
     }
     lines
+}
+
+fn store_players_scaling(
+    store: &d2r_ui::options::store::Shared,
+) -> crate::wire::chat_input::PlayersScaling {
+    use crate::wire::chat_input::PlayersScaling;
+    use d2r_ui::options::store::gameplay::{self, DifficultyScaling};
+    let s = store.read().unwrap_or_else(|e| e.into_inner());
+    match gameplay::difficulty_scaling(&s) {
+        DifficultyScaling::Auto => PlayersScaling::Auto,
+        DifficultyScaling::Custom(n) => PlayersScaling::Custom(n),
+    }
+}
+
+fn write_store_players_scaling(
+    store: &d2r_ui::options::store::Shared,
+    scaling: crate::wire::chat_input::PlayersScaling,
+) {
+    use crate::wire::chat_input::PlayersScaling;
+    use d2r_ui::options::store::gameplay::{self, DifficultyScaling};
+    if let Ok(mut s) = store.write() {
+        let target = match scaling {
+            PlayersScaling::Auto => DifficultyScaling::Auto,
+            PlayersScaling::Custom(n) => DifficultyScaling::Custom(n),
+        };
+        gameplay::set_difficulty_scaling(&mut s, target);
+    }
 }
 
 /// Match retail D2/D2R `HUDWarningsPanel` (`duroicon`) layout — hide the top-right
@@ -1129,6 +1171,10 @@ struct UiState {
     run_bridge: RunBridge,
     /// `/nopickup` slash command toggle — blocks ground-item clicks unless Show Items is active.
     nopickup: bool,
+    /// Last monster difficulty scaling synced between Options UI, `/players` chat, and the play session.
+    last_difficulty_scaling: Option<crate::wire::chat_input::PlayersScaling>,
+    /// Last authoritative native S2C `0xE8` difficulty scaling broadcast applied to Options UI.
+    last_server_difficulty_scaling: Option<crate::wire::native::DifficultyScalingState>,
     /// Rate-limited live Auto-Gold Pickup tracker (`gameplay.auto_gold_pickup`).
     auto_gold: crate::ground_pick::AutoGoldPicker,
     auto_gold_epoch: Instant,
@@ -1157,6 +1203,46 @@ struct UiState {
 mod trade_window; // The trade window's panel rules
 
 impl UiState {
+    /// Sync monster difficulty scaling between authoritative native S2C `0xE8` broadcasts,
+    /// Options UI (`gameplay.difficulty_scaling_auto` + `gameplay.offline_difficulty_scaling`),
+    /// and the connected play session.
+    fn sync_difficulty_scaling(&mut self, actions: &ActionSender) {
+        let server = self
+            .snapshot
+            .wire
+            .as_deref()
+            .and_then(|w| w.native.difficulty_scaling);
+        if server != self.last_server_difficulty_scaling {
+            self.last_server_difficulty_scaling = server;
+            d2r_ui::options::store::gameplay::set_effective_players(
+                server.map_or(0, |s| s.effective_players),
+            );
+            if let Some(s) = server {
+                let target = match s.custom {
+                    Some(n) => crate::wire::chat_input::PlayersScaling::Custom(n),
+                    None => crate::wire::chat_input::PlayersScaling::Auto,
+                };
+                write_store_players_scaling(&self.overlay.options.store, target);
+                self.last_difficulty_scaling = Some(target);
+                return;
+            }
+        }
+        let current = store_players_scaling(&self.overlay.options.store);
+        match self.last_difficulty_scaling {
+            None => {
+                self.last_difficulty_scaling = Some(current);
+                if matches!(current, crate::wire::chat_input::PlayersScaling::Custom(_)) {
+                    let _ = actions.send(Action::SetDifficultyScaling(current));
+                }
+            }
+            Some(prev) if prev != current => {
+                self.last_difficulty_scaling = Some(current);
+                let _ = actions.send(Action::SetDifficultyScaling(current));
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Apply `gameplay.large_font` immediately on the same frame without restart by swapping
     /// `overlay.assets` profile and reloading cached font-sensitive panel layouts when the toggle flips.
     fn sync_large_font(&mut self, config: &Config) {
@@ -2221,6 +2307,9 @@ impl UiState {
         self.item_slot_service_was_open = false;
         self.pending_resurrect = false;
         self.nopickup = false;
+        self.last_difficulty_scaling = None;
+        self.last_server_difficulty_scaling = None;
+        d2r_ui::options::store::gameplay::set_effective_players(0);
         self.auto_gold.reset();
         self.globe_values_pinned = false;
         crate::ui::live::reset_zoom();
@@ -2411,6 +2500,9 @@ impl UiState {
                     self.item_slot_service_was_open = false;
                     self.pending_resurrect = false;
                     self.nopickup = false;
+                    self.last_difficulty_scaling = None;
+                    self.last_server_difficulty_scaling = None;
+                    d2r_ui::options::store::gameplay::set_effective_players(0);
                     self.auto_gold.reset();
                     self.globe_values_pinned = false;
                     crate::ui::live::reset_zoom();
@@ -3466,6 +3558,8 @@ impl App {
             pending_resurrect: false,
             last_panel_shift: [0.0, 0.0],
             nopickup: false,
+            last_difficulty_scaling: None,
+            last_server_difficulty_scaling: None,
             auto_gold: Default::default(),
             auto_gold_epoch: Instant::now(),
             globe_values_pinned: false,
@@ -4203,6 +4297,7 @@ impl App {
         // Live same-frame Large Font Mode apply without restart (`D2R_LIVE_LARGE_FONT=0` off).
         ui.sync_large_font(config);
         ui.sync_item_label_mode();
+        ui.sync_difficulty_scaling(actions);
         let t_ov0 = ui_frame_trace_now();
         let mut picks = if let Some(pointer) = ui.snapshot.world_pointer.as_deref() {
             let (open_left, open_right) = ui_panel_sides(ui);
@@ -4781,7 +4876,21 @@ impl App {
         let automap_info_lines: Vec<String> = if speech_options_input.is_none() && ui.ui.automap.visible() {
             let level_name = ui.snapshot.world_level.and_then(|lvl| ui.tables.level_name(lvl));
             if automap_info_on() {
-                automap_top_right_lines(config.game_name.as_deref(), ui.snapshot.difficulty, level_name)
+                let custom_players = ui
+                    .snapshot
+                    .wire
+                    .as_deref()
+                    .and_then(|w| w.native.difficulty_scaling)
+                    .map_or_else(
+                        || store_players_scaling(&ui.overlay.options.store).custom_count(),
+                        |s| s.custom,
+                    );
+                automap_top_right_lines_with_scaling(
+                    config.game_name.as_deref(),
+                    ui.snapshot.difficulty,
+                    level_name,
+                    custom_players,
+                )
             } else {
                 level_name.map(|s| vec![s.to_string()]).unwrap_or_default()
             }
@@ -11558,7 +11667,18 @@ impl App {
                                     ui.chat_window.push_local(help, [0.95, 0.85, 0.45, 1.0]);
                                     ui.chat_window.realm_command("/help".into());
                                 }
-                                ClientCommand::Reply { .. } | ClientCommand::ReplyUsage => {}
+                                ClientCommand::SetPlayers(scaling) => {
+                                    write_store_players_scaling(&ui.overlay.options.store, scaling);
+                                    ui.last_difficulty_scaling = Some(scaling);
+                                    let _ = self.actions.send(Action::SetDifficultyScaling(scaling));
+                                    let msg = scaling.notice_text();
+                                    ui.message_log.push_local(msg.clone(), 4);
+                                    ui.chat_window.push_local(msg, [0.95, 0.85, 0.45, 1.0]);
+                                }
+                                ClientCommand::Reply { .. }
+                                | ClientCommand::ReplyUsage
+                                | ClientCommand::PlayersUsage
+                                | ClientCommand::PlayersInvalid => {}
                             }
                             self.redraw();
                             return;
@@ -14701,6 +14821,38 @@ mod world_drop_tests {
 
         let no_game = automap_top_right_lines(None, Some(0), Some("Blood Moor"));
         assert_eq!(no_game, vec!["Normal", "Blood Moor"]);
+    }
+
+    #[test]
+    fn automap_top_right_lines_show_custom_players_scaling_and_hide_auto() {
+        // Automatic scaling (None) hides the custom scaling line.
+        let auto_lines = automap_top_right_lines_with_scaling(Some("BaalRun01"), Some(2), Some("Throne of Destruction"), None);
+        assert_eq!(auto_lines, vec!["Game: BaalRun01", "Hell", "Throne of Destruction"]);
+
+        // Custom scaling (1..=8) renders cleanly alongside game name, difficulty, and area name.
+        for players in 1u8..=8 {
+            let lines = automap_top_right_lines_with_scaling(
+                Some("BaalRun01"),
+                Some(2),
+                Some("Throne of Destruction"),
+                Some(players),
+            );
+            assert_eq!(
+                lines,
+                vec![
+                    "Game: BaalRun01".to_string(),
+                    "Hell".to_string(),
+                    format!("Players: {players}"),
+                    "Throne of Destruction".to_string(),
+                ]
+            );
+        }
+
+        // Works without a game name and ignores out-of-range values defensively.
+        let solo = automap_top_right_lines_with_scaling(None, Some(1), Some("Rogue Encampment"), Some(5));
+        assert_eq!(solo, vec!["Nightmare", "Players: 5", "Rogue Encampment"]);
+        let out_of_range = automap_top_right_lines_with_scaling(Some("Test"), Some(0), Some("Blood Moor"), Some(9));
+        assert_eq!(out_of_range, vec!["Game: Test", "Normal", "Blood Moor"]);
     }
 
     #[test]

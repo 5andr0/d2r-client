@@ -40,6 +40,7 @@ fn register_skill_option_readers() {
     if switch_on(super::skill_keys::BINDS_ENV) {
         let _ = d2r_ui::options::store::gameplay::skill_bindings();
     }
+    let _ = d2r_ui::options::store::gameplay::players();
 }
 
 /// The window's overlay was made (module note). Starts the module root once per process.

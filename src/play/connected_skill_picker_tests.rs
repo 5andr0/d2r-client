@@ -853,6 +853,7 @@ fn starter_network(session: Session, world: ClientWorld) -> Box<Network> {
         party_views: crate::party_feed::PartyViews::for_game(&party_game),
         wire: crate::wire::Wire::for_window(&party_game),
         wire_frame: Vec::new(),
+        difficulty_scaling: None,
         cairn_event_serial: 0,
         cairn_thunder_left: (0, Instant::now()),
         party_requests: d2_gs::party_roster::PartyRequests::new(),

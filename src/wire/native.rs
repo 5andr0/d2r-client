@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use d2_gs::d2gs::{Position, WorldEvent};
 use d2_gs::d2r::{
-    ALL_CAPABILITIES, CAP_HIRELING_SPEEDS, CAP_MONSTER_STATUS, CAP_TERROR_ZONES, CAP_WARLOCK,
-    Event, HIRELING_SPEEDS, MONSTER_STATUS, REQUIRED_CAPABILITIES, STASH_CAPABILITIES, TerrorZone,
-    WarlockState,
+    ALL_CAPABILITIES, CAP_DIFFICULTY_SCALING, CAP_HIRELING_SPEEDS, CAP_MONSTER_STATUS,
+    CAP_TERROR_ZONES, CAP_WARLOCK, DIFFICULTY_SCALING, Event, HIRELING_SPEEDS, MONSTER_STATUS,
+    REQUIRED_CAPABILITIES, STASH_CAPABILITIES, TerrorZone, WarlockState,
 };
 use d2_gs::hirelings::PetPacket;
 use d2_gs::monsters::{MonsterPacket, ServerUnitId};
@@ -29,8 +29,18 @@ pub(super) fn event_capability(op: u8) -> Option<u32> {
         WARLOCK_STATE | WARLOCK_SUCCESS => Some(CAP_WARLOCK),
         MONSTER_STATUS => Some(CAP_MONSTER_STATUS),
         HIRELING_SPEEDS => Some(CAP_HIRELING_SPEEDS),
+        DIFFICULTY_SCALING => Some(CAP_DIFFICULTY_SCALING),
         _ => None,
     }
+}
+
+/// Authoritative monster difficulty scaling state broadcast via native S2C `0xE8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DifficultyScalingState {
+    /// `None` = Automatic (match actual player count), `Some(1..=8)` = Custom scaling.
+    pub custom: Option<u8>,
+    /// Active effective player count (`1..=8`) reported by the server.
+    pub effective_players: u8,
 }
 
 /// Base + equipped gear animation speeds for one hireling, excluding temporary buffs/debuffs.
@@ -127,6 +137,8 @@ pub struct NativeView {
     pub monster_status: BTreeMap<u32, MonsterStatus>,
     /// Current assigned hireling base+gear speeds by server GUID, scoped to this observer.
     pub hireling_speeds: BTreeMap<u32, HirelingSpeeds>,
+    /// Last authoritative monster difficulty scaling state from native S2C `0xE8`.
+    pub difficulty_scaling: Option<DifficultyScalingState>,
 }
 
 pub(super) fn caps() -> u32 {
@@ -240,6 +252,9 @@ impl Wire {
             self.native.hireling_speeds.clear();
             changed = true;
             cleared_speeds = true;
+        }
+        if caps & CAP_DIFFICULTY_SCALING == 0 && self.native.difficulty_scaling.take().is_some() {
+            changed = true;
         }
         if caps & CAP_WARLOCK == 0 {
             changed |= self.clear_warlock_events() || !self.native.warlock_state.is_empty();
@@ -365,6 +380,20 @@ impl Wire {
                             });
                         }
                         updated
+                    }
+                    Ok(Event::DifficultyScaling {
+                        custom,
+                        effective_players,
+                    }) if *op == DIFFICULTY_SCALING => {
+                        let state = DifficultyScalingState {
+                            custom,
+                            effective_players,
+                        };
+                        if self.native.difficulty_scaling == Some(state) {
+                            return effects;
+                        }
+                        self.native.difficulty_scaling = Some(state);
+                        true
                     }
                     Ok(Event::WarlockState(state)) if *op == WARLOCK_STATE => {
                         self.native.replace_owner(state)
@@ -1634,5 +1663,75 @@ mod tests {
             compute_hireling_anim_rates(HirelingBaseSpeeds { attack_speed: u8::MAX, cast_speed: u8::MAX }, i32::MAX),
             HirelingAnimRates { attack_rate_pct: 175, cast_rate_pct: 175 }
         );
+    }
+
+    #[test]
+    fn difficulty_scaling_0xe8_requires_cap_tracks_auto_and_custom_and_clears_on_drop() {
+        use d2_gs::d2r::{decode_difficulty_scaling_request, encode_difficulty_scaling_request};
+
+        assert_eq!((DIFFICULTY_SCALING, CAP_DIFFICULTY_SCALING), (0xE8, 1 << 8));
+        assert_eq!(event_capability(DIFFICULTY_SCALING), Some(CAP_DIFFICULTY_SCALING));
+        assert_ne!(ALL_CAPABILITIES & CAP_DIFFICULTY_SCALING, 0);
+        assert_ne!(STASH_CAPABILITIES & CAP_DIFFICULTY_SCALING, 0);
+
+        // Verify C2S request encoding for Auto and Custom(1..=8) + invalid rejection.
+        let auto_req = encode_difficulty_scaling_request(None).unwrap();
+        assert_eq!(auto_req, [0xE8, 0, 0]);
+        assert_eq!(decode_difficulty_scaling_request(&auto_req).unwrap(), None);
+        for n in 1u8..=8 {
+            let req = encode_difficulty_scaling_request(Some(n)).unwrap();
+            assert_eq!(req, [0xE8, n, 0]);
+            assert_eq!(decode_difficulty_scaling_request(&req).unwrap(), Some(n));
+        }
+        assert!(encode_difficulty_scaling_request(Some(0)).is_err());
+        assert!(encode_difficulty_scaling_request(Some(9)).is_err());
+
+        let world = ClientWorld::new("Wren");
+        let custom5 = Event::DifficultyScaling { custom: Some(5), effective_players: 5 }.encode().unwrap();
+        let auto2 = Event::DifficultyScaling { custom: None, effective_players: 2 }.encode().unwrap();
+
+        // Refused without CAP_DIFFICULTY_SCALING.
+        for caps in [0, REQUIRED_CAPABILITIES, ALL_CAPABILITIES & !CAP_DIFFICULTY_SCALING] {
+            let mut wire = Wire::new();
+            let effects = wire.observe_native(
+                &WorldEvent::Other(DIFFICULTY_SCALING),
+                &custom5,
+                caps,
+                &world.monsters,
+                |_| {},
+            );
+            assert!(effects.is_empty());
+            assert_eq!(wire.refused, 1);
+            assert_eq!(wire.publish_current().native.difficulty_scaling, None);
+        }
+
+        // Accepted with CAP_DIFFICULTY_SCALING; deduplicates identical frames and clears when cap drops.
+        let mut wire = Wire::new();
+        let caps = ALL_CAPABILITIES;
+        let rev0 = wire.publish_current().revision;
+        wire.observe_native(&WorldEvent::Other(DIFFICULTY_SCALING), &custom5, caps, &world.monsters, |_| {});
+        let view1 = wire.publish_current();
+        assert_eq!(
+            view1.native.difficulty_scaling,
+            Some(DifficultyScalingState { custom: Some(5), effective_players: 5 })
+        );
+        assert!(view1.revision > rev0);
+
+        // Identical frame does not bump revision.
+        wire.observe_native(&WorldEvent::Other(DIFFICULTY_SCALING), &custom5, caps, &world.monsters, |_| {});
+        assert_eq!(wire.publish_current().revision, view1.revision);
+
+        // Transition to Auto with 2 effective players.
+        wire.observe_native(&WorldEvent::Other(DIFFICULTY_SCALING), &auto2, caps, &world.monsters, |_| {});
+        let view2 = wire.publish_current();
+        assert_eq!(
+            view2.native.difficulty_scaling,
+            Some(DifficultyScalingState { custom: None, effective_players: 2 })
+        );
+        assert!(view2.revision > view1.revision);
+
+        // Dropping capabilities clears the state.
+        wire.retain_native(0, |_| {});
+        assert_eq!(wire.publish_current().native.difficulty_scaling, None);
     }
 }

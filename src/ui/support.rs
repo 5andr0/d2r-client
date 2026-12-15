@@ -41,7 +41,7 @@ pub const OPTION_IDS: &[&str] = &[
     "audio.advanced_combat_2", "audio.advanced_combat_3",
     // Video page
     "video.window_mode", "vram", "video.dlss_sr", "video.dlss_nr", "video.dlss5_stabilization", "video.vsync",
-    "video.framerate_cap", "video.anti_aliasing", "video.ambient_occlusion", "video.perspective",
+    "video.framerate_cap", "video.graphics_preset", "video.anti_aliasing", "video.ambient_occlusion", "video.perspective",
     "video.character_detail", "video.environment_detail", "video.texture_quality", "video.texture_anisotropy",
     "video.transparency_quality", "video.vfx_quality", "video.vfx_lighting_quality", "video.shadow_quality",
     "video.sharpening", "video.gamma_hd",
@@ -49,7 +49,7 @@ pub const OPTION_IDS: &[&str] = &[
     "gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade",
     "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open", "gameplay.camera_shake",
     "gameplay.attack_miss_indicator", "gameplay.show_clock", "gameplay.large_font", "gameplay.quick_cast",
-    "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.color_blind_mode",
+    "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.difficulty_scaling_auto", "gameplay.color_blind_mode",
     "gameplay.color_blind_strength", "gameplay.chat_font_size", "gameplay.item_label_display", "gameplay.show_item_level", "gameplay.unfiltered_item_label_display", "gameplay.auto_gold_pickup",
     "gameplay.show_life_orb_text", "gameplay.show_mana_orb_text",
     // Viewer page
@@ -123,6 +123,7 @@ pub fn option(id: &str) -> Support {
         "viewer.audio" | "viewer.audio_compressor" => Applies,
         id if WORLD_LIVE.contains(&id) || id == "video:vram" => live_row(true),
         "video.vsync" | "video.window_mode" => live_row(false),
+        "video.graphics_preset" => Applies,
         id if START_EXPORTS.contains(&id) => {
             if super::switch_on(super::EXPORTS_ENV) {
                 NextStart
@@ -149,7 +150,7 @@ pub fn option(id: &str) -> Support {
         "gameplay.quick_cast" => Applies,
         "gameplay.skill_bindings" if !super::switch_on(super::skill_keys::BINDS_ENV) => NotYet("switched off (D2R_CLIENT_SKILL_BINDS=0)"),
         "gameplay.skill_bindings" => Applies,
-        "gameplay.offline_difficulty_scaling" => NotApplicable("the server sets the player count of a connected game"),
+        "gameplay.offline_difficulty_scaling" | "gameplay.difficulty_scaling_auto" => Applies,
         "viewer.hud" if !super::switch_on(super::HUD_ENV) => NotYet("switched off (D2R_CLIENT_HUD=0)"),
         "viewer.hud" => Applies,
         "viewer.audio_3d" => NotYet("the client places no sound in 3D"),

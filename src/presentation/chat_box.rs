@@ -203,8 +203,17 @@ impl ChatBox {
                     && let Some(cmd) = parse_client_command(&line)
                 {
                     match cmd {
-                        ClientCommand::ToggleFps | ClientCommand::ToggleNoPickup | ClientCommand::Help => {
+                        ClientCommand::ToggleFps
+                        | ClientCommand::ToggleNoPickup
+                        | ClientCommand::Help
+                        | ClientCommand::SetPlayers(_) => {
                             return ChatOutcome::Client(cmd);
+                        }
+                        ClientCommand::PlayersUsage => {
+                            return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_USAGE.into());
+                        }
+                        ClientCommand::PlayersInvalid => {
+                            return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_INVALID.into());
                         }
                         ClientCommand::ReplyUsage => {
                             return ChatOutcome::Notice("Correct usage: /r (message)".into());
@@ -372,6 +381,24 @@ mod tests {
             b.key_with_reply(ChatKey::Enter, &roster, Some("FriendOutside")),
             ChatOutcome::Realm("/w FriendOutside brb".into())
         );
+
+        // /players commands route to Client(SetPlayers) or Notice on usage/invalid
+        use crate::wire::chat_input::PlayersScaling;
+        for (typed, expected) in [
+            ("/players 6", ChatOutcome::Client(ClientCommand::SetPlayers(PlayersScaling::Custom(6)))),
+            ("/players auto", ChatOutcome::Client(ClientCommand::SetPlayers(PlayersScaling::Auto))),
+            ("/players 0", ChatOutcome::Client(ClientCommand::SetPlayers(PlayersScaling::Auto))),
+            ("/players reset", ChatOutcome::Client(ClientCommand::SetPlayers(PlayersScaling::Auto))),
+        ] {
+            b.key_with_reply(ChatKey::Enter, &roster, None);
+            b.key_with_reply(ChatKey::Text(typed.into()), &roster, None);
+            assert_eq!(b.key_with_reply(ChatKey::Enter, &roster, None), expected, "{typed}");
+        }
+        for bad in ["/players", "/players 9", "/players bogus"] {
+            b.key_with_reply(ChatKey::Enter, &roster, None);
+            b.key_with_reply(ChatKey::Text(bad.into()), &roster, None);
+            assert!(matches!(b.key_with_reply(ChatKey::Enter, &roster, None), ChatOutcome::Notice(_)), "{bad}");
+        }
     }
 
     /// Needs the installed game files; skipped without them. Draws the open box with the message lines.

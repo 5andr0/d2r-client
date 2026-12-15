@@ -1413,6 +1413,8 @@ struct Network {
     /// bytes of the current frame (`Session::next_world_frame`).
     wire: crate::wire::Wire,
     wire_frame: Vec<u8>,
+    /// Last monster difficulty scaling requested for this session (`Auto` or `Custom(1..=8)`).
+    difficulty_scaling: Option<crate::wire::chat_input::PlayersScaling>,
     /// The Party screen's 0x5E requests: roster gate, one at a time (`d2_gs::party_roster::PartyRequests`;
     /// player-companions HOOK).
     party_requests: d2_gs::party_roster::PartyRequests,
@@ -4018,6 +4020,9 @@ impl Network {
                 Err(crate::wire::commands::Refusal::Local) => {} // Local hire list commands
                 Err(why) => eprintln!("clientwire: {command:?} not sent: {why:?}"),
             },
+            Action::SetDifficultyScaling(scaling) => {
+                self.send_difficulty_scaling(scaling);
+            }
             Action::CastHeld(step) => self.cast_held(step, now),
             Action::BindHotkey { slot, side, skill, source } => {
                 let granted = source.is_none() && self.item_granted_any(skill);
@@ -4032,6 +4037,37 @@ impl Network {
         }
         self.wire.observe_hire_menu(&self.world, &self.npc_menu);
         Ok(true)
+    }
+
+    /// Send a monster difficulty scaling change (`/players 1..8` or automatic actual-player-count
+    /// scaling) to the game server.
+    ///
+    /// On native D2R sessions with `CAP_DIFFICULTY_SCALING` (`0xE8`), validates the request against
+    /// `d2_gs::d2r::encode_difficulty_scaling_request`; once `d2_gs::d2gs::Session` exposes a raw/0xE8
+    /// sender method, that frame can be written directly here. Meanwhile, routing via C2S `0x15`
+    /// (`/players ...`) is handled cleanly by both 1.14d and native D2R `d2-server` modes and triggers
+    /// the authoritative S2C `0xE8` broadcast.
+    fn send_difficulty_scaling(&mut self, scaling: crate::wire::chat_input::PlayersScaling) {
+        self.difficulty_scaling = Some(scaling);
+        if self
+            .session
+            .d2r_profile()
+            .is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING))
+        {
+            if let Err(e) = d2_gs::d2r::encode_difficulty_scaling_request(scaling.custom_count()) {
+                eprintln!("clientwire: invalid native difficulty scaling {scaling:?}: {e}");
+                return;
+            }
+        }
+        let command = scaling.wire_chat_command();
+        match self.wire.command(&command, &self.world) {
+            Ok(message) => {
+                if let Err(e) = self.send_wire_command_message(&message) {
+                    eprintln!("clientwire: could not send difficulty scaling {scaling:?}: {e}");
+                }
+            }
+            Err(why) => eprintln!("clientwire: difficulty scaling {scaling:?} not sent: {why:?}"),
+        }
     }
 
     fn confirm_npc_quest_text(&mut self, npc: u32, offer: u32, message: u16) {
@@ -9460,6 +9496,7 @@ impl PlayNetwork {
                 // With the join's difficulty and Expansion flag (the hire offer values).
                 wire: crate::wire::Wire::for_window(&party_game), // 0x01 arena flags for 0x65
                 wire_frame: Vec::new(),
+                difficulty_scaling: None,
                 party_requests: d2_gs::party_roster::PartyRequests::new(),
                 party_loot_requests: d2_gs::party_roster::PartyLootRequests::default(),
                 waypoint_views: WaypointViews::default(),
@@ -10144,7 +10181,7 @@ impl PlayNetwork {
                     (waypoint.as_ref().map(Arc::as_ptr), (pets.clone(), allies.clone())), // + summon portraits, party players
                     (vendor.as_ref().map(Arc::as_ptr), Arc::as_ptr(&town_npcs), npc_menu.as_ref().map(Arc::as_ptr),
                      Arc::as_ptr(&world_pointer), (world_key, net.pointer.object_input.clone()), (world_level, hero_level, hero_town, skill_delay_active), world_rooms.clone(), world_hero, movement_view),
-                    (Arc::as_ptr(&wire_view), Arc::as_ptr(&others_view), ping_ms),
+                    (Arc::as_ptr(&wire_view), Arc::as_ptr(&others_view), ping_ms, net.difficulty_scaling),
                 );
                 if published.as_ref() != Some(&key) {
                     let inventory = world.items.view();
@@ -10210,6 +10247,7 @@ impl PlayNetwork {
                         // ui: Some only while the server keeps the cube open (0x77 21; `crate::cube_view`).
                         cube,
                         difficulty: Some(difficulty),
+                        difficulty_scaling: net.difficulty_scaling,
                         expansion: Some(expansion),
                         resistance_totals,
                         stat_totals,
