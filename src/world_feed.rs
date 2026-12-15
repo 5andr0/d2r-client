@@ -1171,6 +1171,7 @@ pub fn host_commands(commands: Vec<UnitCommand>) -> Vec<d2r_render::world_frame:
                         | "dopplezon"
                         | "necroskeleton"
                         | "necromage"
+                        | "bonewall"
                         | "claygolem"
                         | "bloodgolem"
                         | "irongolem"

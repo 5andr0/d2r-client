@@ -135,7 +135,7 @@ pub(crate) fn summon_init_fallback(monstats_id: &str) -> Option<&'static str> {
         "claygolem" => Some("golemclay_spawn"),
         "irongolem" => Some("golemiron_spawn"),
         "firegolem" => Some("golemfire_spawn"),
-        "bonewall" => Some("skeleton_raise_1"),
+        "bonewall" | "necroskeleton" | "necromage" => Some("skeleton_raise_1"),
         "boneprison1" | "boneprison2" | "boneprison3" | "boneprison4" => Some("diablo_boneprison_rise"),
         // Hydra (`Init = object_fire_loop_brazier` is Loop=1), Druid Grizzly, and Druid Vines spawn cues.
         "hydra1" | "hydra2" | "hydra3" => Some("hydra_appear_1"),
@@ -2281,6 +2281,26 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
                 "DeathSound for {bp}"
             );
         }
+
+        // Verify Raise Skeleton and Raise Skeletal Mage fresh spawn sound fallback (`monsounds.txt` `Skill1`).
+        for skel in ["necroskeleton", "necromage"] {
+            assert_eq!(summon_init_fallback(skel), Some("skeleton_raise_1"));
+        }
+        let lookup_skel = |id: ServerUnitId| {
+            Some(UnitSoundInfo {
+                spawn: 1,
+                mode: mode::NEUTRAL,
+                position: Position { x: 120 + id.0 as u16, y: 200 },
+                monstats_id: Some("necroskeleton"),
+                is_unique: false,
+                superunique_key: None,
+                umods: &[],
+                necromage_elem: None,
+                hireling_anim_rates: None,
+            })
+        };
+        let s1 = ms.decide_with(t, 2000, &make_assign(20, 120), lookup_skel);
+        assert_eq!(s1.iter().map(|c| c.sound.as_str()).collect::<Vec<_>>(), vec!["skeleton_raise_1"]);
     }
 
     /// Priority 1 & 2 real-CASC table + 48 kHz stereo PCM verification sweep across all 5 Act Bosses
