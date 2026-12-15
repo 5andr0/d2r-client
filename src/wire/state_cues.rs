@@ -216,7 +216,7 @@ impl StateCues {
         let alive = unit.alive();
         let frozen = has(1);
         let shattered = has(107);
-        let faded = alive && has(159);
+        let faded = alive && (has(159) || has(119));
         let table_has_colors = rows.is_some_and(|r| r.0.iter().any(|row| row.colorshift.is_some()));
         let shift = if let (Some(set), Some(rows)) = (active, rows.filter(|_| table_has_colors)) {
             let mut best: Option<(i32, u8, u32)> = None;
