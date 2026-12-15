@@ -43,7 +43,11 @@ pub struct PartyPresenter {
 }
 
 /// The request an `InviteButton` click asks for: by the member's published party state (module note).
+/// Hostile players in either direction cannot be invited or accepted.
 fn invite_request(member: &crate::party_feed::PartyMemberView) -> Option<super::Action> {
+    if member.hostile() == Some(true) || member.hostile_to_you() == Some(true) {
+        return None;
+    }
     match member.state? {
         PartyState::CanInvite => Some(super::Action::PartyInvite { player: member.player }),
         PartyState::InvitedBy => Some(super::Action::PartyAccept { player: member.player }),
@@ -256,6 +260,13 @@ mod tests {
         for state in [None, Some(PartyState::InParty), Some(PartyState::Other(3))] {
             assert_eq!(invite_request(&m(state)), None, "{state:?}");
         }
+        // Hostile players in either direction cannot receive or accept invites.
+        let mut hostile_out = m(Some(PartyState::CanInvite));
+        hostile_out.flags = Some(d2_gs::party_roster::relation::HOSTILE);
+        assert_eq!(invite_request(&hostile_out), None);
+        let mut hostile_in = m(Some(PartyState::InvitedBy));
+        hostile_in.flags_to_you = Some(d2_gs::party_roster::relation::HOSTILE);
+        assert_eq!(invite_request(&hostile_in), None);
         let mut p = PartyPresenter::default();
         assert!(p.take_requests().is_empty());
     }

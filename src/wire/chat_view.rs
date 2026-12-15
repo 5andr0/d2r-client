@@ -267,7 +267,9 @@ impl MessageLog {
                 true
             }
             2 => {
-                let sender = (!name.is_empty()).then(|| name.clone());
+                let clean = strip_colors(&name);
+                let trimmed = clean.trim();
+                let sender = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 let line = if short {
                     let Some(t) = s(0xE46) else { return missing(self, 0xE46) };
                     name + &t + &message
@@ -331,6 +333,7 @@ impl MessageLog {
     /// Replace the unit’s overhead text or clear it for an empty message.
     fn set_overhead(&mut self, unit_type: u8, unit_id: u32, text: String, now: u64) -> bool {
         let had = self.on_removed(unit_type, unit_id);
+        self.overhead.retain(|o| o.until_ms > now);
         if text.is_empty() {
             return had;
         }
@@ -711,5 +714,25 @@ mod tests {
         apply_roster(&mut world, &[0x5c, 2, 0, 0, 0]);
         admit(&mut world, 2, "Other");
         assert!(deliver(&mut log, &world, &attributed_chat(5, 0, 2, "Other")));
+    }
+
+    #[test]
+    fn whisper_reply_target_strips_color_codes_and_expired_overheads_prune() {
+        let world = ClientWorld::new("Local");
+        let mut log = squelch_log();
+        assert!(log.on_message(&chat(2, 2, " ÿc4Ivyÿc0 ", "meet in town"), &Facts { world: &world, now_ms: 100 }));
+        assert_eq!(log.last_whisper_from(), Some("Ivy"));
+
+        // Overhead on unit 5 expires at 100 + overhead_duration_ms("hi").
+        assert!(log.on_message(&chat(5, 0, "PeerA", "hi"), &Facts { world: &world, now_ms: 100 }));
+        let expired_at = log.overhead()[0].until_ms;
+        // Another unit speaks after unit 5's deadline: expired row is pruned cleanly.
+        let mut peer_b = chat(5, 0, "PeerB", "hello");
+        if let ServerMessage::Chat(ref mut c) = peer_b {
+            c.unit_id = 6;
+        }
+        assert!(log.on_message(&peer_b, &Facts { world: &world, now_ms: expired_at }));
+        assert_eq!(log.overhead().len(), 1);
+        assert_eq!(log.overhead()[0].unit_id, 6);
     }
 }

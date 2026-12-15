@@ -108,6 +108,8 @@ pub fn view(roster: &PartyRoster, hardcore: Option<bool>) -> Option<PartyView> {
 }
 
 /// Roster view enriched with confirmed S2C 0x7F per-player area level ids.
+/// Area updates are only sent by the server for members in the local player's party, so an
+/// unpartied or other-party member never displays a stale cached area from an earlier party.
 pub fn view_with_areas(roster: &PartyRoster, hardcore: Option<bool>, area_of: impl Fn(u32) -> Option<u16>) -> Option<PartyView> {
     let local = roster.local()?;
     let all = roster.members();
@@ -115,16 +117,19 @@ pub fn view_with_areas(roster: &PartyRoster, hardcore: Option<bool>, area_of: im
     let members = all
         .into_iter()
         .filter(|m| m.player != local)
-        .map(|m| PartyMemberView {
-            player: m.player,
-            class: m.class,
-            level: m.level,
-            party: m.party(),
-            state: m.party_state.map(PartyState::from_raw),
-            flags: roster.flags(local, m.player),
-            flags_to_you: roster.flags(m.player, local),
-            area: area_of(m.player),
-            name: m.name,
+        .map(|m| {
+            let same_party = local_party.is_some() && m.party() == local_party;
+            PartyMemberView {
+                player: m.player,
+                class: m.class,
+                level: m.level,
+                party: m.party(),
+                state: m.party_state.map(PartyState::from_raw),
+                flags: roster.flags(local, m.player),
+                flags_to_you: roster.flags(m.player, local),
+                area: same_party.then(|| area_of(m.player)).flatten(),
+                name: m.name,
+            }
         })
         .collect();
     Some(PartyView { revision: roster.revision(), local, local_party, members, hardcore })
@@ -268,6 +273,23 @@ mod tests {
         let v2 = views.publish(&world).expect("view after leave");
         assert!(v2.members.is_empty());
         assert_eq!(world.ally_life.level(2), None);
+    }
+
+    #[test]
+    fn party_view_hides_stale_0x7f_area_after_leaving_shared_party() {
+        use d2_gs::d2gs::WorldEvent;
+        use d2_gs::hirelings::PetPacket;
+        let mut world = ClientWorld::new("Local");
+        world.player_id = Some(1);
+        world.party.set_local(1);
+        world.apply(&WorldEvent::Roster(join(1, 3, "Local", 99, 1)));
+        world.apply(&WorldEvent::Roster(join(2, 1, "PeerSorc", 85, 1)));
+        world.apply(&WorldEvent::Pet(PetPacket::UnitLife { is_player: true, percent: 80, unit: 2, level: 3 }));
+        let mut views = PartyViews::default();
+        assert_eq!(views.publish(&world).unwrap().members[0].area, Some(3));
+        // Peer leaves the party: server stops sending 0x7F for them, so stale area must not linger.
+        world.apply(&WorldEvent::Roster(RosterPacket::PartyAssign { player: 2, party: NO_PARTY }));
+        assert_eq!(views.publish(&world).unwrap().members[0].area, None);
     }
 
     fn join_frame(player: u32, class: u8, name: &str, level: u16, party: u16) -> Vec<u8> {

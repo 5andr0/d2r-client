@@ -330,6 +330,8 @@ pub enum TradeRefusal {
     WindowState(u8),
     /// The server has not confirmed carried gold yet.
     GoldUnknown,
+    /// Anti-scam lockout (`0x77 0x0E`..`0x0F`) blocks accepting until it expires.
+    AcceptLocked,
 }
 
 impl PlayerTrade {
@@ -357,6 +359,7 @@ impl PlayerTrade {
                 v.window_state = 7;
                 reply(2, 0)
             }
+            TradeButton::Accept if matches!(state, 3 | 5) && v.item_desc_pending => Err(TradeRefusal::AcceptLocked),
             TradeButton::Accept if matches!(state, 3 | 5) => {
                 v.window_state = 7;
                 v.local_accepted = true;
@@ -367,8 +370,10 @@ impl PlayerTrade {
                 v.local_accepted = false;
                 reply(7, 0)
             }
-            TradeButton::Gold(_) if (4..=6).contains(&state) => {
+            TradeButton::Gold(_) if (4..=6).contains(&state) || (state == 7 && v.local_accepted) => {
                 v.window_state = 3;
+                v.local_accepted = false;
+                v.partner_accepted = false;
                 reply(7, 0)
             }
             TradeButton::Gold(amount) if state == 3 => {
@@ -669,5 +674,37 @@ mod tests {
         assert_eq!(run(TradeUiFacts { cursor_item: true, ..TradeUiFacts::default() }, &theirs), (0, decline.clone()));
         assert_eq!(run(TradeUiFacts { chat_open: true, ..TradeUiFacts::default() }, &theirs), (0, decline.clone()));
         assert_eq!(run(refuse, &theirs), (7, decline), "TRADE_CloseTrade: 0x4F 2, state 7");
+    }
+
+    #[test]
+    fn wire_trade_accept_lockout_and_gold_reset_clear_stale_acceptance() {
+        let world = crate::world::ClientWorld::new("Sage");
+        let facts = Facts { world: &world, now_ms: 0 };
+        let mut t = PlayerTrade::default();
+        t.on_message(&ServerMessage::decode(&[0x77, 0x00]).unwrap(), &facts);
+        t.on_message(&ServerMessage::decode(&[0x77, 0x06]).unwrap(), &facts);
+        t.on_message(&ServerMessage::decode(&[0x77, 0x0E]).unwrap(), &facts);
+        assert!(t.view.item_desc_pending);
+        assert_eq!(t.button(TradeButton::Accept, Some(500)), Err(TradeRefusal::AcceptLocked));
+        assert_eq!((t.view.window_state, t.view.local_accepted), (3, false));
+        t.on_message(&ServerMessage::decode(&[0x77, 0x0F]).unwrap(), &facts);
+        assert!(!t.view.item_desc_pending);
+
+        // Partner accepts (state 5): modifying gold resets both highlights cleanly and sends 0x4F 7.
+        t.on_message(&ServerMessage::decode(&[0x77, 0x05]).unwrap(), &facts);
+        assert_eq!((t.view.window_state, t.view.partner_accepted), (5, true));
+        assert_eq!(t.button(TradeButton::Gold(250), Some(500)), Ok(TradeReply { action: 7, gold: 0 }));
+        assert_eq!((t.view.window_state, t.view.local_accepted, t.view.partner_accepted), (3, false, false));
+
+        // Local accepts (state 7, local_accepted): modifying gold unaccepts cleanly instead of refusing.
+        assert_eq!(t.button(TradeButton::Accept, Some(500)), Ok(TradeReply { action: 4, gold: 0 }));
+        assert_eq!((t.view.window_state, t.view.local_accepted), (7, true));
+        assert_eq!(t.button(TradeButton::Gold(100), Some(500)), Ok(TradeReply { action: 7, gold: 0 }));
+        assert_eq!((t.view.window_state, t.view.local_accepted), (3, false));
+
+        // Setting gold to 0 withdraws the offered gold in state 3.
+        assert_eq!(t.button(TradeButton::Gold(400), Some(500)), Ok(TradeReply { action: 8, gold: 400 }));
+        assert_eq!(t.button(TradeButton::Gold(0), Some(500)), Ok(TradeReply { action: 8, gold: 0 }));
+        assert_eq!(t.button(TradeButton::Accept, Some(500)), Ok(TradeReply { action: 4, gold: 0 }));
     }
 }

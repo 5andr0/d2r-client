@@ -68,6 +68,14 @@ pub struct ChatWindow {
     start: Instant,
     /// Scrollback line offset while the persistent message log (`M`) is expanded.
     scroll_offset: usize,
+    /// Sender name of the most recent incoming BNCS/realm whisper (`ChatLine::WhisperFrom`).
+    last_realm_whisper: Option<String>,
+}
+
+/// Resolves the active `/r` reply target, preferring an in-game whisper sender when present
+/// and falling back to the latest BNCS/realm whisper sender.
+pub fn effective_last_whisper<'a>(d2gs: Option<&'a str>, realm: Option<&'a str>) -> Option<&'a str> {
+    d2gs.filter(|s| !s.is_empty()).or_else(|| realm.filter(|s| !s.is_empty()))
 }
 
 pub fn chat_visible(open: bool, trading: bool) -> bool {
@@ -105,7 +113,13 @@ impl ChatWindow {
             reported: Vec::new(),
             start: Instant::now(),
             scroll_offset: 0,
+            last_realm_whisper: None,
         }
+    }
+
+    /// Most recent incoming BNCS/realm whisper sender (for `/r` reply alongside D2GS whispers).
+    pub fn last_whisper_from(&self) -> Option<&str> {
+        self.last_realm_whisper.as_deref()
     }
 
     /// Reload chat window & friends trees live when Large Font Mode toggles.
@@ -199,6 +213,13 @@ impl ChatWindow {
                 ToGame::Friends(list) => self.friend_rows = list,
                 ToGame::Chat(list) => {
                     for line in list {
+                        if let chat::ChatLine::WhisperFrom { who, .. } = &line {
+                            let clean = crate::wire::chat_view::strip_colors(who);
+                            let trimmed = clean.trim();
+                            if !trimmed.is_empty() {
+                                self.last_realm_whisper = Some(trimmed.to_owned());
+                            }
+                        }
                         self.push(now, GameLine { runs: chat::runs(a, &line, white), channel: None });
                     }
                 }
@@ -264,16 +285,16 @@ impl ChatWindow {
     /// history over the installed `MessageBackground` backdrop bypassing the 10 s `SHOW_MS` expiry.
     pub fn draw_closed(&mut self, u: &mut Ui<'_>, lines: Option<&[MessageLine]>, open: bool, trading: bool, expanded: bool) {
         self.update(u.assets, lines.unwrap_or(&[]));
+        if !open {
+            self.chat.reset_transient();
+        }
         let Some(t) = &self.trees else { return };
         if open || trading {
             return;
         }
         if expanded {
-            let max_scroll = self.history.len().saturating_sub(1);
-            self.scroll_offset = self.scroll_offset.min(max_scroll);
-            let end = self.history.len().saturating_sub(self.scroll_offset);
-            let all: Vec<GameLine> = self.history[..end].iter().map(|(_, l)| l.clone()).collect();
-            game_chat::draw_log_expanded(u, &t.log, &all, &self.channels);
+            let all: Vec<GameLine> = self.history.iter().map(|(_, l)| l.clone()).collect();
+            game_chat::draw_log_expanded_scrolled(u, &t.log, &all, &self.channels, &mut self.scroll_offset);
             return;
         }
         self.scroll_offset = 0;
@@ -308,9 +329,21 @@ impl ChatWindow {
     /// box's line while it is open; returns the line the friends panel's Whisper puts into the box. `over` is set
     /// when the pointer is over the window or the panel.
     pub fn draw_open(&mut self, u: &mut Ui<'_>, text: Option<&str>, over: &mut bool) -> Option<String> {
+        let cursor = text.map(|t| (t, t.chars().count(), None));
+        self.draw_open_with_cursor(u, cursor, over)
+    }
+
+    /// Like [`Self::draw_open`], forwarding the chat box's live caret index and selection range.
+    pub fn draw_open_with_cursor(
+        &mut self,
+        u: &mut Ui<'_>,
+        cursor: Option<(&str, usize, Option<(usize, usize)>)>,
+        over: &mut bool,
+    ) -> Option<String> {
         let Some(t) = &self.trees else { return None };
         let mut whisper = None;
-        if let Some(text) = text {
+        if let Some((text, caret, selection)) = cursor {
+            self.chat.set_cursor(caret, selection);
             let lines: Vec<GameLine> = self.history.iter().map(|(_, l)| l.clone()).collect();
             let v = GameChatView { lines: &lines, channels: &self.channels, send: GAME, input: text };
             *over |= self.chat.covers(u, &t.panel, u.input.cursor);
@@ -395,5 +428,24 @@ mod tests {
         assert_eq!(w.history[0].1.channel, None);
         assert_eq!(w.history[1].1.channel, Some(GAME));
         assert_eq!(w.channels, ["Game"]);
+    }
+
+    #[test]
+    fn realm_whisper_tracks_clean_reply_target_and_effective_fallback() {
+        assert_eq!(effective_last_whisper(Some("InGame"), Some("RealmFriend")), Some("InGame"));
+        assert_eq!(effective_last_whisper(None, Some("RealmFriend")), Some("RealmFriend"));
+        assert_eq!(effective_last_whisper(Some(""), Some("RealmFriend")), Some("RealmFriend"));
+        assert_eq!(effective_last_whisper(None, None), None);
+
+        let reader = d2r_ui::assets::GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let (mut realm, link) = crate::realm_link::RealmLink::local_pair();
+        let mut w = ChatWindow::with_link(&assets, link);
+        realm.send(&ToGame::Chat(vec![chat::ChatLine::WhisperFrom {
+            who: " ÿc4Ally*Accÿc0 ".into(),
+            text: "ready?".into(),
+        }]));
+        w.update(&assets, &[]);
+        assert_eq!(w.last_whisper_from(), Some("Ally*Acc"));
     }
 }

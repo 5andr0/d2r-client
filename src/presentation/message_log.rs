@@ -188,18 +188,21 @@ impl MessageLogPresenter {
         for (entry, point) in labels {
             let colored = chat_runs(&entry.text, style.color, &layout.look, &mut Vec::new());
             let rows = overhead_rows(u, &colored, &style, OVERHEAD_WRAP_PX as f32 * scale);
-            let width = rows.iter().map(|row| row.iter().map(|(s, _)| u.text_width(s, &style)).sum::<f32>())
+            let count = rows.len().min(10);
+            let visible_rows = &rows[..count];
+            let width = visible_rows
+                .iter()
+                .map(|row| row.iter().map(|(s, _)| u.text_width(s, &style)).sum::<f32>())
                 .fold(0., f32::max);
-            let Some(rect) = overhead_rect(point, size, entry.unit_type, width, pitch, rows.len()) else { continue };
+            let Some(rect) = overhead_rect(point, size, entry.unit_type, width, pitch, count) else { continue };
             // Classic transparent black text box, represented with the UI's alpha-blended fill.
             u.fill(Rect::new(rect.x, rect.y + 4. * scale, rect.w, rect.h - 5. * scale), [0., 0., 0., 0.5]);
-            let count = rows.len().min(10);
-            for (row, pieces) in rows.iter().take(count).enumerate() {
-                let y = rect.y + 3. * scale + pitch * (rows.len() - count + row) as f32;
+            for (row, pieces) in visible_rows.iter().enumerate() {
+                let y = rect.y + 3. * scale + pitch * row as f32;
                 let mut x = rect.x + 10. * scale;
                 for (text, color) in pieces {
                     let width = u.text_width(text, &style);
-                    u.text(text, &Style { color: *color, ..style }, Rect::new(x, y, width, pitch));
+                    u.text(text, &Style { color: *color, ..style }, Rect::new(x, y, width + 1., pitch));
                     x += width;
                 }
             }
@@ -343,11 +346,13 @@ fn overhead_rect([x, y]: [f32; 2], [w, h]: [f32; 2], unit_type: u8, text_width: 
     let width = text_width + 20. * scale;
     let height = pitch * rows as f32 + 6. * scale;
     let top = y - (OVERHEAD_LIFT_PX as f32 + 3.) * scale - pitch * rows as f32;
-    let rect = Rect::new(x - width * 0.5, top, width, height);
+    let left = (x - width * 0.5).clamp(0., (w - width).max(0.));
+    let rect = Rect::new(left, top, width, height);
     (rect.y >= 0. && rect.bottom() < h).then_some(rect)
 }
 
-/// Greedy word wrap of coloured runs at `width` pixels; a word wider than the width keeps its own row.
+/// Greedy word wrap of coloured runs at `width` pixels; unbroken words wider than `width` wrap
+/// cleanly on character boundaries so a single long token cannot stretch a bubble across the screen.
 fn wrap(u: &Ui<'_>, runs: &[(String, [f32; 4])], style: &Style, width: f32) -> Vec<Vec<(String, [f32; 4])>> {
     // Words with their colour pieces; a space ends a word.
     let mut words: Vec<Vec<(String, [f32; 4])>> = vec![Vec::new()];
@@ -367,6 +372,32 @@ fn wrap(u: &Ui<'_>, runs: &[(String, [f32; 4])], style: &Style, width: f32) -> V
     let mut row_w = 0.;
     for word in words.into_iter().filter(|w| !w.is_empty()) {
         let w = width_of(&word);
+        if w > width && width > 0. {
+            // Split an oversized unbroken word at character boundaries across rows.
+            let mut cur: Vec<(String, [f32; 4])> = Vec::new();
+            let mut cur_w = 0.;
+            for (piece, color) in word {
+                for ch in piece.chars() {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let cw = u.text_width(s, style);
+                    if !cur.is_empty() && cur_w + cw > width {
+                        rows.push(std::mem::take(&mut cur));
+                        cur_w = 0.;
+                    }
+                    match cur.last_mut() {
+                        Some((t, c)) if *c == color => t.push(ch),
+                        _ => cur.push((s.to_string(), color)),
+                    }
+                    cur_w += cw;
+                }
+            }
+            if !cur.is_empty() {
+                rows.push(cur);
+                row_w = cur_w;
+            }
+            continue;
+        }
         match rows.last_mut() {
             Some(row) if row_w + space + w <= width => {
                 let color = word[0].1;
@@ -399,6 +430,11 @@ mod tests {
         assert!(overhead_rect([400., 50.], [800., 600.], 0, 48., 15., 2).is_none());
         assert!(overhead_rect([-100., 300.], [800., 600.], 0, 48., 15., 2).is_none());
         assert!(overhead_rect([400., 300.], [800., 600.], 0, 0., 15., 0).is_none());
+        // Horizontal clamping keeps edge bubbles inside the viewport without shifting interior ones.
+        let left_edge = overhead_rect([10., 300.], [800., 600.], 0, 120., 15., 1).unwrap();
+        assert_eq!(left_edge.x, 0.);
+        let right_edge = overhead_rect([790., 300.], [800., 600.], 0, 120., 15., 1).unwrap();
+        assert_eq!(right_edge.right(), 800.);
     }
 
     fn line(seq: u64, text: &str, color: u8) -> MessageLine {

@@ -66,6 +66,11 @@ pub struct TradeRequestPresenter {
 }
 
 impl TradeRequestPresenter {
+    /// Drops cached dialog layout so Large Font Mode toggles reload it cleanly.
+    pub fn reload_layout(&mut self, a: &d2r_ui::assets::Assets) {
+        self.layout = Some(DialogLayout::load(a).map_err(|e| eprintln!("d2r-client presentation: trade request dialog: {e}")).ok());
+    }
+
     pub fn take_requests(&mut self) -> Vec<super::Action> {
         std::mem::take(&mut self.requests)
     }
@@ -85,9 +90,14 @@ impl TradeRequestPresenter {
 
     /// Esc / Clear Screen while a request dialog is shown: its decline or cancel (module note).
     pub fn escape(&mut self, trade: Option<&TradeView>) {
-        let Some(t) = trade else { return };
+        let Some(t) = trade else {
+            self.chosen = None;
+            return;
+        };
         if let Some(b) = escape_of(t.window_state) {
             self.choose(t.window_state, b);
+        } else {
+            self.chosen = None;
         }
     }
 

@@ -43,9 +43,8 @@
 //!   even with an item in hand. Every right press resets the timer and consumes the click.
 //!
 //! UNRESOLVED: the line order and the box look until a retail capture; the D2R bar of a party member at low life.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use d2r_ui::assets::Assets;
@@ -58,7 +57,7 @@ use d2r_ui::layout::WidgetNode;
 use d2r_ui::text::{HAlign, Style, VAlign};
 use d2r_ui::ui::Ui;
 use d2_gs::hirelings::PetPacket;
-use d2_gs::party_roster::PartyRoster;
+use d2_gs::party_roster::{relation, PartyRoster};
 use serde_json::Value;
 
 /// Off switch of the player entries.
@@ -115,6 +114,25 @@ impl AllyLife {
         }
     }
 
+    /// Drops all cached life and area values (for session reset or full teardown).
+    pub fn clear(&mut self) {
+        self.life.clear();
+        if !self.levels.is_empty() {
+            self.levels.clear();
+            self.area_revision = self.area_revision.wrapping_add(1);
+        }
+    }
+
+    /// Retains only entries matching `keep`, bumping `area_revision` if any area was pruned.
+    pub fn retain_players(&mut self, keep: impl Fn(u32) -> bool) {
+        self.life.retain(|&p, _| keep(p));
+        let before = self.levels.len();
+        self.levels.retain(|&p, _| keep(p));
+        if self.levels.len() != before {
+            self.area_revision = self.area_revision.wrapping_add(1);
+        }
+    }
+
     pub fn percent(&self, player: u32) -> Option<u16> {
         self.life.get(&player).copied()
     }
@@ -140,13 +158,15 @@ pub struct AllyEntry {
 }
 
 /// The party's other players in roster (0x5B) order (module note); empty without a local player or a party.
+/// Excludes any player hostile in either direction.
 pub fn entries(roster: &PartyRoster, local: Option<u32>, life: impl Fn(u32) -> Option<u16>) -> Vec<AllyEntry> {
     let Some(local) = local else { return Vec::new() };
     let Some(party) = roster.member(local).and_then(|m| m.party()) else { return Vec::new() };
+    let hostile = |from, to| roster.flags(from, to).is_some_and(|f| f & relation::HOSTILE != 0);
     roster
         .members()
         .into_iter()
-        .filter(|m| m.player != local && m.party() == Some(party))
+        .filter(|m| m.player != local && m.party() == Some(party) && !hostile(local, m.player) && !hostile(m.player, local))
         .filter_map(|m| {
             let icon = class_icon(m.class)?;
             Some(AllyEntry { player: m.player, icon: icon.to_string(), name: m.name, life_percent: life(m.player).map(|p| p.min(100)).filter(|&p| p > 0) })
@@ -251,17 +271,26 @@ pub fn press_frame(since: Option<Instant>, over: bool, now: Instant, left: bool,
 /// The window's state: the layout (first frame) and the hover timers.
 #[derive(Default)]
 pub struct Allies {
-    layout: OnceLock<Option<AllyLayout>>,
+    layout: RefCell<Option<Option<AllyLayout>>>,
     hover_since: Cell<Option<Instant>>,
     /// Since when the pointer is over the hireling icon, whatever the hand holds (the press timer).
     press_since: Cell<Option<Instant>>,
 }
 
 impl Allies {
-    fn layout(&self, assets: &Assets) -> Option<&AllyLayout> {
-        self.layout
-            .get_or_init(|| AllyLayout::load(assets).map_err(|e| eprintln!("d2r-client: ally portraits: layout not read ({e})")).ok())
-            .as_ref()
+    /// Drops the cached layout so the next draw reloads it (e.g. after Large Font Mode toggles).
+    pub fn reload_layout(&self) {
+        *self.layout.borrow_mut() = None;
+    }
+
+    fn with_layout<R>(&self, assets: &Assets, f: impl FnOnce(&AllyLayout) -> R) -> Option<R> {
+        let mut slot = self.layout.borrow_mut();
+        let cached = slot.get_or_insert_with(|| {
+            AllyLayout::load(assets)
+                .map_err(|e| eprintln!("d2r-client: ally portraits: layout not read ({e})"))
+                .ok()
+        });
+        cached.as_ref().map(f)
     }
 
     /// Draws the player entries (presentation window, clientui HOOK, beside the hireling frame). Returns the drawn
@@ -270,8 +299,7 @@ impl Allies {
         if allies.is_empty() {
             return (Vec::new(), 0);
         }
-        let Some(l) = self.layout(u.assets) else { return (Vec::new(), 0) };
-        draw_allies(u, l, allies)
+        self.with_layout(u.assets, |l| draw_allies(u, l, allies)).unwrap_or_default()
     }
 
     /// The hireling portrait tooltip (presentation window, clientui HOOK, after the frame's occlusion): `portrait`
@@ -284,8 +312,9 @@ impl Allies {
             && !u.pointer_blocked()
             && portrait.is_some_and(|r| r.contains(cursor))
             && !covered.iter().any(|r| r.contains(cursor));
-        let l = self.layout(u.assets)?;
-        let delay = l.frame.tooltip_delay_ms.unwrap_or(TIP_DELAY_MS);
+        let (delay, tooltip_offset) = self.with_layout(u.assets, |l| {
+            (l.frame.tooltip_delay_ms.unwrap_or(TIP_DELAY_MS), l.tooltip_offset)
+        })?;
         let (since, show) = hover_step(self.hover_since.get(), over, now, delay);
         self.hover_since.set(since);
         if !show {
@@ -294,7 +323,7 @@ impl Allies {
         let strings = |k: &str| super::pets::name_of(&u.assets.strings, k);
         let text = tip_text(&strings, &key_label(bound, &strings))?;
         let p = portrait?;
-        let bottom_left = [p.x + u.px(l.tooltip_offset[0]), p.y + u.px(l.tooltip_offset[1])];
+        let bottom_left = [p.x + u.px(tooltip_offset[0]), p.y + u.px(tooltip_offset[1])];
         let look = Look::from_assets(u.assets);
         Some(draw_tip(u, &look, bottom_left, &text))
     }
@@ -325,6 +354,9 @@ pub fn draw_allies(u: &mut Ui<'_>, l: &AllyLayout, allies: &[AllyEntry]) -> (Vec
     for a in allies {
         let Some(sheet) = u.sheet(&icon_sheet(&a.icon)) else { continue };
         let o = l.frame.entry_origin(index, |off| u.anchored([0., 0.], off));
+        if o[1] >= u.h {
+            break;
+        }
         index += 1;
         let size = [sheet.frame_w as f32 * scale, sheet.h as f32 * scale];
         let portrait = Rect::new(o[0], o[1], size[0], size[1]);
@@ -386,5 +418,79 @@ pub fn offline_sample() -> Vec<AllyEntry> {
         ref_allies()
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2_gs::party_roster::{decode, Decoded, RosterPacket, SRV_PLAYER_JOIN, SRV_RELATION};
+
+    fn join(player: u32, class: u8, name: &str, party: u16) -> RosterPacket {
+        let mut p = vec![SRV_PLAYER_JOIN, 0, 0];
+        p.extend_from_slice(&player.to_le_bytes());
+        p.push(class);
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        p.extend_from_slice(&n);
+        for v in [20u16, party, 0, 0, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&[0, 0]);
+        let len = p.len() as u16;
+        p[1..3].copy_from_slice(&len.to_le_bytes());
+        match decode(&p) {
+            Decoded::Frame(Some(pkt), _) => pkt,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn rel(from: u32, to: u32, flags: u16) -> RosterPacket {
+        let mut p = vec![SRV_RELATION];
+        p.extend_from_slice(&from.to_le_bytes());
+        p.extend_from_slice(&to.to_le_bytes());
+        p.extend_from_slice(&flags.to_le_bytes());
+        match decode(&p) {
+            Decoded::Frame(Some(pkt), _) => pkt,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn entries_exclude_hostile_players_even_before_party_assignment_clears() {
+        let mut r = PartyRoster::new();
+        r.apply(&join(1, 3, "Me", 2));
+        r.apply(&join(2, 1, "Friend", 2));
+        r.apply(&join(3, 4, "HostileOut", 2));
+        r.apply(&join(4, 2, "HostileIn", 2));
+        r.apply(&rel(1, 3, relation::HOSTILE));
+        r.apply(&rel(4, 1, relation::HOSTILE));
+        let list = entries(&r, Some(1), |_| Some(100));
+        let names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Friend"]);
+    }
+
+    #[test]
+    fn ally_life_retain_and_clear_bump_area_revision() {
+        let mut life = AllyLife::default();
+        life.apply(&PetPacket::UnitLife { is_player: true, percent: 80, unit: 2, level: 4 });
+        life.apply(&PetPacket::UnitLife { is_player: true, percent: 50, unit: 3, level: 5 });
+        let rev1 = life.area_revision();
+        life.retain_players(|p| p == 2);
+        assert_eq!(life.percent(2), Some(80));
+        assert_eq!(life.percent(3), None);
+        assert_eq!(life.level(3), None);
+        assert!(life.area_revision() > rev1);
+        let rev2 = life.area_revision();
+        life.clear();
+        assert_eq!(life.percent(2), None);
+        assert_eq!(life.level(2), None);
+        assert!(life.area_revision() > rev2);
+    }
+
+    #[test]
+    fn tip_box_clamps_to_screen_bounds() {
+        assert_eq!(tip_box([-50., 20.], [100., 40.], [800., 600.]), Rect::new(0., 0., 100., 40.));
+        assert_eq!(tip_box([780., 650.], [100., 40.], [800., 600.]), Rect::new(700., 560., 100., 40.));
     }
 }

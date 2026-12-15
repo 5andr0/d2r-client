@@ -124,6 +124,41 @@ impl TradeCarry {
     }
 }
 
+/// Maps a pointer pixel inside `grid_rect` to its `(column, row)` cell and that cell's pixel centre.
+fn grid_cell_at(grid_rect: Rect, cells: [u8; 2], cursor: [f32; 2]) -> Option<((u8, u8), [f32; 2])> {
+    if cells[0] == 0 || cells[1] == 0 || grid_rect.w <= 0. || grid_rect.h <= 0. || !grid_rect.contains(cursor) {
+        return None;
+    }
+    let cell_w = grid_rect.w / f32::from(cells[0]);
+    let cell_h = grid_rect.h / f32::from(cells[1]);
+    let col = (((cursor[0] - grid_rect.x) / cell_w).floor().max(0.) as u8).min(cells[0] - 1);
+    let row = (((cursor[1] - grid_rect.y) / cell_h).floor().max(0.) as u8).min(cells[1] - 1);
+    let centre = [grid_rect.x + (f32::from(col) + 0.5) * cell_w, grid_rect.y + (f32::from(row) + 0.5) * cell_h];
+    Some(((col, row), centre))
+}
+
+/// True when placing a carried item of `size` at `(column, row)` fits inside `cells` without
+/// overlapping any other item in `ours`.
+fn trade_footprint_fits(ours: &[ItemView], cells: [u8; 2], column: u8, row: u8, size: [u8; 2], ignore_id: u32) -> bool {
+    if size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    let right = u16::from(column) + u16::from(size[0]);
+    let bottom = u16::from(row) + u16::from(size[1]);
+    if right > u16::from(cells[0]) || bottom > u16::from(cells[1]) {
+        return false;
+    }
+    !ours.iter().any(|item| {
+        if item.id == ignore_id {
+            return false;
+        }
+        let d2r_ui::inventory::Location::Bag { column: ox, row: oy } = item.location else { return false };
+        let overlap_x = u16::from(column) < u16::from(ox) + u16::from(item.size[0]) && u16::from(ox) < right;
+        let overlap_y = u16::from(row) < u16::from(oy) + u16::from(item.size[1]) && u16::from(oy) < bottom;
+        overlap_x && overlap_y
+    })
+}
+
 /// One click on our grid cell `hit` (module note: Moving items): the local carry is offered, the server cursor item
 /// placed (its footprint by the inventory grid's rule; an unknown size names the clicked cell), else our item under
 /// the cell goes to the cursor.
@@ -330,13 +365,13 @@ impl TradePresenter {
     }
 
     /// The inventory's gold button while a trade page is open (module note); false otherwise (the caller then opens
-    /// the drop dialog). Local: nothing is sent and no amount is proposed.
+    /// the drop dialog). Local: nothing is sent and no amount is proposed; allows confirming 0 to withdraw gold.
     pub fn open_gold(&mut self, trade: Option<&TradeView>) -> bool {
         if !page_open(trade) {
             return false;
         }
         if self.gold_layout.is_some() {
-            self.gold.open();
+            self.gold.open_trade(trade.and_then(|t| t.gold_amount));
         } else {
             eprintln!("d2r-client presentation: trade gold dialog: layout not read");
         }
@@ -449,28 +484,59 @@ impl TradePresenter {
             }
         }
         // Our grid's clicks (module note: Moving items); the partner's grid takes none (display only).
+        // Interact on the whole grid rect so small cursor drift across a cell boundary during a click never drops it.
         let grid_id = d2r_ui::ui::id(&["trade", "grid_us"]);
         let g = &l.grid_us;
-        let mut clicked = None;
-        for row in 0..g.cells[1] {
-            for column in 0..g.cells[0] {
-                let cell = at(LRect { x: g.origin[0] + f32::from(column) * g.cell[0], y: g.origin[1] + f32::from(row) * g.cell[1], w: g.cell[0], h: g.cell[1] });
-                let hit = u.interact(grid_id ^ u64::from(u16::from_le_bytes([column, row])), cell, true);
-                if hit.clicked {
-                    clicked = Some(((column, row), cell.center()));
-                }
-            }
+        let grid_rect = at(LRect {
+            x: g.origin[0],
+            y: g.origin[1],
+            w: f32::from(g.cells[0]) * g.cell[0],
+            h: f32::from(g.cells[1]) * g.cell[1],
+        });
+        let ours_items = items.map_or(&[][..], |i| &i.ours[..]);
+        if !self.gold.is_open()
+            && let Some((hit, centre)) = grid_cell_at(grid_rect, g.cells, u.input.cursor)
+            && let Some((ignore_id, size)) = self
+                .carry
+                .local
+                .map(|(id, _, sz)| (id, sz))
+                .or_else(|| self.carry.server.map(|(id, sz)| (id, sz.unwrap_or([1, 1]))))
+        {
+            let (col, row) = crate::trade_actions::footprint_from_hit(u.input.cursor, hit, centre, size);
+            let fits = trade_footprint_fits(ours_items, g.cells, col, row, size, ignore_id);
+            let preview = at(LRect {
+                x: g.origin[0] + f32::from(col) * g.cell[0],
+                y: g.origin[1] + f32::from(row) * g.cell[1],
+                w: f32::from(size[0]) * g.cell[0],
+                h: f32::from(size[1]) * g.cell[1],
+            });
+            let tint = if fits { [0.15, 0.75, 0.25, 0.28] } else { [0.85, 0.15, 0.15, 0.34] };
+            u.fill(preview, tint);
         }
-        if let Some((hit, centre)) = clicked
-            && let Some(m) = grid_click(self.carry, items.map_or(&[][..], |i| &i.ours[..]), hit, u.input.cursor, centre)
+        let hit = u.interact(grid_id, grid_rect, true);
+        if hit.clicked
+            && let Some((cell, centre)) = grid_cell_at(grid_rect, g.cells, u.input.cursor)
+            && let Some(m) = grid_click(self.carry, ours_items, cell, u.input.cursor, centre)
         {
             self.requests.push(super::Action::TradeItem(m));
         }
         draw_label(u, &l.name_them, t.partner_name.as_deref().unwrap_or(""));
         draw_label(u, &l.name_us, local_name);
+        let mut tips: Vec<(&'static str, Rect, String)> = Vec::new();
         if t.partner_name.is_some() {
+            let gold_them_rect = at(l.gold_them.rect);
+            let gold_us_rect = at(l.gold_us.rect);
             draw_label(u, &l.gold_them, &t.partner_gold.unwrap_or(0).to_string());
             draw_label(u, &l.gold_us, &t.gold_amount.unwrap_or(0).to_string());
+            let gold_click = u.interact(d2r_ui::ui::id(&["trade", "gold_us"]), gold_us_rect, self.gold_layout.is_some());
+            if gold_click.clicked {
+                self.gold.open_trade(t.gold_amount);
+            }
+            let gold_tip = u.assets.text("@gld");
+            if !gold_tip.is_empty() && !gold_tip.starts_with('@') {
+                tips.push(("gold_them", gold_them_rect, gold_tip.clone()));
+                tips.push(("gold_us", gold_us_rect, gold_tip));
+            }
         }
         // Accept boxes: the partner's shows its state only; ours is the Confirm button.
         let them = at(l.ready_them.rect);
@@ -484,22 +550,57 @@ impl TradePresenter {
             frames.normal = frames.pressed;
             frames.hovered = frames.pressed;
         }
-        // The layout names no disabled frame: a box without a click keeps its normal or green frame (HYPOTHESIS), but
-        // the accept lockout shows the ButtonWidget's default disabled frame (module note).
+        // The layout names no disabled frame: a box without a click keeps its normal or green frame (HYPOTHESIS),
+        // while the anti-scam accept lockout draws the disabled frame with a clear red tint.
         if !t.item_desc_pending {
             frames.disabled = frames.normal;
         }
         let plain = Style { h: HAlign::Center, ..l.name_us.style };
-        let resp = u.button("trade_ready_us", &l.ready_us.sheet, frames, [us.x, us.y], "", &plain, confirm.is_some(), false, l.ready_us.sound.as_deref());
-        if resp.clicked && let Some(b) = confirm {
-            self.requests.push(super::Action::Wire(WireCommand::Trade(b)));
+        let ready_rect = if t.item_desc_pending {
+            if let Some(sh) = u.sheet(&l.ready_us.sheet) {
+                let rect = Rect::new(us.x, us.y, u.px(sh.frame_w as f32), u.px(sh.h as f32));
+                u.interact(d2r_ui::ui::id(&["btn", "trade_ready_us"]), rect, false);
+                u.image_in(&sh, frames.disabled, rect, [1.0, 0.35, 0.35, 1.0]);
+                Some(rect)
+            } else {
+                None
+            }
+        } else {
+            let resp = u.button("trade_ready_us", &l.ready_us.sheet, frames, [us.x, us.y], "", &plain, confirm.is_some(), false, l.ready_us.sound.as_deref());
+            if resp.clicked && let Some(b) = confirm {
+                self.requests.push(super::Action::Wire(WireCommand::Trade(b)));
+            }
+            u.sheet(&l.ready_us.sheet).map(|sh| Rect::new(us.x, us.y, u.px(sh.frame_w as f32), u.px(sh.h as f32)))
+        };
+        if let Some(rect) = ready_rect {
+            let label = if t.item_desc_pending {
+                "Trade modified. Wait before accepting.".to_string()
+            } else {
+                u.assets.text("@strAcceptTrade")
+            };
+            if !label.is_empty() && !label.starts_with('@') {
+                tips.push(("ready_us", rect, label));
+            }
         }
         let c = at(l.close.rect);
         let resp = u.button("trade_close", &l.close.sheet, l.close.frames, [c.x, c.y], "", &plain, true, false, l.close.sound.as_deref());
         if resp.clicked {
             self.requests.push(super::Action::Wire(WireCommand::Trade(TradeButton::Close)));
         }
+        if let Some(sh) = u.sheet(&l.close.sheet) {
+            let close_rect = Rect::new(c.x, c.y, u.px(sh.frame_w as f32), u.px(sh.h as f32));
+            let label = u.assets.text("@strClose");
+            if !label.is_empty() && !label.starts_with('@') {
+                tips.push(("close", close_rect, label));
+            }
+        }
         u.scale = output_scale;
+        if !self.gold.is_open() {
+            let tip_style = d2r_ui::options::tip_style(u, &Value::Null);
+            for (name, rect, text) in tips {
+                u.tooltip(d2r_ui::ui::id(&["trade", name, "tip"]), rect, &text, &tip_style);
+            }
+        }
         Some(bounds)
     }
 }
@@ -526,6 +627,31 @@ mod tests {
         let empty = TradeCarry::default();
         assert_eq!(grid_click(empty, &ours, (4, 2), [1., 1.], [5., 5.]), Some(TradeItemMove::PickUp { item_id: 5 }), "inside the cap's footprint");
         assert_eq!(grid_click(empty, &ours, (5, 1), [1., 1.], [5., 5.]), None);
+    }
+
+    #[test]
+    fn trade_grid_cell_mapping_and_footprint_overlap_checks() {
+        use d2r_ui::inventory::Location;
+        let rect = Rect::new(100., 200., 500., 200.); // 10 x 4 cells of 50 x 50 px
+        assert_eq!(grid_cell_at(rect, [10, 4], [99., 210.]), None);
+        assert_eq!(grid_cell_at(rect, [10, 4], [100., 200.]), Some(((0, 0), [125., 225.])));
+        assert_eq!(grid_cell_at(rect, [10, 4], [599.9, 399.9]), Some(((9, 3), [575., 375.])));
+        assert_eq!(grid_cell_at(rect, [10, 4], [260., 310.]), Some(((3, 2), [275., 325.])));
+
+        let cap = ItemView {
+            id: 5,
+            label: "Cap".into(),
+            size: [2, 2],
+            location: Location::Bag { column: 3, row: 1 },
+            art: None,
+            usable: false,
+            hover: Default::default(),
+        };
+        let ours = [cap];
+        assert!(trade_footprint_fits(&ours, [10, 4], 0, 0, [2, 2], 99));
+        assert!(!trade_footprint_fits(&ours, [10, 4], 2, 0, [2, 2], 99), "overlaps Cap at (3, 1)");
+        assert!(trade_footprint_fits(&ours, [10, 4], 2, 0, [2, 2], 5), "ignoring self allows moving own item");
+        assert!(!trade_footprint_fits(&ours, [10, 4], 9, 0, [2, 2], 99), "exceeds grid width");
     }
 
     #[test]
