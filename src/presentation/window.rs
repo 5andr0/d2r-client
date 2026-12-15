@@ -3604,7 +3604,14 @@ impl App {
             if let Some((o, start)) = peer_frame {
                 g.set_others(o.players(start, std::time::Instant::now())); // Other player units
             }
-            d2r_render::shapeshift::set_player_states(ui.snapshot.wire.as_ref().map_or(&[][..], |w| w.unit_states.as_slice())); // The players' state sets (wire state_cues) for the form draw
+            let unit_states = ui.snapshot.wire.as_ref().map_or(&[][..], |w| w.unit_states.as_slice());
+            d2r_render::shapeshift::set_player_states(unit_states); // The players' state sets (wire state_cues) for the form draw
+            d2r_render::classfx::holy_shield::set_confirmed_players(
+                unit_states
+                    .iter()
+                    .filter(|((kind, _), states)| *kind == 0 && states.contains(&d2r_render::classfx::holy_shield::STATE_ID))
+                    .map(|((_, id), _)| *id),
+            );
             let hero = ui.snapshot.world_hero.map(|hero| hero.player);
             let hireling = ui.snapshot.hireling.as_ref().map(|hireling| hireling.unit);
             d2r_render::world_host::client::meditation::set_confirmed(
