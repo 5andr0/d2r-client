@@ -354,4 +354,29 @@ mod tests {
         assert_eq!(bound.asset.name, "apocalypse");
         assert_eq!(bound.asset.definition, "data/hd/overlays/common/apocalypse.json");
     }
+
+    #[test]
+    #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
+    fn installed_engorge_0x11_overlay_302_binds_to_summoned_demon() {
+        use super::super::bind_overlay;
+        use crate::wire::unit_overlays::{self, UnitOverlays};
+
+        d2r_assets::gamefiles::require();
+        let mut world = ClientWorld::new("Owner");
+        assign(&mut world, 742, mode::NEUTRAL);
+        let facts = Facts { world: &world, now_ms: 0 };
+        let rows = OverlayRows::installed().expect("installed overlay.txt");
+        let mut queue = UnitOverlays::default();
+        let pkt = [&[0x11u8, 1][..], &ID.to_le_bytes(), &302u16.to_le_bytes()].concat();
+        assert!(queue.on_frame(&pkt, &facts, |_| false, Some(rows.len())));
+        let mut missing = Vec::new();
+        let cues = unit_overlays::resolve(std::mem::take(&mut queue.pending), rows, &mut missing);
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        assert_eq!(cues.len(), 1);
+        let bound = bind_overlay(&cues[0], &world, |_| None).expect("engorgecast 302 must bind");
+        assert_eq!(bound.owner, OverlayRecipient::Monster { id: ID, spawn: 1 });
+        assert_eq!(bound.asset.id, 302);
+        assert_eq!(bound.asset.name, "engorgecast");
+        assert_eq!(bound.asset.definition, "data/hd/overlays/warlock/engorgecast.json");
+    }
 }
