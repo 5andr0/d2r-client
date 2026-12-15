@@ -49,11 +49,8 @@ pub fn revive_quote(death: Option<HirelingDeath>, class: u16, expansion: bool) -
     death.filter(|d| d.name_string != 0xffff && expansion && RESURRECT_CLASSES.contains(&class))
 }
 
-/// The installed text and one exact name. The classic fallback for 0x421 needs its own installed witness.
+/// The installed text and one exact name (`hireresurrect2` + `mercenaries.json`, including `0x421` Jarulf).
 pub(crate) fn revive_text(quote: HirelingDeath, strings: &super::strings::ClassicStrings) -> Option<String> {
-    if quote.name_string == 0x421 {
-        return None;
-    }
     let template = strings.key("hireresurrect2")?;
     let name = strings.get(quote.name_string)?;
     Some(super::strings::format(template, &[name, &quote.revive_cost.to_string()]))
@@ -697,5 +694,26 @@ mod tests {
         assert_eq!(rows.publish_town(None, None, None, false, None, false, true, TownRows::default()), None);
         assert!(rows.last().is_none());
         assert_eq!(TRAVEL_ROWS.len(), 5);
+    }
+
+    #[test]
+    fn revive_text_formats_ordinary_and_jarulf_quotes() {
+        let strings = super::super::strings::table(&[
+            (22696, "hireresurrect2", "Resurrect %s: %d"),
+            (0x0D63, "merc20", "Gwinni"),
+            (0x0421, "merca239", "Jarulf"),
+        ]);
+        assert_eq!(
+            revive_text(HirelingDeath { name_string: 0x0D63, revive_cost: 480 }, &strings).as_deref(),
+            Some("Resurrect Gwinni: 480"),
+        );
+        assert_eq!(
+            revive_text(HirelingDeath { name_string: 0x0421, revive_cost: 50_000 }, &strings).as_deref(),
+            Some("Resurrect Jarulf: 50000"),
+        );
+        assert_eq!(
+            revive_text(HirelingDeath { name_string: 0xFFFF, revive_cost: 0 }, &strings),
+            None,
+        );
     }
 }

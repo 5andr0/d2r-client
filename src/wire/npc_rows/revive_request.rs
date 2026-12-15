@@ -84,11 +84,13 @@ impl ReviveRequests {
         }
         let Some(death) = self.death.as_mut() else { return };
         if !death.removed {
-            // Both retained revives pair the quote with the next, GUID-only roster removal.
+            // Pair the 0x9B death quote with the subsequent GUID-only 0x7A roster removal without
+            // letting unrelated intervening combat/vitals/movement packets wipe the pending death.
             if matches!(event, WorldEvent::Pet(PetPacket::Update { added: false, pet, .. }) if *pet == death.pet) {
                 death.removed = true;
-            } else {
+            } else if assignment.is_some_and(|(owner, kind, pet)| pet == death.pet || (owner == player && kind == PET_TYPE_HIREABLE)) {
                 self.death = None;
+                self.sent = None;
             }
             return;
         }
@@ -267,5 +269,53 @@ mod tests {
         assert!(reqs.ticket(owner, player, &pets, quote).is_some(), "player-death order");
         feed(&mut reqs, &mut pets, player, assign(u32::from(quote.name_string)));
         assert_eq!(reqs.ticket(owner, player, &pets, quote), None, "revived");
+    }
+
+    /// Unrelated combat, vitals or keepalive packets between 0x9B and 0x7A must not wipe the pending
+    /// death quote and leave the Resurrect row permanently disabled.
+    #[test]
+    fn revive_ticket_survives_intervening_events_between_death_quote_and_removal() {
+        let mut world = ClientWorld::new("MercAudit");
+        world.apply(&WorldEvent::PlayerAssigned {
+            id: 2,
+            class: 1,
+            name: b"MercAudit\0".to_vec(),
+            position: d2_gs::d2gs::Position { x: 5000, y: 5000 },
+        });
+        let player = world.player_id.zip(world.hud.skill_owner);
+        let quote = HirelingDeath { name_string: 0x0D63, revive_cost: 480 };
+        let owner = ReviveOwner { actor: ActorKey { id: ServerUnitId(10), spawn: 1 }, opened: 1, player: 2 };
+        let assign = PetPacket::Hireling(HirelingAssign {
+            pet_type: PET_TYPE_HIREABLE,
+            monster_class: 271,
+            pet: 12,
+            owner: 2,
+            name_seed: 7,
+            name_string: u32::from(quote.name_string),
+        });
+        let died = PetPacket::HirelingDied { name_string: quote.name_string, revive_cost: quote.revive_cost };
+        let removed = PetPacket::Update { added: false, pet_type: 0, monster_class: 0, owner: 0, pet: 12 };
+
+        let (mut reqs, mut pets) = (ReviveRequests::default(), PetSession::default());
+        feed(&mut reqs, &mut pets, player, assign);
+        feed(&mut reqs, &mut pets, player, died);
+        // Intervening vitals / keepalive arrive before the 0x7A removal packet.
+        reqs.observe(
+            player,
+            &pets,
+            &WorldEvent::Vitals {
+                life: 100,
+                mana: 50,
+                stamina: 80,
+                position: d2_gs::d2gs::Position { x: 5001, y: 5001 },
+            },
+        );
+        reqs.observe(player, &pets, &WorldEvent::Motion(d2_gs::movement::ServerMotion::Pong));
+        assert_eq!(reqs.ticket(owner, player, &pets, quote), None, "still waits for 0x7A removal");
+        feed(&mut reqs, &mut pets, player, removed);
+        assert!(
+            reqs.ticket(owner, player, &pets, quote).is_some(),
+            "ticket must remain available once 0x7A arrives after unrelated traffic",
+        );
     }
 }

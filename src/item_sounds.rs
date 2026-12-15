@@ -155,6 +155,7 @@ use crate::live_items::{LiveItem, LiveItems, Place};
 
 /// NPC Talk lines: the installed voice once per said line under the NPC Speech option (sound; feed: stash-panel's
 /// `npc_menu_view::talk`).
+pub mod npc_service;
 pub mod npc_talk;
 pub mod quest_voice; // The Quest Log dialogue replay voice
 
@@ -339,6 +340,8 @@ pub struct ItemSounds {
     instances: HashMap<String, Vec<u64>>,
     /// The said NPC Talk line and its voice (`npc_talk`).
     talk: npc_talk::TalkVoice,
+    /// Nonlocal NPC service voice scoped to the confirmed service actor (`npc_service`).
+    npc_service: npc_service::NpcServiceVoice,
     /// Deduplicates `cursor_identify_item` when a Cain Identify send
     /// is followed by a server 0x2C event 6 within 1 s.
     last_cain_identify: Option<Instant>,
@@ -417,6 +420,7 @@ impl ItemSounds {
             mixer: None,
             instances: HashMap::new(),
             talk: npc_talk::TalkVoice::default(),
+            npc_service: npc_service::NpcServiceVoice::default(),
             last_cain_identify: None,
             last_npc_heal: None,
             last_wp_travel: None,
@@ -663,6 +667,7 @@ impl ItemSounds {
         self.last_npc_heal = None;
         self.last_wp_travel = None;
         self.npc_talk_stop_any();
+        self.stop_npc_service();
         if let Some(m) = self.mixer.as_ref()
             && let Ok(mut g) = m.lock()
         {

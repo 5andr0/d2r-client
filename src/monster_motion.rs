@@ -188,6 +188,34 @@ pub fn route(planner: &d2r_game::click_path::WalkPlanner, from: [f32; 2], to: [f
     Some((first, Corners::of(&pts)?))
 }
 
+/// True when `drawn` lies on a collision-blocked cell (`MONSTER_PATH`) while the server's
+/// confirmed `server` coordinate is walkable for a unit of `size_x`.
+///
+/// Prevents stale interpolated coordinates from leaving a unit (such as a hireling arriving in
+/// Harrogath or chasing around a town wall) stuck inside a wall once a valid confirmed coordinate
+/// arrives within [`arrival_threshold`].
+pub fn blocked_drawn_with_walkable_server(
+    planner: &d2r_game::click_path::WalkPlanner,
+    drawn: [f32; 2],
+    server: [f32; 2],
+    size_x: Option<i32>,
+) -> bool {
+    use d2r_game::path::{self, mask, UnitSize};
+    let cell = |p: [f32; 2]| [
+        (p[0].floor() as i64 - planner.origin[0]) as i32,
+        (p[1].floor() as i64 - planner.origin[1]) as i32,
+    ];
+    let drawn_cell = cell(drawn);
+    let server_cell = cell(server);
+    if drawn_cell == server_cell {
+        return false;
+    }
+    let grid = &*planner.grid;
+    let size = UnitSize::from_size_x(size_x.unwrap_or(2));
+    path::blocked(grid, drawn_cell, size, mask::MONSTER_PATH)
+        && !path::blocked(grid, server_cell, size, mask::MONSTER_PATH)
+}
+
 /// The chase part of a `0x68` path (module note "Chase").
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Chase {
