@@ -33,12 +33,13 @@
 //!
 //! UNRESOLVED (not drawn): the summon portrait tooltip; other players' summons (retail never shows them).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use d2r_ui::assets::Assets;
 use d2r_ui::draw::Rect;
-use d2r_ui::hireables_panel::{icon_sheet, HireablesLayout, BAR_BACK_SPRITE, BAR_SPRITE, LAYOUT};
+use d2r_ui::hireables_panel::{icon_sheet, portrait_tint, HireablesLayout, BAR_BACK_SPRITE, BAR_SPRITE, FPS_CLEARANCE_X, LAYOUT};
 use d2r_ui::jsonc::{self, Profile};
 use d2r_ui::layout::WidgetNode;
 use d2r_ui::style::style_of;
@@ -130,6 +131,16 @@ impl PetTypes {
     }
 }
 
+/// `states.txt` row 2 (`STATE_POISON`): tints the unit's party portrait green while active.
+pub const STATE_POISON: u8 = 2;
+
+/// True when the server's unit-state table reports `STATE_POISON` (row 2) on `(unit_type, unit_id)`.
+pub fn unit_poisoned(unit_states: &[((u8, u32), Vec<u8>)], unit_type: u8, unit_id: u32) -> bool {
+    unit_states
+        .iter()
+        .any(|(unit, states)| *unit == (unit_type, unit_id) && states.contains(&STATE_POISON))
+}
+
 /// One drawn portrait, in draw order (module note).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PetPortrait {
@@ -142,11 +153,24 @@ pub struct PetPortrait {
     pub count: Option<u32>,
     /// The bar's life percentage; None: no bar.
     pub life_percent: Option<u16>,
+    /// Whether the displayed pet currently carries server-confirmed `STATE_POISON` (row 2).
+    pub poisoned: bool,
 }
 
 /// The local player's portraits from the server's pets (module note): pettype rows in order, one per row with a pet.
 /// `life` gives a pet's last 0x7F percentage.
 pub fn portraits(types: &PetTypes, pets: &[PetEntry], player: u32, life: impl Fn(u32) -> Option<u16>) -> Vec<PetPortrait> {
+    portraits_with_poison(types, pets, player, life, |_| false)
+}
+
+/// [`portraits`] with confirmed per-unit poison state (`STATE_POISON`).
+pub fn portraits_with_poison(
+    types: &PetTypes,
+    pets: &[PetEntry],
+    player: u32,
+    life: impl Fn(u32) -> Option<u16>,
+    poisoned: impl Fn(u32) -> bool,
+) -> Vec<PetPortrait> {
     let mut out = Vec::new();
     for (index, row) in types.rows.iter().enumerate() {
         if !matches!(row.icon_type, 1..=3) {
@@ -169,9 +193,26 @@ pub fn portraits(types: &PetTypes, pets: &[PetEntry], player: u32, life: impl Fn
             name_key: row.name_key(first.monster_class).to_string(),
             count: (row.icon_type == 2).then_some(count),
             life_percent: Some(percent).filter(|&p| bar && p > 0),
+            poisoned: poisoned(first.pet),
         });
     }
     out
+}
+
+/// Applies server-confirmed `STATE_POISON` (`unit_type = 1`) from `unit_states` to each portrait in `portraits`
+/// using the newest pet of that `pet_type` owned by `player`.
+pub fn apply_poison_states(
+    portraits: &mut [PetPortrait],
+    pets: &d2_gs::hirelings::PetSession,
+    player: Option<u32>,
+    unit_states: &[((u8, u32), Vec<u8>)],
+) {
+    let Some(player) = player else { return };
+    for p in portraits {
+        if let Some(first) = pets.entries().iter().rev().find(|e| e.owner == player && e.pet_type == p.pet_type) {
+            p.poisoned = unit_poisoned(unit_states, 1, first.pet);
+        }
+    }
 }
 
 /// Whether the off switch is unset (module note).
@@ -300,19 +341,45 @@ impl PetLayout {
         let n = index as f32;
         [self.origin[0] + n * self.step[0], self.origin[1] + n * self.step[1]]
     }
+
+    /// Returns a copy whose top-row origin is shifted right by `dx` layout units (e.g. [`FPS_CLEARANCE_X`]
+    /// while `/fps` is active).
+    pub fn with_x_shift(&self, dx: f32) -> Self {
+        Self {
+            frame: self.frame.with_second_set_x_shift(dx),
+            origin: [self.origin[0] + dx, self.origin[1]],
+            step: self.step,
+            counter: self.counter,
+        }
+    }
 }
 
-/// The window's portrait state: the layout, read on the first frame.
+/// The window's portrait state: the layout, read on the first frame and reloaded on profile change.
 #[derive(Default)]
 pub struct Pets {
-    layout: OnceLock<Option<PetLayout>>,
+    layout: RefCell<Option<Option<PetLayout>>>,
+    fps_overlay: Cell<bool>,
 }
 
 impl Pets {
-    fn layout(&self, assets: &Assets) -> Option<&PetLayout> {
-        self.layout
-            .get_or_init(|| PetLayout::load(assets).map_err(|e| eprintln!("d2r-client: pet portraits: layout not read ({e})")).ok())
-            .as_ref()
+    /// Drops the cached layout so the next draw reloads it (e.g. after Large Font Mode toggles).
+    pub fn reload_layout(&self) {
+        *self.layout.borrow_mut() = None;
+    }
+
+    /// Shifts top-row summon portraits clear of the `/fps` readout while `active` is true.
+    pub fn set_fps_overlay(&self, active: bool) {
+        self.fps_overlay.set(active);
+    }
+
+    fn with_layout<R>(&self, assets: &Assets, f: impl FnOnce(&PetLayout) -> R) -> Option<R> {
+        let mut slot = self.layout.borrow_mut();
+        let cached = slot.get_or_insert_with(|| {
+            PetLayout::load(assets)
+                .map_err(|e| eprintln!("d2r-client: pet portraits: layout not read ({e})"))
+                .ok()
+        });
+        cached.as_ref().map(f)
     }
 
     /// Draws the snapshot's portraits (presentation window, clientui HOOK, beside the hireling frame) from set
@@ -321,8 +388,16 @@ impl Pets {
         if portraits.is_empty() {
             return Vec::new();
         }
-        let Some(l) = self.layout(u.assets) else { return Vec::new() };
-        draw_portraits(u, l, portraits, first)
+        let shift = if self.fps_overlay.get() { FPS_CLEARANCE_X } else { 0.0 };
+        self.with_layout(u.assets, |l| {
+            if shift != 0.0 {
+                let shifted = l.with_x_shift(shift);
+                draw_portraits(u, &shifted, portraits, first)
+            } else {
+                draw_portraits(u, l, portraits, first)
+            }
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -338,10 +413,13 @@ pub fn draw_portraits(u: &mut Ui<'_>, l: &PetLayout, portraits: &[PetPortrait], 
             continue;
         };
         let o = u.anchored([0., 0.], l.entry(index));
+        if o[0] >= u.w {
+            break;
+        }
         index += 1;
         let size = [sheet.frame_w as f32 * scale, sheet.h as f32 * scale];
         let portrait = Rect::new(o[0], o[1], size[0], size[1]);
-        u.image_in(&sheet, 0, portrait, [1., 1., 1., portrait_a]);
+        u.image_in(&sheet, 0, portrait, portrait_tint(p.poisoned, portrait_a));
         drawn.push(portrait);
         drawn.extend(p.life_percent.and_then(|percent| draw_bar(u, &l.frame, o, percent)));
         if let (Some(count), Some((at, style))) = (p.count, l.counter.as_ref()) {
@@ -407,4 +485,171 @@ fn pet_session_portrait_tracks_confirmed_life_and_removal() {
     assert_eq!(shown[0].life_percent, Some(63));
     session.apply(&update(false));
     assert!(show(&session).is_empty());
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use d2_gs::hirelings::{PetPacket, PetSession};
+
+    const FULL_PETTYPE_TABLE: &str = concat!(
+        "pet type\tdrawhp\ticontype\tname\tbaseicon\tmclass1\tmicon1\toverridename1\tmclass2\tmicon2\toverridename2\tmclass3\tmicon3\toverridename3\n",
+        "none\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "single\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "valkyrie\t1\t1\tStrUI4\tvalkarieicon\t\t\t\t\t\t\t\t\t\n",
+        "golem\t1\t1\tStrUI0\tearthgolumicon\t290\tbloodgolumicon\t\t291\tmetalgolumicon\t\t292\tfiregolumicon\t\n",
+        "skeleton\t1\t2\tStrUI1\tskeletonicon\t\t\t\t\t\t\t\t\t\n",
+        "skeletonmage\t1\t2\tStrUI2\tskeletonmageicon\t\t\t\t\t\t\t\t\t\n",
+        "revive\t1\t2\tStrUI3\trevivedicon\t\t\t\t\t\t\t\t\t\n",
+        "hireable\t1\t\t\trogueicon\t338\tact2hireableicon\t\t359\tact3hireableicon\t\t561\tbarbhirable_icon\t\n",
+        "dopplezon\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "invis\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "raven\t\t2\tstrUI5\traven\t\t\t\t\t\t\t\t\t\n",
+        "spiritwolf\t1\t2\tstrUI6\twolf\t\t\t\t\t\t\t\t\t\n",
+        "fenris\t1\t2\tUIFenirsui\twolf\t\t\t\t\t\t\t\t\t\n",
+        "totem\t1\t1\tstrUI14\toaksage\t423\theartofwolverine\t\t422\tspiritofbarbs\t\t\t\t\n",
+        "vine\t1\t1\tstrUI13\tplaguepoppy\t426\tcycleoflife\t\t427\tvines\t\t\t\t\n",
+        "grizzly\t1\t1\tstrUI7\tbear\t\t\t\t\t\t\t\t\t\n",
+        "shadowwarrior\t1\t1\tUIShadowMinion\tshadowassassin\t\t\t\t\t\t\t\t\t\n",
+        "assassintrap\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "pettrap\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "hydra\t\t\t\t\t\t\t\t\t\t\t\t\t\n",
+        "demon\t1\t3\tStrUIDemonicServant\tBindDemon\t743\tTainted\tTainted\t744\tDefiler\tWarDefiler\t742\tKhazra\tWarGoatman\n",
+        "binddemon\t1\t1\tStrUIDemonicServant\tBindDemon\t\t\t\t\t\t\t\t\t\n",
+    );
+
+    fn add_pet(session: &mut PetSession, owner: u32, pet: u32, pet_type: u8, monster_class: u16) {
+        session.apply(&PetPacket::Update { added: true, pet_type, monster_class, owner, pet });
+    }
+
+    fn remove_pet(session: &mut PetSession, pet: u32) {
+        session.apply(&PetPacket::Update { added: false, pet_type: 0, monster_class: 0, owner: 0, pet });
+    }
+
+    #[test]
+    fn classic_summon_icons_counts_and_non_portrait_types_match_all_classes() {
+        let types = PetTypes::parse(FULL_PETTYPE_TABLE).unwrap();
+        let mut session = PetSession::new();
+        let me = 1;
+
+        // Necromancer: 12 Skeletons, 1 Mage, 6 Revives, Fire Golem (292)
+        for i in 0..12u32 {
+            add_pet(&mut session, me, 100 + i, 4, 363);
+        }
+        add_pet(&mut session, me, 200, 5, 364);
+        for i in 0..6u32 {
+            add_pet(&mut session, me, 300 + i, 6, 400);
+        }
+        add_pet(&mut session, me, 400, 3, 292);
+        // Druid: 5 Ravens (never a bar), 3 Dire Wolves (no bar at count > 1), Heart of Wolverine (423), Carrion Vine (427), Grizzly (428)
+        for i in 0..5u32 {
+            add_pet(&mut session, me, 500 + i, 10, 419);
+        }
+        for i in 0..3u32 {
+            add_pet(&mut session, me, 600 + i, 12, 421);
+        }
+        add_pet(&mut session, me, 700, 13, 423);
+        add_pet(&mut session, me, 701, 14, 427);
+        add_pet(&mut session, me, 702, 15, 428);
+        // Amazon Valkyrie (2) + Decoy (8, no portrait); Assassin Shadow (16) + Trap (17, no portrait); Sorceress Hydra (19, no portrait)
+        add_pet(&mut session, me, 800, 2, 357);
+        add_pet(&mut session, me, 801, 8, 356);
+        add_pet(&mut session, me, 802, 16, 417);
+        add_pet(&mut session, me, 803, 17, 412);
+        add_pet(&mut session, me, 804, 19, 351);
+
+        // Single Skeleton Mage takes damage to 45%
+        session.apply(&PetPacket::UnitLife { is_player: false, percent: 45, unit: 200, level: 1 });
+
+        let got = portraits(&types, session.entries(), me, |id| session.life_percent(id));
+        let summary: Vec<_> = got
+            .iter()
+            .map(|p| (p.pet_type, p.icon.as_str(), p.name_key.as_str(), p.count, p.life_percent))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (2, "valkarieicon", "StrUI4", None, Some(100)),
+                (3, "firegolumicon", "StrUI0", None, Some(100)),
+                (4, "skeletonicon", "StrUI1", Some(12), None),
+                (5, "skeletonmageicon", "StrUI2", Some(1), Some(45)),
+                (6, "revivedicon", "StrUI3", Some(6), None),
+                (10, "raven", "strUI5", Some(5), None),
+                (12, "wolf", "UIFenirsui", Some(3), None),
+                (13, "heartofwolverine", "strUI14", None, Some(100)),
+                (14, "vines", "strUI13", None, Some(100)),
+                (15, "bear", "strUI7", None, Some(100)),
+                (16, "shadowassassin", "UIShadowMinion", None, Some(100)),
+            ]
+        );
+
+        // Single Raven still never shows a health bar (drawhp is empty).
+        let mut single_raven = PetSession::new();
+        add_pet(&mut single_raven, me, 500, 10, 419);
+        let raven = portraits(&types, single_raven.entries(), me, |_| Some(100));
+        assert_eq!(raven.len(), 1);
+        assert_eq!((raven[0].count, raven[0].life_percent), (Some(1), None));
+    }
+
+    #[test]
+    fn poison_state_tints_only_poisoned_summon_and_clears_when_cured() {
+        let types = PetTypes::parse(FULL_PETTYPE_TABLE).unwrap();
+        let mut session = PetSession::new();
+        let me = 7;
+        add_pet(&mut session, me, 10, 3, 290); // Blood Golem
+        add_pet(&mut session, me, 11, 15, 428); // Grizzly
+
+        let mut list = portraits(&types, session.entries(), me, |id| session.life_percent(id));
+        assert!(list.iter().all(|p| !p.poisoned));
+
+        // Server reports STATE_POISON (2) on monster 10, non-poison state 11 on monster 11, and poison on player 11.
+        let states = vec![
+            ((1u8, 10u32), vec![STATE_POISON]),
+            ((1u8, 11u32), vec![11]),
+            ((0u8, 11u32), vec![STATE_POISON]),
+        ];
+        apply_poison_states(&mut list, &session, Some(me), &states);
+        assert!(list[0].poisoned, "poisoned Blood Golem gets green portrait tint");
+        assert!(!list[1].poisoned, "player poison or non-poison state does not tint Grizzly");
+
+        // Clearing STATE_POISON removes the tint cleanly.
+        apply_poison_states(&mut list, &session, Some(me), &[]);
+        assert!(!list[0].poisoned);
+        assert!(!list[1].poisoned);
+    }
+
+    #[test]
+    fn pet_0x7a_lifecycle_prevents_duplicates_and_cleans_up_on_death_act_change_and_leave() {
+        let types = PetTypes::parse(FULL_PETTYPE_TABLE).unwrap();
+        let mut session = PetSession::new();
+        let me = 5;
+
+        // Duplicate 0x7A add=1 for the same GUID must never inflate count.
+        add_pet(&mut session, me, 101, 4, 363);
+        add_pet(&mut session, me, 101, 4, 363);
+        add_pet(&mut session, me, 102, 4, 363);
+        let list = portraits(&types, session.entries(), me, |id| session.life_percent(id));
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].count, list[0].life_percent), (Some(2), None));
+
+        // Killing one skeleton drops count to 1 and restores the single-pet health bar.
+        remove_pet(&mut session, 102);
+        session.apply(&PetPacket::UnitLife { is_player: false, percent: 60, unit: 101, level: 1 });
+        let list = portraits(&types, session.entries(), me, |id| session.life_percent(id));
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].count, list[0].life_percent), (Some(1), Some(60)));
+
+        // Act transition: aim assignments retire, server sends 0x7A add=0 for old GUID and 0x7A add=1 for new act GUID.
+        session.retire_aim_assignments();
+        remove_pet(&mut session, 101);
+        assert!(portraits(&types, session.entries(), me, |id| session.life_percent(id)).is_empty());
+        add_pet(&mut session, me, 201, 4, 363);
+        let list = portraits(&types, session.entries(), me, |id| session.life_percent(id));
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].count, list[0].life_percent), (Some(1), Some(100)));
+
+        // Leave game: PetSession::clear leaves zero portraits.
+        session.clear();
+        assert!(portraits(&types, session.entries(), me, |id| session.life_percent(id)).is_empty());
+    }
 }

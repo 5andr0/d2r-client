@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use d2r_ui::assets::Assets;
 use d2r_ui::bindings::Input;
 use d2r_ui::draw::Rect;
-use d2r_ui::hireables_panel::{icon_sheet, HireablesLayout, LAYOUT};
+use d2r_ui::hireables_panel::{icon_sheet, portrait_tint, HireablesLayout, LAYOUT};
 use d2r_ui::item_tooltip::{Look, Tint};
 use d2r_ui::jsonc::{self, Profile};
 use d2r_ui::layout::WidgetNode;
@@ -155,6 +155,8 @@ pub struct AllyEntry {
     pub name: String,
     /// The bar's life percentage (0..=100); None: no bar.
     pub life_percent: Option<u16>,
+    /// Whether confirmed server state packets mark this player with `STATE_POISON` (row 2).
+    pub poisoned: bool,
 }
 
 /// The party's other players in roster (0x5B) order (module note); empty without a local player or a party.
@@ -169,7 +171,7 @@ pub fn entries(roster: &PartyRoster, local: Option<u32>, life: impl Fn(u32) -> O
         .filter(|m| m.player != local && m.party() == Some(party) && !hostile(local, m.player) && !hostile(m.player, local))
         .filter_map(|m| {
             let icon = class_icon(m.class)?;
-            Some(AllyEntry { player: m.player, icon: icon.to_string(), name: m.name, life_percent: life(m.player).map(|p| p.min(100)).filter(|&p| p > 0) })
+            Some(AllyEntry { player: m.player, icon: icon.to_string(), name: m.name, life_percent: life(m.player).map(|p| p.min(100)).filter(|&p| p > 0), poisoned: false })
         })
         .collect()
 }
@@ -184,6 +186,13 @@ pub fn inputs(roster: &PartyRoster, local: Option<u32>, life: &AllyLife) -> Vec<
         return Vec::new();
     }
     entries(roster, local, |p| life.percent(p))
+}
+
+/// Applies confirmed server `STATE_POISON` (`unit_type = 0`) from `unit_states` to each party ally entry.
+pub fn apply_poison_states(allies: &mut [AllyEntry], unit_states: &[((u8, u32), Vec<u8>)]) {
+    for a in allies {
+        a.poisoned = super::pets::unit_poisoned(unit_states, 0, a.player);
+    }
 }
 
 /// The installed panel values the player entries and the tooltip use.
@@ -360,7 +369,7 @@ pub fn draw_allies(u: &mut Ui<'_>, l: &AllyLayout, allies: &[AllyEntry]) -> (Vec
         index += 1;
         let size = [sheet.frame_w as f32 * scale, sheet.h as f32 * scale];
         let portrait = Rect::new(o[0], o[1], size[0], size[1]);
-        u.image_in(&sheet, 0, portrait, [1., 1., 1., portrait_a]);
+        u.image_in(&sheet, 0, portrait, portrait_tint(a.poisoned, portrait_a));
         drawn.push(portrait);
         drawn.extend(a.life_percent.and_then(|p| super::pets::draw_bar(u, &l.frame, o, p)));
         if let (Some(n), Some(style), false) = (l.frame.name.as_ref(), l.name_style.as_ref(), a.name.is_empty()) {
@@ -407,7 +416,7 @@ pub fn ref_allies() -> Vec<AllyEntry> {
     [(3u8, "Lumen", Some(100u16)), (1, "Vexa", Some(40)), (4, "Grommash", None)]
         .into_iter()
         .enumerate()
-        .map(|(i, (class, name, life))| AllyEntry { player: 700 + i as u32, icon: class_icon(class).unwrap_or_default().to_string(), name: name.into(), life_percent: life })
+        .map(|(i, (class, name, life))| AllyEntry { player: 700 + i as u32, icon: class_icon(class).unwrap_or_default().to_string(), name: name.into(), life_percent: life, poisoned: false })
         .collect()
 }
 

@@ -124,7 +124,7 @@ fn pet_portraits_follow_the_pettype_rows() {
         _ => None,
     };
     let got = pets::portraits(&types, &pets, me, life);
-    let want = |t: u8, icon: &str, key: &str, count: Option<u32>, life: Option<u16>| PetPortrait { pet_type: t, icon: icon.into(), name_key: key.into(), count, life_percent: life };
+    let want = |t: u8, icon: &str, key: &str, count: Option<u32>, life: Option<u16>| PetPortrait { pet_type: t, icon: icon.into(), name_key: key.into(), count, life_percent: life, poisoned: false };
     assert_eq!(
         got,
         vec![
@@ -295,8 +295,8 @@ fn ally_entries_follow_the_roster_and_the_hireling_tip_its_timer() {
     assert_eq!(
         e,
         vec![
-            AllyEntry { player: 2, icon: icon("paladinicon"), name: "Paly".into(), life_percent: Some(75) },
-            AllyEntry { player: 4, icon: icon("druidicon"), name: "Dru".into(), life_percent: None },
+            AllyEntry { player: 2, icon: icon("paladinicon"), name: "Paly".into(), life_percent: Some(75), poisoned: false },
+            AllyEntry { player: 4, icon: icon("druidicon"), name: "Dru".into(), life_percent: None, poisoned: false },
         ],
         "same party, not the local player, roster order, 0 % draws no bar, class 9 has no icon"
     );

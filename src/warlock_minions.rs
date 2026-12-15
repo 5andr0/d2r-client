@@ -11,15 +11,25 @@ use d2_gs::monsters::ServerUnitId;
 
 /// Called only in D2R mode. The wire view already enforces negotiation and owner cleanup.
 pub fn inputs(world: &ClientWorld, native: &NativeView) -> Vec<PetPortrait> {
+    inputs_with_states(world, native, &[])
+}
+
+/// [`inputs`] with confirmed server unit states (`STATE_POISON`) applied to both classic pets and Warlock demons.
+pub fn inputs_with_states(
+    world: &ClientWorld,
+    native: &NativeView,
+    unit_states: &[((u8, u32), Vec<u8>)],
+) -> Vec<PetPortrait> {
     let Some(player) = world.player_id.filter(|_| pets::enabled()) else {
         return Vec::new();
     };
     let Some(types) = PetTypes::installed() else {
         return Vec::new();
     };
-    portraits(types, player, native, &world.pets, &world.monsters)
+    portraits_with_states(types, player, native, &world.pets, &world.monsters, unit_states)
 }
 
+#[cfg(test)]
 fn portraits(
     types: &PetTypes,
     player: u32,
@@ -27,7 +37,24 @@ fn portraits(
     session: &PetSession,
     monsters: &MonsterRegistry,
 ) -> Vec<PetPortrait> {
-    let mut out = pets::portraits(types, session.entries(), player, |id| session.life_percent(id));
+    portraits_with_states(types, player, native, session, monsters, &[])
+}
+
+fn portraits_with_states(
+    types: &PetTypes,
+    player: u32,
+    native: &NativeView,
+    session: &PetSession,
+    monsters: &MonsterRegistry,
+    unit_states: &[((u8, u32), Vec<u8>)],
+) -> Vec<PetPortrait> {
+    let mut out = pets::portraits_with_poison(
+        types,
+        session.entries(),
+        player,
+        |id| session.life_percent(id),
+        |id| pets::unit_poisoned(unit_states, 1, id),
+    );
     // The full roster replaces these two rows, including on an empty update.
     // A surviving ordinary assignment must not resurrect a removed portrait.
     out.retain(|p| {
@@ -60,7 +87,7 @@ fn portraits(
             if m.bound != bound || state.minions[..i].iter().any(|prior| prior.unit_id == m.unit_id) || disputed(m) {
                 return None;
             }
-            portrait(row, pet_type, player, m, session, monsters)
+            portrait(row, pet_type, player, m, session, monsters, unit_states)
         });
         // Presentation hypothesis for icontype 3: separate bars in packet order,
         // even for two summons of the same class. Type 1 keeps one portrait.
@@ -81,6 +108,7 @@ fn portrait(
     minion: &WarlockMinion,
     session: &PetSession,
     monsters: &MonsterRegistry,
+    unit_states: &[((u8, u32), Vec<u8>)],
 ) -> Option<PetPortrait> {
     let id = minion.unit_id;
     let unit = monsters.get(ServerUnitId(id));
@@ -116,6 +144,7 @@ fn portrait(
         name_key: row.name_key(minion.class_id).to_owned(),
         count: None,
         life_percent: percent.filter(|p| row.draw_hp && (1..=100).contains(p)),
+        poisoned: pets::unit_poisoned(unit_states, 1, id),
     })
 }
 
@@ -507,5 +536,76 @@ mod tests {
             assert!(files.contains(&format!("data/hd/global/ui/{sheet}.sprite")));
             assert_eq!((p.count, p.life_percent), (None, None));
         }
+    }
+
+    #[test]
+    fn warlock_demons_track_poison_death_consume_and_act_change_without_stale_ghosts() {
+        let types = PetTypes::parse(concat!(
+            "pet type\ticontype\tdrawhp\tname\tbaseicon\tmclass1\tmicon1\toverridename1\tmclass2\tmicon2\toverridename2\tmclass3\tmicon3\toverridename3\n",
+            "none\n",
+            "demon\t3\t1\tStrUIDemonicServant\tBindDemon\t743\tTainted\tTainted\t744\tDefiler\tWarDefiler\t742\tKhazra\tWarGoatman\n",
+            "binddemon\t1\t1\tStrUIDemonicServant\tBindDemon\n",
+        ))
+        .unwrap();
+        let mut session = PetSession::new();
+        let mut monsters = MonsterRegistry::new(None);
+        for (id, kind, class, life) in [(10, 1, 742, 128), (11, 1, 743, 64), (12, 1, 744, 32), (13, 2, 19, 96)] {
+            assign(&mut session, 1, id, kind, class);
+            monster(&mut monsters, id, class, life, mode::NEUTRAL);
+        }
+        let mut view = roster(vec![
+            minion(10, 742, false),
+            minion(11, 743, false),
+            minion(12, 744, false),
+            minion(13, 19, true),
+        ]);
+
+        // Poison Goatman (10) and Bind Demon (13); Tainted (11) and Defiler (12) stay unpoisoned.
+        let poisoned_states = vec![
+            ((1u8, 10u32), vec![pets::STATE_POISON]),
+            ((1u8, 13u32), vec![pets::STATE_POISON]),
+        ];
+        let got = portraits_with_states(&types, 1, &view, &session, &monsters, &poisoned_states);
+        let summary: Vec<_> = got
+            .iter()
+            .map(|p| (p.icon.as_str(), p.name_key.as_str(), p.life_percent, p.poisoned))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Khazra", "WarGoatman", Some(100), true),
+                ("Tainted", "Tainted", Some(50), false),
+                ("Defiler", "WarDefiler", Some(25), false),
+                ("BindDemon", "StrUIDemonicServant", Some(75), true),
+            ]
+        );
+
+        // Clearing poison clears the green tint immediately.
+        let cleared = portraits_with_states(&types, 1, &view, &session, &monsters, &[]);
+        assert!(cleared.iter().all(|p| !p.poisoned));
+
+        // Death: Defiler (12) enters mode::DEAD -> portrait disappears immediately even before 0xE1 update.
+        monster(&mut monsters, 12, 744, 0, mode::DEAD);
+        let after_death = portraits_with_states(&types, 1, &view, &session, &monsters, &[]);
+        assert_eq!(after_death.len(), 3);
+        assert!(after_death.iter().all(|p| p.icon != "Defiler"));
+
+        // Consume: Tainted (11) consumed -> server sends 0x7A add=0 and updated 0xE1 without unit 11.
+        session.apply(&PetPacket::Update { added: false, pet_type: 0, monster_class: 0, owner: 0, pet: 11 });
+        view.warlock_state.get_mut(&1).unwrap().minions.retain(|m| m.unit_id != 11 && m.unit_id != 12);
+        let after_consume = portraits_with_states(&types, 1, &view, &session, &monsters, &[]);
+        assert_eq!(after_consume.iter().map(|p| p.icon.as_str()).collect::<Vec<_>>(), ["Khazra", "BindDemon"]);
+
+        // Act transition: old act monsters reset, assignments retire, empty 0xE1 / removal drops every stale portrait.
+        monsters.reset_act(1);
+        session.retire_aim_assignments();
+        let after_act_wait = portraits_with_states(&types, 1, &view, &session, &monsters, &[]);
+        assert_eq!(
+            after_act_wait.iter().map(|p| (p.icon.as_str(), p.life_percent)).collect::<Vec<_>>(),
+            [("Khazra", None), ("BindDemon", None)],
+            "retired act assignments never show stale previous-act HP"
+        );
+        view.warlock_state.remove(&1);
+        assert!(portraits_with_states(&types, 1, &view, &session, &monsters, &[]).is_empty());
     }
 }

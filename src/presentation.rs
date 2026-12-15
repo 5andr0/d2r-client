@@ -196,6 +196,9 @@ pub struct Snapshot {
     /// The local player's hireling as the game state owner confirmed it ([`hireling_of`]); None: no hireling or not
     /// confirmed (the hireling panel stays closed and the Mercenary Screen key does nothing).
     pub hireling: Option<Arc<HirelingView>>,
+    /// When the local player has no living hireling and the server reported a hireling death (`0x9B`)
+    /// awaiting town NPC resurrection, carries the localized name (when resolved) and revive cost.
+    pub hireling_dead: Option<DeadHirelingStatus>,
     /// The game's player roster for the Party screen (`crate::party_feed`, player-companions HOOK); None before the
     /// local player is known (the screen then lists nobody).
     pub party: Option<Arc<crate::party_feed::PartyView>>,
@@ -293,6 +296,15 @@ pub struct Snapshot {
     pub ping_ms: Option<u32>,
 }
 
+/// Status of a dead mercenary awaiting resurrection at a town mercenary NPC (`0x9B` quote).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadHirelingStatus {
+    /// Localized mercenary name from `mercenaries.json`, when resolved.
+    pub name: Option<String>,
+    /// Gold cost quoted by the server to resurrect this mercenary.
+    pub revive_cost: u32,
+}
+
 /// The local player's hireling, only server-confirmed facts; every None leaves its box empty (the shared
 /// `hireling_panel` never estimates). The values come from the pet session (`crate::hireling_feed`, module note of
 /// [`hireling_of`]). Not `PartialEq` (`ItemView` is not): the publisher keys on [`HirelingView::key`].
@@ -331,6 +343,8 @@ pub struct HirelingView {
     pub life_percent: Option<u16>,
     /// Whether the installed pet type enables the party health bar.
     pub party_draw_hp: Option<bool>,
+    /// Whether confirmed server state packets mark the hireling with `STATE_POISON` (row 2).
+    pub poisoned: bool,
     /// Equipped items at `Location::Equipment(bodylocs row)`, by the bag view's rules.
     pub equipment: Vec<ItemView>,
 }
@@ -352,7 +366,7 @@ impl HirelingView {
         Option<i32>,
         [Option<i32>; 4],
         Vec<u16>,
-        (Option<String>, Option<u16>, Option<bool>),
+        (Option<String>, Option<u16>, Option<bool>, bool),
     ) {
         (
             self.unit,
@@ -365,7 +379,7 @@ impl HirelingView {
             self.defense,
             self.resistances,
             self.skills.clone(),
-            (self.class_icon.clone(), self.life_percent, self.party_draw_hp),
+            (self.class_icon.clone(), self.life_percent, self.party_draw_hp, self.poisoned),
         )
     }
 }
@@ -2023,6 +2037,7 @@ pub fn offline_snapshot() -> Snapshot {
         hireling: std::env::var_os("D2R_CLIENT_OFFLINE_HIRELING").filter(|v| v != "0").map(|_| {
             Arc::new(HirelingView { unit: 100, monster_class: Some(271), level: Some(9), life: [Some(120), Some(150)], ..HirelingView::default() })
         }),
+        hireling_dead: None,
         // No server, so no quest values.
         quests: None,
         altar_display: None,

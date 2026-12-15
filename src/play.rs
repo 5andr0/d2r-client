@@ -10151,13 +10151,19 @@ impl PlayNetwork {
                 let (mut hud, skills) = connected_skills_snapshot(world, net.skill_rules.as_ref());
                 hud.stamina_potion = world.resistance.stamina_potion(); // items: the blue stamina bar
                 // The local player's hireling, confirmed fields only (`presentation::hireling_of`).
-                let hireling = presentation::hireling_of_difficulty(world, Some(expansion), Some(difficulty));
-                let pets = if crate::ruleset::d2r() {
-                    crate::warlock_minions::inputs(world, &wire_view.native)
+                let mut hireling = presentation::hireling_of_difficulty(world, Some(expansion), Some(difficulty));
+                crate::hireling_feed::apply_poison(&mut hireling, &wire_view.unit_states);
+                let hireling_dead = crate::hireling_feed::dead_status(world);
+                let mut pets = if crate::ruleset::d2r() {
+                    crate::warlock_minions::inputs_with_states(world, &wire_view.native, &wire_view.unit_states)
                 } else {
                     crate::ui::pets::inputs(&world.pets, world.player_id)
                 };
-                let allies = crate::ui::allies::inputs(&world.party, world.player_id, &world.ally_life); // Party players
+                if !crate::ruleset::d2r() {
+                    crate::ui::pets::apply_poison_states(&mut pets, &world.pets, world.player_id, &wire_view.unit_states);
+                }
+                let mut allies = crate::ui::allies::inputs(&world.party, world.player_id, &world.ally_life); // Party players
+                crate::ui::allies::apply_poison_states(&mut allies, &wire_view.unit_states);
                 // The server's quest values of this game and difficulty (`crate::quest_view`); one Arc per change.
                 let quests = net.quest_views.publish(world);
                 // The game's player roster for the Party screen (`crate::party_feed`); one Arc per roster change.
@@ -10200,7 +10206,7 @@ impl PlayNetwork {
                     skills.clone(),
                     (stash_publication_key(stash.as_ref(), shared_negotiated, shared_bank.as_deref()),
                      chronicle_publication_key(chronicle.as_deref()), cube.as_ref().map(Arc::as_ptr), stash_unequip_refusal),
-                    hireling.as_ref().map(presentation::HirelingView::key),
+                    (hireling.as_ref().map(presentation::HirelingView::key), hireling_dead.clone()),
                     (quests.as_ref().map(Arc::as_ptr), party_view.as_ref().map(Arc::as_ptr), party_automap.clone(), net.altar_display.line()),
                     (waypoint.as_ref().map(Arc::as_ptr), (pets.clone(), allies.clone())), // + summon portraits, party players
                     (vendor.as_ref().map(Arc::as_ptr), Arc::as_ptr(&town_npcs), npc_menu.as_ref().map(Arc::as_ptr),
@@ -10281,6 +10287,7 @@ impl PlayNetwork {
                         attack_ratings,
                         attack_damages,
                         hireling: hireling.map(Arc::new),
+                        hireling_dead,
                         // The player roster (0x5B ..); None before the local player is known.
                         party: party_view,
                         party_automap,

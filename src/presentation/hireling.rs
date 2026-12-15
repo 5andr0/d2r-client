@@ -28,16 +28,18 @@
 //!   It draws the pettype portrait, the installed bar art and the name (retail capture of 2021-10-25; the low-life
 //!   bar colour and the tooltips stay UNRESOLVED there).
 
+use std::cell::Cell;
+
 use d2r_ui::assets::Assets;
 use d2r_ui::character_panel::Measured;
 use d2r_ui::draw::Rect;
-use d2r_ui::hireables_panel::{DrawnEntry, HireablesFrame, HireablesLayout, Slot};
+use d2r_ui::hireables_panel::{DrawnEntry, HireablesFrame, HireablesLayout, Slot, FPS_CLEARANCE_X};
 use d2r_ui::hireling_panel::{HirelingEvent, HirelingLayout, HirelingPanel, HirelingSheet};
 use d2r_ui::inventory::Item;
 use d2r_ui::ui::Ui;
 
 use super::model::panel_item;
-use super::{side_panel_input::PanelPress, HirelingView};
+use super::{side_panel_input::PanelPress, DeadHirelingStatus, HirelingView};
 
 /// Key file command id of the Mercenary Screen (`Cfghireling`). MEASURED: the host's default-set `asd.key` binds id
 /// 54 to O, the public default of "Mercenary Screen". `game_keys` keeps it by id (`GameKeys::by_id`) and names no
@@ -57,6 +59,26 @@ pub fn hireling_view_alive(view: &HirelingView) -> bool {
     view.life[0] != Some(0) && view.life_percent != Some(0)
 }
 
+/// Clear user-facing status line shown when pressing the Mercenary Screen key (`O`) while no living mercenary
+/// is available: distinguishes a dead mercenary awaiting town NPC revival from having no mercenary hired.
+pub fn unavailable_message(dead: Option<&DeadHirelingStatus>) -> String {
+    match dead {
+        Some(status) => match (&status.name, status.revive_cost) {
+            (Some(name), cost) if !name.is_empty() && cost > 0 => {
+                format!("Mercenary {name} is dead — revive at a town mercenary NPC ({cost} gold).")
+            }
+            (Some(name), _) if !name.is_empty() => {
+                format!("Mercenary {name} is dead — revive at a town mercenary NPC.")
+            }
+            (_, cost) if cost > 0 => {
+                format!("Mercenary is dead — revive at a town mercenary NPC ({cost} gold).")
+            }
+            _ => "Mercenary is dead — revive at a town mercenary NPC.".to_string(),
+        },
+        None => "No mercenary hired.".to_string(),
+    }
+}
+
 /// The window's hireling panel state (module note).
 #[derive(Default)]
 pub struct HirelingPresenter {
@@ -68,6 +90,8 @@ pub struct HirelingPresenter {
     modal_blocked: bool,
     /// The party frame layout; None: not read (logged), no party frame.
     party: Option<HireablesLayout>,
+    /// True while `/fps` is displayed in the top-left corner so the portrait shifts cleanly right of `/fps`.
+    fps_overlay: Cell<bool>,
 }
 
 /// The pixels the party frame drew: the portrait, the life bar and the name's drawn glyph bounds
@@ -97,13 +121,21 @@ impl HirelingPresenter {
         self.party = HireablesLayout::load(assets).ok();
     }
 
+    /// Shifts the top-left hireling portrait clear of the `/fps` readout while `active` is true.
+    pub fn set_fps_overlay(&self, active: bool) {
+        self.fps_overlay.set(active);
+    }
+
     /// The published hireling's party frame (module note), drawn whether or not the panel is open.
     /// Returns the rectangles it drew this frame ([`party_frame_rects`]), which the world pointer treats as UI
     /// (`window::occlusion`).
     /// Also returns the drawn portrait (the hireling tooltip's hover rect). The hireling is the first entry of the
     /// top row (`Slot::Second(0)`), its bar coloured by life (`HireablesLayout::bar_colors_for_life`).
     pub fn draw_party(&self, u: &mut Ui<'_>, view: Option<&HirelingView>) -> (Vec<Rect>, Option<Rect>) {
-        let (Some(l), Some(v)) = (self.party.as_ref(), view) else { return (Vec::new(), None) };
+        let Some(v) = view.filter(|v| !merc_panel_safety_on() || hireling_view_alive(v)) else {
+            return (Vec::new(), None);
+        };
+        let Some(l) = self.party.as_ref() else { return (Vec::new(), None) };
         let frame = HireablesFrame {
             present: true,
             draw_hp: v.party_draw_hp == Some(true),
@@ -111,7 +143,14 @@ impl HirelingPresenter {
             icon: v.class_icon.as_deref(),
             name: v.name.as_deref(),
         };
-        let drawn = frame.draw_in(u, l, l.bar_colors_for_life(v.life_percent), Slot::Second(0));
+        let shifted;
+        let layout = if self.fps_overlay.get() {
+            shifted = l.with_second_set_x_shift(FPS_CLEARANCE_X);
+            &shifted
+        } else {
+            l
+        };
+        let drawn = frame.draw_in_tinted(u, layout, layout.bar_colors_for_life(v.life_percent), Slot::Second(0), v.poisoned);
         (party_frame_rects(&drawn), drawn.portrait)
     }
 
@@ -321,5 +360,49 @@ mod tests {
         assert!(p.toggle(Some(&view), false));
         p.follow(None);
         assert!(!p.is_open(), "removal closes the local sheet");
+    }
+
+    #[test]
+    fn unavailable_message_distinguishes_dead_revivable_mercenary_from_unhired() {
+        assert_eq!(unavailable_message(None), "No mercenary hired.");
+        assert_eq!(
+            unavailable_message(Some(&DeadHirelingStatus {
+                name: Some("Waheed".to_string()),
+                revive_cost: 12_500,
+            })),
+            "Mercenary Waheed is dead — revive at a town mercenary NPC (12500 gold)."
+        );
+        assert_eq!(
+            unavailable_message(Some(&DeadHirelingStatus {
+                name: Some("Amplisa".to_string()),
+                revive_cost: 0,
+            })),
+            "Mercenary Amplisa is dead — revive at a town mercenary NPC."
+        );
+        assert_eq!(
+            unavailable_message(Some(&DeadHirelingStatus { name: None, revive_cost: 5_000 })),
+            "Mercenary is dead — revive at a town mercenary NPC (5000 gold)."
+        );
+        assert_eq!(
+            unavailable_message(Some(&DeadHirelingStatus { name: None, revive_cost: 0 })),
+            "Mercenary is dead — revive at a town mercenary NPC."
+        );
+    }
+
+    #[test]
+    fn dead_hireling_view_never_passes_liveness_or_draws_party_portrait() {
+        let presenter = HirelingPresenter::default();
+        let dead_hp = HirelingView { unit: 10, life: [Some(0), Some(500)], life_percent: Some(50), ..Default::default() };
+        let dead_pct = HirelingView { unit: 10, life: [Some(200), Some(500)], life_percent: Some(0), ..Default::default() };
+        let alive = HirelingView { unit: 10, life: [Some(200), Some(500)], life_percent: Some(40), ..Default::default() };
+        assert!(!hireling_view_alive(&dead_hp));
+        assert!(!hireling_view_alive(&dead_pct));
+        assert!(hireling_view_alive(&alive));
+        assert!(!presenter.ready(Some(&dead_hp)));
+        assert!(!presenter.ready(Some(&dead_pct)));
+        presenter.set_fps_overlay(true);
+        assert!(presenter.fps_overlay.get());
+        presenter.set_fps_overlay(false);
+        assert!(!presenter.fps_overlay.get());
     }
 }

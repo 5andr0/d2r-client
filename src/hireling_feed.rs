@@ -69,7 +69,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::live_items::{Holder, LiveItems, Place, PANEL_BODY_LOCS};
-use crate::presentation::{HirelingView, ItemView, Location};
+use crate::presentation::{DeadHirelingStatus, HirelingView, ItemView, Location};
 use crate::world::ClientWorld;
 use d2_items::items::ItemAction;
 
@@ -94,12 +94,12 @@ pub fn names_of(json: &str, language: &str) -> Result<HashMap<u32, String>, Stri
     Ok(names)
 }
 
-/// The installed hireling names, read once; None (logged once) when they cannot be read.
+/// The installed hireling names, read once the game files are open; None before that.
 fn installed_names() -> Option<&'static HashMap<u32, String>> {
     static NAMES: OnceLock<Option<HashMap<u32, String>>> = OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
     NAMES
         .get_or_init(|| {
-            let files = d2r_assets::gamefiles::active()?;
             let read = files.read(MERCENARIES_JSON).map_err(|e| e.to_string());
             match read.and_then(|bytes| names_of(&String::from_utf8_lossy(&bytes), LANGUAGE)) {
                 Ok(names) => Some(names),
@@ -319,12 +319,12 @@ fn cell<'a>(row: &[&'a str], col: usize) -> &'a str {
     row.get(col).copied().unwrap_or("").trim()
 }
 
-/// The installed hireling tables, read once; None (logged once) when they cannot be read.
+/// The installed hireling tables, read once the game files are open; None before that.
 fn installed_tables() -> Option<&'static HirelingTables> {
     static TABLES: OnceLock<Option<HirelingTables>> = OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
     TABLES
         .get_or_init(|| {
-            let files = d2r_assets::gamefiles::active()?;
             let text = |rel: &str| {
                 files.read(rel).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{rel}: {e}"))
             };
@@ -443,6 +443,14 @@ fn view_with_opts(
     } else {
         (None, None, None, [None; 4])
     };
+    let max_life = boosted_max_life.or(base_life[1]);
+    // Keep current life synchronized with server 0x7F life percentage updates (combat damage and Shift+1..4 healing)
+    // once both maximum life and a percentage are confirmed; otherwise keep the server-sent stat 6 value.
+    let current_life = match (max_life, h.life_percent) {
+        (Some(_), Some(0)) => Some(0),
+        (Some(max), Some(pct)) if max > 0 => Some(((u64::from(max) * u64::from(pct.min(100))) / 100).max(1) as u32),
+        _ => base_life[0],
+    };
     Some(HirelingView {
         unit,
         monster_class: Some(class),
@@ -450,7 +458,7 @@ fn view_with_opts(
         level,
         experience: h.experience(),
         level_bounds: h.level_bounds(),
-        life: [base_life[0], boosted_max_life.or(base_life[1])],
+        life: [current_life, max_life],
         strength: boosted_str.or(base_str),
         dexterity: boosted_dex.or(base_dex),
         damage: h.damage().into_iter().collect(),
@@ -460,7 +468,34 @@ fn view_with_opts(
         class_icon,
         life_percent: h.life_percent,
         party_draw_hp: tables.and_then(HirelingTables::draw_hp),
+        poisoned: false,
         equipment: equipment_of(&world.items, unit),
+    })
+}
+
+/// Applies confirmed server `STATE_POISON` (row 2) on the hireling monster unit (`unit_type = 1`).
+pub fn apply_poison(view: &mut Option<HirelingView>, unit_states: &[((u8, u32), Vec<u8>)]) {
+    if let Some(v) = view.as_mut() {
+        v.poisoned = crate::ui::pets::unit_poisoned(unit_states, UNIT_MONSTER, v.unit);
+    }
+}
+
+/// Returns the dead-mercenary status when the server has reported a `0x9B` death quote (`name_string != 0xFFFF`)
+/// and no living local hireling is present (awaiting resurrection at a town mercenary NPC).
+pub fn dead_status(world: &ClientWorld) -> Option<DeadHirelingStatus> {
+    dead_status_with(world, installed_names())
+}
+
+pub fn dead_status_with(world: &ClientWorld, names: Option<&HashMap<u32, String>>) -> Option<DeadHirelingStatus> {
+    if let Some(player) = world.player_id
+        && world.pets.local_hireling(player).is_some()
+    {
+        return None;
+    }
+    let death = world.pets.last_death().filter(|d| d.name_string != 0xFFFF)?;
+    Some(DeadHirelingStatus {
+        name: names.and_then(|map| map.get(&u32::from(death.name_string)).cloned()),
+        revive_cost: death.revive_cost,
     })
 }
 
@@ -1246,5 +1281,63 @@ mod tests {
             assert_eq!(route(&mut w, 12), Some(("hireling", Location::Equipment(1))));
             assert!(!inventory_ids(&mut w).contains(&12));
         }
+    }
+
+    #[test]
+    fn live_life_syncs_with_0x7f_poison_clears_and_dead_status_tracks_town_revival() {
+        let names = names_of(NAMES, "enUS").unwrap();
+        let mut world = joined(0x102);
+        assert_eq!(dead_status_with(&world, Some(&names)), None, "unhired: not dead");
+
+        world.apply(&pet(&assign(0x102, 0x1A2B, 338, 1019)));
+        world.apply(&pet(&set(0x1A2B, 6, 160 << 8)));
+        world.apply(&pet(&set(0x1A2B, 7, 160 << 8)));
+        let v = view_with(&world, Some(&names), None, Some(true)).unwrap();
+        assert_eq!(v.life, [Some(160), Some(160)]);
+
+        // Combat damage arrives via 0x7F -> current life updates live on the O panel.
+        let life_pkt = |pct: u16| {
+            let mut f = vec![0x7F, 0];
+            f.extend(pct.to_le_bytes());
+            f.extend(0x1A2Bu32.to_le_bytes());
+            f.extend(40u16.to_le_bytes());
+            pet(&f)
+        };
+        world.apply(&life_pkt(40));
+        let mut view = view_with(&world, Some(&names), None, Some(true));
+        assert_eq!(view.as_ref().unwrap().life, [Some(64), Some(160)]);
+        // 1% life never rounds down to 0/max on a living mercenary.
+        world.apply(&life_pkt(1));
+        assert_eq!(view_with(&world, Some(&names), None, Some(true)).unwrap().life, [Some(1), Some(160)]);
+
+        // Poison applied on monster unit 0x1A2B -> key changes and poisoned turns true.
+        let clean_key = view.as_ref().unwrap().key();
+        apply_poison(&mut view, &[((1, 0x1A2B), vec![crate::ui::pets::STATE_POISON])]);
+        assert!(view.as_ref().unwrap().poisoned);
+        assert_ne!(view.as_ref().unwrap().key(), clean_key);
+
+        // Shift + 1..4 Antidote / Healing potion: server clears poison (0xA9) and restores 0x7F to 100%.
+        world.apply(&life_pkt(100));
+        let mut healed = view_with(&world, Some(&names), None, Some(true));
+        apply_poison(&mut healed, &[]);
+        assert!(!healed.as_ref().unwrap().poisoned);
+        assert_eq!(healed.as_ref().unwrap().life, [Some(160), Some(160)]);
+
+        // Mercenary dies: 0x9B death quote + 0x7A removal -> view is None, dead_status names the merc & revive cost.
+        world.apply(&pet(&[0x9B, 0xFB, 0x03, 0x10, 0x27, 0, 0])); // id 1019 ("Authored A"), 10000 gold
+        let mut removal = vec![0x7A, 0, 0, 0, 0, 0, 0, 0, 0];
+        removal.extend(0x1A2Bu32.to_le_bytes());
+        world.apply(&pet(&removal));
+        assert!(view_with(&world, Some(&names), None, Some(true)).is_none());
+        assert_eq!(
+            dead_status_with(&world, Some(&names)),
+            Some(DeadHirelingStatus { name: Some("Authored A".to_string()), revive_cost: 10_000 })
+        );
+
+        // Revived at town NPC: 0x81 + 0x9B clear (0xFFFF) restores living view and clears dead status.
+        world.apply(&pet(&assign(0x102, 0x1A2B, 338, 1019)));
+        world.apply(&pet(&[0x9B, 0xFF, 0xFF, 0, 0, 0, 0]));
+        assert!(view_with(&world, Some(&names), None, Some(true)).is_some());
+        assert_eq!(dead_status_with(&world, Some(&names)), None);
     }
 }

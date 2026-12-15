@@ -1281,6 +1281,8 @@ impl UiState {
         self.stash_layout = StashLayout::load(&self.overlay.assets, config.mode.inventory_variant()).ok();
         self.gold_layout = GoldDropLayout::load(&self.overlay.assets).ok();
         self.hireling.reload_layouts(&self.overlay.assets);
+        self.ui.pets.reload_layout();
+        self.ui.allies.reload_layout();
         self.npc_menu.reload_layouts();
         self.vendor.reload_layouts(&self.overlay.assets);
         self.chat_box.reload_layout(&self.overlay.assets);
@@ -1962,6 +1964,15 @@ impl UiState {
     fn toggle_hireling(&mut self) {
         let view = self.snapshot.hireling.clone();
         self.hireling.follow(view.as_deref());
+        if !self.hireling.is_open() && !self.hireling.ready(view.as_deref()) {
+            if super::hireling::merc_panel_safety_on() {
+                let msg = super::hireling::unavailable_message(self.snapshot.hireling_dead.as_ref());
+                self.message_log.push_local(&msg, 1);
+                self.chat_window.push_local(&msg, [1.0, 0.35, 0.35, 1.0]);
+            }
+            self.hireling.toggle(view.as_deref(), self.trace);
+            return;
+        }
         if !self.hireling.is_open() && self.hireling.ready(view.as_deref()) && !self.make_room(PanelKind::Hireling, false) {
             return;
         }
@@ -5275,6 +5286,8 @@ impl App {
             // drawn before the world reads the pointer, so its pixels are UI in this frame (`occlusion`).
             // Retail rows (`d2r_ui::hireables_panel` note): the hireling, then its summons, on the top row; the
             // party's other players down the left edge below it.
+            hireling.set_fps_overlay(fps_overlay);
+            pets.0.set_fps_overlay(fps_overlay);
             let (party_frame, hireling_portrait) = hireling.draw_party(u, hireling_view.as_deref());
             let summons_from = usize::from(hireling_portrait.is_some());
             let party_frame: Vec<_> = party_frame.into_iter().chain(pets.0.draw(u, &pets.1, summons_from)).collect();
@@ -15090,6 +15103,7 @@ mod world_drop_tests {
             class_icon: Some("act2hireableicon".into()),
             life_percent: Some(100),
             party_draw_hp: Some(true),
+            poisoned: false,
             equipment: vec![
                 make(10, Location::Equipment(body_loc::HEAD), false, Some((18, 20))),
                 make(11, Location::Equipment(body_loc::TORSO), true, Some((0, 40))),
