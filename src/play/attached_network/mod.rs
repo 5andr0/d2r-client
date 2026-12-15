@@ -421,15 +421,28 @@ fn connect_profile(
         LogonRoute::NativeOpen(save) => Some(*save),
     };
     let expected = installed();
+    let installed_mods = crate::mods::installed_mod_entries();
     let session = match (save, shared) {
-        (None, StashRoute::Realm) => Session::connect_realm_stash_d2r(address, logon, timeout, expected)?,
-        (Some(bytes), StashRoute::Upload(stash)) => {
-            Session::connect_open_stash_d2r(address, logon, bytes, stash, 0u64, timeout, expected)?
+        (None, StashRoute::Realm) => {
+            Session::connect_realm_stash_d2r_with_mods(address, logon, timeout, expected, &installed_mods)
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
-        (_, StashRoute::Realm | StashRoute::Upload(_)) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "shared stash ownership mismatch")),
+        (Some(bytes), StashRoute::Upload(stash)) => {
+            Session::connect_open_stash_d2r_with_mods(address, logon, bytes, stash, 0u64, timeout, expected, &installed_mods)
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+        }
+        (_, StashRoute::Realm | StashRoute::Upload(_)) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "shared stash ownership mismatch"));
+        }
         // MCP supplies the hash and token unchanged. D2RX precedes the greeting on this same socket.
-        (None, StashRoute::Disabled) => Session::connect_realm_d2r(address, logon, timeout, expected)?,
-        (Some(bytes), StashRoute::Disabled) => Session::connect_open_d2r(address, logon, bytes, timeout, expected)?,
+        (None, StashRoute::Disabled) => {
+            Session::connect_realm_d2r_with_mods(address, logon, timeout, expected, &installed_mods)
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+        }
+        (Some(bytes), StashRoute::Disabled) => {
+            Session::connect_open_d2r_with_mods(address, logon, bytes, timeout, expected, &installed_mods)
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+        }
     };
     caps.publish(negotiated_caps(expected, session.d2r_profile())?);
     Ok(session)
@@ -475,12 +488,22 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
         Err(error) => return Failed { phase: Logon, error },
     };
     report.cleanup = Cleanup::Unverified(NetworkUnverified::Leave);
-    // Scope the mod-channel bridge to this live native session so disconnect clears stale IDs.
-    // Once d2-proto exposes Session::mod_manifest(), pass its negotiated ModManifest here.
-    let _mod_net = session
+    // Scope the mod-channel, packet-injection, and world-bridge bindings to this live session so
+    // disconnect clears stale channel IDs, queued injections, and airborne corpse state.
+    let _mod_net = if session
         .d2r_profile()
         .is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL))
-        .then(|| super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new()));
+        && let Some(manifest) = session.mod_manifest()
+    {
+        super::mod_net::ModNetSessionGuard::activate_manifest(manifest).unwrap_or_else(|err| {
+            eprintln!(
+                "d2r-client mod-net: invalid negotiated ModManifest ({err}); falling back to empty channel map"
+            );
+            super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new())
+        })
+    } else {
+        super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new())
+    };
     // Scope the inbox to the negotiated socket, including preparation failures and leave drains.
     let _shared = shared.map(|_| super::shared_session::install(open.as_ref().map(|game| game.sink.clone())));
     // Keep the accepted ticket's own sink. Realm logons have no save stream.

@@ -124,6 +124,7 @@ pub(crate) mod approach;
 mod npc_approach;
 pub(crate) use d2r_client_core::play::approach_core;
 pub(crate) use d2r_client_core::play::mod_net;
+pub(crate) use d2r_client_core::play::mod_packets_bridge;
 use crate::movement_gate::MovementGate as _; // crates/client-split: gate-roof 1210 probes (bin side)
 mod bash_approach;
 mod area_voice;
@@ -1555,7 +1556,15 @@ impl Network {
         if let Some(m) = self.movement_script.as_mut() {
             m.sent(command); // The run-key run logs what the lane wrote
         }
-        let result = self.session.send_move(command);
+        let result = match mod_packets_bridge::send_move_hooked(
+            &mut self.session,
+            self.world.player_id.unwrap_or(0),
+            command,
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => return false,
+            Err(e) => Err(e),
+        };
         // c2s.6d.send-accounting: a ping counts only after its complete write.
         if matches!(command, d2_gs::movement::MoveCommand::Ping { .. }) {
             if result.is_ok() { self.movement.ping_written() } else { self.movement.ping_unwritten() }
@@ -2234,9 +2243,15 @@ impl Network {
     }
 
     fn send_wire_command_message(&mut self, message: &d2_gs::d2gs_messages::ClientMessage) -> io::Result<()> {
-        self.trade.note_npc_service_write(message);
-        self.session.send_message(message)?;
-        self.wire.on_hire_message_written(message);
+        let sent = mod_packets_bridge::send_c2s_message_hooked(
+            &mut self.session,
+            self.world.player_id.unwrap_or(0),
+            message,
+        )?;
+        if sent {
+            self.trade.note_npc_service_write(message);
+            self.wire.on_hire_message_written(message);
+        }
         Ok(())
     }
 
@@ -2355,8 +2370,13 @@ impl Network {
 
     fn send_wire_outgoing(&mut self) {
         for message in self.wire.take_outgoing() {
-            match self.session.send_message(&message) {
-                Ok(()) => self.wire.on_hire_message_written(&message),
+            match mod_packets_bridge::send_c2s_message_hooked(
+                &mut self.session,
+                self.world.player_id.unwrap_or(0),
+                &message,
+            ) {
+                Ok(true) => self.wire.on_hire_message_written(&message),
+                Ok(false) => {}
                 Err(e) => eprintln!("clientwire: could not send {message:?}: {e}"),
             }
         }
@@ -4043,31 +4063,31 @@ impl Network {
     /// Send a monster difficulty scaling change (`/players 1..8` or automatic actual-player-count
     /// scaling) to the game server.
     ///
-    /// On native D2R sessions with `CAP_DIFFICULTY_SCALING` (`0xE8`), validates the request against
-    /// `d2_gs::d2r::encode_difficulty_scaling_request`; once `d2_gs::d2gs::Session` exposes a raw/0xE8
-    /// sender method, that frame can be written directly here. Meanwhile, routing via C2S `0x15`
-    /// (`/players ...`) is handled cleanly by both 1.14d and native D2R `d2-server` modes and triggers
-    /// the authoritative S2C `0xE8` broadcast.
+    /// On native D2R sessions with `CAP_DIFFICULTY_SCALING` (`0xE8`), writes the native packet
+    /// directly via [`Session::send_difficulty_scaling`]. On legacy 1.14d servers, falls back to
+    /// C2S `0x15` (`/players ...`).
     fn send_difficulty_scaling(&mut self, scaling: crate::wire::chat_input::PlayersScaling) {
         self.difficulty_scaling = Some(scaling);
-        if self
-            .session
-            .d2r_profile()
-            .is_some_and(|p| p.supports(d2_gs::d2r::CAP_DIFFICULTY_SCALING))
-        {
-            if let Err(e) = d2_gs::d2r::encode_difficulty_scaling_request(scaling.custom_count()) {
-                eprintln!("clientwire: invalid native difficulty scaling {scaling:?}: {e}");
-                return;
-            }
-        }
-        let command = scaling.wire_chat_command();
-        match self.wire.command(&command, &self.world) {
-            Ok(message) => {
-                if let Err(e) = self.send_wire_command_message(&message) {
-                    eprintln!("clientwire: could not send difficulty scaling {scaling:?}: {e}");
+        match mod_packets_bridge::route_difficulty_scaling(
+            self.session.d2r_profile(),
+            scaling.custom_count(),
+        ) {
+            mod_packets_bridge::DifficultyScalingRoute::NativePacket(custom) => {
+                if let Err(e) = self.session.send_difficulty_scaling(custom) {
+                    eprintln!("clientwire: could not send native difficulty scaling {scaling:?}: {e}");
                 }
             }
-            Err(why) => eprintln!("clientwire: difficulty scaling {scaling:?} not sent: {why:?}"),
+            mod_packets_bridge::DifficultyScalingRoute::LegacyChat => {
+                let command = scaling.wire_chat_command();
+                match self.wire.command(&command, &self.world) {
+                    Ok(message) => {
+                        if let Err(e) = self.send_wire_command_message(&message) {
+                            eprintln!("clientwire: could not send difficulty scaling {scaling:?}: {e}");
+                        }
+                    }
+                    Err(why) => eprintln!("clientwire: difficulty scaling {scaling:?} not sent: {why:?}"),
+                }
+            }
         }
     }
 
@@ -4838,8 +4858,17 @@ impl Network {
             // drawn walk, refusal watch); `D2R_BASH_GATE=0` gives it back to `bash_approach`.
             Ok(planned) if !melee_approach::bash_gate_on() && bash_target.is_some_and(|(key, run)| self.start_bash_approach(&planned, key, run, now)) => {}
             Ok(planned) if self.melee_gate(&planned, now) => {}
-            Ok(planned) => match { let planned = self.skill_aim(planned, now); self.session.send_cast(&planned.command).map(|()| planned) } {
-                Ok(planned) => {
+            Ok(planned) => match {
+                let planned = self.skill_aim(planned, now);
+                mod_packets_bridge::send_cast_hooked(
+                    &mut self.session,
+                    self.world.player_id.unwrap_or(0),
+                    &planned.command,
+                )
+                .map(|sent| sent.then_some(planned))
+            } {
+                Ok(None) => {}
+                Ok(Some(planned)) => {
                     let sent_at = self.now_ms();
                     if planned.skill == 83
                         && let d2_gs::skill_casts::CastTarget::Unit { unit_type: 1, unit_id } = planned.command.target
@@ -4958,8 +4987,15 @@ impl Network {
             }
             HeldPlan::Send { planned, .. } if self.check_cast_equipment(planned).is_err() => {}
             HeldPlan::Send { planned, .. } if self.melee_gate(&planned, now) => {}
-            HeldPlan::Send { planned, present } => match { let planned = self.skill_aim(planned, now); self.session.send_cast(&planned.command).map(|()| planned) } {
-                Ok(planned) => {
+            HeldPlan::Send { planned, present } => {
+                let planned = self.skill_aim(planned, now);
+                match mod_packets_bridge::send_cast_hooked(
+                    &mut self.session,
+                    self.world.player_id.unwrap_or(0),
+                    &planned.command,
+                ) {
+                    Ok(false) => {}
+                    Ok(true) => {
                     self.cast_written(&planned, now);
                     let spin = self.whirlwind_written(planned.skill, planned.command);
                     self.whirlwind_travel(&planned, spin.is_some(), now);
@@ -4998,8 +5034,9 @@ impl Network {
                         }
                     }
                 }
-                Err(e) => eprintln!("casts: could not send {:?}: {e}", planned.command),
-            },
+                    Err(e) => eprintln!("casts: could not send {:?}: {e}", planned.command),
+                }
+            }
         }
     }
 
@@ -9573,6 +9610,7 @@ impl PlayNetwork {
             // The session body runs in a closure, so an open game can read its leave save after any return
             let mut sent_leave = false;
             let result = (|| -> io::Result<()> {
+            crate::mods::sync_packet_masks();
             // gate-wsk 1210 HOOK (`presentation::EndFirst`): declared after `net`, so it drops first. The window learns
             // that the session ended before `net`'s drop ends the world's object input; without it a frame drawn in that gap
             // had no world and showed the level loading screen after the final Leave.
@@ -9631,7 +9669,31 @@ impl PlayNetwork {
                         net.session.next_world_frame(&mut net.wire_frame)
                     };
                     match next {
-                        Ok(Some(event)) => {
+                        Ok(Some(mut event)) => {
+                            if let Some(&opcode) = net.wire_frame.first()
+                                && mod_packets_bridge::has_s2c_packet_hook(opcode)
+                            {
+                                match mod_packets_bridge::intercept_s2c_frame(
+                                    net.world.player_id.unwrap_or(0),
+                                    &net.wire_frame,
+                                ) {
+                                    mod_packets_bridge::InterceptedPacket::Allow => {}
+                                    mod_packets_bridge::InterceptedPacket::Block => continue,
+                                    mod_packets_bridge::InterceptedPacket::Modify(mutated) => {
+                                        match d2_gs::d2gs::decode_world_typed(&mutated) {
+                                            Ok(Some((new_event, len))) if len == mutated.len() => {
+                                                net.wire_frame = mutated;
+                                                event = new_event;
+                                            }
+                                            other => {
+                                                eprintln!(
+                                                    "d2r-client mod-packets: modified S2C 0x{opcode:02X} failed re-decode ({other:?}); keeping original"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             #[cfg(all(windows, feature = "world"))]
                             shared_session::receive(&net.wire_frame, net.session.dropped_frames())?;
                             if !native_realm && net.session.dropped_frames() != delivered_drops {
@@ -9655,6 +9717,7 @@ impl PlayNetwork {
                                 net.pointer.queue_unit_overlay(crate::wire::unit_overlay_visual::OverlayCommand::Retire(owner));
                             }
                             net.on_event(&event)?;
+                            mod_packets_bridge::observe_world_event(&event);
                             remote_wards.advance(&net.world, &net.movement.players, Some(&event), net.now_ms(), &mut net.sounds);
                             // Queue skills.txt
                             // `sumoverlay` (`dopllezon_appear` *ID 171, `shadowwarriorappear` *ID 270) on summon spawn;
@@ -9739,6 +9802,16 @@ impl PlayNetwork {
                             }
                             // Deliver decoded S2C 0xEC ModMessage frames into the active ModManager.
                             for (channel_id, payload) in net.wire.take_mod_messages() {
+                                if mod_net::global_sender()
+                                    .mod_for_channel(channel_id)
+                                    .as_deref()
+                                    == Some(mod_packets_bridge::RAGDOLL_MOD_ID)
+                                {
+                                    mod_packets_bridge::handle_ragdoll_s2c_payload(
+                                        &mut net.world,
+                                        &payload,
+                                    );
+                                }
                                 mod_net::dispatch_s2c_message(channel_id, &payload);
                             }
                             // Recorder script only: preserve short-lived seats and point updates within this batch.
@@ -9971,6 +10044,29 @@ impl PlayNetwork {
                         }
                     }
                 }
+                // Drain queued outbound injected C2S packets via Session::send_c2s_json.
+                for injection in mod_net::drain_outbound_packet_injections() {
+                    match serde_json::from_slice::<serde_json::Value>(&injection.packet_json) {
+                        Ok(pkt) => match net.session.send_c2s_json(&pkt) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                                eprintln!(
+                                    "d2r-client mod-net: rejected invalid injected C2S 0x{:02X}: {err}",
+                                    injection.opcode
+                                );
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        Err(err) => {
+                            eprintln!(
+                                "d2r-client mod-net: malformed injected C2S 0x{:02X} JSON: {err}",
+                                injection.opcode
+                            );
+                        }
+                    }
+                }
+                // Refresh client-side ModWorldBridge snapshot when mods or airborne corpses are active.
+                mod_packets_bridge::sync_world_snapshot(&net.world.monsters);
                 #[cfg(feature = "world")]
                 net.publish_chain_targets(); // Connected Chain Lightning targets
                 net.pointer.advance(); // Operated objects reach mode 2 (town portals)

@@ -2066,3 +2066,36 @@ value = "25"
         manager.disable_all();
     }
 }
+
+/// Returns `true` when the client [`ModManager`] is initialized and has at least one active mod.
+pub fn has_active_mods() -> bool {
+    with_manager(|manager| !manager.enabled_mods().is_empty()).unwrap_or(false)
+}
+
+/// Installs `bridge` on the active client [`ModManager`], if initialized.
+pub fn install_world_bridge(bridge: Arc<dyn d2_mod::ModWorldBridge>) {
+    let _ = with_manager(|manager| {
+        manager.set_world_bridge(bridge);
+    });
+}
+
+/// Synchronizes the lock-free 256-bit client C2S/S2C packet hook masks with the active
+/// [`ModManager`] (or clears both masks when no manager is initialized).
+pub fn sync_packet_masks() {
+    let masks = with_manager(|manager| (manager.c2s_opcode_mask(), manager.s2c_opcode_mask()));
+    match masks {
+        Some((c2s, s2c)) => crate::play::mod_packets_bridge::store_packet_masks(c2s, s2c),
+        None => crate::play::mod_packets_bridge::clear_packet_masks(),
+    }
+}
+
+/// Dispatches a decoded D2GS packet against the active client [`ModManager`].
+pub fn dispatch_packet_hook(
+    dir: d2_mod::PacketDirection,
+    peer_id: u32,
+    opcode: u8,
+    packet: &mut serde_json::Value,
+) -> d2_mod::PacketVerdict {
+    with_manager(|manager| manager.dispatch_packet(dir, peer_id, opcode, packet))
+        .unwrap_or(d2_mod::PacketVerdict::Allow)
+}

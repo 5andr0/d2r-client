@@ -9,9 +9,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use d2_gs::d2gs::CLIENT_NEVER_SEND;
 use d2_gs::d2r::{MAX_MOD_MESSAGE_PAYLOAD, ModManifest};
+use d2_gs::mod_packets;
 use d2_mod::{
-    ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModResult, OutboundModMessage,
+    MAX_MOD_PACKET_JSON, ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModResult,
+    OutboundModMessage, OutboundPacketInjection,
 };
 
 use crate::wire::mod_protocol::{
@@ -22,9 +25,13 @@ use crate::wire::mod_protocol::{
 /// Upper bound on queued outbound C2S mod messages waiting for the session loop to drain.
 pub const MAX_OUTBOUND_QUEUE: usize = 256;
 
+/// Upper bound on queued outbound injected C2S packets waiting for the session loop to drain.
+pub const MAX_OUTBOUND_PACKET_QUEUE: usize = 256;
+
 struct ActiveModSession {
     channels: ModChannelMap,
     outbound: VecDeque<OutboundModMessage>,
+    outbound_packets: VecDeque<OutboundPacketInjection>,
 }
 
 /// Client-side [`ModNetSender`] backed by an active-session [`ModChannelMap`] and bounded
@@ -52,6 +59,7 @@ impl ClientModNetSender {
         *slot = Some(ActiveModSession {
             channels,
             outbound: VecDeque::new(),
+            outbound_packets: VecDeque::new(),
         });
     }
 
@@ -90,6 +98,15 @@ impl ClientModNetSender {
             return Vec::new();
         };
         active.outbound.drain(..).collect()
+    }
+
+    /// Drains all currently queued outbound injected C2S packets in FIFO order.
+    pub fn drain_outbound_packets(&self) -> Vec<OutboundPacketInjection> {
+        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot.as_mut() else {
+            return Vec::new();
+        };
+        active.outbound_packets.drain(..).collect()
     }
 
     /// Drains all queued outbound messages and encodes each into a validated `0xEC` wire frame.
@@ -193,6 +210,53 @@ impl ModNetSender for ClientModNetSender {
         slot.as_ref()
             .and_then(|active| active.channels.channel_for(mod_id))
     }
+
+    fn send_packet(
+        &self,
+        target: ModNetTarget,
+        opcode: u8,
+        packet_json: &[u8],
+    ) -> Result<(), String> {
+        if target != ModNetTarget::Server {
+            return Err(format!(
+                "client mods may only inject packets to ModNetTarget::Server (got {target:?})"
+            ));
+        }
+        if packet_json.len() > MAX_MOD_PACKET_JSON {
+            return Err(format!(
+                "injected packet JSON ({} bytes) exceeds limit ({MAX_MOD_PACKET_JSON})",
+                packet_json.len()
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_slice(packet_json)
+            .map_err(|err| format!("invalid injected packet JSON: {err}"))?;
+        let (decoded_op, _) = mod_packets::encode_c2s_bytes_from_json(&value)?;
+        if decoded_op != opcode {
+            return Err(format!(
+                "injected packet opcode mismatch: header 0x{opcode:02X}, payload 0x{decoded_op:02X}"
+            ));
+        }
+        if CLIENT_NEVER_SEND.contains(&decoded_op) {
+            return Err(format!(
+                "injected C2S opcode 0x{decoded_op:02X} is forbidden on the client"
+            ));
+        }
+        let mut slot = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot.as_mut() else {
+            return Err("no active client game session for send_packet".to_owned());
+        };
+        if active.outbound_packets.len() >= MAX_OUTBOUND_PACKET_QUEUE {
+            return Err(format!(
+                "outbound injected packet queue full (limit {MAX_OUTBOUND_PACKET_QUEUE})"
+            ));
+        }
+        active.outbound_packets.push_back(OutboundPacketInjection {
+            target,
+            opcode,
+            packet_json: packet_json.to_vec(),
+        });
+        Ok(())
+    }
 }
 
 static GLOBAL_MOD_NET_SENDER: OnceLock<Arc<ClientModNetSender>> = OnceLock::new();
@@ -209,16 +273,25 @@ pub fn global_sender() -> Arc<ClientModNetSender> {
 /// error, or unwind) so stale session channel IDs never leak into a later game.
 pub struct ModNetSessionGuard {
     sender: Arc<ClientModNetSender>,
+    global: bool,
 }
 
 impl ModNetSessionGuard {
     /// Activates `channels` on the process-wide client mod network bridge and ensures the
-    /// sender is registered on the active [`ModManager`].
+    /// sender, world bridge, and 256-bit packet masks are registered on the active [`ModManager`].
     pub fn activate(channels: ModChannelMap) -> Self {
         let sender = global_sender();
         crate::mods::install_net_sender(Arc::clone(&sender) as Arc<dyn ModNetSender>);
+        crate::mods::install_world_bridge(
+            crate::play::mod_packets_bridge::global_world_bridge()
+                as Arc<dyn d2_mod::ModWorldBridge>,
+        );
+        crate::mods::sync_packet_masks();
         sender.attach(channels);
-        Self { sender }
+        Self {
+            sender,
+            global: true,
+        }
     }
 
     /// Builds a [`ModChannelMap`] from a server `0xE9` [`ModManifest`] and activates it on
@@ -240,6 +313,7 @@ impl ModNetSessionGuard {
         (
             Self {
                 sender: Arc::clone(&sender),
+                global: false,
             },
             sender,
         )
@@ -253,6 +327,9 @@ impl ModNetSessionGuard {
 impl Drop for ModNetSessionGuard {
     fn drop(&mut self) {
         self.sender.detach();
+        if self.global {
+            crate::play::mod_packets_bridge::clear_session_bridge_state();
+        }
     }
 }
 
@@ -278,6 +355,11 @@ pub fn drain_outbound_messages() -> Vec<OutboundModMessage> {
 /// Drains all queued outbound C2S `0xEC` messages from the process-wide bridge as encoded frames.
 pub fn drain_outbound_frames() -> Vec<io::Result<(u16, Vec<u8>)>> {
     global_sender().drain_encoded_frames()
+}
+
+/// Drains all queued outbound injected C2S packets from the process-wide bridge in FIFO order.
+pub fn drain_outbound_packet_injections() -> Vec<OutboundPacketInjection> {
+    global_sender().drain_outbound_packets()
 }
 
 #[cfg(test)]
@@ -471,5 +553,55 @@ mod tests {
         let (ch, wire) = frames[0].as_ref().unwrap();
         assert_eq!(*ch, 4);
         assert_eq!(decode_mod_message(wire).unwrap(), (4, max_payload));
+    }
+
+    #[test]
+    fn send_packet_validates_c2s_json_queues_fifo_and_clears_on_disconnect() {
+        use d2_gs::d2gs::Position;
+        use d2_gs::d2gs_messages::ClientMessage;
+        use d2_gs::movement::MoveCommand;
+
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(hooks);
+        let (guard, sender) =
+            ModNetSessionGuard::activate_isolated(&mut manager, ModChannelMap::new());
+
+        let walk_msg = ClientMessage::Move(MoveCommand::Walk(Position { x: 5100, y: 5020 }));
+        let walk_json = serde_json::to_vec(&mod_packets::encode_c2s_json(&walk_msg).unwrap()).unwrap();
+
+        // Target other than Server is rejected.
+        assert!(
+            sender
+                .send_packet(ModNetTarget::Broadcast, 0x01, &walk_json)
+                .is_err()
+        );
+        // Header opcode mismatch is rejected.
+        assert!(
+            sender
+                .send_packet(ModNetTarget::Server, 0x03, &walk_json)
+                .is_err()
+        );
+        // Valid C2S Walk (0x01) queues cleanly and drains FIFO.
+        sender
+            .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+            .unwrap();
+        let drained = sender.drain_outbound_packets();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].opcode, 0x01);
+        assert_eq!(drained[0].target, ModNetTarget::Server);
+        let parsed: serde_json::Value = serde_json::from_slice(&drained[0].packet_json).unwrap();
+        assert_eq!(mod_packets::decode_c2s_json(&parsed).unwrap(), walk_msg);
+
+        // Disconnecting clears queued packet injections and rejects later calls.
+        sender
+            .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+            .unwrap();
+        drop(guard);
+        assert!(sender.drain_outbound_packets().is_empty());
+        assert!(
+            sender
+                .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+                .is_err()
+        );
     }
 }

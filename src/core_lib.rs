@@ -137,6 +137,7 @@ pub mod play {
     pub mod remote_whirlwind; // other players' Whirlwind audio lifecycle
     pub mod approach_core; // The approach switch and unit type the library modules read
     pub mod mod_net; // Session-scoped bidirectional 0xEC ModMessage channel bridge
+    pub mod mod_packets_bridge; // On-demand 256-bit decoded packet hooks, corpse transport, and ModWorldBridge
     mod startup; // the game files and the prewarm threads before a window opens (`open_assets`)
     pub use startup::open_assets;
 }

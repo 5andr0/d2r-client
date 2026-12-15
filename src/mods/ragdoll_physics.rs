@@ -722,6 +722,24 @@ impl ModPlugin for RagdollPhysicsPlugin {
         );
         Ok(())
     }
+
+    fn on_net_message(
+        &mut self,
+        ctx: &mut ModContext,
+        _sender_id: u32,
+        _channel_id: u16,
+        payload: &[u8],
+    ) -> ModResult<()> {
+        if let Err(err) = handle_s2c_corpse_transport(payload, |x, y| {
+            crate::world_feed::ground_hd([x as f32, y as f32])
+        }) {
+            ctx.log(
+                LogLevel::Warn,
+                &format!("ignored invalid 0xEC corpse transport payload: {err}"),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1031,5 +1049,48 @@ mod tests {
         ragdoll::set_enabled(false);
         assert!(!ragdoll::is_enabled());
         assert_eq!(ragdoll::global_stats().active_ragdolls, 0);
+    }
+
+    #[test]
+    fn on_net_message_routes_s2c_corpse_transport_into_ragdoll_plugin() {
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(hooks);
+        manager
+            .register_plugin(Box::new(RagdollPhysicsPlugin::default()))
+            .unwrap();
+        manager.enable_mod(MOD_ID).unwrap();
+
+        let airborne = CorpseTransportMessage::CorpseAirborne {
+            unit_id: 77,
+            impulse_kind: CorpseImpulseKind::Whirlwind,
+            flight_ticks: 18,
+        }
+        .encode();
+        assert!(
+            manager
+                .dispatch_net_message(MOD_ID, 0, 5, &airborne)
+                .unwrap()
+        );
+
+        let landed = CorpseTransportMessage::CorpseLanded {
+            unit_id: 77,
+            x: 5110,
+            y: 5025,
+        }
+        .encode();
+        assert!(
+            manager
+                .dispatch_net_message(MOD_ID, 0, 5, &landed)
+                .unwrap()
+        );
+
+        // Malformed payload is logged and never aborts the session loop.
+        assert!(
+            manager
+                .dispatch_net_message(MOD_ID, 0, 5, &[0xFF, 0x01])
+                .unwrap()
+        );
+
+        manager.disable_mod(MOD_ID).unwrap();
     }
 }
