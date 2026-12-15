@@ -1569,6 +1569,9 @@ impl MonsterRegistry {
     pub fn catalog(&self) -> Option<&MonsterCatalog> {
         self.catalog.as_deref()
     }
+    pub fn catalog_arc(&self) -> Option<Arc<MonsterCatalog>> {
+        self.catalog.clone()
+    }
 }
 
 #[cfg(test)]

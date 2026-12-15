@@ -383,6 +383,125 @@ pub fn get_field<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Result<&'a Js
         .ok_or_else(|| format!("missing JSON field '{key}'"))
 }
 
+pub fn get_opt_field<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    obj.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .filter(|v| !matches!(v, JsonValue::Null))
+}
+
+pub fn get_i64(obj: &[(String, JsonValue)], key: &str) -> Result<i64, String> {
+    get_field(obj, key)?
+        .as_i64()
+        .ok_or_else(|| format!("expected signed integer for '{key}'"))
+}
+
+pub fn get_string(obj: &[(String, JsonValue)], key: &str) -> Result<String, String> {
+    get_field(obj, key)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("expected string for '{key}'"))
+}
+
+pub fn get_opt_u8(obj: &[(String, JsonValue)], key: &str) -> Result<Option<u8>, String> {
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("expected unsigned integer for '{key}'"))?;
+            u8::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("value {n} out of range for u8 field '{key}'"))
+        }
+    }
+}
+
+pub fn get_opt_u16(obj: &[(String, JsonValue)], key: &str) -> Result<Option<u16>, String> {
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("expected unsigned integer for '{key}'"))?;
+            u16::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("value {n} out of range for u16 field '{key}'"))
+        }
+    }
+}
+
+pub fn get_opt_u32(obj: &[(String, JsonValue)], key: &str) -> Result<Option<u32>, String> {
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("expected unsigned integer for '{key}'"))?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("value {n} out of range for u32 field '{key}'"))
+        }
+    }
+}
+
+pub fn get_opt_i64(obj: &[(String, JsonValue)], key: &str) -> Result<Option<i64>, String> {
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("expected signed integer for '{key}'")),
+    }
+}
+
+pub fn get_opt_string(obj: &[(String, JsonValue)], key: &str) -> Result<Option<String>, String> {
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| format!("expected string for '{key}'")),
+    }
+}
+
+pub fn get_opt_obj<T, F>(
+    obj: &[(String, JsonValue)],
+    key: &str,
+    parse: F,
+) -> Result<Option<T>, String>
+where
+    F: Fn(&JsonValue) -> Result<T, String>,
+{
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => parse(v).map(Some),
+    }
+}
+
+pub fn get_opt_vec_obj<T, F>(
+    obj: &[(String, JsonValue)],
+    key: &str,
+    parse_elem: F,
+) -> Result<Option<Vec<T>>, String>
+where
+    F: Fn(&JsonValue) -> Result<T, String>,
+{
+    match get_opt_field(obj, key) {
+        None => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("expected array for '{key}'"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(parse_elem(item)?);
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
 pub fn get_nested_object<'a>(
     value: &'a JsonValue,
     path: &[&str],

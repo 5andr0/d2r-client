@@ -76,6 +76,7 @@ All 130 typed (146 total) Server-to-Client packets with TS/Rust SDK callbacks an
 - [NPC, Vendor & Trade](opcodes-s2c.md#subsystem-npc-vendor-and-trade)
 - [Party, Chat & Quests](opcodes-s2c.md#subsystem-party-chat-and-quests)
 - [Session & D2R 3.4 Native](opcodes-s2c.md#subsystem-d2r-34-native)
+- [Host-Decoded Bitstreams](opcodes-s2c.md#host-decoded-bitstream-schemas)
 
 ### [Value Tables & Enums](value-tables-and-enums.md)
 

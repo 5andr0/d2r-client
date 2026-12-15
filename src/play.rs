@@ -9673,6 +9673,10 @@ impl PlayNetwork {
                             if let Some(&opcode) = net.wire_frame.first()
                                 && mod_packets_bridge::has_s2c_packet_hook(opcode)
                             {
+                                mod_packets_bridge::ensure_session_packet_tables_for_opcode(
+                                    opcode,
+                                    &net.world,
+                                );
                                 match mod_packets_bridge::intercept_s2c_frame(
                                     net.world.player_id.unwrap_or(0),
                                     &net.wire_frame,

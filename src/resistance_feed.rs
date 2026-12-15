@@ -732,6 +732,10 @@ impl ResistanceFeed {
         self.widths.get(&stat).copied()
     }
 
+    pub fn send_widths(&self) -> &BTreeMap<u16, SendWidth> {
+        &self.widths
+    }
+
     pub fn on_state_message(&mut self, data: &[u8]) {
         self.on_other_state_message(data);
         let Some(states) = self.states.as_mut() else { return };

@@ -228,6 +228,7 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
             _sub("NPC, Vendor & Trade", "opcodes-s2c", "subsystem-npc-vendor-and-trade"),
             _sub("Party, Chat & Quests", "opcodes-s2c", "subsystem-party-chat-and-quests"),
             _sub("Session & D2R 3.4 Native", "opcodes-s2c", "subsystem-d2r-34-native"),
+            _sub("Host-Decoded Bitstreams", "opcodes-s2c", "host-decoded-bitstream-schemas"),
         ),
     ),
     SidebarCategory(
@@ -796,6 +797,43 @@ def _sample_json_value(rust_type: str, elements: dict[str, tuple[sdk.FieldSpec, 
         return {"x": 0, "y": 0}
     if rust_type == "UnitUpdate":
         return {"unit_type": 1, "unit_id": 0, "position": {"x": 0, "y": 0}}
+    if rust_type == "Option<DecodedItem>":
+        return {
+            "id": 4242,
+            "action": 0,
+            "code": "cap",
+            "flags": 2064,
+            "format": 101,
+            "mode": 3,
+            "position": {"kind": "ground", "x": 5100, "y": 5200},
+            "ilvl": 85,
+            "quality": 4,
+            "quality_data": {"kind": "magic", "prefix": 123, "suffix": 456},
+            "defense": 12,
+            "durability": 9,
+            "max_durability": 12,
+            "sockets": 2,
+            "stats": [{"id": 0, "param": 0, "value": 15}],
+        }
+    if rust_type == "Option<DecodedAssignBits>":
+        return {
+            "mode": 1,
+            "unique": {
+                "champion": False,
+                "unique": True,
+                "superunique": False,
+                "minion": False,
+                "ghostly": False,
+                "umods": [5, 17],
+                "name_seed": 4660,
+            },
+            "stats": [{"stat": 67, "param": 0, "value": 25}],
+            "padding_bits": 0,
+        }
+    if rust_type == "Option<Vec<DecodedStateStat>>":
+        return [{"stat": 39, "param": 0, "value": -25}]
+    if rust_type == "Option<Vec<DecodedUnitState>>":
+        return [{"state": 12, "stats": [{"stat": 39, "param": 0, "value": 10}]}, {"state": 31}]
     m = re.fullmatch(r"Vec<(\w+)>", rust_type)
     if m:
         inner = m.group(1)
@@ -1567,6 +1605,193 @@ def render_automap_and_world_md(model: WikiModel) -> str:
     return "\n".join(lines)
 
 
+HOST_DECODED_PACKET_NOTES: dict[int, str] = {
+    0x9C: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), `decoded` carries a full [`DecodedItem`](#decoded-decodeditem) (with `stats[]`, `set_stats`, `runeword_stats`). Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_json_with_tables`.",
+    0x9D: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), `decoded` carries a full [`DecodedItem`](#decoded-decodeditem) alongside `owner_type`/`owner_id`. Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_json_with_tables`.",
+    0xAC: "When `AssignTables` (`MonsterCatalog` / `monstats2.txt` + `itemstatcost.txt`) are loaded, `decoded` carries a [`DecodedAssignBits`](#decoded-decodedassignbits) (`mode`, `components`, `unique`, `stats[]`). Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits` automatically.",
+    0xA8: "When `itemstatcost.txt` `SendWidth` tables are loaded, `decoded_stats` carries `Vec<`[`DecodedStateStat`](#decoded-decodedstatestat)`>`. Mutating `decoded_stats` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
+    0xAA: "When `itemstatcost.txt` `SendWidth` tables are loaded, `decoded_states` carries `Vec<`[`DecodedUnitState`](#decoded-decodedunitstate)`>`. Mutating `decoded_states` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
+}
+
+HOST_DECODED_SEARCH_ENTRIES: tuple[tuple[str, str, str], ...] = (
+    ("DecodedItem", "Host-decoded 0x9C/0x9D item bitstream (code, flags, quality, defense, sockets, stats[])", "0x9c 0x9d item_world item_owned decoded stats set_stats runeword_stats"),
+    ("DecodedItemStat", "Decoded item stat entry (id, param, unbiased value) inside DecodedItem.stats", "0x9c 0x9d item stat save_add"),
+    ("DecodedItemPosition", "Tagged item position union (ground x/y or stored body_loc/x/y/page)", "0x9c 0x9d ground stored body_loc page"),
+    ("DecodedQualityData", "Tagged item quality payload (low, normal, superior, magic, set, rare, unique, crafted, tempered)", "0x9c 0x9d quality prefix suffix affixes"),
+    ("DecodedNormalData", "Normal item subtype payload (charm affix, body_part, scroll/book)", "0x9c 0x9d charm body_part scroll"),
+    ("DecodedEar", "Player ear metadata (class, level, name) on 0x9C/0x9D ear items", "0x9c 0x9d ear class level name"),
+    ("DecodedAssignBits", "Host-decoded 0xAC AssignNpc tail bitstream (mode, components, unique, stats[])", "0xac assign_npc decoded monster umods"),
+    ("DecodedUniqueInfo", "Unique/champion/superunique monster metadata inside 0xAC DecodedAssignBits", "0xac champion unique superunique minion ghostly umods name_seed"),
+    ("DecodedSentStat", "Decoded SEND_OTHER monster stat inside 0xAC DecodedAssignBits.stats", "0xac monster stat send_other"),
+    ("DecodedStateStat", "Host-decoded stat entry inside 0xA8 SetState.decoded_stats and 0xAA AddState.decoded_states", "0xa8 0xaa set_state add_state decoded_stats state stat"),
+    ("DecodedUnitState", "Host-decoded state entry (state id + optional stats[]) inside 0xAA AddState.decoded_states", "0xaa add_state decoded_states state list"),
+)
+
+
+def _render_host_decoded_schemas_md() -> list[str]:
+    lines: list[str] = [
+        "## Host-Decoded Bitstream Schemas",
+        "",
+        "Five variable-length S2C packets (`0x9C` `ItemWorld`, `0x9D` `ItemOwned`, `0xAC` `AssignNpc`, `0xA8` `SetState`, and `0xAA` `AddState`) carry bit-packed payloads whose field widths depend on the active `.txt` game tables (`itemstatcost.txt`, `itemtypes.txt`, `weapons.txt`, `armor.txt`, `misc.txt`, and `monstats2.txt`).",
+        "",
+        "When the host provides `d2_gs::mod_packets::ModPacketTables` (wired in `d2r-client` via `ClientModPacketTables`), subscribed mods receive named JSON fields automatically via `decode_s2c_frame_to_json_with_tables`, and returning `PacketVerdict::Modify` re-encodes modified fields back into exact wire bitstreams via `encode_s2c_bytes_from_json_with_tables`. Unsubscribed opcodes still bypass decoding completely via the 256-bit lock-free `AtomicOpcodeMask` (~1 ns), and sessions without `.txt` tables fall back cleanly to raw wire headers.",
+        "",
+        "| S2C Opcode | Packet | Added Optional JSON Field | Schema Type | Table Source |",
+        "| --- | --- | --- | --- | --- |",
+        "| [`0x9C`](#s2c-0x9c-itemworld) | `ItemWorld` | `decoded` | [`DecodedItem`](#decoded-decodeditem) | `d2_tables::SaveTables` (`itemstatcost`, `itemtypes`, `weapons`, `armor`, `misc`) |",
+        "| [`0x9D`](#s2c-0x9d-itemowned) | `ItemOwned` | `decoded` | [`DecodedItem`](#decoded-decodeditem) | `d2_tables::SaveTables` (`itemstatcost`, `itemtypes`, `weapons`, `armor`, `misc`) |",
+        "| [`0xAC`](#s2c-0xac-assignnpc) | `AssignNpc` | `decoded` | [`DecodedAssignBits`](#decoded-decodedassignbits) | `d2_gs::monsters::AssignTables` (`MonsterCatalog` / `monstats2` + `itemstatcost`) |",
+        "| [`0xA8`](#s2c-0xa8-setstate) | `SetState` | `decoded_stats` | `Vec<`[`DecodedStateStat`](#decoded-decodedstatestat)`>` | `d2_gs::unit_states::SendWidth` (`itemstatcost` `Send Bits`/`Send Param Bits`/`Signed`) |",
+        "| [`0xAA`](#s2c-0xaa-addstate) | `AddState` | `decoded_states` | `Vec<`[`DecodedUnitState`](#decoded-decodedunitstate)`>` | `d2_gs::unit_states::SendWidth` (`itemstatcost` `Send Bits`/`Send Param Bits`/`Signed`) |",
+        "",
+    ]
+
+    struct_tables: list[tuple[str, str, tuple[tuple[str, str, str, str], ...]]] = [
+        (
+            "DecodedItem",
+            "Full named representation of a `0x9C` (`ItemWorld`) or `0x9D` (`ItemOwned`) client-form item bitstream.",
+            (
+                ("id", "u32", "number", "Server item unit ID (re-synced onto outer `item_id` on `Modify`)."),
+                ("action", "u8", "number", "Wire `ItemAction` byte (re-synced onto outer `action` on `Modify`)."),
+                ("code", "Option<String>", "string (optional)", "Trimmed 3-4 character base item code (e.g. `\"cap\"`, `\"gld\"`), omitted on compact ears."),
+                ("flags", "u32", "number", "32-bit wire `ItemFlags` bitmask (`0x10` identified, `0x800` socketed, `0x200000` compact, `0x4000000` runeword, etc.)."),
+                ("format", "u16", "number", "Item bitstream format version (defaults to `101` when omitted)."),
+                ("mode", "u8", "number", "Wire item mode (`0` stored, `1` equipped, `2` belt, `3`/`5` ground, `4` cursor, `6` socketed)."),
+                ("position", "DecodedItemPosition", "DecodedItemPosition", "Tagged union: `ground` (`x`, `y`) or `stored` (`body_loc`, `x`, `y`, `page`)."),
+                ("n_socketed", "Option<u8>", "number (optional)", "Count of filled socket child items."),
+                ("ilvl", "Option<u8>", "number (optional)", "Item level (`1..=99`)."),
+                ("quality", "Option<u8>", "number (optional)", "Item quality (`1` low .. `9` tempered)."),
+                ("gfx", "Option<u8>", "number (optional)", "Optional alternate inventory graphic index."),
+                ("auto_affix", "Option<u16>", "number (optional)", "Optional class-specific auto-affix row."),
+                ("quality_data", "Option<DecodedQualityData>", "DecodedQualityData (optional)", "Quality-specific affixes, row IDs, or name indices."),
+                ("runeword", "Option<u16>", "number (optional)", "Runeword string ID when `RUNEWORD` flag (`0x4000000`) is set."),
+                ("ear", "Option<DecodedEar>", "DecodedEar (optional)", "Player ear class, level, and name when `EAR` flag (`0x10000`) is set."),
+                ("personal_name", "Option<String>", "string (optional)", "Personalized owner name when `PERSONALIZED` flag (`0x1000000`) is set."),
+                ("defense", "Option<i64>", "number (optional)", "Unbiased armor class (stat `31`, `Save Add` already subtracted)."),
+                ("durability", "Option<i64>", "number (optional)", "Current durability (stat `72`, omitted when `max_durability == 0`)."),
+                ("max_durability", "Option<i64>", "number (optional)", "Maximum durability (stat `73`)."),
+                ("quantity", "Option<u16>", "number (optional)", "Stack count for stackable bases."),
+                ("gold", "Option<u32>", "number (optional)", "Gold pile amount for gold items (`\"gld\"`)."),
+                ("quest_difficulty", "Option<i64>", "number (optional)", "Quest difficulty value (stat `356`) on compact quest items."),
+                ("sockets", "Option<u32>", "number (optional)", "Total socket count when `SOCKETED` flag (`0x800`) is set."),
+                ("set_mask", "Option<u8>", "number (optional)", "5-bit mask indicating which partial set bonus stat lists follow (quality `5`)."),
+                ("stats", "Vec<DecodedItemStat>", "DecodedItemStat[]", "Primary item stat list (unbiased; grouped damage/cold/poison stats expanded and re-grouped automatically)."),
+                ("set_stats", "Vec<Vec<DecodedItemStat>>", "DecodedItemStat[][] (optional)", "Partial set bonus stat lists matching set bits in `set_mask`."),
+                ("runeword_stats", "Vec<DecodedItemStat>", "DecodedItemStat[] (optional)", "Runeword bonus stat list when `RUNEWORD` flag is set."),
+            ),
+        ),
+        (
+            "DecodedItemStat",
+            "One unbiased item stat entry inside `DecodedItem.stats`, `set_stats`, or `runeword_stats`.",
+            (
+                ("id", "u16", "number", "9-bit `itemstatcost.txt` stat ID (`0..510`; `511` is wire terminator)."),
+                ("param", "u32", "number", "Optional stat parameter (`Save Param Bits`), defaults to `0`."),
+                ("value", "i64", "number", "Unbiased stat value (`stored - Save Add`). Re-biased automatically on `Modify`."),
+            ),
+        ),
+        (
+            "DecodedItemPosition",
+            "Internally tagged (`kind`) item location enum (`ground` for modes `3`/`5`, `stored` otherwise).",
+            (
+                ("kind", "String", '"ground" | "stored"', "Discriminator tag selecting ground coordinates or stored slot."),
+                ("x, y", "u16 / u8", "number", "Ground subtile coordinates (`u16`) or container grid column/row (`u8`)."),
+                ("body_loc, page", "u8", "number", "Present when `kind == \"stored\"`: equipped `BodyLoc` and inventory `InvPage`."),
+            ),
+        ),
+        (
+            "DecodedQualityData",
+            "Internally tagged (`kind`) item quality payload (`low`, `normal`, `superior`, `magic`, `set`, `rare`, `unique`, `crafted`, `tempered`).",
+            (
+                ("kind", "String", "string union", "Quality tag matching `DecodedItem.quality` (`1..=9`)."),
+                ("index", "u8", "number", "Used by `low` and `superior`."),
+                ("prefix, suffix", "Option<u16>", "number (optional)", "Used by `magic` (11-bit affix IDs)."),
+                ("row", "Option<u16>", "number (optional)", "Used by `set` and `unique` (`setitems` / `uniqueitems` file index)."),
+                ("name1, name2, affixes", "Option<u8>, [Option<u16>; 6]", "number | (number | null)[]", "Used by `rare`, `crafted`, and `tempered` (`name1`/`name2` only)."),
+            ),
+        ),
+        (
+            "DecodedNormalData",
+            "Subtype fields flattened into `DecodedQualityData` when `kind == \"normal\"`.",
+            (
+                ("charm", "Option<(bool, u16)>", "[boolean, number] (optional)", "Charm `(is_prefix, affix_id)` when identified charm."),
+                ("body_part", "Option<u16>", "number (optional)", "Monster class ID on monster body-part items."),
+                ("scroll", "Option<u8>", "number (optional)", "Scroll/book suffix byte."),
+            ),
+        ),
+        (
+            "DecodedEar",
+            "Player ear metadata attached to `DecodedItem.ear` when `ITEM_FLAG_EAR` (`0x10000`) is set.",
+            (
+                ("class", "u8", "number", "Victim character class ID (`0..=7`)."),
+                ("level", "u8", "number", "Victim character level."),
+                ("name", "String", "string", "7-bit ASCII victim character name."),
+            ),
+        ),
+        (
+            "DecodedAssignBits",
+            "Host-decoded tail bitstream of S2C `0xAC` (`AssignNpc`).",
+            (
+                ("mode", "u8", "number", "4-bit monster mode (`mode::NEUTRAL`, `mode::DEAD`, etc.)."),
+                ("components", "Option<[u8; 16]>", "number[] (optional)", "16 visual component variant choices sized by `monstats2.txt`."),
+                ("unique", "Option<DecodedUniqueInfo>", "DecodedUniqueInfo (optional)", "Present when the monster carries unique/champion/superunique/minion/hireling flags."),
+                ("stored_owner", "Option<u32>", "number (optional)", "Optional stored owner unit ID."),
+                ("stats", "Vec<DecodedSentStat>", "DecodedSentStat[]", "Monster `SEND_OTHER` stats (e.g. velocity, attack rate, alignment)."),
+                ("padding_bits", "u32", "number", "Trailing alignment padding bits preserved across round-trips."),
+            ),
+        ),
+        (
+            "DecodedUniqueInfo",
+            "Unique/champion/superunique monster metadata inside `DecodedAssignBits.unique`.",
+            (
+                ("champion, unique, superunique, minion, ghostly", "bool", "boolean", "Monster rank and ghostly flags."),
+                ("superunique_id", "Option<u16>", "number (optional)", "Row index in `superuniques.txt` when `superunique == true`."),
+                ("umods", "Vec<u8>", "number[]", "List of `monumod.txt` boss modifier IDs."),
+                ("name_seed", "u16", "number", "16-bit seed driving random unique monster name generation."),
+                ("hireling_owner", "Option<u32>", "number (optional)", "Owner player unit ID for hireling spawns."),
+            ),
+        ),
+        (
+            "DecodedSentStat",
+            "One `SEND_OTHER` monster stat inside `DecodedAssignBits.stats`.",
+            (
+                ("stat", "u16", "number", "9-bit `itemstatcost.txt` stat ID."),
+                ("param", "u32", "number", "Optional `Send Param Bits` parameter (defaults to `0`)."),
+                ("value", "u32", "number", "Unsigned `Send Bits` wire value."),
+            ),
+        ),
+        (
+            "DecodedStateStat",
+            "One stat entry inside S2C `0xA8` (`SetState.decoded_stats`) and `0xAA` (`AddState.decoded_states[].stats`).",
+            (
+                ("stat", "u16", "number", "9-bit `itemstatcost.txt` stat ID."),
+                ("param", "u32", "number", "Optional `Send Param Bits` parameter (defaults to `0`)."),
+                ("value", "i32", "number", "Sign-extended wire stat value clamped to `Send Bits`."),
+            ),
+        ),
+        (
+            "DecodedUnitState",
+            "One state record inside S2C `0xAA` (`AddState.decoded_states`).",
+            (
+                ("state", "u8", "number", "8-bit `states.txt` state ID (`0x00..=0xFE`; `0xFF` is wire terminator)."),
+                ("stats", "Option<Vec<DecodedStateStat>>", "DecodedStateStat[] (optional)", "`None` / omitted when the state carries no stat list; `Some([...])` otherwise."),
+            ),
+        ),
+    ]
+
+    for tname, desc, rows in struct_tables:
+        lines.append(f"### Decoded: `{tname}`")
+        lines.append("")
+        lines.append(desc)
+        lines.append("")
+        lines.append("| Field | Rust Type | TypeScript Type | Notes |")
+        lines.append("| --- | --- | --- | --- |")
+        for fname, rtype, tstype, note in rows:
+            lines.append(f"| `{fname}` | `{rtype}` | `{tstype}` | {note} |")
+        lines.append("")
+
+    return lines
+
+
 def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
     proto = model.protocol
     packets = proto.c2s if direction == "c2s" else proto.s2c
@@ -1629,6 +1854,8 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
             for f in efields:
                 lines.append(f"| `{f.name}` | `{f.rust_type}` | `{sdk.rust_to_ts_type(f.rust_type)}` |")
             lines.append("")
+
+        lines.extend(_render_host_decoded_schemas_md())
 
     for sub in subsystems:
         sub_packets = grouped[sub.key]
@@ -1705,6 +1932,8 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
             ]
             if pkt.note:
                 meta_parts.append(f"- **Catalogue note:** {sdk.sanitize_doc(pkt.note)}")
+            if direction == "s2c" and pkt.opcode in HOST_DECODED_PACKET_NOTES:
+                meta_parts.append(f"- **Host bitstream decode/re-encode:** {HOST_DECODED_PACKET_NOTES[pkt.opcode]}")
             lines.extend(meta_parts)
             lines.append("")
 
@@ -1712,7 +1941,12 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
                 lines.append("| Field | Rust Type | TypeScript Type |")
                 lines.append("| --- | --- | --- |")
                 for f in pkt.fields:
-                    lines.append(f"| `{f.name}` | `{f.rust_type}` | `{sdk.rust_to_ts_type(f.rust_type)}` |")
+                    ts_t = sdk.rust_to_ts_type(f.rust_type)
+                    if sdk.is_option_rust_type(f.rust_type):
+                        ts_cell = f"`{ts_t}` (optional)"
+                    else:
+                        ts_cell = f"`{ts_t}`"
+                    lines.append(f"| `{f.name}` | `{f.rust_type}` | {ts_cell} |")
                 lines.append("")
             else:
                 lines.append("*No payload fields (empty packet body).*")
@@ -3164,6 +3398,17 @@ def build_search_index(model: WikiModel, page_headings: dict[str, list[HeadingEn
     for v in model.monster_rarities:
         push(f"MonsterRarity::{v.name}", "Monster Rarity", f"Automap 6-tier rarity ({v.name})", "./value-tables-and-enums.html#monster-rarity", v.name)
 
+    # 5b. Host-decoded .txt bitstream schemas (0x9C/0x9D, 0xAC, 0xA8, 0xAA)
+    for tname, summary, extra in HOST_DECODED_SEARCH_ENTRIES:
+        anchor = slugify_heading(f"Decoded: {tname}")
+        push(
+            tname,
+            "Decoded Bitstream",
+            summary,
+            f"./opcodes-s2c.html#{anchor}",
+            f"{tname} {extra}",
+        )
+
     # 6. All C2S & S2C opcodes (hex, callbacks, send helpers, fields)
     for direction, packets in (("c2s", model.protocol.c2s), ("s2c", model.protocol.s2c)):
         dir_upper = direction.upper()
@@ -3529,8 +3774,20 @@ class ModWikiTests(unittest.TestCase):
             "d2r_host.subscribe_packet",
             "mod:automap.find_path",
             "subop_corpse_landed",
+            "decodeditem",
+            "decodedassignbits",
+            "decodedstatestat",
+            "decodedunitstate",
+            "decoded_stats",
+            "decoded_states",
         ):
             self.assertIn(required_term, all_tokens, f"Missing required search term: {required_term}")
+
+        s2c_md = self.outputs[WIKI_DIR / "opcodes-s2c.md"]
+        s2c_html = self.outputs[HTML_DIR / "opcodes-s2c.html"]
+        for schema_name in sdk.EXPECTED_HOST_DECODED_TYPES:
+            self.assertIn(schema_name, s2c_md, f"Missing {schema_name} in opcodes-s2c.md")
+            self.assertIn(schema_name, s2c_html, f"Missing {schema_name} in opcodes-s2c.html")
 
         collectors: dict[str, set[str]] = {}
         for page in PAGES:

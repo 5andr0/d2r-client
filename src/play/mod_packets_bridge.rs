@@ -6,24 +6,34 @@
 //! zero allocations, zero JSON serialization). Subscribed opcodes convert through `d2_gs::mod_packets`
 //! and dispatch `Allow` / `Block` / `Modify` verdicts across active mods.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use d2_gs::d2gs::{Position, Session, WorldEvent};
 use d2_gs::d2gs_messages::ClientMessage;
 use d2_gs::d2r::{CAP_DIFFICULTY_SCALING, Profile};
-use d2_gs::mod_packets;
-use d2_gs::monsters::{MonsterPacket, ServerUnitId, UNIT_MONSTER, mode};
+use d2_gs::mod_packets::{self, ModPacketTables};
+use d2_gs::monsters::{
+    AssignTables, MonsterClassId, MonsterPacket, ServerUnitId, UNIT_MONSTER, mode,
+};
 use d2_gs::movement::MoveCommand;
 use d2_gs::skill_casts::CastCommand;
+use d2_gs::unit_states::SendWidth;
+use d2_items::item_stats::StatDefs;
 use d2_mod::{
     AtomicOpcodeMask, ModManager, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
     PacketDirection, PacketVerdict, WorldUnitSnapshot,
 };
+use d2_tables::table::Table;
+use d2_tables::{BaseColumns, SaveTables, StatColumns, TxtSaveTables};
+use d2r_assets::item_catalog::{ARMOR, CatalogFiles, ITEMSTATCOST, ITEMTYPES, MISC, WEAPONS};
+use d2r_assets::monster_catalog::MonsterCatalog;
 
-use crate::monsters::{CorpsePresentation, MonsterRank, MonsterRegistry};
+use crate::classic_tables::{ClassicFiles, TableView};
+use crate::monsters::{CatalogAssignTables, CorpsePresentation, MonsterRank, MonsterRegistry};
+use crate::server_stats::ServerColumns;
 use crate::world::ClientWorld;
 
 // ---------------------------------------------------------------------------
@@ -92,6 +102,307 @@ pub fn clear_packet_masks() {
     S2C_PACKET_MASK.store(OpcodeMask::EMPTY);
 }
 
+/// Returns `true` for S2C opcodes whose variable bitstreams expand via [`ModPacketTables`]:
+/// `0x9C` (`ItemWorld`), `0x9D` (`ItemOwned`), `0xAC` (`AssignNpc`), `0xA8` (`SetState`),
+/// and `0xAA` (`AddState`).
+#[inline]
+pub const fn needs_bitstream_tables(opcode: u8) -> bool {
+    matches!(opcode, 0x9C | 0x9D | 0xAC | 0xA8 | 0xAA)
+}
+
+/// `'static` [`AssignTables`] adapter backed by a shared [`MonsterCatalog`].
+pub struct SharedMonsterAssignTables(pub Arc<MonsterCatalog>);
+
+impl AssignTables for SharedMonsterAssignTables {
+    fn comp_info(&self, class: MonsterClassId, component: usize) -> Option<u32> {
+        CatalogAssignTables(&self.0).comp_info(class, component)
+    }
+
+    fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)> {
+        CatalogAssignTables(&self.0).stat_send_bits(stat)
+    }
+}
+
+/// [`SaveTables`] adapter combining parsed base item tables with optional server-specific
+/// [`StatDefs`] (used for Classic 1.14d sessions whose `ItemStatCost.txt` widths differ from
+/// installed D2R tables).
+pub struct ClientSaveTables {
+    bases: TxtSaveTables,
+    classic_stats: Option<StatDefs>,
+}
+
+impl ClientSaveTables {
+    pub fn from_d2r_save_tables(bases: TxtSaveTables) -> Self {
+        Self {
+            bases,
+            classic_stats: None,
+        }
+    }
+
+    pub fn with_classic_stats(bases: TxtSaveTables, stats: StatDefs) -> Self {
+        Self {
+            bases,
+            classic_stats: Some(stats),
+        }
+    }
+}
+
+impl SaveTables for ClientSaveTables {
+    fn base(&self, code: [u8; 4]) -> Option<BaseColumns> {
+        self.bases.base(code)
+    }
+
+    fn stat(&self, id: u16) -> Option<StatColumns> {
+        if let Some(classic) = &self.classic_stats {
+            let def = classic.get(id)?;
+            Some(StatColumns {
+                save_bits: u32::from(def.save_bits),
+                save_add: def.save_add,
+                save_param_bits: u32::from(def.param_bits),
+                csv_bits: 0,
+                csv_param: 0,
+                val_shift: u32::from(def.val_shift),
+            })
+        } else {
+            self.bases.stat(id)
+        }
+    }
+}
+
+/// Client-side [`ModPacketTables`] implementation backed by loaded `.txt` tables:
+/// - `item_tables`: [`SaveTables`] (`itemstatcost.txt`, `itemtypes.txt`, `weapons.txt`,
+///   `armor.txt`, `misc.txt`) for `0x9C` / `0x9D` item bitstreams;
+/// - `assign_tables`: [`AssignTables`] (`MonsterCatalog` / `monstats2.txt` + `itemstatcost.txt`)
+///   for `0xAC` monster assignment bitstreams;
+/// - `state_widths`: `itemstatcost.txt` `(Send Bits, Send Param Bits, Signed)` for `0xA8` / `0xAA`.
+pub struct ClientModPacketTables {
+    item_tables: Option<Box<dyn SaveTables + Send + Sync>>,
+    assign_tables: Option<Box<dyn AssignTables + Send + Sync>>,
+    state_widths: BTreeMap<u16, SendWidth>,
+}
+
+impl ClientModPacketTables {
+    /// Builds a table bundle from explicit trait objects and state stat widths.
+    pub fn new(
+        item_tables: Option<Box<dyn SaveTables + Send + Sync>>,
+        assign_tables: Option<Box<dyn AssignTables + Send + Sync>>,
+        state_widths: BTreeMap<u16, SendWidth>,
+    ) -> Self {
+        Self {
+            item_tables,
+            assign_tables,
+            state_widths,
+        }
+    }
+
+    /// Builds a table bundle from concrete client table structures.
+    pub fn from_txt(
+        save_tables: Option<TxtSaveTables>,
+        monster_catalog: Option<Arc<MonsterCatalog>>,
+        state_widths: BTreeMap<u16, SendWidth>,
+    ) -> Self {
+        Self {
+            item_tables: save_tables
+                .map(|t| Box::new(t) as Box<dyn SaveTables + Send + Sync>),
+            assign_tables: monster_catalog
+                .map(|c| Box::new(SharedMonsterAssignTables(c)) as Box<dyn AssignTables + Send + Sync>),
+            state_widths,
+        }
+    }
+
+    /// Loads D2R `.txt` bitstream tables directly from `files` (and optional `monster_catalog`).
+    pub fn from_d2r_files(
+        files: &impl CatalogFiles,
+        monster_catalog: Option<Arc<MonsterCatalog>>,
+    ) -> Result<Self, String> {
+        let save_tables = parse_d2r_save_tables(files)?;
+        let state_widths = match ServerColumns::read_d2r(files)? {
+            ServerColumns::D2r { state_widths, .. } => state_widths,
+            _ => BTreeMap::new(),
+        };
+        Ok(Self::from_txt(Some(save_tables), monster_catalog, state_widths))
+    }
+
+    /// Builds the active session's [`ClientModPacketTables`] from `world` and `ServerColumns`.
+    ///
+    /// Returns `None` when no table source is available (e.g. headless unit tests without game
+    /// files or server stat tables), allowing S2C hooks to fall back cleanly to raw/header decode.
+    pub fn from_world(world: &ClientWorld) -> Option<Self> {
+        Self::load_for_session(
+            world.monsters.catalog_arc(),
+            world.resistance.send_widths().clone(),
+        )
+    }
+
+    /// Builds the session's [`ClientModPacketTables`] from `ServerColumns::from_env()`, active
+    /// game files, a monster catalog, and state stat widths.
+    pub fn load_for_session(
+        monster_catalog: Option<Arc<MonsterCatalog>>,
+        mut state_widths: BTreeMap<u16, SendWidth>,
+    ) -> Option<Self> {
+        let columns = ServerColumns::from_env();
+        if state_widths.is_empty()
+            && let Ok(widths) = columns.state_widths()
+        {
+            state_widths.clone_from(widths);
+        }
+        let item_tables: Option<Box<dyn SaveTables + Send + Sync>> =
+            load_session_save_tables(columns);
+        let assign_tables: Option<Box<dyn AssignTables + Send + Sync>> = monster_catalog
+            .map(|c| Box::new(SharedMonsterAssignTables(c)) as Box<dyn AssignTables + Send + Sync>);
+        if item_tables.is_none() && assign_tables.is_none() && state_widths.is_empty() {
+            return None;
+        }
+        Some(Self {
+            item_tables,
+            assign_tables,
+            state_widths,
+        })
+    }
+
+    /// Returns `true` if at least one table category is populated.
+    pub fn has_any_tables(&self) -> bool {
+        self.item_tables.is_some()
+            || self.assign_tables.is_some()
+            || !self.state_widths.is_empty()
+    }
+}
+
+impl ModPacketTables for ClientModPacketTables {
+    fn item_tables(&self) -> Option<&dyn SaveTables> {
+        self.item_tables.as_deref().map(|t| t as &dyn SaveTables)
+    }
+
+    fn assign_tables(&self) -> Option<&dyn AssignTables> {
+        self.assign_tables
+            .as_deref()
+            .map(|t| t as &dyn AssignTables)
+    }
+
+    fn state_stat_width(&self, stat: u16) -> Option<SendWidth> {
+        self.state_widths.get(&stat).copied()
+    }
+}
+
+fn read_catalog_table(files: &impl CatalogFiles, path: &str) -> Result<Table, String> {
+    let bytes = files.read(path).map_err(|why| format!("{path}: {why}"))?;
+    Ok(Table::parse(
+        path,
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+    ))
+}
+
+fn parse_d2r_save_tables(files: &impl CatalogFiles) -> Result<TxtSaveTables, String> {
+    let isc = read_catalog_table(files, ITEMSTATCOST)?;
+    let types = read_catalog_table(files, ITEMTYPES)?;
+    let bases = [
+        read_catalog_table(files, WEAPONS)?,
+        read_catalog_table(files, ARMOR)?,
+        read_catalog_table(files, MISC)?,
+    ];
+    TxtSaveTables::from_d2r(&isc, &types, bases.each_ref())
+}
+
+fn parse_classic_save_tables(
+    files: &dyn CatalogFiles,
+    classic_stats: &StatDefs,
+) -> Result<ClientSaveTables, String> {
+    let view = ClassicFiles::with_view(files, TableView::Classic);
+    let isc = read_catalog_table(&view, ITEMSTATCOST)?;
+    let types = read_catalog_table(&view, ITEMTYPES)?;
+    let bases = [
+        read_catalog_table(&view, WEAPONS)?,
+        read_catalog_table(&view, ARMOR)?,
+        read_catalog_table(&view, MISC)?,
+    ];
+    let txt = TxtSaveTables::from_tables(&isc, &types, bases.each_ref());
+    Ok(ClientSaveTables::with_classic_stats(
+        txt,
+        classic_stats.clone(),
+    ))
+}
+
+fn load_session_save_tables(columns: &ServerColumns) -> Option<Box<dyn SaveTables + Send + Sync>> {
+    let files = d2r_assets::gamefiles::active()?;
+    match columns {
+        ServerColumns::D2r { .. } => match parse_d2r_save_tables(files) {
+            Ok(tables) => Some(Box::new(ClientSaveTables::from_d2r_save_tables(tables))),
+            Err(why) => {
+                eprintln!("d2r-client mod-packets: D2R item tables unavailable ({why})");
+                None
+            }
+        },
+        ServerColumns::Classic { items, .. } => match parse_classic_save_tables(files, items) {
+            Ok(tables) => Some(Box::new(tables)),
+            Err(why) => {
+                eprintln!("d2r-client mod-packets: Classic item tables unavailable ({why})");
+                None
+            }
+        },
+        ServerColumns::Installed | ServerColumns::Missing(_) => None,
+    }
+}
+
+const TABLES_UNINITIALIZED: u8 = 0;
+const TABLES_UNAVAILABLE: u8 = 1;
+const TABLES_READY: u8 = 2;
+
+static SESSION_TABLES_STATE: AtomicU8 = AtomicU8::new(TABLES_UNINITIALIZED);
+static SESSION_PACKET_TABLES: RwLock<Option<Arc<dyn ModPacketTables>>> = RwLock::new(None);
+
+/// Installs explicit [`ModPacketTables`] for the active client session (and tests).
+pub fn install_mod_packet_tables(tables: Arc<dyn ModPacketTables>) {
+    *SESSION_PACKET_TABLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tables);
+    SESSION_TABLES_STATE.store(TABLES_READY, Ordering::Release);
+}
+
+/// Clears the active session's [`ModPacketTables`] (called on disconnect/teardown).
+pub fn clear_mod_packet_tables() {
+    *SESSION_PACKET_TABLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    SESSION_TABLES_STATE.store(TABLES_UNINITIALIZED, Ordering::Release);
+}
+
+/// Returns the currently installed session [`ModPacketTables`], if available.
+#[inline]
+pub fn active_mod_packet_tables() -> Option<Arc<dyn ModPacketTables>> {
+    if SESSION_TABLES_STATE.load(Ordering::Acquire) != TABLES_READY {
+        return None;
+    }
+    SESSION_PACKET_TABLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Lazily populates the session [`ModPacketTables`] from `world` when a subscribed mod actually
+/// intercepts a bit-packed S2C packet (`0x9C`, `0x9D`, `0xAC`, `0xA8`, `0xAA`).
+///
+/// Zero-cost no-op for all other opcodes and once initialized for the session.
+#[inline]
+pub fn ensure_session_packet_tables_for_opcode(opcode: u8, world: &ClientWorld) {
+    if !needs_bitstream_tables(opcode) {
+        return;
+    }
+    if SESSION_TABLES_STATE.load(Ordering::Acquire) != TABLES_UNINITIALIZED {
+        return;
+    }
+    init_session_packet_tables_slow(world);
+}
+
+#[cold]
+fn init_session_packet_tables_slow(world: &ClientWorld) {
+    match ClientModPacketTables::from_world(world) {
+        Some(tables) => install_mod_packet_tables(Arc::new(tables)),
+        None => {
+            SESSION_TABLES_STATE.store(TABLES_UNAVAILABLE, Ordering::Release);
+        }
+    }
+}
+
 /// On-demand S2C decoded packet hook against the process-wide client [`ModManager`].
 ///
 /// Short-circuits in ~1 ns with zero allocations when `frame[0]` is not subscribed.
@@ -108,16 +419,22 @@ pub fn intercept_s2c_frame(peer_id: u32, frame: &[u8]) -> InterceptedPacket {
 
 #[cold]
 fn intercept_s2c_frame_slow(peer_id: u32, opcode: u8, frame: &[u8]) -> InterceptedPacket {
-    let Ok((decoded_op, mut json)) = mod_packets::decode_s2c_frame_to_json(frame) else {
+    let tables = needs_bitstream_tables(opcode)
+        .then(active_mod_packet_tables)
+        .flatten();
+    let tables_ref = tables.as_deref();
+    let Ok((decoded_op, mut json)) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(frame, tables_ref)
+    else {
         return InterceptedPacket::Allow;
     };
     debug_assert_eq!(decoded_op, opcode);
     let verdict =
         crate::mods::dispatch_packet_hook(PacketDirection::S2C, peer_id, opcode, &mut json);
-    finalize_s2c_verdict(opcode, verdict, &json)
+    finalize_s2c_verdict(opcode, verdict, &json, tables_ref)
 }
 
-/// Isolated-manager variant of [`intercept_s2c_frame`] for deterministic tests.
+/// Isolated-manager variant of [`intercept_s2c_frame`] without `.txt` bitstream tables.
 #[inline]
 pub fn intercept_s2c_frame_with(
     manager: &mut ModManager,
@@ -125,37 +442,60 @@ pub fn intercept_s2c_frame_with(
     peer_id: u32,
     frame: &[u8],
 ) -> InterceptedPacket {
+    intercept_s2c_frame_with_tables(manager, mask, peer_id, frame, None)
+}
+
+/// Isolated-manager variant of [`intercept_s2c_frame`] with optional host `.txt` bitstream tables
+/// (`0x9C`/`0x9D`, `0xAC`, `0xA8`, `0xAA`) for deterministic tests.
+#[inline]
+pub fn intercept_s2c_frame_with_tables(
+    manager: &mut ModManager,
+    mask: &AtomicOpcodeMask,
+    peer_id: u32,
+    frame: &[u8],
+    tables: Option<&dyn ModPacketTables>,
+) -> InterceptedPacket {
     let Some(&opcode) = frame.first() else {
         return InterceptedPacket::Allow;
     };
     if !mask.contains(opcode) {
         return InterceptedPacket::Allow;
     }
-    let Ok((decoded_op, mut json)) = mod_packets::decode_s2c_frame_to_json(frame) else {
+    let active_tables = if needs_bitstream_tables(opcode) {
+        tables
+    } else {
+        None
+    };
+    let Ok((decoded_op, mut json)) =
+        mod_packets::decode_s2c_frame_to_json_with_tables(frame, active_tables)
+    else {
         return InterceptedPacket::Allow;
     };
     debug_assert_eq!(decoded_op, opcode);
     let verdict = manager.dispatch_packet(PacketDirection::S2C, peer_id, opcode, &mut json);
-    finalize_s2c_verdict(opcode, verdict, &json)
+    finalize_s2c_verdict(opcode, verdict, &json, active_tables)
 }
 
 fn finalize_s2c_verdict(
     opcode: u8,
     verdict: PacketVerdict,
     json: &serde_json::Value,
+    tables: Option<&dyn ModPacketTables>,
 ) -> InterceptedPacket {
     match verdict {
         PacketVerdict::Allow => InterceptedPacket::Allow,
         PacketVerdict::Block => InterceptedPacket::Block,
-        PacketVerdict::Modify => match mod_packets::encode_s2c_bytes_from_json(json) {
-            Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
-            Err(err) => {
-                eprintln!(
-                    "d2r-client mod-packets: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original"
-                );
-                InterceptedPacket::Allow
+        PacketVerdict::Modify => {
+            match mod_packets::encode_s2c_bytes_from_json_with_tables(json, tables) {
+                Ok((_, bytes)) => InterceptedPacket::Modify(bytes),
+                Err(err) => {
+                    eprintln!(
+                        "d2r-client mod-packets: invalid modified S2C 0x{opcode:02X} JSON ({err}); keeping original"
+                    );
+                    InterceptedPacket::Allow
+                }
             }
-        },
+        }
     }
 }
 
@@ -969,10 +1309,12 @@ pub fn sync_world_snapshot(monsters: &MonsterRegistry) {
     global_world_bridge().update_from_monsters(monsters);
 }
 
-/// Clears session-scoped corpse transport state and cached world bridge snapshots on disconnect.
+/// Clears session-scoped corpse transport state, packet tables, and cached world bridge snapshots
+/// on disconnect.
 pub fn clear_session_bridge_state() {
     global_corpse_transport().clear();
     global_world_bridge().clear();
+    clear_mod_packet_tables();
 }
 
 #[cfg(test)]
@@ -1505,5 +1847,581 @@ mod tests {
         let received = server.join().unwrap();
         assert_eq!(decode_difficulty_scaling_request(&received[0..3]).unwrap(), Some(8));
         assert_eq!(decode_difficulty_scaling_request(&received[3..6]).unwrap(), None);
+    }
+
+    struct SyntheticAssignTables;
+
+    impl AssignTables for SyntheticAssignTables {
+        fn comp_info(&self, _class: MonsterClassId, _component: usize) -> Option<u32> {
+            Some(4)
+        }
+
+        fn stat_send_bits(&self, stat: u16) -> Option<(u8, u8)> {
+            match stat {
+                67 => Some((0, 7)),
+                _ => None,
+            }
+        }
+    }
+
+    fn synthetic_packet_tables() -> ClientModPacketTables {
+        let isc = Table::parse(
+            "itemstatcost.txt",
+            concat!(
+                "Stat\tID\tSave Bits\tSave Add\tSave Param Bits\tCSvBits\tCSvParam\tValShift\tSend Bits\tSend Param Bits\tSigned\n",
+                "strength\t0\t8\t32\t0\t10\t0\t0\t11\t0\t0\n",
+                "item_maxdamage_percent\t17\t9\t0\t0\t0\t0\t0\t0\t0\t0\n",
+                "item_mindamage_percent\t18\t9\t0\t0\t0\t0\t0\t0\t0\t0\n",
+                "armorclass\t31\t11\t10\t0\t0\t0\t0\t0\t0\t0\n",
+                "fireresist\t39\t8\t50\t0\t0\t0\t0\t8\t0\t1\n",
+                "velocitypercent\t67\t7\t30\t0\t0\t0\t0\t7\t0\t1\n",
+                "durability\t72\t8\t0\t0\t0\t0\t0\t0\t0\t0\n",
+                "maxdurability\t73\t8\t0\t0\t0\t0\t0\t0\t0\t0\n",
+                "item_numsockets\t194\t4\t0\t0\t0\t0\t0\t0\t0\t0\n",
+            )
+            .as_bytes(),
+        );
+        let types = Table::parse(
+            "itemtypes.txt",
+            b"ItemType\tCode\tEquiv1\tEquiv2\nArmor\tarmo\t\t\nHelm\thelm\tarmo\t\nMisc\tmisc\t\t\n",
+        );
+        let weapons = Table::parse("weapons.txt", b"name\tcode\ttype\ttype2\tstackable\n");
+        let armor = Table::parse("armor.txt", b"name\tcode\ttype\ttype2\nCap\tcap\thelm\t\n");
+        let misc = Table::parse(
+            "misc.txt",
+            b"name\tcode\ttype\ttype2\tstackable\tquest\tquestdiffcheck\tAdvancedStashStackable\n",
+        );
+        let save = TxtSaveTables::from_tables(&isc, &types, [&weapons, &armor, &misc]);
+        let state_widths = BTreeMap::from([
+            (
+                39u16,
+                SendWidth {
+                    bits: 8,
+                    param_bits: 0,
+                    signed: true,
+                },
+            ),
+            (
+                67u16,
+                SendWidth {
+                    bits: 7,
+                    param_bits: 0,
+                    signed: true,
+                },
+            ),
+        ]);
+        ClientModPacketTables::new(
+            Some(Box::new(save)),
+            Some(Box::new(SyntheticAssignTables)),
+            state_widths,
+        )
+    }
+
+    struct BitstreamMutatorPlugin {
+        s2c_ops: OpcodeMask,
+        calls: Arc<AtomicUsize>,
+        saw_decoded: Arc<Mutex<Vec<(u8, bool)>>>,
+        mutate: bool,
+    }
+
+    impl ModPlugin for BitstreamMutatorPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata::new("bitstream-mutator", "bitstream-mutator", "1.0.0")
+        }
+
+        fn on_enable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
+            Ok(())
+        }
+
+        fn subscribed_s2c_opcodes(&self) -> OpcodeMask {
+            self.s2c_ops
+        }
+
+        fn on_packet(
+            &mut self,
+            _ctx: &mut ModContext,
+            _dir: PacketDirection,
+            _peer_id: u32,
+            opcode: u8,
+            packet: &mut serde_json::Value,
+        ) -> ModResult<PacketVerdict> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let has_decoded = match opcode {
+                0x9C => packet["ItemWorld"].get("decoded").is_some(),
+                0x9D => packet["ItemOwned"].get("decoded").is_some(),
+                0xAC => packet["AssignNpc"].get("decoded").is_some(),
+                0xA8 => packet["SetState"].get("decoded_stats").is_some(),
+                0xAA => packet["AddState"].get("decoded_states").is_some(),
+                _ => false,
+            };
+            self.saw_decoded
+                .lock()
+                .unwrap()
+                .push((opcode, has_decoded));
+            if !self.mutate || !has_decoded {
+                return Ok(PacketVerdict::Allow);
+            }
+            match opcode {
+                0x9C => {
+                    assert_eq!(packet["ItemWorld"]["decoded"]["code"], "cap");
+                    packet["ItemWorld"]["decoded"]["defense"] = serde_json::json!(99);
+                    packet["ItemWorld"]["decoded"]["ilvl"] = serde_json::json!(95);
+                    packet["ItemWorld"]["decoded"]["stats"][0]["value"] = serde_json::json!(42);
+                    Ok(PacketVerdict::Modify)
+                }
+                0x9D => {
+                    assert_eq!(packet["ItemOwned"]["decoded"]["code"], "cap");
+                    assert_eq!(packet["ItemOwned"]["decoded"]["position"]["kind"], "stored");
+                    packet["ItemOwned"]["decoded"]["defense"] = serde_json::json!(77);
+                    packet["ItemOwned"]["decoded"]["stats"][0]["value"] = serde_json::json!(28);
+                    Ok(PacketVerdict::Modify)
+                }
+                0xAC => {
+                    packet["AssignNpc"]["decoded"]["unique"]["umods"] =
+                        serde_json::json!([5, 17, 28]);
+                    packet["AssignNpc"]["decoded"]["stats"][0]["value"] = serde_json::json!(40);
+                    Ok(PacketVerdict::Modify)
+                }
+                0xA8 => {
+                    packet["SetState"]["decoded_stats"][0]["value"] = serde_json::json!(35);
+                    Ok(PacketVerdict::Modify)
+                }
+                0xAA => {
+                    packet["AddState"]["decoded_states"][0]["stats"][0]["value"] =
+                        serde_json::json!(21);
+                    packet["AddState"]["decoded_states"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({ "state": 42 }));
+                    Ok(PacketVerdict::Modify)
+                }
+                _ => Ok(PacketVerdict::Allow),
+            }
+        }
+    }
+
+    fn build_sample_bitstream_frames(
+        tables: &dyn ModPacketTables,
+        class_id: u16,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use d2_gs::d2gs_messages::s2c;
+        use d2_gs::mod_packets::{
+            DecodedItem, DecodedItemPosition, DecodedItemStat, DecodedQualityData,
+            encode_item_bits,
+        };
+        use d2_gs::monsters::{AssignBits, AssignStop, SentStat, UniqueInfo, encode_assign_bits};
+        use d2_gs::unit_states::{StateMessage, StateStat};
+
+        const FLAG_IDENTIFIED: u32 = 0x10;
+        const FLAG_SOCKETED: u32 = 0x800;
+
+        let item_tables = tables.item_tables().unwrap();
+        let assign_tables = tables.assign_tables().unwrap();
+
+        let world_item = DecodedItem {
+            id: 4242,
+            action: 0x00,
+            code: Some("cap".into()),
+            flags: FLAG_IDENTIFIED | FLAG_SOCKETED,
+            format: 101,
+            mode: 3,
+            position: DecodedItemPosition::Ground { x: 5100, y: 5200 },
+            n_socketed: Some(0),
+            ilvl: Some(85),
+            quality: Some(4),
+            gfx: None,
+            auto_affix: None,
+            quality_data: Some(DecodedQualityData::Magic {
+                prefix: Some(123),
+                suffix: Some(456),
+            }),
+            runeword: None,
+            ear: None,
+            personal_name: None,
+            defense: Some(12),
+            durability: Some(9),
+            max_durability: Some(12),
+            quantity: None,
+            gold: None,
+            quest_difficulty: None,
+            sockets: Some(2),
+            set_mask: None,
+            stats: vec![
+                DecodedItemStat {
+                    id: 0,
+                    param: 0,
+                    value: 15,
+                },
+                DecodedItemStat {
+                    id: 17,
+                    param: 0,
+                    value: 50,
+                },
+                DecodedItemStat {
+                    id: 18,
+                    param: 0,
+                    value: 50,
+                },
+            ],
+            set_stats: Vec::new(),
+            runeword_stats: Vec::new(),
+        };
+        let raw_9c = ServerMessage::ItemWorld(s2c::ItemWorld {
+            action: 0x00,
+            component: 1,
+            item_id: 4242,
+            bits: encode_item_bits(&world_item, item_tables).unwrap(),
+        })
+        .encode();
+
+        let owned_item = DecodedItem {
+            id: 5353,
+            action: 0x04,
+            code: Some("cap".into()),
+            flags: FLAG_IDENTIFIED,
+            format: 101,
+            mode: 0,
+            position: DecodedItemPosition::Stored {
+                body_loc: 0,
+                x: 2,
+                y: 1,
+                page: 1,
+            },
+            n_socketed: Some(0),
+            ilvl: Some(70),
+            quality: Some(4),
+            gfx: None,
+            auto_affix: None,
+            quality_data: Some(DecodedQualityData::Magic {
+                prefix: Some(10),
+                suffix: Some(20),
+            }),
+            runeword: None,
+            ear: None,
+            personal_name: None,
+            defense: Some(14),
+            durability: Some(12),
+            max_durability: Some(12),
+            quantity: None,
+            gold: None,
+            quest_difficulty: None,
+            sockets: None,
+            set_mask: None,
+            stats: vec![DecodedItemStat {
+                id: 0,
+                param: 0,
+                value: 11,
+            }],
+            set_stats: Vec::new(),
+            runeword_stats: Vec::new(),
+        };
+        let raw_9d = ServerMessage::ItemOwned(s2c::ItemOwned {
+            action: 0x04,
+            component: 1,
+            item_id: 5353,
+            owner_type: 0,
+            owner_id: 77,
+            bits: encode_item_bits(&owned_item, item_tables).unwrap(),
+        })
+        .encode();
+
+        let assign_bits = AssignBits {
+            mode: 1,
+            components: Some([0; 16]),
+            unique: Some(UniqueInfo {
+                champion: false,
+                unique: true,
+                superunique: false,
+                minion: false,
+                ghostly: false,
+                superunique_id: None,
+                umods: vec![5, 17],
+                name_seed: 0x1234,
+                hireling_owner: None,
+            }),
+            stored_owner: None,
+            stats: vec![SentStat {
+                stat: 67,
+                param: 0,
+                value: 25,
+            }],
+            padding_bits: 0,
+            stop: AssignStop::Complete,
+        };
+        let raw_ac = ServerMessage::AssignNpc(s2c::AssignNpc {
+            unit_id: 700,
+            class_id,
+            x: 5000,
+            y: 5000,
+            life: 128,
+            bits: encode_assign_bits(MonsterClassId(class_id), &assign_bits, Some(assign_tables))
+                .unwrap(),
+        })
+        .encode();
+
+        let raw_a8 = StateMessage::Set {
+            unit_type: 0,
+            unit_id: 77,
+            state: 12,
+            stats: vec![
+                StateStat {
+                    stat: 39,
+                    param: 0,
+                    value: -25,
+                },
+                StateStat {
+                    stat: 67,
+                    param: 0,
+                    value: 15,
+                },
+            ],
+        }
+        .to_server_message(|id| tables.state_stat_width(id))
+        .unwrap()
+        .encode();
+
+        let raw_aa = StateMessage::All {
+            unit_type: 0,
+            unit_id: 77,
+            states: vec![
+                (
+                    12,
+                    Some(vec![StateStat {
+                        stat: 39,
+                        param: 0,
+                        value: 10,
+                    }]),
+                ),
+                (31, None),
+            ],
+        }
+        .to_server_message(|id| tables.state_stat_width(id))
+        .unwrap()
+        .encode();
+
+        (raw_9c, raw_9d, raw_ac, raw_a8, raw_aa)
+    }
+
+    #[test]
+    fn client_mod_packet_tables_roundtrip_items_npc_and_states_via_packet_hooks() {
+        let tables = synthetic_packet_tables();
+        let (raw_9c, raw_9d, raw_ac, raw_a8, raw_aa) = build_sample_bitstream_frames(&tables, 1);
+
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(hooks);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_decoded = Arc::new(Mutex::new(Vec::new()));
+
+        let s2c_ops = OpcodeMask::from_opcodes(&[0x9C, 0x9D, 0xAC, 0xA8, 0xAA]);
+        manager
+            .register_plugin(Box::new(BitstreamMutatorPlugin {
+                s2c_ops,
+                calls: Arc::clone(&calls),
+                saw_decoded: Arc::clone(&saw_decoded),
+                mutate: true,
+            }))
+            .unwrap();
+        manager.enable_mod("bitstream-mutator").unwrap();
+
+        let mask = AtomicOpcodeMask::new();
+        mask.store(manager.s2c_opcode_mask());
+
+        // 1. 0x9C ItemWorld: decoded -> mutated -> re-encoded wire bytes round-trip.
+        let mod_9c = match intercept_s2c_frame_with_tables(&mut manager, &mask, 7, &raw_9c, Some(&tables)) {
+            InterceptedPacket::Modify(bytes) => bytes,
+            other => panic!("expected Modify for 0x9C, got {other:?}"),
+        };
+        let (op_9c, rt_9c) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mod_9c, Some(&tables)).unwrap();
+        assert_eq!(op_9c, 0x9C);
+        assert_eq!(rt_9c["ItemWorld"]["decoded"]["defense"], 99);
+        assert_eq!(rt_9c["ItemWorld"]["decoded"]["ilvl"], 95);
+        assert_eq!(rt_9c["ItemWorld"]["decoded"]["stats"][0]["value"], 42);
+        assert_eq!(rt_9c["ItemWorld"]["decoded"]["stats"][1]["value"], 50);
+        assert_eq!(rt_9c["ItemWorld"]["decoded"]["stats"][2]["value"], 50);
+
+        // 2. 0x9D ItemOwned: decoded -> mutated -> re-encoded wire bytes preserve owner header.
+        let mod_9d = match intercept_s2c_frame_with_tables(&mut manager, &mask, 7, &raw_9d, Some(&tables)) {
+            InterceptedPacket::Modify(bytes) => bytes,
+            other => panic!("expected Modify for 0x9D, got {other:?}"),
+        };
+        let (op_9d, rt_9d) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mod_9d, Some(&tables)).unwrap();
+        assert_eq!(op_9d, 0x9D);
+        assert_eq!(rt_9d["ItemOwned"]["owner_type"], 0);
+        assert_eq!(rt_9d["ItemOwned"]["owner_id"], 77);
+        assert_eq!(rt_9d["ItemOwned"]["decoded"]["defense"], 77);
+        assert_eq!(rt_9d["ItemOwned"]["decoded"]["stats"][0]["value"], 28);
+
+        // 3. 0xAC AssignNpc: decoded -> mutated umods & stat -> re-encoded wire bytes round-trip.
+        let mod_ac = match intercept_s2c_frame_with_tables(&mut manager, &mask, 7, &raw_ac, Some(&tables)) {
+            InterceptedPacket::Modify(bytes) => bytes,
+            other => panic!("expected Modify for 0xAC, got {other:?}"),
+        };
+        let (op_ac, rt_ac) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mod_ac, Some(&tables)).unwrap();
+        assert_eq!(op_ac, 0xAC);
+        assert_eq!(
+            rt_ac["AssignNpc"]["decoded"]["unique"]["umods"],
+            serde_json::json!([5, 17, 28])
+        );
+        assert_eq!(rt_ac["AssignNpc"]["decoded"]["stats"][0]["value"], 40);
+
+        // 4. 0xA8 SetState: decoded_stats -> mutated fire resist -> re-encoded wire bytes round-trip.
+        let mod_a8 = match intercept_s2c_frame_with_tables(&mut manager, &mask, 7, &raw_a8, Some(&tables)) {
+            InterceptedPacket::Modify(bytes) => bytes,
+            other => panic!("expected Modify for 0xA8, got {other:?}"),
+        };
+        let (op_a8, rt_a8) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mod_a8, Some(&tables)).unwrap();
+        assert_eq!(op_a8, 0xA8);
+        assert_eq!(rt_a8["SetState"]["decoded_stats"][0]["stat"], 39);
+        assert_eq!(rt_a8["SetState"]["decoded_stats"][0]["value"], 35);
+        assert_eq!(rt_a8["SetState"]["decoded_stats"][1]["value"], 15);
+
+        // 5. 0xAA AddState: decoded_states -> mutated stat + appended state -> round-trip.
+        let mod_aa = match intercept_s2c_frame_with_tables(&mut manager, &mask, 7, &raw_aa, Some(&tables)) {
+            InterceptedPacket::Modify(bytes) => bytes,
+            other => panic!("expected Modify for 0xAA, got {other:?}"),
+        };
+        let (op_aa, rt_aa) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mod_aa, Some(&tables)).unwrap();
+        assert_eq!(op_aa, 0xAA);
+        assert_eq!(rt_aa["AddState"]["decoded_states"][0]["stats"][0]["value"], 21);
+        assert_eq!(rt_aa["AddState"]["decoded_states"][1]["state"], 31);
+        assert_eq!(rt_aa["AddState"]["decoded_states"][2]["state"], 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *saw_decoded.lock().unwrap(),
+            vec![
+                (0x9C, true),
+                (0x9D, true),
+                (0xAC, true),
+                (0xA8, true),
+                (0xAA, true),
+            ]
+        );
+
+        // 6. Fallback when tables are absent (`None`): raw/header decode succeeds without `decoded*`.
+        saw_decoded.lock().unwrap().clear();
+        for frame in [&raw_9c, &raw_9d, &raw_ac, &raw_a8, &raw_aa] {
+            assert_eq!(
+                intercept_s2c_frame_with(&mut manager, &mask, 7, frame),
+                InterceptedPacket::Allow
+            );
+        }
+        assert_eq!(
+            *saw_decoded.lock().unwrap(),
+            vec![
+                (0x9C, false),
+                (0x9D, false),
+                (0xAC, false),
+                (0xA8, false),
+                (0xAA, false),
+            ]
+        );
+
+        // 7. Zero-overhead mask bypass: empty mask skips all 5 bitstream opcodes with 0 calls.
+        let empty_mask = AtomicOpcodeMask::new();
+        let calls_before = calls.load(Ordering::SeqCst);
+        for frame in [&raw_9c, &raw_9d, &raw_ac, &raw_a8, &raw_aa] {
+            assert_eq!(
+                intercept_s2c_frame_with_tables(&mut manager, &empty_mask, 7, frame, Some(&tables)),
+                InterceptedPacket::Allow
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[test]
+    fn client_mod_packet_tables_from_d2r_files_decodes_items_and_states() {
+        let files = crate::server_stats::tests::native_files();
+        let tables = ClientModPacketTables::from_d2r_files(&files, None).unwrap();
+        assert!(tables.has_any_tables());
+        assert!(tables.item_tables().unwrap().base(*b"cap ").unwrap().armor);
+        let fire_res = tables.item_tables().unwrap().stat(39).unwrap();
+        assert_eq!((fire_res.save_bits, fire_res.save_add), (9, 200));
+        assert_eq!(
+            tables.state_stat_width(39),
+            Some(SendWidth {
+                bits: 9,
+                param_bits: 0,
+                signed: true,
+            })
+        );
+
+        // Round-trip a 0xA8 SetState carrying a D2R 9-bit signed resistance stat (-120).
+        use d2_gs::unit_states::{StateMessage, StateStat};
+        let raw_a8 = StateMessage::Set {
+            unit_type: 0,
+            unit_id: 1,
+            state: 12,
+            stats: vec![StateStat {
+                stat: 39,
+                param: 0,
+                value: -120,
+            }],
+        }
+        .to_server_message(|id| tables.state_stat_width(id))
+        .unwrap()
+        .encode();
+        let (op, mut json) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&raw_a8, Some(&tables)).unwrap();
+        assert_eq!(op, 0xA8);
+        assert_eq!(json["SetState"]["decoded_stats"][0]["value"], -120);
+        json["SetState"]["decoded_stats"][0]["value"] = serde_json::json!(75);
+        let (_, mutated) =
+            mod_packets::encode_s2c_bytes_from_json_with_tables(&json, Some(&tables)).unwrap();
+        let (_, rt) =
+            mod_packets::decode_s2c_frame_to_json_with_tables(&mutated, Some(&tables)).unwrap();
+        assert_eq!(rt["SetState"]["decoded_stats"][0]["value"], 75);
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files via D2R_GAME_FILES"]
+    fn client_mod_packet_tables_installed_d2r_roundtrips_all_five_opcodes() {
+        let files = d2r_assets::gamefiles::require();
+        let monster_catalog = Arc::new(MonsterCatalog::load(
+            files,
+            d2r_assets::monster_catalog::DEFAULT_LANGUAGE,
+        ));
+        let tables = ClientModPacketTables::from_d2r_files(files, Some(monster_catalog)).unwrap();
+        // Monster class 0 = skeleton1 in installed D2R monstats.txt / monstats2.txt.
+        let (raw_9c, raw_9d, raw_ac, raw_a8, raw_aa) = build_sample_bitstream_frames(&tables, 0);
+
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(hooks);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_decoded = Arc::new(Mutex::new(Vec::new()));
+        let s2c_ops = OpcodeMask::from_opcodes(&[0x9C, 0x9D, 0xAC, 0xA8, 0xAA]);
+        manager
+            .register_plugin(Box::new(BitstreamMutatorPlugin {
+                s2c_ops,
+                calls: Arc::clone(&calls),
+                saw_decoded: Arc::clone(&saw_decoded),
+                mutate: true,
+            }))
+            .unwrap();
+        manager.enable_mod("bitstream-mutator").unwrap();
+        let mask = AtomicOpcodeMask::new();
+        mask.store(manager.s2c_opcode_mask());
+
+        for (expected_op, frame) in [
+            (0x9C, &raw_9c),
+            (0x9D, &raw_9d),
+            (0xAC, &raw_ac),
+            (0xA8, &raw_a8),
+            (0xAA, &raw_aa),
+        ] {
+            let InterceptedPacket::Modify(mutated) =
+                intercept_s2c_frame_with_tables(&mut manager, &mask, 1, frame, Some(&tables))
+            else {
+                panic!("expected Modify on installed D2R tables for 0x{expected_op:02X}");
+            };
+            let (rt_op, _) =
+                mod_packets::decode_s2c_frame_to_json_with_tables(&mutated, Some(&tables)).unwrap();
+            assert_eq!(rt_op, expected_op);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 }

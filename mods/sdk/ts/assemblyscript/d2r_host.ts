@@ -287,6 +287,35 @@ export namespace S2C {
 }
 
 // ---------------------------------------------------------------------------
+// Host-Decoded .txt Bitstream JSON Fields (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)
+// ---------------------------------------------------------------------------
+// When the host has game .txt tables loaded, inbound S2C JSON envelopes carry
+// named decoded fields alongside raw wire bytes, and returning VERDICT_MODIFY
+// re-encodes those decoded fields back into exact wire bitstreams:
+//   - 0x9C ItemWorld / 0x9D ItemOwned -> `decoded` (DecodedItem + stats[])
+//   - 0xAC AssignNpc                  -> `decoded` (DecodedAssignBits)
+//   - 0xA8 SetState                   -> `decoded_stats` (DecodedStateStat[])
+//   - 0xAA AddState                   -> `decoded_states` (DecodedUnitState[])
+
+export namespace HostDecodedField {
+  export const ItemWorld: string = "decoded";
+  export const ItemOwned: string = "decoded";
+  export const AssignNpc: string = "decoded";
+  export const SetState: string = "decoded_stats";
+  export const AddState: string = "decoded_states";
+}
+
+export function isHostDecodedS2cOpcode(opcode: u32): bool {
+  return (
+    opcode == S2C.ItemWorld ||
+    opcode == S2C.ItemOwned ||
+    opcode == S2C.AssignNpc ||
+    opcode == S2C.SetState ||
+    opcode == S2C.AddState
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Raw `d2r_host` Core Wasm Imports
 // ---------------------------------------------------------------------------
 

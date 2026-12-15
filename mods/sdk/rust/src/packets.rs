@@ -4,8 +4,10 @@
 
 use crate::abi::PacketDirection;
 use crate::json::{
-    JsonValue, get_bool, get_field, get_i16, get_i32, get_i8, get_nested_object, get_u16,
-    get_u32, get_u8, get_vec_obj, get_vec_u16, get_vec_u32, get_vec_u8,
+    JsonValue, get_bool, get_field, get_i16, get_i32, get_i64, get_i8, get_nested_object,
+    get_opt_field, get_opt_i64, get_opt_obj, get_opt_string, get_opt_u16, get_opt_u32,
+    get_opt_u8, get_opt_vec_obj, get_string, get_u16, get_u32, get_u8, get_vec_obj,
+    get_vec_u16, get_vec_u32, get_vec_u8,
 };
 
 /// Trait implemented by every generated C2S and S2C packet struct.
@@ -82,6 +84,569 @@ impl UnitUpdate {
             unit_type: get_u8(obj, "unit_type")?,
             unit_id: get_u32(obj, "unit_id")?,
             position: Position::from_json(get_field(obj, "position")?)?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-decoded .txt bitstream payloads (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)
+// ---------------------------------------------------------------------------
+
+/// Decoded item position (`Ground` for modes 3/5, `Stored` otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedItemPosition {
+    Ground { x: u16, y: u16 },
+    Stored { body_loc: u8, x: u8, y: u8, page: u8 },
+}
+
+impl Default for DecodedItemPosition {
+    fn default() -> Self {
+        Self::Stored { body_loc: 0, x: 0, y: 0, page: 0 }
+    }
+}
+
+impl DecodedItemPosition {
+    pub fn to_json(&self) -> JsonValue {
+        match *self {
+            Self::Ground { x, y } => JsonValue::Object(vec![
+                ("kind".to_owned(), JsonValue::String("ground".to_owned())),
+                ("x".to_owned(), JsonValue::from_u64(u64::from(x))),
+                ("y".to_owned(), JsonValue::from_u64(u64::from(y))),
+            ]),
+            Self::Stored { body_loc, x, y, page } => JsonValue::Object(vec![
+                ("kind".to_owned(), JsonValue::String("stored".to_owned())),
+                ("body_loc".to_owned(), JsonValue::from_u64(u64::from(body_loc))),
+                ("x".to_owned(), JsonValue::from_u64(u64::from(x))),
+                ("y".to_owned(), JsonValue::from_u64(u64::from(y))),
+                ("page".to_owned(), JsonValue::from_u64(u64::from(page))),
+            ]),
+        }
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedItemPosition object".to_owned())?;
+        match get_string(obj, "kind")?.as_str() {
+            "ground" => Ok(Self::Ground { x: get_u16(obj, "x")?, y: get_u16(obj, "y")? }),
+            "stored" => Ok(Self::Stored {
+                body_loc: get_u8(obj, "body_loc")?,
+                x: get_u8(obj, "x")?,
+                y: get_u8(obj, "y")?,
+                page: get_u8(obj, "page")?,
+            }),
+            other => Err(format!("unknown DecodedItemPosition kind '{other}'")),
+        }
+    }
+}
+
+/// Decoded player ear metadata on compact or extended ear items.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedEar {
+    pub class: u8,
+    pub level: u8,
+    pub name: String,
+}
+
+impl DecodedEar {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            ("class".to_owned(), JsonValue::from_u64(u64::from(self.class))),
+            ("level".to_owned(), JsonValue::from_u64(u64::from(self.level))),
+            ("name".to_owned(), JsonValue::String(self.name.clone())),
+        ])
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedEar object".to_owned())?;
+        Ok(Self {
+            class: get_u8(obj, "class")?,
+            level: get_u8(obj, "level")?,
+            name: get_string(obj, "name")?,
+        })
+    }
+}
+
+/// Decoded normal-quality item subtype payload (charm affix, monster body part, or scroll/book).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedNormalData {
+    pub charm: Option<(bool, u16)>,
+    pub body_part: Option<u16>,
+    pub scroll: Option<u8>,
+}
+
+impl DecodedNormalData {
+    pub fn push_fields(&self, out: &mut Vec<(String, JsonValue)>) {
+        if let Some((prefix, affix)) = self.charm {
+            out.push(("charm".to_owned(), JsonValue::Array(vec![JsonValue::Bool(prefix), JsonValue::from_u64(u64::from(affix))])));
+        }
+        if let Some(v) = self.body_part {
+            out.push(("body_part".to_owned(), JsonValue::from_u64(u64::from(v))));
+        }
+        if let Some(v) = self.scroll {
+            out.push(("scroll".to_owned(), JsonValue::from_u64(u64::from(v))));
+        }
+    }
+
+    pub fn from_obj(obj: &[(String, JsonValue)]) -> Result<Self, String> {
+        let charm = match get_opt_field(obj, "charm") {
+            None => None,
+            Some(v) => {
+                let arr = v.as_array().ok_or_else(|| "expected [bool, u16] array for charm".to_owned())?;
+                if arr.len() != 2 {
+                    return Err("expected 2 elements for charm".to_owned());
+                }
+                let prefix = arr[0].as_bool().ok_or_else(|| "expected bool for charm[0]".to_owned())?;
+                let affix_u64 = arr[1].as_u64().ok_or_else(|| "expected u16 for charm[1]".to_owned())?;
+                let affix = u16::try_from(affix_u64).map_err(|_| "charm[1] out of u16 range".to_owned())?;
+                Some((prefix, affix))
+            }
+        };
+        Ok(Self {
+            charm,
+            body_part: get_opt_u16(obj, "body_part")?,
+            scroll: get_opt_u8(obj, "scroll")?,
+        })
+    }
+}
+
+fn encode_rare_affixes(affixes: &[Option<u16>; 6]) -> JsonValue {
+    JsonValue::Array(
+        affixes
+            .iter()
+            .map(|a| match a {
+                Some(v) => JsonValue::from_u64(u64::from(*v)),
+                None => JsonValue::Null,
+            })
+            .collect(),
+    )
+}
+
+fn decode_rare_affixes(obj: &[(String, JsonValue)]) -> Result<[Option<u16>; 6], String> {
+    let arr = get_field(obj, "affixes")?.as_array().ok_or_else(|| "expected array for affixes".to_owned())?;
+    if arr.len() != 6 {
+        return Err(format!("expected 6 rare affixes, got {}", arr.len()));
+    }
+    let mut out = [None; 6];
+    for (slot, item) in out.iter_mut().zip(arr.iter()) {
+        *slot = match item {
+            JsonValue::Null => None,
+            v => {
+                let n = v.as_u64().ok_or_else(|| "expected u16 or null in affixes".to_owned())?;
+                Some(u16::try_from(n).map_err(|_| "affix out of u16 range".to_owned())?)
+            }
+        };
+    }
+    Ok(out)
+}
+
+/// Decoded item quality-specific payload for S2C `0x9C` / `0x9D`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedQualityData {
+    Low { index: u8 },
+    Normal(DecodedNormalData),
+    Superior { index: u8 },
+    Magic { prefix: Option<u16>, suffix: Option<u16> },
+    Set { row: Option<u16> },
+    Rare { name1: Option<u8>, name2: Option<u8>, affixes: [Option<u16>; 6] },
+    Unique { row: Option<u16> },
+    Crafted { name1: Option<u8>, name2: Option<u8>, affixes: [Option<u16>; 6] },
+    Tempered { name1: Option<u8>, name2: Option<u8> },
+}
+
+impl DecodedQualityData {
+    pub fn to_json(&self) -> JsonValue {
+        let mut out = Vec::new();
+        match self {
+            Self::Low { index } => {
+                out.push(("kind".to_owned(), JsonValue::String("low".to_owned())));
+                out.push(("index".to_owned(), JsonValue::from_u64(u64::from(*index))));
+            }
+            Self::Normal(n) => {
+                out.push(("kind".to_owned(), JsonValue::String("normal".to_owned())));
+                n.push_fields(&mut out);
+            }
+            Self::Superior { index } => {
+                out.push(("kind".to_owned(), JsonValue::String("superior".to_owned())));
+                out.push(("index".to_owned(), JsonValue::from_u64(u64::from(*index))));
+            }
+            Self::Magic { prefix, suffix } => {
+                out.push(("kind".to_owned(), JsonValue::String("magic".to_owned())));
+                if let Some(v) = prefix { out.push(("prefix".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                if let Some(v) = suffix { out.push(("suffix".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+            }
+            Self::Set { row } => {
+                out.push(("kind".to_owned(), JsonValue::String("set".to_owned())));
+                if let Some(v) = row { out.push(("row".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+            }
+            Self::Rare { name1, name2, affixes } => {
+                out.push(("kind".to_owned(), JsonValue::String("rare".to_owned())));
+                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                out.push(("affixes".to_owned(), encode_rare_affixes(affixes)));
+            }
+            Self::Unique { row } => {
+                out.push(("kind".to_owned(), JsonValue::String("unique".to_owned())));
+                if let Some(v) = row { out.push(("row".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+            }
+            Self::Crafted { name1, name2, affixes } => {
+                out.push(("kind".to_owned(), JsonValue::String("crafted".to_owned())));
+                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                out.push(("affixes".to_owned(), encode_rare_affixes(affixes)));
+            }
+            Self::Tempered { name1, name2 } => {
+                out.push(("kind".to_owned(), JsonValue::String("tempered".to_owned())));
+                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }
+            }
+        }
+        JsonValue::Object(out)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedQualityData object".to_owned())?;
+        match get_string(obj, "kind")?.as_str() {
+            "low" => Ok(Self::Low { index: get_u8(obj, "index")? }),
+            "normal" => Ok(Self::Normal(DecodedNormalData::from_obj(obj)?)),
+            "superior" => Ok(Self::Superior { index: get_u8(obj, "index")? }),
+            "magic" => Ok(Self::Magic { prefix: get_opt_u16(obj, "prefix")?, suffix: get_opt_u16(obj, "suffix")? }),
+            "set" => Ok(Self::Set { row: get_opt_u16(obj, "row")? }),
+            "rare" => Ok(Self::Rare {
+                name1: get_opt_u8(obj, "name1")?,
+                name2: get_opt_u8(obj, "name2")?,
+                affixes: decode_rare_affixes(obj)?,
+            }),
+            "unique" => Ok(Self::Unique { row: get_opt_u16(obj, "row")? }),
+            "crafted" => Ok(Self::Crafted {
+                name1: get_opt_u8(obj, "name1")?,
+                name2: get_opt_u8(obj, "name2")?,
+                affixes: decode_rare_affixes(obj)?,
+            }),
+            "tempered" => Ok(Self::Tempered { name1: get_opt_u8(obj, "name1")?, name2: get_opt_u8(obj, "name2")? }),
+            other => Err(format!("unknown DecodedQualityData kind '{other}'")),
+        }
+    }
+}
+
+/// One decoded item stat (`value` has `Save Add` already subtracted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedItemStat {
+    pub id: u16,
+    pub param: u32,
+    pub value: i64,
+}
+
+impl DecodedItemStat {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            ("id".to_owned(), JsonValue::from_u64(u64::from(self.id))),
+            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),
+            ("value".to_owned(), JsonValue::from_i64(self.value)),
+        ])
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedItemStat object".to_owned())?;
+        Ok(Self {
+            id: get_u16(obj, "id")?,
+            param: get_opt_u32(obj, "param")?.unwrap_or(0),
+            value: get_i64(obj, "value")?,
+        })
+    }
+}
+
+/// Full host-decoded representation of a S2C `0x9C` (`ItemWorld`) or `0x9D` (`ItemOwned`) bitstream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedItem {
+    pub id: u32,
+    pub action: u8,
+    pub code: Option<String>,
+    pub flags: u32,
+    pub format: u16,
+    pub mode: u8,
+    pub position: DecodedItemPosition,
+    pub n_socketed: Option<u8>,
+    pub ilvl: Option<u8>,
+    pub quality: Option<u8>,
+    pub gfx: Option<u8>,
+    pub auto_affix: Option<u16>,
+    pub quality_data: Option<DecodedQualityData>,
+    pub runeword: Option<u16>,
+    pub ear: Option<DecodedEar>,
+    pub personal_name: Option<String>,
+    pub defense: Option<i64>,
+    pub durability: Option<i64>,
+    pub max_durability: Option<i64>,
+    pub quantity: Option<u16>,
+    pub gold: Option<u32>,
+    pub quest_difficulty: Option<i64>,
+    pub sockets: Option<u32>,
+    pub set_mask: Option<u8>,
+    pub stats: Vec<DecodedItemStat>,
+    pub set_stats: Vec<Vec<DecodedItemStat>>,
+    pub runeword_stats: Vec<DecodedItemStat>,
+}
+
+impl DecodedItem {
+    pub fn to_json(&self) -> JsonValue {
+        let mut out = vec![
+            ("id".to_owned(), JsonValue::from_u64(u64::from(self.id))),
+            ("action".to_owned(), JsonValue::from_u64(u64::from(self.action))),
+            ("flags".to_owned(), JsonValue::from_u64(u64::from(self.flags))),
+            ("format".to_owned(), JsonValue::from_u64(u64::from(self.format))),
+            ("mode".to_owned(), JsonValue::from_u64(u64::from(self.mode))),
+            ("position".to_owned(), self.position.to_json()),
+        ];
+        if let Some(ref v) = self.code { out.push(("code".to_owned(), JsonValue::String(v.clone()))); }
+        if let Some(v) = self.n_socketed { out.push(("n_socketed".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.ilvl { out.push(("ilvl".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.quality { out.push(("quality".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.gfx { out.push(("gfx".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.auto_affix { out.push(("auto_affix".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(ref v) = self.quality_data { out.push(("quality_data".to_owned(), v.to_json())); }
+        if let Some(v) = self.runeword { out.push(("runeword".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(ref v) = self.ear { out.push(("ear".to_owned(), v.to_json())); }
+        if let Some(ref v) = self.personal_name { out.push(("personal_name".to_owned(), JsonValue::String(v.clone()))); }
+        if let Some(v) = self.defense { out.push(("defense".to_owned(), JsonValue::from_i64(v))); }
+        if let Some(v) = self.durability { out.push(("durability".to_owned(), JsonValue::from_i64(v))); }
+        if let Some(v) = self.max_durability { out.push(("max_durability".to_owned(), JsonValue::from_i64(v))); }
+        if let Some(v) = self.quantity { out.push(("quantity".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.gold { out.push(("gold".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.quest_difficulty { out.push(("quest_difficulty".to_owned(), JsonValue::from_i64(v))); }
+        if let Some(v) = self.sockets { out.push(("sockets".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.set_mask { out.push(("set_mask".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        out.push(("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|s| s.to_json()).collect())));
+        if !self.set_stats.is_empty() {
+            let lists = self.set_stats.iter().map(|list| JsonValue::Array(list.iter().map(|s| s.to_json()).collect())).collect();
+            out.push(("set_stats".to_owned(), JsonValue::Array(lists)));
+        }
+        if !self.runeword_stats.is_empty() {
+            out.push(("runeword_stats".to_owned(), JsonValue::Array(self.runeword_stats.iter().map(|s| s.to_json()).collect())));
+        }
+        JsonValue::Object(out)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedItem object".to_owned())?;
+        let set_stats = match get_opt_field(obj, "set_stats") {
+            None => Vec::new(),
+            Some(v) => {
+                let outer = v.as_array().ok_or_else(|| "expected array for set_stats".to_owned())?;
+                let mut parsed = Vec::with_capacity(outer.len());
+                for entry in outer {
+                    let inner = entry.as_array().ok_or_else(|| "expected nested array in set_stats".to_owned())?;
+                    let mut group = Vec::with_capacity(inner.len());
+                    for stat in inner {
+                        group.push(DecodedItemStat::from_json(stat)?);
+                    }
+                    parsed.push(group);
+                }
+                parsed
+            }
+        };
+        Ok(Self {
+            id: get_u32(obj, "id")?,
+            action: get_u8(obj, "action")?,
+            code: get_opt_string(obj, "code")?,
+            flags: get_u32(obj, "flags")?,
+            format: get_opt_u16(obj, "format")?.unwrap_or(101),
+            mode: get_u8(obj, "mode")?,
+            position: DecodedItemPosition::from_json(get_field(obj, "position")?)?,
+            n_socketed: get_opt_u8(obj, "n_socketed")?,
+            ilvl: get_opt_u8(obj, "ilvl")?,
+            quality: get_opt_u8(obj, "quality")?,
+            gfx: get_opt_u8(obj, "gfx")?,
+            auto_affix: get_opt_u16(obj, "auto_affix")?,
+            quality_data: get_opt_obj(obj, "quality_data", DecodedQualityData::from_json)?,
+            runeword: get_opt_u16(obj, "runeword")?,
+            ear: get_opt_obj(obj, "ear", DecodedEar::from_json)?,
+            personal_name: get_opt_string(obj, "personal_name")?,
+            defense: get_opt_i64(obj, "defense")?,
+            durability: get_opt_i64(obj, "durability")?,
+            max_durability: get_opt_i64(obj, "max_durability")?,
+            quantity: get_opt_u16(obj, "quantity")?,
+            gold: get_opt_u32(obj, "gold")?,
+            quest_difficulty: get_opt_i64(obj, "quest_difficulty")?,
+            sockets: get_opt_u32(obj, "sockets")?,
+            set_mask: get_opt_u8(obj, "set_mask")?,
+            stats: get_opt_vec_obj(obj, "stats", DecodedItemStat::from_json)?.unwrap_or_default(),
+            set_stats,
+            runeword_stats: get_opt_vec_obj(obj, "runeword_stats", DecodedItemStat::from_json)?.unwrap_or_default(),
+        })
+    }
+}
+
+/// Decoded unique/champion/superunique monster metadata from S2C `0xAC` (`AssignNpc`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedUniqueInfo {
+    pub champion: bool,
+    pub unique: bool,
+    pub superunique: bool,
+    pub minion: bool,
+    pub ghostly: bool,
+    pub superunique_id: Option<u16>,
+    pub umods: Vec<u8>,
+    pub name_seed: u16,
+    pub hireling_owner: Option<u32>,
+}
+
+impl DecodedUniqueInfo {
+    pub fn to_json(&self) -> JsonValue {
+        let mut out = vec![
+            ("champion".to_owned(), JsonValue::Bool(self.champion)),
+            ("unique".to_owned(), JsonValue::Bool(self.unique)),
+            ("superunique".to_owned(), JsonValue::Bool(self.superunique)),
+            ("minion".to_owned(), JsonValue::Bool(self.minion)),
+            ("ghostly".to_owned(), JsonValue::Bool(self.ghostly)),
+            ("umods".to_owned(), JsonValue::Array(self.umods.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())),
+            ("name_seed".to_owned(), JsonValue::from_u64(u64::from(self.name_seed))),
+        ];
+        if let Some(v) = self.superunique_id { out.push(("superunique_id".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        if let Some(v) = self.hireling_owner { out.push(("hireling_owner".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        JsonValue::Object(out)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedUniqueInfo object".to_owned())?;
+        Ok(Self {
+            champion: get_bool(obj, "champion")?,
+            unique: get_bool(obj, "unique")?,
+            superunique: get_bool(obj, "superunique")?,
+            minion: get_bool(obj, "minion")?,
+            ghostly: get_bool(obj, "ghostly")?,
+            superunique_id: get_opt_u16(obj, "superunique_id")?,
+            umods: if get_opt_field(obj, "umods").is_some() { get_vec_u8(obj, "umods")? } else { Vec::new() },
+            name_seed: get_u16(obj, "name_seed")?,
+            hireling_owner: get_opt_u32(obj, "hireling_owner")?,
+        })
+    }
+}
+
+/// One decoded `SEND_OTHER` monster stat from S2C `0xAC` (`AssignNpc`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedSentStat {
+    pub stat: u16,
+    pub param: u32,
+    pub value: u32,
+}
+
+impl DecodedSentStat {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            ("stat".to_owned(), JsonValue::from_u64(u64::from(self.stat))),
+            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),
+            ("value".to_owned(), JsonValue::from_u64(u64::from(self.value))),
+        ])
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedSentStat object".to_owned())?;
+        Ok(Self {
+            stat: get_u16(obj, "stat")?,
+            param: get_opt_u32(obj, "param")?.unwrap_or(0),
+            value: get_u32(obj, "value")?,
+        })
+    }
+}
+
+/// Host-decoded S2C `0xAC` (`AssignNpc`) tail bitstream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedAssignBits {
+    pub mode: u8,
+    pub components: Option<[u8; 16]>,
+    pub unique: Option<DecodedUniqueInfo>,
+    pub stored_owner: Option<u32>,
+    pub stats: Vec<DecodedSentStat>,
+    pub padding_bits: u32,
+}
+
+impl DecodedAssignBits {
+    pub fn to_json(&self) -> JsonValue {
+        let mut out = vec![
+            ("mode".to_owned(), JsonValue::from_u64(u64::from(self.mode))),
+            ("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|s| s.to_json()).collect())),
+            ("padding_bits".to_owned(), JsonValue::from_u64(u64::from(self.padding_bits))),
+        ];
+        if let Some(comp) = self.components {
+            out.push(("components".to_owned(), JsonValue::Array(comp.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+        }
+        if let Some(ref u) = self.unique { out.push(("unique".to_owned(), u.to_json())); }
+        if let Some(v) = self.stored_owner { out.push(("stored_owner".to_owned(), JsonValue::from_u64(u64::from(v)))); }
+        JsonValue::Object(out)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedAssignBits object".to_owned())?;
+        let components = match get_opt_field(obj, "components") {
+            None => None,
+            Some(_) => {
+                let raw = get_vec_u8(obj, "components")?;
+                if raw.len() != 16 {
+                    return Err(format!("expected 16 components, got {}", raw.len()));
+                }
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&raw);
+                Some(arr)
+            }
+        };
+        Ok(Self {
+            mode: get_u8(obj, "mode")?,
+            components,
+            unique: get_opt_obj(obj, "unique", DecodedUniqueInfo::from_json)?,
+            stored_owner: get_opt_u32(obj, "stored_owner")?,
+            stats: get_opt_vec_obj(obj, "stats", DecodedSentStat::from_json)?.unwrap_or_default(),
+            padding_bits: get_opt_u32(obj, "padding_bits")?.unwrap_or(0),
+        })
+    }
+}
+
+/// One host-decoded stat entry from S2C `0xA8` (`SetState`) or `0xAA` (`AddState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedStateStat {
+    pub stat: u16,
+    pub param: u32,
+    pub value: i32,
+}
+
+impl DecodedStateStat {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(vec![
+            ("stat".to_owned(), JsonValue::from_u64(u64::from(self.stat))),
+            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),
+            ("value".to_owned(), JsonValue::from_i64(i64::from(self.value))),
+        ])
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedStateStat object".to_owned())?;
+        Ok(Self {
+            stat: get_u16(obj, "stat")?,
+            param: get_opt_u32(obj, "param")?.unwrap_or(0),
+            value: get_i32(obj, "value")?,
+        })
+    }
+}
+
+/// One host-decoded state entry inside S2C `0xAA` (`AddState`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedUnitState {
+    pub state: u8,
+    pub stats: Option<Vec<DecodedStateStat>>,
+}
+
+impl DecodedUnitState {
+    pub fn to_json(&self) -> JsonValue {
+        let mut out = vec![("state".to_owned(), JsonValue::from_u64(u64::from(self.state)))];
+        if let Some(ref stats) = self.stats {
+            out.push(("stats".to_owned(), JsonValue::Array(stats.iter().map(|s| s.to_json()).collect())));
+        }
+        JsonValue::Object(out)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let obj = value.as_object().ok_or_else(|| "expected DecodedUnitState object".to_owned())?;
+        Ok(Self {
+            state: get_u8(obj, "state")?,
+            stats: get_opt_vec_obj(obj, "stats", DecodedStateStat::from_json)?,
         })
     }
 }
@@ -6687,17 +7252,19 @@ pub mod s2c {
         pub component: u8,
         pub item_id: u32,
         pub bits: Vec<u8>,
+        pub decoded: Option<DecodedItem>,
     }
     impl PacketCodec for ItemWorld {
         const OPCODE: u8 = 0x9C;
         const DIRECTION: PacketDirection = PacketDirection::S2C;
 
         fn to_envelope_json(&self) -> JsonValue {
-            let mut body = Vec::with_capacity(4);
+            let mut body = Vec::with_capacity(5);
             body.push(("action".to_owned(), JsonValue::from_u64(u64::from(self.action))));
             body.push(("component".to_owned(), JsonValue::from_u64(u64::from(self.component))));
             body.push(("item_id".to_owned(), JsonValue::from_u64(u64::from(self.item_id))));
             body.push(("bits".to_owned(), JsonValue::Array(self.bits.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+            if let Some(ref val) = self.decoded { body.push(("decoded".to_owned(), val.to_json())); }
             JsonValue::Object(vec![("ItemWorld".to_owned(), JsonValue::Object(body))])
         }
 
@@ -6708,6 +7275,7 @@ pub mod s2c {
                 component: get_u8(obj, "component")?,
                 item_id: get_u32(obj, "item_id")?,
                 bits: get_vec_u8(obj, "bits")?,
+                decoded: get_opt_obj(obj, "decoded", super::DecodedItem::from_json)?,
             })
         }
     }
@@ -6721,19 +7289,21 @@ pub mod s2c {
         pub owner_type: u8,
         pub owner_id: u32,
         pub bits: Vec<u8>,
+        pub decoded: Option<DecodedItem>,
     }
     impl PacketCodec for ItemOwned {
         const OPCODE: u8 = 0x9D;
         const DIRECTION: PacketDirection = PacketDirection::S2C;
 
         fn to_envelope_json(&self) -> JsonValue {
-            let mut body = Vec::with_capacity(6);
+            let mut body = Vec::with_capacity(7);
             body.push(("action".to_owned(), JsonValue::from_u64(u64::from(self.action))));
             body.push(("component".to_owned(), JsonValue::from_u64(u64::from(self.component))));
             body.push(("item_id".to_owned(), JsonValue::from_u64(u64::from(self.item_id))));
             body.push(("owner_type".to_owned(), JsonValue::from_u64(u64::from(self.owner_type))));
             body.push(("owner_id".to_owned(), JsonValue::from_u64(u64::from(self.owner_id))));
             body.push(("bits".to_owned(), JsonValue::Array(self.bits.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+            if let Some(ref val) = self.decoded { body.push(("decoded".to_owned(), val.to_json())); }
             JsonValue::Object(vec![("ItemOwned".to_owned(), JsonValue::Object(body))])
         }
 
@@ -6746,6 +7316,7 @@ pub mod s2c {
                 owner_type: get_u8(obj, "owner_type")?,
                 owner_id: get_u32(obj, "owner_id")?,
                 bits: get_vec_u8(obj, "bits")?,
+                decoded: get_opt_obj(obj, "decoded", super::DecodedItem::from_json)?,
             })
         }
     }
@@ -7059,17 +7630,19 @@ pub mod s2c {
         pub unit_id: u32,
         pub state: u8,
         pub stats: Vec<u8>,
+        pub decoded_stats: Option<Vec<DecodedStateStat>>,
     }
     impl PacketCodec for SetState {
         const OPCODE: u8 = 0xA8;
         const DIRECTION: PacketDirection = PacketDirection::S2C;
 
         fn to_envelope_json(&self) -> JsonValue {
-            let mut body = Vec::with_capacity(4);
+            let mut body = Vec::with_capacity(5);
             body.push(("unit_type".to_owned(), JsonValue::from_u64(u64::from(self.unit_type))));
             body.push(("unit_id".to_owned(), JsonValue::from_u64(u64::from(self.unit_id))));
             body.push(("state".to_owned(), JsonValue::from_u64(u64::from(self.state))));
             body.push(("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+            if let Some(ref items) = self.decoded_stats { body.push(("decoded_stats".to_owned(), JsonValue::Array(items.iter().map(|v| v.to_json()).collect()))); }
             JsonValue::Object(vec![("SetState".to_owned(), JsonValue::Object(body))])
         }
 
@@ -7080,6 +7653,7 @@ pub mod s2c {
                 unit_id: get_u32(obj, "unit_id")?,
                 state: get_u8(obj, "state")?,
                 stats: get_vec_u8(obj, "stats")?,
+                decoded_stats: get_opt_vec_obj(obj, "decoded_stats", super::DecodedStateStat::from_json)?,
             })
         }
     }
@@ -7119,16 +7693,18 @@ pub mod s2c {
         pub unit_type: u8,
         pub unit_id: u32,
         pub stats: Vec<u8>,
+        pub decoded_states: Option<Vec<DecodedUnitState>>,
     }
     impl PacketCodec for AddState {
         const OPCODE: u8 = 0xAA;
         const DIRECTION: PacketDirection = PacketDirection::S2C;
 
         fn to_envelope_json(&self) -> JsonValue {
-            let mut body = Vec::with_capacity(3);
+            let mut body = Vec::with_capacity(4);
             body.push(("unit_type".to_owned(), JsonValue::from_u64(u64::from(self.unit_type))));
             body.push(("unit_id".to_owned(), JsonValue::from_u64(u64::from(self.unit_id))));
             body.push(("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+            if let Some(ref items) = self.decoded_states { body.push(("decoded_states".to_owned(), JsonValue::Array(items.iter().map(|v| v.to_json()).collect()))); }
             JsonValue::Object(vec![("AddState".to_owned(), JsonValue::Object(body))])
         }
 
@@ -7138,6 +7714,7 @@ pub mod s2c {
                 unit_type: get_u8(obj, "unit_type")?,
                 unit_id: get_u32(obj, "unit_id")?,
                 stats: get_vec_u8(obj, "stats")?,
+                decoded_states: get_opt_vec_obj(obj, "decoded_states", super::DecodedUnitState::from_json)?,
             })
         }
     }
@@ -7180,19 +7757,21 @@ pub mod s2c {
         pub y: u16,
         pub life: u8,
         pub bits: Vec<u8>,
+        pub decoded: Option<DecodedAssignBits>,
     }
     impl PacketCodec for AssignNpc {
         const OPCODE: u8 = 0xAC;
         const DIRECTION: PacketDirection = PacketDirection::S2C;
 
         fn to_envelope_json(&self) -> JsonValue {
-            let mut body = Vec::with_capacity(6);
+            let mut body = Vec::with_capacity(7);
             body.push(("unit_id".to_owned(), JsonValue::from_u64(u64::from(self.unit_id))));
             body.push(("class_id".to_owned(), JsonValue::from_u64(u64::from(self.class_id))));
             body.push(("x".to_owned(), JsonValue::from_u64(u64::from(self.x))));
             body.push(("y".to_owned(), JsonValue::from_u64(u64::from(self.y))));
             body.push(("life".to_owned(), JsonValue::from_u64(u64::from(self.life))));
             body.push(("bits".to_owned(), JsonValue::Array(self.bits.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));
+            if let Some(ref val) = self.decoded { body.push(("decoded".to_owned(), val.to_json())); }
             JsonValue::Object(vec![("AssignNpc".to_owned(), JsonValue::Object(body))])
         }
 
@@ -7205,6 +7784,7 @@ pub mod s2c {
                 y: get_u16(obj, "y")?,
                 life: get_u8(obj, "life")?,
                 bits: get_vec_u8(obj, "bits")?,
+                decoded: get_opt_obj(obj, "decoded", super::DecodedAssignBits::from_json)?,
             })
         }
     }

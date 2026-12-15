@@ -140,9 +140,9 @@ adaptive stride 1/2/3 and corner-cut prevention) and falls back to room-graph BF
 | `from_y` | `f32` | `f32` | Request (start Y in HD units) |
 | `to_x` | `f32` | `f32` | Request (goal X in HD units) |
 | `to_y` | `f32` | `f32` | Request (goal Y in HD units) |
-| `max_nodes` | `Option<u32>` | `Option<u32>` | Request (optional A* expansion budget; default `16_384`, clamped `256..=65_536`) |
+| `max_nodes` | `Option<u32>` | `number` | Request (optional A* expansion budget; default `16_384`, clamped `256..=65_536`) |
 | `ok` | `bool` | `boolean` | Response (`true` when `points.len() >= 2`) |
-| `points` | `Vec<[f32; 2]>` | `Vec<[f32; 2]>` | Response (simplified walkable polyline `[[x, y], ...]` in HD units) |
+| `points` | `Vec<[f32; 2]>` | `[f32; 2][]` | Response (simplified walkable polyline `[[x, y], ...]` in HD units) |
 
 ## Overlay Primitives
 
@@ -168,13 +168,13 @@ projected screen-space labels.
 | `to_x` | `f32` | `f32` |
 | `to_y` | `f32` | `f32` |
 | `rgba` | `[u8; 4]` | `[u8; 4]` |
-| `label` | `Option<String>` | `Option<String>` |
+| `label` | `Option<String>` | `string` |
 
 ### `OverlayPolyline`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
-| `points` | `Vec<[f32; 2]>` | `Vec<[f32; 2]>` |
+| `points` | `Vec<[f32; 2]>` | `[f32; 2][]` |
 | `rgba` | `[u8; 4]` | `[u8; 4]` |
 | `width_px` | `f32` | `f32` |
 
@@ -186,7 +186,7 @@ projected screen-space labels.
 | `world_y` | `f32` | `f32` |
 | `shape` | `MarkerShape` | `MarkerShape` |
 | `rgba` | `[u8; 4]` | `[u8; 4]` |
-| `label` | `Option<String>` | `Option<String>` |
+| `label` | `Option<String>` | `string` |
 
 ### `MarkerShape` Values (`snake_case`)
 

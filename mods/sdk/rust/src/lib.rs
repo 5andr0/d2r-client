@@ -20,8 +20,10 @@ pub use abi::{
 };
 pub use json::JsonValue;
 pub use packets::{
-    CastAt, CastHand, CastOn, CastRepeat, NpcMenuEntry, PacketCodec, Position, SkillLevel,
-    UnitPosition, UnitUpdate, c2s, c2s_opcode, s2c, s2c_opcode,
+    CastAt, CastHand, CastOn, CastRepeat, DecodedAssignBits, DecodedEar, DecodedItem,
+    DecodedItemPosition, DecodedItemStat, DecodedNormalData, DecodedQualityData, DecodedSentStat,
+    DecodedStateStat, DecodedUniqueInfo, DecodedUnitState, NpcMenuEntry, PacketCodec, Position,
+    SkillLevel, UnitPosition, UnitUpdate, c2s, c2s_opcode, s2c, s2c_opcode,
 };
 pub use sdk::{ModApp, PacketContext, PacketVerdict};
 

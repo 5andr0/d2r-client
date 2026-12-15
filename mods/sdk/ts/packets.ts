@@ -37,6 +37,122 @@ export interface UnitUpdate {
   position: Position;
 }
 
+// ---------------------------------------------------------------------------
+// Host-decoded .txt bitstream payloads (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)
+// ---------------------------------------------------------------------------
+
+/** Decoded item position (`ground` for modes 3/5, `stored` otherwise). */
+export type DecodedItemPosition =
+  | { kind: "ground"; x: number; y: number }
+  | { kind: "stored"; body_loc: number; x: number; y: number; page: number };
+
+/** Decoded player ear metadata on compact or extended ear items. */
+export interface DecodedEar {
+  class: number;
+  level: number;
+  name: string;
+}
+
+/** Decoded normal-quality item subtype payload (charm affix, monster body part, or scroll/book). */
+export interface DecodedNormalData {
+  charm?: [boolean, number];
+  body_part?: number;
+  scroll?: number;
+}
+
+/** Decoded item quality-specific payload for S2C `0x9C` / `0x9D`. */
+export type DecodedQualityData =
+  | { kind: "low"; index: number }
+  | ({ kind: "normal" } & DecodedNormalData)
+  | { kind: "superior"; index: number }
+  | { kind: "magic"; prefix?: number; suffix?: number }
+  | { kind: "set"; row?: number }
+  | { kind: "rare"; name1?: number; name2?: number; affixes: (number | null)[] }
+  | { kind: "unique"; row?: number }
+  | { kind: "crafted"; name1?: number; name2?: number; affixes: (number | null)[] }
+  | { kind: "tempered"; name1?: number; name2?: number };
+
+/** One decoded item stat (`value` has `Save Add` already subtracted). */
+export interface DecodedItemStat {
+  id: number;
+  param: number;
+  value: number;
+}
+
+/** Full host-decoded representation of S2C `0x9C` (`ItemWorld`) or `0x9D` (`ItemOwned`) bitstreams. */
+export interface DecodedItem {
+  id: number;
+  action: number;
+  code?: string;
+  flags: number;
+  format: number;
+  mode: number;
+  position: DecodedItemPosition;
+  n_socketed?: number;
+  ilvl?: number;
+  quality?: number;
+  gfx?: number;
+  auto_affix?: number;
+  quality_data?: DecodedQualityData;
+  runeword?: number;
+  ear?: DecodedEar;
+  personal_name?: string;
+  defense?: number;
+  durability?: number;
+  max_durability?: number;
+  quantity?: number;
+  gold?: number;
+  quest_difficulty?: number;
+  sockets?: number;
+  set_mask?: number;
+  stats: DecodedItemStat[];
+  set_stats?: DecodedItemStat[][];
+  runeword_stats?: DecodedItemStat[];
+}
+
+/** Decoded unique/champion/superunique monster metadata from S2C `0xAC` (`AssignNpc`). */
+export interface DecodedUniqueInfo {
+  champion: boolean;
+  unique: boolean;
+  superunique: boolean;
+  minion: boolean;
+  ghostly: boolean;
+  superunique_id?: number;
+  umods: number[];
+  name_seed: number;
+  hireling_owner?: number;
+}
+
+/** One decoded `SEND_OTHER` monster stat from S2C `0xAC` (`AssignNpc`). */
+export interface DecodedSentStat {
+  stat: number;
+  param: number;
+  value: number;
+}
+
+/** Host-decoded S2C `0xAC` (`AssignNpc`) tail bitstream. */
+export interface DecodedAssignBits {
+  mode: number;
+  components?: number[];
+  unique?: DecodedUniqueInfo;
+  stored_owner?: number;
+  stats: DecodedSentStat[];
+  padding_bits: number;
+}
+
+/** One host-decoded stat entry from S2C `0xA8` (`SetState`) or `0xAA` (`AddState`). */
+export interface DecodedStateStat {
+  stat: number;
+  param: number;
+  value: number;
+}
+
+/** One host-decoded state entry inside S2C `0xAA` (`AddState`). */
+export interface DecodedUnitState {
+  state: number;
+  stats?: DecodedStateStat[];
+}
+
 /** Catalogue list element `NpcMenuEntry`. */
 export interface NpcMenuEntry {
   menu: number;
@@ -1822,6 +1938,7 @@ export interface S2CItemWorld {
   component: number;
   item_id: number;
   bits: number[];
+  decoded?: DecodedItem;
 }
 
 /** S2C `0x9D` `item_owned` (typed). `bits` is the item bit stream (items). */
@@ -1832,6 +1949,7 @@ export interface S2CItemOwned {
   owner_type: number;
   owner_id: number;
   bits: number[];
+  decoded?: DecodedItem;
 }
 
 /** S2C `0x9E` `merc_stat_byte` (typed). */
@@ -1914,6 +2032,7 @@ export interface S2CSetState {
   unit_id: number;
   state: number;
   stats: number[];
+  decoded_stats?: DecodedStateStat[];
 }
 
 /** S2C `0xA9` `end_state` (typed). */
@@ -1928,6 +2047,7 @@ export interface S2CAddState {
   unit_type: number;
   unit_id: number;
   stats: number[];
+  decoded_states?: DecodedUnitState[];
 }
 
 /** S2C `0xAB` `unit_heal` (typed). */
@@ -1945,6 +2065,7 @@ export interface S2CAssignNpc {
   y: number;
   life: number;
   bits: number[];
+  decoded?: DecodedAssignBits;
 }
 
 /** S2C `0xAD` `unknown_ad` (size0). Nine bytes: the id and eight bytes of unknown meaning. The width is 0, so the receiver cannot frame it; no sender sends it. */
