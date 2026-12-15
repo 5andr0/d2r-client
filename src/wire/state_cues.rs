@@ -426,7 +426,9 @@ impl StateCues {
                     return false;
                 }
                 let had = self.units.get_mut(&key).is_some_and(|set| set.remove(state));
-                if self.own_auras.as_ref().is_none_or(|own| own.own == key) {
+                let keep_own_aura_played = known != Known::Dead
+                    && self.own_auras.as_ref().is_some_and(|own| own.is_own_selected(key, *state));
+                if !keep_own_aura_played && self.own_auras.as_ref().is_none_or(|own| own.own == key) {
                     self.own_aura_played.remove(state);
                 }
                 if self.units.get(&key).is_some_and(BTreeSet::is_empty) {

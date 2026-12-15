@@ -162,3 +162,46 @@ fn paladin_aura_enable_refresh_switch_and_reenable() {
     c.apply_with(&set(1), Known::Alive, false, Some(&rows), true);
     assert_eq!(c.sounds, ["aura_on"]);
 }
+
+/// Rapid switch away and back before 0xA9 clears a lingering aura replays once on re-select,
+/// and a subsequent delayed 0xA9 + 0xA8 boundary while continuously selected must not double-play.
+#[test]
+fn paladin_aura_rapid_switch_back_and_delayed_off_does_not_double_play() {
+    let mut list = vec![row("none", None, None, false); 50];
+    list[40] = row("blessedaim", Some("paladin_aura_blessedaim"), None, false);
+    list[41] = row("stamina", Some("paladin_aura_stamina"), None, false);
+    list[46] = row("holyshock", Some("paladin_aura_holylight"), None, false);
+    let rows = StateRows(list);
+    let auras = vec![40u8, 41, 46];
+    let own = |sel: Option<u8>| confirmed_auras::OwnCue {
+        own: (0, 1),
+        selected: [None, sel],
+        auras: auras.clone(),
+        aura_casters: Vec::new(),
+    };
+    let set = |state| StateMessage::Set { unit_type: 0, unit_id: 1, state, stats: Vec::new() };
+    let off = |state| StateMessage::Off { unit_type: 0, unit_id: 1, state };
+    let mut c = StateCues::default();
+    for (state, expected, other) in [
+        (40u8, "paladin_aura_blessedaim", 41u8),
+        (41u8, "paladin_aura_stamina", 46u8),
+        (46u8, "paladin_aura_holylight", 40u8),
+    ] {
+        // Initial enable -> plays once.
+        c.sync_selected_aura(Some(own(Some(state))), Some(&rows), true);
+        c.apply_with(&set(state), Known::Alive, false, Some(&rows), true);
+        assert_eq!(std::mem::take(&mut c.sounds), [expected]);
+        // Rapid switch away and back before server 0xA9 arrives -> replays once.
+        c.sync_selected_aura(Some(own(Some(other))), Some(&rows), true);
+        c.sync_selected_aura(Some(own(Some(state))), Some(&rows), true);
+        assert_eq!(std::mem::take(&mut c.sounds), [expected]);
+        // Delayed 0xA9 from the old pulse followed by a fresh 0xA8 while still selected -> silent.
+        c.apply_with(&off(state), Known::Alive, false, Some(&rows), true);
+        c.apply_with(&set(state), Known::Alive, false, Some(&rows), true);
+        assert!(c.sounds.is_empty(), "state {state}: delayed 0xA9+0xA8 while selected must not double-play");
+        // Clean leave before next aura.
+        c.sync_selected_aura(Some(own(None)), Some(&rows), true);
+        c.apply_with(&off(state), Known::Alive, false, Some(&rows), true);
+        assert!(c.sounds.is_empty());
+    }
+}
