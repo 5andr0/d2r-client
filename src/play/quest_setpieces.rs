@@ -541,7 +541,7 @@ mod tests {
     fn compelling_orb_object_smash_requests_stinger_once() {
         let mut qs = QuestSetpieces::default();
         let mut sounds = crate::item_sounds::ItemSounds::silent("test");
-        let monsters = MonsterRegistry::default();
+        let monsters = MonsterRegistry::new(None);
         let _ = d2r_audio::music::take_stinger_requests();
 
         let assign = WorldEvent::Object(d2_gs::world_objects::ObjectAssign {
