@@ -35,7 +35,7 @@ use d2r_render::map_standard::{standard_directional_set_guards, StandardPipeline
 use d2r_render::map_terrain::{scene_depth_format, BankRing, HOST_DEPTH};
 use d2r_render::standard_rock_component::AuthoredFrame;
 use d2r_render::weaponcast::{ItemRig, WeaponClass};
-use d2r_ui::bestiary::{BlockPreview, CinematicCameraMode, CinematicLensSettings, CinematicViewport, HeroShowcase, PreviewRequest, PreviewStage, PreviewViewport, SelectedSkill, View, PREVIEW_TILT_DEG, PREVIEW_ZOOM_MIN};
+use d2r_ui::bestiary::{BlockPreview, CinematicCameraMode, CinematicLensSettings, CinematicViewport, HeroShowcase, PreviewRequest, PreviewStage, PreviewViewport, SelectedSkill, View, PREVIEW_TILT_DEG, PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN};
 use d2r_ui::draw::{DrawList, Rect};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -1535,6 +1535,7 @@ impl BestiaryView {
             }
         }
         self.release_unit();
+        self.projectile_render = None;
         self.boss_pipeline = None;
         self.caster_shared = None;
         self.liquid_program = Default::default();
@@ -1545,11 +1546,18 @@ impl BestiaryView {
         self.cinematic.close(stage_inputs.uploads);
         self.cinematic = cinematic::CinematicStage::default();
         self.cinematic_act = None;
+        self.cinematic_viewport = None;
+        self.cinematic_lens = None;
+        self.cinematic_receipt = None;
         self.chaos_site = None;
         self.stone = StoneStage::default();
         self.orbit = None;
         self.orbit_start_failed = false;
         self.showing_stone = false;
+        #[cfg(feature = "dlss-nr")]
+        {
+            self.nr_actor_sample = None;
+        }
         println!("906 bestiary stage session closed");
     }
 }
@@ -2284,6 +2292,7 @@ impl BestiaryView {
         }
         if let Some(previous) = &self.key
             && previous.0 == key.0 && previous.1 == key.1 && previous.2 == key.2 && previous.4 == key.4 && previous.5 == key.5
+            && self.pending.is_none() && self.failed.is_none()
             && let (Some(boss_appearance::Encounter::SourceVariant(old)), Some(boss_appearance::Encounter::SourceVariant(next))) = (previous.3, key.3)
             && old != next
             && let Some(loaded) = &mut self.loaded
@@ -6469,13 +6478,33 @@ impl OrbitLens {
         (lens.distance.is_finite() && lens.focal.iter().all(|v| v.is_finite())).then_some(lens)
     }
 
+    fn clamp_zoom(zoom: f32) -> f32 {
+        if zoom.is_finite() {
+            zoom.clamp(PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_MAX)
+        } else {
+            1.
+        }
+    }
+
+    fn clamp_tilt(tilt_deg: f32) -> f32 {
+        if tilt_deg.is_finite() {
+            tilt_deg.clamp(PREVIEW_TILT_DEG[0], PREVIEW_TILT_DEG[1])
+        } else {
+            0.
+        }
+    }
+
     fn pivot(self, zoom: f32) -> [f32; 3] {
+        let zoom = Self::clamp_zoom(zoom);
         let t = zoom.log2().clamp(0., 1.);
         let t = t * t * (3. - 2. * t);
         std::array::from_fn(|i| self.body[i] + (self.head[i] - self.body[i]) * t)
     }
 
     fn camera(self, yaw: f32, tilt_deg: f32, zoom: f32) -> ([f32; 16], [f32; 16]) {
+        let zoom = Self::clamp_zoom(zoom);
+        let tilt_deg = Self::clamp_tilt(tilt_deg);
+        let yaw = if yaw.is_finite() { yaw.rem_euclid(std::f32::consts::TAU) } else { 0. };
         let pivot = self.pivot(zoom);
         let (pitch_s, pitch_c) = (STAGE_PITCH_DEG + tilt_deg).to_radians().sin_cos();
         let (yaw_s, yaw_c) = yaw.sin_cos();
@@ -8003,3 +8032,96 @@ pub use skills::curse::fx::knight_receiver_seam;
 #[doc(hidden)]
 #[path = "bestiary_mode_missile_seam.rs"]
 pub mod mode_missile_seam;
+
+/// Client test seam for camera orbit/zoom clamping and preview teardown checks.
+#[doc(hidden)]
+pub mod preview_seam {
+    use super::*;
+
+    pub fn orbit_lens_camera(yaw: f32, tilt_deg: f32, zoom: f32) -> ([f32; 16], [f32; 16], f32) {
+        let envelope = [
+            [-1.5, 0., -1.5], [1.5, 0., -1.5], [-1.5, 0., 1.5], [1.5, 0., 1.5],
+            [-1.5, 6., -1.5], [1.5, 6., -1.5], [-1.5, 6., 1.5], [1.5, 6., 1.5],
+        ];
+        let fit = OrbitFit {
+            envelope: &envelope,
+            origin: [0.; 3],
+            stance: [0.; 3],
+            focus: [0., 5., 0.],
+            strip: 1.,
+            fill: FILL,
+            target_h: 1080,
+            floor_only: true,
+        };
+        let lens = OrbitLens::new(&fit, FocusCrop::Body(&envelope), 1920, 1080, Some([0., 3., 0.]), true)
+            .expect("synthetic OrbitLens");
+        let (view, proj) = lens.camera(yaw, tilt_deg, zoom);
+        let applied_tilt = preview_tilt_from_view(&view);
+        (view, proj, applied_tilt)
+    }
+
+    pub fn verify_activity_switch_and_release_teardown() {
+        let mut view = BestiaryView::default();
+        view.menu_open = true;
+        view.showing_stone = true;
+        view.clock = Some((1, Instant::now()));
+        view.skill_source_actor = Some("diablo".into());
+        let activity = view.activity.insert(Activity {
+            serial: 1,
+            monster: "diablo".into(),
+            entity: "data/hd/character/enemy/diablo.json".into(),
+            skill: ActivityChoice::GenericS2,
+            state: SkillRead::Failed("synthetic".into()),
+            direction: [0., 1.],
+            framing_yaw: 0.5,
+            projectile_fit: Some(ProjectileFit { viewport: (1920, 1080, 1.), distance_scale: 1.5 }),
+            projectile_target: None,
+            previous_elapsed: Some(0.25),
+            skull: None,
+            receiver_hit: Default::default(),
+        });
+        activity.receiver_hit.contact(0.1, 0.5);
+        assert!(activity.receiver_hit.age(0.2, 0.5).is_some());
+
+        // Switching animation/mode restarts serial and clears hit reaction, fit, and elapsed cursor.
+        activity.restart(2, [1., 0.], 0.0);
+        assert_eq!(activity.serial, 2);
+        assert!(activity.projectile_fit.is_none());
+        assert!(activity.previous_elapsed.is_none());
+        assert_eq!(activity.receiver_hit.age(0.2, 0.5), None);
+
+        // Releasing unit tears down activity, cached skill sources, clock, actor tracking, and orbit lens.
+        view.release_unit();
+        assert!(view.activity.is_none());
+        assert!(view.skill_sources.0.is_empty());
+        assert!(view.skill_source_actor.is_none());
+        assert!(view.clock.is_none());
+        assert!(view.orbit_lens.is_none());
+        assert!(view.loaded.is_none());
+        assert!(view.pending.is_none());
+        assert!(view.key.is_none());
+        assert!(view.targets.is_none());
+        assert!(view.drawn.is_none());
+    }
+
+    pub fn verify_ghostly_surface_swap_state_machine() {
+        use super::ghostly_prep::{Swap, swap};
+        assert_eq!(swap(true, false, false, || unreachable!()), Ok(Swap::Keep));
+        assert_eq!(swap(true, false, true, || unreachable!()), Ok(Swap::ShowGhostly));
+        assert_eq!(swap(false, true, true, || Ok(false)), Ok(Swap::Keep));
+        assert_eq!(swap(false, true, true, || Ok(true)), Ok(Swap::ShowNormal));
+        // Rapid toggle back to Ghostly before Normal finishes swaps nothing.
+        assert_eq!(swap(true, true, true, || unreachable!()), Ok(Swap::Keep));
+    }
+
+    pub fn verify_palette_selection_for_installed(
+        tables: &d2r_bestiary::Tables,
+        monster: &str,
+        rank: d2r_bestiary::modifiers::Rank,
+        difficulty: usize,
+        named_row: Option<usize>,
+        requested: Option<u8>,
+    ) -> Option<d2r_bestiary::palette::Selection> {
+        d2r_bestiary::palette::select_encounter(tables, monster, rank, difficulty, named_row, requested)
+    }
+}

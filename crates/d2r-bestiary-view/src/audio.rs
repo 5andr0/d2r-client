@@ -11321,6 +11321,67 @@ sorceress {sorc:?}");
             *h = (false, None);
         }
     }
+
+    #[test]
+    fn bestiary_audio_rapid_switch_and_close_discard_stale_cues() {
+        let _serial = serial();
+        AUDIO.with(|s| *s.borrow_mut() = State::Unstarted);
+
+        overlay_audio(true, true, 10);
+        bestiary_audition("fallen_attack_1");
+        bestiary_skill_frame(Some(10));
+        bestiary_skill_sound(10, BestiarySkillSound::OneShot { name: "skill_fireball".into(), world: [0., 0., 0.] });
+        bestiary_skill_sound(10, BestiarySkillSound::StartTravel { token: 1, name: "skill_fireball_travel".into(), world: [0., 0., 0.] });
+        // Stale serial must be ignored.
+        bestiary_skill_sound(9, BestiarySkillSound::OneShot { name: "stale".into(), world: [0., 0., 0.] });
+        let rev_after_10 = {
+            let ui = BESTIARY_AUDIO.lock().unwrap();
+            assert!(ui.open);
+            assert_eq!(ui.serial, 10);
+            assert_eq!(ui.audition.as_deref(), Some("fallen_attack_1"));
+            assert_eq!(ui.skill_selection, Some(10));
+            assert_eq!(ui.skills.len(), 2);
+            ui.skill_revision
+        };
+
+        // Rapid monster switch discards queued audition, skill cues, and selection.
+        overlay_audio(true, true, 11);
+        let rev_after_11 = {
+            let ui = BESTIARY_AUDIO.lock().unwrap();
+            assert!(ui.open);
+            assert_eq!(ui.serial, 11);
+            assert!(ui.audition.is_none());
+            assert!(ui.skill_selection.is_none());
+            assert!(ui.skills.is_empty());
+            assert!(!ui.nova_puffs);
+            assert_ne!(ui.skill_revision, rev_after_10);
+            ui.skill_revision
+        };
+        assert!(PREVIEW_UNIT.lock().unwrap().is_none());
+
+        // Switching animation mode within the same page serial via bestiary_skill_frame clears stale cues.
+        bestiary_skill_frame(Some(11));
+        bestiary_skill_sound(11, BestiarySkillSound::OneShot { name: "attack".into(), world: [0., 0., 0.] });
+        bestiary_skill_frame(Some(12));
+        {
+            let ui = BESTIARY_AUDIO.lock().unwrap();
+            assert_eq!(ui.skill_selection, Some(12));
+            assert!(ui.skills.is_empty());
+            assert_ne!(ui.skill_revision, rev_after_11);
+        }
+
+        // Closing Bestiary clears all pending audio requests and ignores post-close auditions/cues.
+        overlay_audio(false, false, 12);
+        bestiary_audition("post_close_leak");
+        bestiary_skill_sound(12, BestiarySkillSound::OneShot { name: "post_close_skill".into(), world: [0., 0., 0.] });
+        {
+            let ui = BESTIARY_AUDIO.lock().unwrap();
+            assert!(!ui.open);
+            assert!(ui.audition.is_none());
+            assert!(ui.skill_selection.is_none());
+            assert!(ui.skills.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]

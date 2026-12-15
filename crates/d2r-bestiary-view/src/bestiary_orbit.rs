@@ -83,7 +83,7 @@ pub struct Orbit {
 }
 
 #[derive(Default)]
-struct OrbitMotion {
+pub struct OrbitMotion {
     target: f64,
     applied: Option<(f64, OrbitCamera)>,
     in_flight: Option<(OrbitRequest, f64)>,
@@ -91,13 +91,16 @@ struct OrbitMotion {
 }
 
 impl OrbitMotion {
-    fn aim(&mut self, yaw: f32) {
+    pub fn aim(&mut self, yaw: f32) {
+        if !yaw.is_finite() {
+            return;
+        }
         let delta = f64::from(yaw) - self.target;
         // Recover the continuous drag across 0° so delayed replies cannot reverse its direction.
         self.target += (delta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
     }
 
-    fn request(&mut self, mut camera: OrbitCamera, limit_tilt: &impl Fn(OrbitCamera) -> f32) -> Option<OrbitRequest> {
+    pub fn request(&mut self, mut camera: OrbitCamera, limit_tilt: &impl Fn(OrbitCamera) -> f32) -> Option<OrbitRequest> {
         if self.in_flight.is_some() { return None; }
         let mut next = self.target;
         if let Some((applied, _)) = self.applied {
@@ -105,14 +108,17 @@ impl OrbitMotion {
             next = applied + (self.target - applied).clamp(-MAX_YAW_STEP, MAX_YAW_STEP);
         }
         camera.yaw = next.rem_euclid(std::f64::consts::TAU) as f32;
+        let [min_tilt, max_tilt] = d2r_ui::bestiary::PREVIEW_TILT_DEG;
+        let applied_tilt = self.applied.map_or(0., |(_, c)| c.tilt_deg);
+        let requested_tilt = if camera.tilt_deg.is_finite() { camera.tilt_deg.clamp(min_tilt, max_tilt) } else { applied_tilt };
         let unchanged_heading = |yaw: f64, c: OrbitCamera| (next - yaw).abs() < YAW_EPSILON
             && (camera.half - c.half).abs() < HALF_EPSILON && camera.focus == c.focus;
-        if self.applied.is_some_and(|(yaw, c)| unchanged_heading(yaw, c) && c.tilt_deg == camera.tilt_deg) {
+        if self.applied.is_some_and(|(yaw, c)| unchanged_heading(yaw, c) && c.tilt_deg == requested_tilt) {
             return None;
         }
-        let applied_tilt = self.applied.map_or(0., |(_, c)| c.tilt_deg);
-        camera.tilt_deg = camera.tilt_deg.clamp(applied_tilt - MAX_TILT_STEP_DEG, applied_tilt + MAX_TILT_STEP_DEG);
-        camera.tilt_deg = limit_tilt(camera);
+        camera.tilt_deg = requested_tilt.clamp(applied_tilt - MAX_TILT_STEP_DEG, applied_tilt + MAX_TILT_STEP_DEG);
+        let limited = limit_tilt(camera);
+        camera.tilt_deg = if limited.is_finite() { limited.clamp(min_tilt, max_tilt) } else { applied_tilt.clamp(min_tilt, max_tilt) };
         if self.applied.is_some_and(|(yaw, c)| unchanged_heading(yaw, c) && (camera.tilt_deg - c.tilt_deg).abs() < TILT_EPSILON)
         {
             return None;
@@ -123,7 +129,7 @@ impl OrbitMotion {
         Some(request)
     }
 
-    fn accept(&mut self, request: OrbitRequest, camera: OrbitCamera) -> Result<bool, &'static str> {
+    pub fn accept(&mut self, request: OrbitRequest, camera: OrbitCamera) -> Result<bool, &'static str> {
         let Some((expected, applied)) = self.in_flight else { return Err("unsolicited orbit response") };
         if expected != request { return Err("orbit response camera mismatch"); }
         self.in_flight = None;
