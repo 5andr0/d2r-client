@@ -2916,41 +2916,157 @@ fn death_banner_lines(
     Some(lines)
 }
 
-fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, continue_label: &str) -> bool {
-    use d2r_ui::assets::Face;
-    use d2r_ui::draw::Rect;
-    use d2r_ui::text::{HAlign, Style, VAlign};
-    let red = [0.90, 0.14, 0.14, 1.0];
-    let shadow = Some(([0.0, 0.0, 0.0, 0.92], [3.0, 3.0]));
-    let mut title = Style::new(Face::Exocet, 58.0, red);
-    title.h = HAlign::Center;
-    title.v = VAlign::Center;
-    title.shadow = shadow;
-    let mut sub = Style::new(Face::Exocet, 36.0, red);
-    sub.h = HAlign::Center;
-    sub.v = VAlign::Center;
-    sub.shadow = shadow;
+const YOU_DIED_LAYOUT: &str = "youdiedmodalhd.json";
 
-    // Centre red Exocet lines directly over the scene. In Softcore, centre a Continue button below them.
-    let mut heights = Vec::with_capacity(lines.len());
-    for (i, _) in lines.iter().enumerate() {
-        let style = if i == 0 { &title } else { &sub };
-        heights.push(u.line_h(style) * 1.18);
+/// Resolved `youdiedmodalhd.json` geometry and text styles from the installed layout and profile.
+struct DeathModalSpec {
+    anchor: [f32; 2],
+    draw_tint: bool,
+    main_pos: [f32; 2],
+    main_style: d2r_ui::text::Style,
+    sub_pos: [f32; 2],
+    sub_style: d2r_ui::text::Style,
+    button_pos: [f32; 2],
+    button_sheet: String,
+    button_hovered_frame: u32,
+    button_style: d2r_ui::text::Style,
+    button_text_key: String,
+    button_sound: Option<String>,
+}
+
+fn death_modal_spec(assets: &d2r_ui::assets::Assets) -> DeathModalSpec {
+    use d2r_ui::assets::Face;
+    use d2r_ui::jsonc::{num, rect_of, xy_of};
+    use d2r_ui::style;
+    use d2r_ui::text::{HAlign, Style, VAlign};
+    use serde_json::Value;
+
+    let root = assets.fields(YOU_DIED_LAYOUT, "YouDiedModal");
+    let main = assets.fields(YOU_DIED_LAYOUT, "MainText");
+    let sub = assets.fields(YOU_DIED_LAYOUT, "SubText");
+    let btn = assets.fields(YOU_DIED_LAYOUT, "ContinueButton");
+
+    let anchor = if root.get("anchor").is_some() { xy_of(root.get("anchor")) } else { [0.5, 0.0] };
+    let draw_tint = root.get("drawTint").and_then(Value::as_bool).unwrap_or(true);
+
+    let default_red = [200.0 / 255.0, 20.0 / 255.0, 0.0, 1.0];
+    let default_shadow_c = [0.0, 0.0, 0.0, 200.0 / 255.0];
+
+    let main_rect = rect_of(main.get("rect"));
+    let main_pos = if main.get("rect").is_some() { [main_rect.x, main_rect.y] } else { [0.0, 700.0] };
+    let main_style = if let Some(sv) = main.get("style") {
+        style::style_of(sv)
+    } else {
+        let mut s = Style::new(Face::Exocet, 66.0, default_red).align(HAlign::Center, VAlign::Center);
+        s.shadow = Some((default_shadow_c, [5.0, 5.0]));
+        s
+    };
+
+    let sub_rect = rect_of(sub.get("rect"));
+    let sub_pos = if sub.get("rect").is_some() { [sub_rect.x, sub_rect.y] } else { [0.0, 900.0] };
+    let sub_style = if let Some(sv) = sub.get("style") {
+        style::style_of(sv)
+    } else {
+        let mut s = Style::new(Face::Exocet, 42.0, default_red).align(HAlign::Center, VAlign::Center);
+        s.shadow = Some((default_shadow_c, [3.0, 3.0]));
+        s
+    };
+
+    let btn_rect = rect_of(btn.get("rect"));
+    let button_pos = if btn.get("rect").is_some() { [btn_rect.x, btn_rect.y] } else { [-330.0, 1100.0] };
+    let button_sheet = btn
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("PauseMenu\\PauseButton")
+        .to_string();
+    let button_hovered_frame = num(btn.get("hoveredFrame")).map(|v| v as u32).unwrap_or(3);
+    let button_style = if btn.get("text/style").is_some() || btn.get("textColor").is_some() {
+        style::button_text(&btn)
+    } else {
+        let mut s = Style::new(Face::Exocet, 32.0, [255.0 / 255.0, 246.0 / 255.0, 227.0 / 255.0, 1.0])
+            .align(HAlign::Center, VAlign::Center);
+        s.shadow = Some((default_shadow_c, [3.0, 3.0]));
+        s
+    };
+    let button_text_key = btn
+        .get("textString")
+        .and_then(Value::as_str)
+        .unwrap_or("@Continue")
+        .to_string();
+    let button_sound = btn.get("sound").and_then(Value::as_str).map(str::to_string);
+
+    DeathModalSpec {
+        anchor,
+        draw_tint,
+        main_pos,
+        main_style,
+        sub_pos,
+        sub_style,
+        button_pos,
+        button_sheet,
+        button_hovered_frame,
+        button_style,
+        button_text_key,
+        button_sound,
     }
-    let total_h: f32 = heights.iter().sum();
-    let mut y = u.h * 0.34 - total_h * 0.5;
-    for (i, line) in lines.iter().enumerate() {
-        let style = if i == 0 { &title } else { &sub };
-        let lh = heights[i];
-        u.text(line, style, Rect::new(0.0, y, u.w, lh));
-        y += lh;
+}
+
+fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, continue_fallback: &str) -> bool {
+    use d2r_ui::draw::Rect;
+    use d2r_ui::text::{HAlign, VAlign};
+    use d2r_ui::ui::Frames;
+
+    let spec = death_modal_spec(u.assets);
+    if spec.draw_tint {
+        let tint = d2r_ui::pause::darken(u);
+        u.fill(Rect::new(0.0, 0.0, u.w, u.h), tint);
+    }
+
+    if let Some(main_line) = lines.first() {
+        let at = u.anchored(spec.anchor, spec.main_pos);
+        let st = spec.main_style.align(HAlign::Center, VAlign::Center);
+        u.text(main_line, &st, Rect::new(at[0] - 2000.0, at[1], 4000.0, 0.0));
+    }
+    if lines.len() > 1 {
+        let sub_text = lines[1..].join("\n");
+        let at = u.anchored(spec.anchor, spec.sub_pos);
+        let st = spec.sub_style.align(HAlign::Center, VAlign::Center);
+        u.text(&sub_text, &st, Rect::new(at[0] - 2000.0, at[1], 4000.0, 0.0));
     }
     if !show_continue {
         return false;
     }
-    let btn_w = 290.0 * u.scale;
-    let btn_h = 56.0 * u.scale;
-    let btn_rect = Rect::new((u.w - btn_w) * 0.5, y + 26.0 * u.scale, btn_w, btn_h);
+
+    let resolved = u.assets.text(&spec.button_text_key);
+    let label = if resolved.is_empty() || resolved == spec.button_text_key {
+        continue_fallback
+    } else {
+        resolved.as_str()
+    };
+    let at = u.anchored(spec.anchor, spec.button_pos);
+    let frames = Frames {
+        hovered: spec.button_hovered_frame,
+        ..Default::default()
+    };
+    if u.sheet(&spec.button_sheet).is_some() {
+        let resp = u.button(
+            "youdied/continue",
+            &spec.button_sheet,
+            frames,
+            at,
+            label,
+            &spec.button_style,
+            true,
+            false,
+            spec.button_sound.as_deref(),
+        );
+        return resp.clicked;
+    }
+
+    // Minimal fallback when running without installed sprite sheets.
+    let btn_w = 658.0 * u.scale;
+    let btn_h = 112.0 * u.scale;
+    let btn_rect = Rect::new(at[0], at[1], btn_w, btn_h);
     let hovered = btn_rect.contains(u.input.cursor);
     let bg = if hovered { [0.24, 0.12, 0.10, 0.92] } else { [0.14, 0.08, 0.07, 0.88] };
     let border = if hovered { [0.85, 0.68, 0.36, 0.98] } else { [0.58, 0.45, 0.24, 0.95] };
@@ -2960,36 +3076,12 @@ fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, cont
     u.fill(Rect::new(btn_rect.x, btn_rect.y + btn_rect.h - bw, btn_rect.w, bw), border);
     u.fill(Rect::new(btn_rect.x, btn_rect.y, bw, btn_rect.h), border);
     u.fill(Rect::new(btn_rect.x + btn_rect.w - bw, btn_rect.y, bw, btn_rect.h), border);
-    let mut btn_style = Style::new(Face::Exocet, 28.0, [0.92, 0.84, 0.64, 1.0]);
-    btn_style.h = HAlign::Center;
-    btn_style.v = VAlign::Center;
-    btn_style.shadow = Some(([0.0, 0.0, 0.0, 0.95], [2.0, 2.0]));
-    u.text(continue_label, &btn_style, btn_rect);
+    let st = spec.button_style.align(HAlign::Center, VAlign::Center);
+    u.text(label, &st, btn_rect);
     if hovered {
         u.consumed = true;
     }
     hovered && u.input.pressed
-}
-
-/// Draw red player name centered directly above each own corpse cross.
-fn draw_automap_corpse_labels(u: &mut Ui<'_>, labels: &[([f32; 2], f32, String)]) {
-    use d2r_ui::assets::Face;
-    use d2r_ui::draw::Rect;
-    use d2r_ui::text::{HAlign, Style, VAlign};
-    if labels.is_empty() {
-        return;
-    }
-    for (pos, map_scale, name) in labels {
-        let mut style = Style::new(Face::Exocet, 24.0, [0.94, 0.16, 0.16, 1.0]);
-        style.h = HAlign::Center;
-        style.v = VAlign::Center;
-        style.shadow = Some(([0.0, 0.0, 0.0, 0.95], [2.0, 2.0]));
-        let w = (u.text_width(name, &style) + 16.0 * u.scale).max(80.0 * u.scale);
-        let h = u.line_h(&style) * 1.1;
-        // Cross sprite height is 36 * map_scale (top edge at pos[1] - 18 * map_scale).
-        let top_y = pos[1] - 18.0 * map_scale - h - 2.0 * u.scale;
-        u.text(name, &style, Rect::new(pos[0] - w * 0.5, top_y, w, h));
-    }
 }
 
 fn frame_visible(window: &Window) -> bool {
@@ -4738,7 +4830,6 @@ impl App {
         let ui_targeting_cursor = ui.snapshot.item_targeting
             .map(|_| u32::from(ui.snapshot.item_targeting_cursor.unwrap_or(0)));
         trace::mark(trace::Mark::UiCustomStart);
-        let automap_corpse_labels = ui.ui.automap.project_corpse_labels(&ui.snapshot, [w, h]);
         let label_panel_shift = panel_focus_from_base(ui.last_panel_shift);
         let corpse_skill_active = {
             let costs = crate::casts::active_skill_costs();
@@ -5763,9 +5854,7 @@ impl App {
             if chat_visible {
                 chat_whisper = u.with_pointer_blocked(chat_pointer_blocked, |u| chat_window.draw_open(u, chat_box.open_text(), &mut over_panel));
             }
-            // Red player name centered directly above each own corpse cross.
-            draw_automap_corpse_labels(u, &automap_corpse_labels);
-            // "You have died / Press ESC to continue." + CONTINUE button.
+            // "You have died / Press ESC to continue." + CONTINUE button from youdiedmodalhd.json.
             if death_banner_on() {
                 let hardcore = ui.snapshot.party.as_deref().and_then(|p| p.hardcore).unwrap_or(false);
                 let localized = u.assets.strings.get("StrYouDied").map(String::as_str);
@@ -14125,6 +14214,29 @@ mod world_drop_tests {
         assert!(tight[0].1[2] <= 56. && tight[0].1[3] <= 111., "living player tightened: {:?}", tight[0].1);
         assert!(tight[1].1[2] <= 81. && tight[1].1[3] <= 49., "corpse tightened: {:?}", tight[1].1);
         assert!(tight[0].1[1] > 350., "hover anchor sits right above head, not at top of screen: {:?}", tight[0].1);
+    }
+
+    #[test]
+    fn installed_you_died_modal_matches_layout_spec() {
+        use d2r_ui::assets::{Assets, GameReader};
+        d2r_assets::gamefiles::require();
+        let reader = GameReader::new().expect("installed game files");
+        let assets = Assets::load(Box::new(reader)).expect("installed UI assets");
+        let spec = death_modal_spec(&assets);
+        assert_eq!(spec.anchor, [0.5, 0.0]);
+        assert!(spec.draw_tint, "youdiedmodalhd.json enables modal drawTint");
+        assert_eq!(spec.main_pos, [0.0, 700.0]);
+        assert_eq!(spec.main_style.size, 66.0, "MainText uses $HugeFontSize");
+        assert!((spec.main_style.color[0] - 200.0 / 255.0).abs() < 1e-4);
+        assert!((spec.main_style.color[1] - 20.0 / 255.0).abs() < 1e-4);
+        assert_eq!(spec.main_style.shadow.map(|(_, o)| o), Some([5.0, 5.0]));
+        assert_eq!(spec.sub_pos, [0.0, 900.0]);
+        assert_eq!(spec.sub_style.size, 42.0, "SubText uses $ExtraLargeFontSize");
+        assert_eq!(spec.button_pos, [-330.0, 1100.0]);
+        assert_eq!(spec.button_sheet, "PauseMenu\\PauseButton");
+        assert_eq!(spec.button_hovered_frame, 3);
+        assert_eq!(spec.button_style.size, 32.0, "ContinueButton uses $StyleFEButtonText");
+        assert_eq!(spec.button_text_key, "@Continue");
     }
 
     #[test]

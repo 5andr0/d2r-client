@@ -683,7 +683,7 @@ pub fn auto_gold_pickup_on() -> bool {
 /// Stay inside the four-subtile immediate pickup range to avoid walking or interrupting casts.
 pub const AUTO_GOLD_RADIUS_SUBTILES: f32 = 3.75;
 /// Minimum interval between any two auto-gold pickup requests (prevents server spam on multi-pile bursts).
-/// Used only with [`auto_gold_overlap_on`] off (one pickup at a time, the realm-live 1211 order).
+/// Used only with [`auto_gold_overlap_on`] off (one pickup at a time).
 pub const AUTO_GOLD_GLOBAL_COOLDOWN_MS: u64 = 250;
 /// The interval between two overlapping Auto-Gold pickups: one 1.14d server frame
 /// (25 Hz). HOST POLICY: the 1.14d server takes an in-reach pile in the frame its 0x16 arrives (`SERVER_PickToInventory`
@@ -744,7 +744,7 @@ pub struct AutoGoldPicker {
     own_drops: Vec<OwnGoldDrop>,
     player_dropped: std::collections::HashSet<GroundKey>,
     /// The sent gold pickups (auto or manual) awaiting the server's answer, oldest first
-    /// (realm-gold-pickup-pacing: several with [`auto_gold_overlap_on`], else at most one).
+    /// (several with [`auto_gold_overlap_on`], else at most one).
     pending: Vec<PendingGold>,
     /// The gold on hand the next confirmed rise is measured from (the last frame's while nothing waits).
     gold_base: Option<u32>,
@@ -772,8 +772,8 @@ pub fn gold_pile_tier(amount: u32) -> usize {
 
 /// Auto-Gold sends overlapping walk-over pickups (several piles in flight, one per
 /// server frame, outside the one-request item sequencer: `presentation::Action::AutoGoldPickup`), so a hero running
-/// through a cluster takes every pile that passes through reach. `D2R_AUTO_GOLD_OVERLAP=0` restores the
-/// realm-live 1211 order (one pickup at a time through the item sequencer, 250 ms apart).
+/// through a cluster takes every pile that passes through reach. `D2R_AUTO_GOLD_OVERLAP=0` restores
+/// one pickup at a time through the item sequencer, 250 ms apart.
 pub fn auto_gold_overlap_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("D2R_AUTO_GOLD_OVERLAP").is_none_or(|v| v != "0"))
@@ -983,8 +983,18 @@ impl AutoGoldPicker {
         }
         let waiting = self.pending.iter().filter(|p| now_ms.saturating_sub(p.sent_ms) <= p.window_ms).count();
         if overlap {
-            // The walk-over lane writes each pickup at once; only bound the queue.
-            if waiting >= AUTO_GOLD_MAX_IN_FLIGHT {
+            // Only count piles still on the ground toward the in-flight send bound: once 0x0A removes a pile,
+            // its pickup is already completed on the server and it remains in `pending` solely for the delayed
+            // carried-gold status flush cue.
+            let still_on_ground = self
+                .pending
+                .iter()
+                .filter(|p| {
+                    now_ms.saturating_sub(p.sent_ms) <= p.window_ms
+                        && items.iter().any(|g| g.key == p.key)
+                })
+                .count();
+            if still_on_ground >= AUTO_GOLD_MAX_IN_FLIGHT {
                 return None;
             }
         } else if one_at_a_time_on() && waiting > 0 {
@@ -1003,10 +1013,6 @@ impl AutoGoldPicker {
                 continue;
             }
             if self.per_item_ms.get(&g.key).is_some_and(|&t| now_ms.saturating_sub(t) < AUTO_GOLD_ITEM_COOLDOWN_MS) {
-                continue;
-            }
-            // A pile whose pickup still waits for its answer is not asked for again.
-            if overlap && self.pending.iter().any(|p| p.key == g.key && now_ms.saturating_sub(p.sent_ms) <= p.window_ms) {
                 continue;
             }
             if auto_gold_skip_player_drop_on()
@@ -2231,11 +2237,34 @@ pub(crate) mod tests {
         ground.clear();
         assert_eq!(picker.pickup_sound(1_620, Some(4640), Some(&ground)), Some(2), "the 500 pile");
         assert_eq!(picker.in_flight(), 0);
-        // The in-flight bound.
+        // The in-flight bound while piles remain unremoved on the ground.
         let mut busy = AutoGoldPicker::with_overlap(true);
         let many: Vec<_> = (0..12u32).map(|i| pile(20 + i, 5012, 10)).collect();
         let sent = (0..12u64).filter(|i| busy.poll(i * AUTO_GOLD_OVERLAP_SPACING_MS, gate, hero, &many).is_some()).count();
         assert_eq!(sent, AUTO_GOLD_MAX_IN_FLIGHT);
+
+        // Once 0x0A removes earlier piles while carried gold still waits for the ~800 ms flush,
+        // a 12-pile cluster completes smoothly without stalling at AUTO_GOLD_MAX_IN_FLIGHT.
+        let mut burst = AutoGoldPicker::with_overlap(true);
+        let mut ground: Vec<_> = (0..12u32).map(|i| pile(100 + i, 5012, 50)).collect();
+        assert_eq!(burst.pickup_sound(0, Some(1_000), Some(&ground)), None);
+        let mut asked = Vec::new();
+        for i in 0..12u64 {
+            let t = i * AUTO_GOLD_OVERLAP_SPACING_MS;
+            if let Some(Action::PickUpGroundItem { item_id, .. }) = burst.poll(t, gate, hero, &ground) {
+                asked.push(item_id);
+                // Server removes the pile immediately via 0x0A before the 800 ms carried-gold flush.
+                ground.retain(|g| g.key.id != item_id);
+            }
+        }
+        assert_eq!(asked.len(), 12, "all 12 piles sent smoothly without stalling on the 800 ms flush");
+        assert!(ground.is_empty());
+        // A transiently unremoved pile is not spammed within AUTO_GOLD_ITEM_COOLDOWN_MS, then retries cleanly.
+        let mut retry = AutoGoldPicker::with_overlap(true);
+        let single = vec![pile(200, 5012, 75)];
+        assert!(retry.poll(0, gate, hero, &single).is_some());
+        assert_eq!(retry.poll(AUTO_GOLD_ITEM_COOLDOWN_MS - 1, gate, hero, &single), None);
+        assert!(retry.poll(AUTO_GOLD_ITEM_COOLDOWN_MS, gate, hero, &single).is_some());
     }
 
     #[test]
