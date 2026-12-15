@@ -8528,8 +8528,12 @@ impl Network {
                 if let Some((monster, skill)) = crate::trap::monster_cast_overlay_fact(event) {
                     d2r_render::map_particles::castapi::castoverlay::push_server_cast(monster, i32::from(skill));
                 }
-                // Non-trap monster casts, item effects and ranged attacks.
-                if let Some(m) = crate::trap::monster_projectile_fact(event, trap_unit, player) {
+                // Non-trap monster casts, item effects and ranged attacks (including revived monster pets).
+                let is_allied = |id: d2_gs::monsters::ServerUnitId| {
+                    self.world.pets.assignment(id.0).is_some()
+                        || monsters.get(id).is_some_and(|u| u.color_shift == Some(73) || u.stored_owner.is_some())
+                };
+                if let Some(m) = crate::trap::monster_projectile_fact_with_allied(event, trap_unit, is_allied, player) {
                     if script {
                         eprintln!("cast script: monster projectile {m:?} at {} ms", self.now_ms());
                     }

@@ -154,6 +154,18 @@ pub fn monster_projectile_fact<'a>(
     unit: impl Fn(ServerUnitId) -> Option<(Option<&'a str>, Position)>,
     player: (Option<u32>, Option<Position>),
 ) -> Option<MonsterProjectileFact> {
+    monster_projectile_fact_with_allied(event, unit, |_| false, player)
+}
+
+/// Same as [`monster_projectile_fact`], with an `is_allied` predicate covering dynamically allied monsters
+/// (e.g. Necromancer Revive pets carrying their original monster class such as `quillrat1` or `fallenshaman1`)
+/// so untargeted ranged attacks fall back to facing rather than aiming back at the local player.
+pub fn monster_projectile_fact_with_allied<'a>(
+    event: &WorldEvent,
+    unit: impl Fn(ServerUnitId) -> Option<(Option<&'a str>, Position)>,
+    is_allied: impl Fn(ServerUnitId) -> bool,
+    player: (Option<u32>, Option<Position>),
+) -> Option<MonsterProjectileFact> {
     let delta = |from: Position, to: Position| [to.x as f32 - from.x as f32, to.y as f32 - from.y as f32];
     match event {
         WorldEvent::Cast(CastPacket::OnUnit { queued, unit_type: UNIT_MONSTER, unit_id, skill, level, target_type, target_id, .. }) => {
@@ -215,8 +227,9 @@ pub fn monster_projectile_fact<'a>(
                 Some(Aim::Unit(u)) if u.unit_type == UNIT_MONSTER => (Some(u.id.0), unit(u.id).map(|t| t.1)),
                 Some(Aim::Unit(u)) if u.unit_type == 0 && player.0 == Some(u.id.0) => (None, player.1),
                 Some(Aim::Point(p)) if p != (Position { x: 0, y: 0 }) => (None, Some(p)),
-                // Hirelings and player summons fight hostile monsters, never the local player; fall back to facing when untargeted.
-                _ if friendly_minion(monstats) => (None, None),
+                // Hirelings, player summons, and revived monsters fight hostile monsters, never the local player;
+                // fall back to facing when untargeted.
+                _ if friendly_minion(monstats) || is_allied(*id) => (None, None),
                 _ => (None, player.1),
             };
             Some(MonsterProjectileFact {
@@ -385,6 +398,78 @@ mod tests {
                 kind: MonsterProjectileKind::RangedAttack { monmode: mode::ATTACK1 },
                 target: None,
                 aim_delta: None,
+            })
+        );
+    }
+
+    #[test]
+    fn revived_quill_rat_and_fallen_shaman_target_hostiles_and_never_aim_untargeted_at_player() {
+        let unit = |id: ServerUnitId| match id.0 {
+            20 => Some((Some("quillrat1"), pos(105, 100))),
+            21 => Some((Some("fallenshaman1"), pos(106, 102))),
+            22 => Some((Some("zombie1"), pos(120, 106))),
+            _ => None,
+        };
+        let is_allied = |id: ServerUnitId| matches!(id.0, 20 | 21);
+        let player = (Some(1), Some(pos(90, 90)));
+
+        // Revived Quill Rat targeted A2 spikes aim at the hostile monster target.
+        let qr_targeted = WorldEvent::Monster(MonsterPacket::TargetActionAt {
+            id: ServerUnitId(20),
+            action: 12, // targeted mode::ATTACK2 = 5
+            position: pos(105, 100),
+            target: d2_gs::monsters::UnitRef { unit_type: UNIT_MONSTER, id: ServerUnitId(22) },
+            mode_data: 0,
+        });
+        assert_eq!(
+            monster_projectile_fact_with_allied(&qr_targeted, unit, is_allied, player),
+            Some(MonsterProjectileFact {
+                monster: 20,
+                monstats: "quillrat1".into(),
+                kind: MonsterProjectileKind::RangedAttack { monmode: mode::ATTACK2 },
+                target: Some(22),
+                aim_delta: Some([15.0, 6.0]),
+            })
+        );
+
+        // Revived Quill Rat untargeted A2 falls back to facing (aim_delta: None), never aiming back at the player.
+        let qr_untargeted = WorldEvent::Monster(MonsterPacket::Action {
+            id: ServerUnitId(20),
+            action: 13, // untargeted mode::ATTACK2 = 5
+            position: pos(105, 100),
+            mode_data: 0,
+            hit_class: 0,
+        });
+        assert_eq!(
+            monster_projectile_fact_with_allied(&qr_untargeted, unit, is_allied, player),
+            Some(MonsterProjectileFact {
+                monster: 20,
+                monstats: "quillrat1".into(),
+                kind: MonsterProjectileKind::RangedAttack { monmode: mode::ATTACK2 },
+                target: None,
+                aim_delta: None,
+            })
+        );
+
+        // Revived Fallen Shaman 0x4C ShamanFire (160) on a hostile monster routes cleanly through SkillCast.
+        let shaman_cast = WorldEvent::Cast(CastPacket::OnUnit {
+            queued: false,
+            unit_type: UNIT_MONSTER,
+            unit_id: 21,
+            skill: 160,
+            level: 1,
+            target_type: UNIT_MONSTER,
+            target_id: 22,
+            item_effect: 0,
+        });
+        assert_eq!(
+            monster_projectile_fact_with_allied(&shaman_cast, unit, is_allied, player),
+            Some(MonsterProjectileFact {
+                monster: 21,
+                monstats: "fallenshaman1".into(),
+                kind: MonsterProjectileKind::SkillCast { skill: 160, level: 1 },
+                target: Some(22),
+                aim_delta: Some([14.0, 4.0]),
             })
         );
     }
