@@ -826,8 +826,11 @@ mod tests {
         );
     }
 
+    static GLOBAL_RAGDOLL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn plugin_toggle_on_off_cleanly_resets_and_dispatches_intermod_physics_hooks() {
+        let _guard = GLOBAL_RAGDOLL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hooks = Arc::new(HookRegistry::new());
         let mut manager = ModManager::new(Arc::clone(&hooks));
         manager
@@ -1048,6 +1051,7 @@ mod tests {
         assert!(moved_barrel[12] > barrel[12] + 0.1);
 
         // 5. Global disable restores zero-overhead bypass immediately.
+        let _guard = GLOBAL_RAGDOLL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ragdoll::set_enabled(true);
         assert!(ragdoll::is_enabled());
         ragdoll::set_enabled(false);
@@ -1057,6 +1061,7 @@ mod tests {
 
     #[test]
     fn on_net_message_routes_s2c_corpse_transport_into_ragdoll_plugin() {
+        let _guard = GLOBAL_RAGDOLL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hooks = Arc::new(HookRegistry::new());
         let mut manager = ModManager::new(hooks);
         manager
