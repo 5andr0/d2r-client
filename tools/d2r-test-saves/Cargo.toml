@@ -1,0 +1,12 @@
+[package]
+name = "d2r-test-saves"
+version.workspace = true
+license = "AGPL-3.0-or-later"
+edition = "2024"
+publish = false
+description = "Deterministic level-99 offline skill-testing save generator for 1.14d (v96) and D2R 3.4 (v105)"
+
+[dependencies]
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
