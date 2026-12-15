@@ -68,7 +68,7 @@ pub fn step(last: Seen, stored: i64, live: i64, env_start: bool) -> Step {
 pub struct Live {
     rows: [Seen; ROWS],
     vsync: Option<bool>,
-    window: Option<bool>,
+    window: Option<store::display::WindowMode>,
     /// Cached DX12 backend check so `device.adapter_info()` is not queried every frame.
     dx12_backend: Option<bool>,
     frames: u64,
@@ -248,9 +248,9 @@ impl Live {
         if !enabled() {
             return false;
         }
-        let (vsync, fullscreen) = {
+        let (vsync, mode) = {
             let s = o.options.store.read().unwrap_or_else(|e| e.into_inner());
-            (s.get_bool(store::video::ids::VSYNC), s.get(store::video::ids::WINDOW_MODE).as_str() == Some("fullscreen"))
+            (s.get_bool(store::video::ids::VSYNC), store::display::WindowMode::from_store(&s))
         };
         let reconfigured = sync_vsync(
             &mut self.vsync,
@@ -266,14 +266,16 @@ impl Live {
         let live_ok = dx12 || window.is_resizable();
         store::video::set_window_live(live_ok);
         let shown = window.fullscreen().is_some();
-        if self.window != Some(fullscreen) {
-            if live_ok && shown != fullscreen {
-                window.set_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
-                println!("d2r-client options: Display Mode {} (live)", if fullscreen { "fullscreen" } else { "windowed" });
-            } else if shown != fullscreen {
-                println!("d2r-client options: Display Mode {} applies at the next start (the world's swap chain keeps its extent on this backend)", if fullscreen { "fullscreen" } else { "windowed" });
+        let want_fs = mode.is_fullscreen();
+        if self.window != Some(mode) {
+            let style_changed = self.window.is_some_and(|prev| prev.is_fullscreen() && want_fs && prev != mode);
+            if live_ok && (shown != want_fs || style_changed) {
+                window.set_fullscreen(crate::display::winit_fullscreen(mode, Some(window)));
+                println!("d2r-client options: Display Mode {:?} (live)", mode);
+            } else if shown != want_fs {
+                println!("d2r-client options: Display Mode {:?} applies at the next start (the world's swap chain keeps its extent on this backend)", mode);
             }
-            self.window = Some(fullscreen);
+            self.window = Some(mode);
         }
         self.vram(o, device);
         reconfigured
@@ -363,6 +365,17 @@ fn present_mode_overridden() -> bool {
 /// The window's redraw period (module note): `refresh` with VSync on (or this module off, or a build without the
 /// framerate pacer), else zero (the Framerate Cap paces after the present).
 pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
+    pacing_for_focus(refresh, s, true)
+}
+
+/// Focus-aware window redraw period: drops unfocused visible windows to the configured
+/// background framerate cap (default 30 FPS) via `WaitUntil` so network `Wake` events still
+/// wake immediately while GPU work scales down cleanly.
+pub fn pacing_for_focus(refresh: Duration, s: &store::Shared, focused: bool) -> Duration {
+    if !focused && enabled() {
+        let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
+        return crate::display::redraw_period(refresh, vsync, fg_cap, bg_cap, false, false);
+    }
     if uncapped_redraw_on()
         && matches!(
             present_mode_env(),
@@ -388,16 +401,22 @@ pub fn after_present() {
 }
 
 /// The window's start state of Display Mode (`presentation::window` window attributes, clientui HOOK): the
-/// stored mode as a borderless fullscreen window.
+/// stored mode bound to the active monitor when available.
 pub fn start_fullscreen() -> Option<winit::window::Fullscreen> {
+    start_fullscreen_for(None)
+}
+
+/// [`start_fullscreen`] bound to `window`'s active monitor (supporting Borderless and Exclusive fullscreen).
+pub fn start_fullscreen_for(window: Option<&winit::window::Window>) -> Option<winit::window::Fullscreen> {
     if !enabled() {
         return None;
     }
     let s = store::Store::load(Box::new(store::file::FileBackend::user()), |k| std::env::var(k).ok());
-    (s.get(store::video::ids::WINDOW_MODE).as_str() == Some("fullscreen")).then(|| {
-        println!("d2r-client options file: Display Mode fullscreen (borderless) at the start");
-        winit::window::Fullscreen::Borderless(None)
-    })
+    let mode = store::display::WindowMode::from_store(&s);
+    if mode.is_fullscreen() {
+        println!("d2r-client options file: Display Mode {mode:?} at the start");
+    }
+    crate::display::winit_fullscreen(mode, window)
 }
 
 /// Camera Zoom (`F`) projection sync & rejoin reset (`D2R_ZOOM_POLISH=0` disables).
@@ -548,5 +567,34 @@ mod tests {
         assert!(!options.get_bool(id));
         options.restore(&snap);
         assert!(options.get_bool(id));
+    }
+
+    #[test]
+    fn focus_aware_pacing_throttles_unfocused_window_to_background_cap() {
+        use std::sync::{Arc, RwLock};
+        use std::time::Duration;
+
+        let shared: store::Shared = Arc::new(RwLock::new(store::Store::memory()));
+        let refresh = Duration::from_micros(6_944); // 144 Hz
+
+        // Default: VSync off, foreground uncapped (0), background cap 30 FPS.
+        let bg = super::pacing_for_focus(refresh, &shared, false);
+        assert_eq!(bg, Duration::from_nanos(1_000_000_000 / 30));
+
+        // Lower foreground cap (15 FPS) is respected when unfocused.
+        shared.write().unwrap().set(store::video::ids::FRAMERATE_CAP, 15.into());
+        assert_eq!(
+            super::pacing_for_focus(refresh, &shared, false),
+            Duration::from_nanos(1_000_000_000 / 15)
+        );
+
+        // Background cap 0 + foreground cap 0 = uncapped even unfocused (with VSync off).
+        shared.write().unwrap().set(store::video::ids::FRAMERATE_CAP, 0.into());
+        shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 0.into());
+        assert_eq!(super::pacing_for_focus(refresh, &shared, false), Duration::ZERO);
+
+        // With VSync on and background cap 0, falls back to monitor refresh rate.
+        shared.write().unwrap().set(store::video::ids::VSYNC, true.into());
+        assert_eq!(super::pacing_for_focus(refresh, &shared, false), refresh);
     }
 }

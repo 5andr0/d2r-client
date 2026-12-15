@@ -49,6 +49,16 @@ impl WindowChrome {
         window.set_resizable(self.resizable);
         window.set_cursor_visible(true);
     }
+
+    /// Restores resizability and cursor while keeping any Display Mode change the user made in-game.
+    fn restore_preserving_display_mode(self, window: &Window) {
+        let live_fs = crate::ui::live::start_fullscreen_for(Some(window));
+        if window.fullscreen().is_some() != live_fs.is_some() {
+            window.set_fullscreen(live_fs);
+        }
+        window.set_resizable(self.resizable);
+        window.set_cursor_visible(true);
+    }
 }
 
 pub(crate) struct AttachedGame<G> {
@@ -146,7 +156,7 @@ impl<G: Copy + Eq> AttachedGame<G> {
         }
 
         let chrome = WindowChrome { fullscreen: window.fullscreen(), resizable: window.is_resizable() };
-        window.set_fullscreen(crate::ui::live::start_fullscreen());
+        window.set_fullscreen(crate::ui::live::start_fullscreen_for(Some(&window)));
         window.set_cursor_visible(true);
         let gfx = if let Some(lease) = app.game_lease.as_ref() {
             Gfx::new_leased(window.clone(), lease)
@@ -288,7 +298,7 @@ impl<G> AttachedGame<G> {
             self.drain = Some(drain);
             self.evidence = evidence;
             if let Some(chrome) = self.chrome.take() {
-                chrome.restore(&self.window);
+                chrome.restore_preserving_display_mode(&self.window);
             }
         }
     }

@@ -197,7 +197,7 @@ impl ApplicationHandler for App {
                 {
                     g.config.width = s.width;
                     g.config.height = s.height;
-                    g.surface.configure(&g.device, &g.config);
+                    crate::surface::configure(&g.surface, &g.device, &g.config);
                 }
             }
             WindowEvent::Focused(focused) => {

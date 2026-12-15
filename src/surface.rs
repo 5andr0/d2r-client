@@ -11,9 +11,18 @@ const RACE: &str = "come idle before reconfiguring";
 /// HOST POLICY: how long the retries may take in all before the earlier configuration is kept.
 const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Returns true when a surface configuration has non-zero width and height.
+/// Passing `0x0` (for example while a window is minimized) fails wgpu validation.
+pub fn extent_valid(width: u32, height: u32) -> bool {
+    width > 0 && height > 0
+}
+
 /// Configures `surface`; true when the configuration is in place. A failure for any other reason reaches the
-/// device's error handler as before.
+/// device's error handler as before. Skips configuration safely when the extent is `0x0` (minimized).
 pub fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
+    if !extent_valid(config.width, config.height) {
+        return false;
+    }
     let begun = std::time::Instant::now();
     let mut tries = 0u32;
     loop {
@@ -77,6 +86,15 @@ mod behavior_tests {
         assert!(super::retry_any_for(None));
         assert!(!super::retry_any_for(Some("0")));
     }
+
+    #[test]
+    fn zero_extent_surface_configure_is_rejected() {
+        assert!(!super::extent_valid(0, 0));
+        assert!(!super::extent_valid(0, 1080));
+        assert!(!super::extent_valid(1920, 0));
+        assert!(super::extent_valid(1, 1));
+        assert!(super::extent_valid(1920, 1080));
+    }
 }
 
 /// Display sleep and changes in display mode, scaling or input can temporarily invalidate the surface.
@@ -106,6 +124,9 @@ pub fn acquire_named(surface: &wgpu::Surface<'_>, device: &wgpu::Device) -> (wgp
 /// One scoped configuration (no retry budget: the recovery loop below paces the tries, so a sleeping
 /// display never holds the event loop). `Err` carries the wgpu error text.
 pub fn configure_once(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+    if !extent_valid(config.width, config.height) {
+        return Err("surface extent is zero (minimized)".into());
+    }
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     surface.configure(device, config);
     match pollster::block_on(scope.pop()) {

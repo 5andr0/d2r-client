@@ -73,6 +73,7 @@ pub mod cinema; // cinema: the Cinematics menu and the Credits (`d2r-client cine
 #[cfg(feature = "world")]
 pub mod bestiary_check; // cinema: headless check of the client Bestiary render view
 pub mod surface; // Surface reconfiguration beside loader threads that submit
+pub mod display; // Display modes, DPI sizing, present-mode selection, FPS pacing, legacy toggle guards
 #[cfg(all(windows, feature = "world"))]
 pub mod allocator; // The process allocator (rusty_alloc; D2R_ALLOC=system: the system heap)
 #[cfg(all(windows, feature = "world"))]

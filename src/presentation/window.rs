@@ -3641,7 +3641,7 @@ impl App {
                 initial_placement::fit_window(&window);
                 window.set_visible(true);
             }
-            if let Some(f) = crate::ui::live::start_fullscreen() { window.set_fullscreen(Some(f)); } // Display Mode at the start
+            if let Some(f) = crate::ui::live::start_fullscreen_for(Some(&window)) { window.set_fullscreen(Some(f)); } // Display Mode at the start
             // Create the wgpu surface on [main] (winit requires the event-loop thread for window_handle()),
             // then run adapter + device + swapchain configure + UI renderer off-thread
             // in parallel with CPU/CASC create_ui (~450 ms) on [main].
@@ -3675,7 +3675,7 @@ impl App {
                 initial_placement::fit_window(&window);
                 window.set_visible(true);
             }
-            if let Some(f) = crate::ui::live::start_fullscreen() { window.set_fullscreen(Some(f)); } // Display Mode at the start
+            if let Some(f) = crate::ui::live::start_fullscreen_for(Some(&window)) { window.set_fullscreen(Some(f)); } // Display Mode at the start
             let t0 = Instant::now();
             self.gfx = Some(Gfx::new(window)?);
             trace::step("window + Gfx::new", t0);
@@ -3717,6 +3717,9 @@ impl App {
         let t_draw0 = ui_frame_trace_now();
         ui.ui.hud.timing.begin(Instant::now()); // The HUD's frame interval and CPU time
         ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
+        if !crate::surface::extent_valid(g.config.width, g.config.height) || !frame_visible(&g.window) {
+            return Ok(());
+        }
         let t_pre_acq = ui_frame_trace_now();
         let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
         let (frame, _surface_current) = match acquired {
@@ -8353,7 +8356,8 @@ impl App {
         } else if !self.last_world_uncovered && pace_loadscreen_on() {
             self.frame_period.max(Duration::from_nanos(16_666_667))
         } else {
-            self.ui.as_ref().map_or(self.frame_period, |ui| crate::ui::live::pacing(self.frame_period, &ui.overlay.options.store))
+            let focused = self.gfx.as_ref().is_none_or(|g| focus::window_focused(&g.window));
+            self.ui.as_ref().map_or(self.frame_period, |ui| crate::ui::live::pacing_for_focus(self.frame_period, &ui.overlay.options.store, focused))
         }
     }
 
@@ -11721,32 +11725,16 @@ impl App {
                     && self.ui.as_ref().is_some_and(|ui| ui.alt)
                     && matches!(event.logical_key.as_ref(), Key::Named(NamedKey::Enter))
                 {
-                    let toggled_to = self.gfx.as_ref().map(|g| {
-                        let next_fs = g.window.fullscreen().is_none();
-                        g.window.set_fullscreen(
-                            next_fs.then_some(winit::window::Fullscreen::Borderless(None)),
-                        );
-                        next_fs
-                    });
-                    if let Some(ui) = self.ui.as_mut() {
-                        if let Some(fs) = toggled_to {
-                            if let Ok(mut s) = ui.overlay.options.store.write() {
-                                s.set(
-                                    d2r_ui::options::store::video::ids::WINDOW_MODE,
-                                    if fs { "fullscreen" } else { "windowed" }.into(),
-                                );
-                            }
-                            println!(
-                                "d2r-client: Alt+Enter Display Mode {}",
-                                if fs { "fullscreen" } else { "windowed" }
-                            );
-                        }
+                    if let (Some(g), Some(ui)) = (self.gfx.as_ref(), self.ui.as_mut()) {
+                        let next_mode = crate::display::apply_alt_enter_toggle(&g.window, &ui.overlay.options.store);
+                        println!("d2r-client: Alt+Enter Display Mode {next_mode:?}");
                         ui.presented_players = PresentedPlayers::default();
                         ui.reset_panel_pointer = true;
                         ui.discard_presses("alt-enter");
                         ui.left_button_from(false, "alt-enter");
                         ui.invalidate_ground_button("alt-enter");
                     }
+                    self.refresh_frame_period();
                     self.redraw();
                     return;
                 }

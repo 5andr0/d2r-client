@@ -45,6 +45,11 @@ pub const OPTION_IDS: &[&str] = &[
     "video.character_detail", "video.environment_detail", "video.texture_quality", "video.texture_anisotropy",
     "video.transparency_quality", "video.vfx_quality", "video.vfx_lighting_quality", "video.shadow_quality",
     "video.sharpening", "video.gamma_hd",
+    // Display pipeline extensions & Legacy Video Options
+    "display.fullscreen_style", "display.resolution_scale", "display.background_framerate_cap",
+    "display.legacy_active", "display.legacy_resolution", "display.legacy_emulation",
+    "display.legacy_blended_shadows", "display.legacy_lighting_quality", "display.legacy_gamma",
+    "display.legacy_contrast",
     // Gameplay page
     "gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade",
     "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open",
@@ -123,7 +128,15 @@ pub fn option(id: &str) -> Support {
         id if id.starts_with("audio.advanced_") => Applies,
         "viewer.audio" | "viewer.audio_compressor" => Applies,
         id if WORLD_LIVE.contains(&id) || id == "video:vram" => live_row(true),
-        "video.vsync" | "video.window_mode" => live_row(false),
+        "video.vsync" | "video.window_mode" | "display.fullscreen_style" | "display.background_framerate_cap" => live_row(false),
+        "display.resolution_scale" => NotYet("the client world host renders at the output extent"),
+        "display.legacy_active"
+        | "display.legacy_resolution"
+        | "display.legacy_emulation"
+        | "display.legacy_blended_shadows"
+        | "display.legacy_lighting_quality"
+        | "display.legacy_gamma"
+        | "display.legacy_contrast" => NotYet("the client hosts no legacy 2D renderer yet; stored values are preserved"),
         "video.graphics_preset" => Applies,
         id if START_EXPORTS.contains(&id) => {
             if super::switch_on(super::EXPORTS_ENV) {
