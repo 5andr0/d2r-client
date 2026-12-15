@@ -976,15 +976,20 @@ impl PortalBinding {
     }
 
     /// Play supplies each confirmed owner's active reward mask, or zero for unknown owners.
+    /// Every live Town Portal without a confirmed eligible owner resets to the default portal.
     pub fn sync_chronicle_portals_by_owner(&self, mask: impl Fn(u32) -> u8) {
         #[cfg(feature = "world")]
         if let Some(source) = &self.object_input.0 {
-            for (&guid, &owner) in &self.portal_owners {
-                if let Some(o) = self.objects.get(&guid)
-                    && o.record == 59
+            for (&guid, o) in &self.objects {
+                if o.record == 59
                     && let Some(key) = o.key.supplier_key()
                 {
-                    source.set_chronicle_portal(key, owner != u32::MAX && (mask(owner) & 4) != 0);
+                    let enabled = self
+                        .portal_owners
+                        .get(&guid)
+                        .copied()
+                        .is_some_and(|owner| owner != u32::MAX && (mask(owner) & 4) != 0);
+                    source.set_chronicle_portal(key, enabled);
                 }
             }
         }

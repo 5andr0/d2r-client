@@ -507,4 +507,32 @@ mod tests {
         cache.finish(true);
         assert_eq!(cache.enabled(), [true, true, false]);
     }
+
+    #[test]
+    fn ineligible_character_and_teardown_clear_portal_and_skip_restore() {
+        let mut cache = Cache {
+            local: Some(11),
+            desired: Some([true; 3]),
+            unlocked: Some([false; 3]),
+            ..Default::default()
+        };
+        let view = ChronicleView {
+            generation: 1,
+            pending: false,
+            progress: Progress::default(),
+        };
+        assert!(cache.plan(&view, None).is_none());
+        assert!(cache.plan(&view, Some((1, Kind::Runeword, true))).is_none());
+        // A confirmed server mask enables the portal for that owner; clearing the
+        // mask or detaching the local player restores default portal state.
+        cache.rewards(11, 4);
+        assert_eq!(cache.enabled(), [false, false, true]);
+        cache.rewards(11, 0);
+        assert_eq!(cache.enabled(), [false; 3]);
+        cache.rewards(11, 7);
+        assert_eq!(cache.enabled(), [true; 3]);
+        cache.local = None;
+        assert_eq!(cache.enabled(), [false; 3]);
+        assert!(cache.plan(&view, None).is_none());
+    }
 }

@@ -89,30 +89,44 @@ impl Gfx {
     /// or a level, one tick with no level stops the bed and fades the song out. Off: `D2R_CLIENT_AREA_SOUND=0`.
     pub(in crate::presentation::window) fn area_sound(&mut self, level: Option<u16>) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static LAST: std::sync::Mutex<Option<(std::time::Instant, [f32; 3], u16)>> = std::sync::Mutex::new(None);
+        static LAST: std::sync::Mutex<Option<(std::time::Instant, crate::world_feed::WorldIdentity, [f32; 3], u16)>> = std::sync::Mutex::new(None);
         if !*ON.get_or_init(|| area_sound_on(std::env::var("D2R_CLIENT_AREA_SOUND").ok().as_deref())) {
             return;
         }
         let open = match &mut self.world {
-            WorldSlot::Open(world) => world.host.bestiary_scene().map(|(_, focus)| (focus, world.open.level.parse::<u16>().ok())),
+            WorldSlot::Open(world) => world
+                .host
+                .bestiary_scene()
+                .map(|(_, focus)| (world.identity, focus, world.open.level.parse::<u16>().ok())),
             _ => None,
         };
         let Ok(mut last) = LAST.lock() else { return };
         let now = std::time::Instant::now();
+        // A world/act swap without an intervening closed tick must retire the outgoing
+        // area's ambience and Terror Zone state before starting the new world.
+        if let Some((identity, _, _)) = open
+            && last.as_ref().is_some_and(|(_, prev_id, _, _)| *prev_id != identity)
+            && let Some((t, _, prev_at, _)) = last.take()
+        {
+            tick_area(prev_at, now.duration_since(t).as_secs_f32().min(0.1), None, None);
+        }
         let resolved = match open {
-            // Keep the last confirmed level (or the open world's numeric level) while the world stays open so a
+            // Keep the last confirmed level of this world (or its numeric open level) while it stays open so a
             // transient None snapshot.world_level across wilderness rooms never kills ambience, emitters or missile SFX.
-            Some((at, open_level)) => level.or_else(|| last.map(|(_, _, prev)| prev)).or(open_level).map(|lvl| (at, lvl)),
+            Some((identity, at, open_level)) => level
+                .or_else(|| last.as_ref().map(|(_, _, _, prev)| *prev))
+                .or(open_level)
+                .map(|lvl| (identity, at, lvl)),
             None => None,
         };
         match resolved {
-            Some((at, lvl)) => {
-                let dt = last.map_or(0.0, |(t, _, _)| now.duration_since(t).as_secs_f32().min(0.1));
-                *last = Some((now, at, lvl));
+            Some((identity, at, lvl)) => {
+                let dt = last.map_or(0.0, |(t, _, _, _)| now.duration_since(t).as_secs_f32().min(0.1));
+                *last = Some((now, identity, at, lvl));
                 tick_area(at, dt, Some(lvl), level);
             }
             None => {
-                if let Some((t, at, _)) = last.take() {
+                if let Some((t, _, at, _)) = last.take() {
                     tick_area(at, now.duration_since(t).as_secs_f32().min(0.1), None, None);
                 }
             }

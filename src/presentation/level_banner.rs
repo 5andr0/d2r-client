@@ -315,7 +315,9 @@ impl Presenter {
             if name {
                 entry.name = titles.title(level, den_available).map(|t| (look, t));
             }
-            entry.desecrated = desecrated.filter(|_| extra);
+            if entry.name.is_some() {
+                entry.desecrated = desecrated.filter(|_| extra);
+            }
         }
         let dump = self.dumps.get_or_insert_with(Dumps::from_env).due(self.banner.showing(), i.now);
         (entry, dump)
@@ -387,6 +389,23 @@ fn installed_terror_entry_uses_its_own_duration_and_clears_on_rotation() {
     assert!(at(12000, 2, false, true).desecrated.is_some());
     let cleared_late = at(12001, 2, false, false);
     assert!(cleared_late.name.is_none() && cleared_late.desecrated.is_none());
+    // Sub-level crossing inside a multi-level Terror Zone refreshes both lines cleanly.
+    let multi = TerrorGame { active: vec![(2, 88), (8, 88)] };
+    let i_den = Inputs { character: "Hero", game: Some(11), level: Some(8), covered: false, now: t0 + Duration::from_millis(12100) };
+    let sub = presenter.frame(&assets, titles, i_den, Some(true), Some(&multi)).0;
+    assert_eq!(sub.name.map(|(_, text)| text), Some("Entering The Den of Evil"));
+    let sub_extra = sub.desecrated.expect("sub-zone keeps Terrorized line");
+    assert_eq!(sub_extra.style.color, [154. / 255., 72. / 255., 252. / 255., 1.]);
+    // Exiting to a non-terrorized area shows only the 1-line area title.
+    let i_town = Inputs { character: "Hero", game: Some(11), level: Some(1), covered: false, now: t0 + Duration::from_millis(12200) };
+    let exit = presenter.frame(&assets, titles, i_town, Some(true), Some(&multi)).0;
+    assert_eq!(exit.name.map(|(_, text)| text), Some("Entering The Rogue Encampment"));
+    assert!(exit.desecrated.is_none());
+    // A level with no entry title never draws an orphan Terrorized line.
+    let empty_titles = EntryTitles::default();
+    let i_untitled = Inputs { character: "Hero", game: Some(11), level: Some(2), covered: false, now: t0 + Duration::from_millis(12300) };
+    let untitled = presenter.frame(&assets, &empty_titles, i_untitled, None, Some(&multi)).0;
+    assert!(untitled.name.is_none() && untitled.desecrated.is_none());
 }
 
 /// Draws `text` at the title's place.

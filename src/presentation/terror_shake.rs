@@ -30,6 +30,13 @@ impl TerrorShake {
             *self = Self { game: Some((i.character.to_owned(), seed)), ..Self::default() };
         }
         // Like ambience, a previous room can sustain a visit but cannot begin one.
+        // A covered transition with no confirmed room ends any running shake cleanly.
+        if i.covered && i.level.is_none() {
+            self.last_room = None;
+            self.visit.reset();
+            self.camera = None;
+            return None;
+        }
         self.last_room = i.level.or(self.last_room);
         if !self.visit.step(self.last_room, i.level, game) {
             // Drop cancels only this visit's pending or running shake.
@@ -82,6 +89,23 @@ mod tests {
         assert!(shake.start(Inputs { game: Some(2), ..i }, Some(&game)).is_some());
         assert!(shake.start(Inputs { game: None, ..i }, Some(&game)).is_none());
         assert!(shake.camera.is_none());
+        assert!(shake.start(i, Some(&game)).is_some());
+    }
+
+    #[test]
+    fn covered_room_teardown_cancels_shake_and_reentry_rearms() {
+        let mut shake = TerrorShake::default();
+        let game = TerrorGame { active: vec![(2, 86), (8, 86)] };
+        let i = input(2);
+        assert!(shake.start(i, Some(&game)).is_some());
+        // Sub-level transition keeps the same visit without re-arming.
+        assert!(shake.start(input(8), Some(&game)).is_none());
+        assert!(shake.camera.is_some());
+        // Covered act/travel transition without a room cancels the running shake cleanly.
+        assert!(shake.start(Inputs { level: None, covered: true, ..i }, Some(&game)).is_none());
+        assert!(shake.camera.is_none());
+        // Arriving back in a terrorized area once uncovered arms a fresh shake.
+        assert!(shake.start(Inputs { covered: true, ..i }, Some(&game)).is_none());
         assert!(shake.start(i, Some(&game)).is_some());
     }
 

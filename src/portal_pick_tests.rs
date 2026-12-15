@@ -1288,3 +1288,21 @@ fn chronicle_portal_uses_confirmed_local_and_remote_owner_masks() {
     b.on_event(&WorldEvent::UnloadComplete, None);
     assert!(!source.chronicle_portal(first));
 }
+
+#[cfg(feature = "world")]
+#[test]
+fn chronicle_portal_clears_when_owner_mapping_is_absent_or_ineligible() {
+    let mut t = tables();
+    let def = t.objects.remove(&2).unwrap();
+    t.objects.insert(59, ObjectDef { record: 59, ..def });
+    let mut b = PortalBinding::new(t);
+    b.object_input.0 = Some(Default::default());
+    let source = b.object_input.0.clone().unwrap();
+    b.on_event(&assign(21, 59, 300, 400, 1, 0), Some(2));
+    let key = b.objects[&21].key.supplier_key().unwrap();
+    // Simulate a stale Chronicle portal bit on a live Town Portal with no owner record.
+    source.set_chronicle_portal(key, true);
+    assert!(source.chronicle_portal(key));
+    b.sync_chronicle_portals_by_owner(|_| 7);
+    assert!(!source.chronicle_portal(key));
+}
