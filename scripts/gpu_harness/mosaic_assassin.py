@@ -10,6 +10,7 @@ zero missing/withheld effects, 1920x1080 GPU frames, and optional 1080p60 MP4 vi
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -259,6 +260,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
     if args.save:
         src_save = Path(args.save).resolve()
     elif args.test_exe:
+        os.environ.setdefault("D2R_GAME_FILES", str(Path(args.server_data_dir).resolve()))
         fixtures = generate_native_fixtures(Path(args.test_exe), out_dir / "fixtures")
         src_save = fixtures["mosaic"]
     else:
