@@ -1,0 +1,11 @@
+[package]
+name = "d2r-mod-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency typed WebAssembly mod SDK generated from d2-proto."
+
+# Keep this standalone SDK crate independent from the parent d2r-client workspace.
+[workspace]
+
+[dependencies]

@@ -1,0 +1,11 @@
+id = "combat-toolkit-rust"
+name = "Combat Toolkit (Rust Wasm SDK Example)"
+version = "0.1.0"
+min_version = "0.1.0"
+required = false
+description = "Self-contained example using the zero-dependency Rust d2r-mod-sdk crate."
+wasm_module = "mod.wasm"
+
+[hooks]
+c2s_opcodes = [0x01, 0x15]
+s2c_opcodes = [0x0C]

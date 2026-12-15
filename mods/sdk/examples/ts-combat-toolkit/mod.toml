@@ -1,0 +1,13 @@
+id = "combat-toolkit-ts"
+name = "Combat Toolkit (TypeScript SDK Example)"
+version = "0.1.0"
+min_version = "0.1.0"
+required = false
+description = "Self-contained example using the auto-generated TypeScript/AssemblyScript Wasm Mod SDK."
+wasm_module = "mod.wasm"
+
+[hooks]
+# Optional declarative mirror of opcodes also subscribed dynamically during d2r_mod_init:
+# 0x01 = C2S Walk, 0x15 = C2S Chat, 0x0C = S2C UnitHit
+c2s_opcodes = [0x01, 0x15]
+s2c_opcodes = [0x0C]

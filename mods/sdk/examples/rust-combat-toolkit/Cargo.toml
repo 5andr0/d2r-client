@@ -1,0 +1,19 @@
+[package]
+name = "combat-toolkit-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Self-contained Rust wasm32 example mod using d2r-mod-sdk."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+d2r-mod-sdk = { path = "../../rust" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
