@@ -594,3 +594,83 @@ fn clientitems_onto_item_outcomes_follow_the_confirmed_items() {
     uses.sent_command(&WireCommand::Transmogrify { item: Some(20) }, t0);
     assert!(!uses.waiting(t0));
 }
+
+#[test]
+fn socketing_safety_guards_modifiers_containers_and_sound_timing() {
+    assert!(socket_modifiers_safe(false, false));
+    assert!(!socket_modifiers_safe(true, false), "Ctrl held must block accidental socketing");
+    assert!(!socket_modifiers_safe(false, true), "Shift held must block accidental socketing");
+    assert!(!socket_modifiers_safe(true, true), "Ctrl+Shift held must block accidental socketing");
+
+    assert!(socket_target_container_allowed(Place::Bag { x: 0, y: 0 }));
+    for disallowed in [
+        Place::Stash { x: 0, y: 0 },
+        Place::Cube { x: 0, y: 0 },
+        Place::Equipped(1),
+        Place::Belt(0),
+        Place::Trade { x: 0, y: 0 },
+        Place::TradeOffer { x: 0, y: 0 },
+        Place::Shop { x: 0, y: 0 },
+        Place::Ground { x: 10, y: 10 },
+        Place::Socket { parent: 99 },
+        Place::Cursor,
+        Place::Unplaced,
+    ] {
+        assert!(!socket_target_container_allowed(disallowed), "{disallowed:?} must disallow bag socketing");
+    }
+
+    assert!(socket_allowed_in_stash_tab(d2r_ui::stash_tabs::PERSONAL));
+    assert!(!socket_allowed_in_stash_tab(d2r_ui::stash_tabs::SHARED));
+    for advanced_tab in 2..=4 {
+        assert!(!socket_allowed_in_stash_tab(advanced_tab), "advanced tab {advanced_tab} disallows socketing");
+    }
+
+    // 0x28 defers sound until server confirmation (`OntoOutcome::Confirmed { opcode: 0x28, .. }`).
+    assert!(!play_sound_on_send(0x28));
+    for immediate in [0x21, 0x29, 0x2A] {
+        assert!(play_sound_on_send(immediate), "opcode {immediate:#04x} keeps send-time cue");
+    }
+}
+
+#[test]
+fn wire_item_use_socketing_rejects_modifiers_unidentified_jewel_runeword_and_non_bag() {
+    let (items, books) = installed();
+    let gem = normal(20, "gcv", ID, InstanceTail::Compact);
+    let rune = normal(22, "r01", ID, InstanceTail::Compact);
+    let unid_jewel = item(24, "jew", ItemFlags::ITEM, ItemQuality::Magic, WireNames::NotSent, tail(30, 0, TailField::Absent, None), Place::Bag { x: 0, y: 0 });
+    let id_jewel = normal(25, "jew", ID, tail(30, 0, TailField::Absent, None));
+    let open_axe = normal(21, "hax", ID | ItemFlags::SOCKETED, tail(30, 0, TailField::Value(2), None));
+
+    // Normal click sockets gem, rune, and identified jewel.
+    assert_eq!(
+        pair_with_modifiers(&items, Some(books), &gem, &open_axe, false, false),
+        Decision::Send(WireCommand::InsertSocket { cursor: 20, item: 21 }),
+    );
+    assert_eq!(
+        pair_with_modifiers(&items, Some(books), &rune, &open_axe, false, false),
+        Decision::Send(WireCommand::InsertSocket { cursor: 22, item: 21 }),
+    );
+    assert_eq!(
+        pair_with_modifiers(&items, Some(books), &id_jewel, &open_axe, false, false),
+        Decision::Send(WireCommand::InsertSocket { cursor: 25, item: 21 }),
+    );
+
+    // Holding Shift or Ctrl refuses socketing so accidental modifier clicks never ruin a base.
+    for (ctrl, shift) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(pair_with_modifiers(&items, Some(books), &gem, &open_axe, ctrl, shift), Decision::Swap);
+        assert_eq!(pair_with_modifiers(&items, Some(books), &rune, &open_axe, ctrl, shift), Decision::Swap);
+        assert_eq!(pair_with_modifiers(&items, Some(books), &id_jewel, &open_axe, ctrl, shift), Decision::Swap);
+    }
+
+    // Unidentified jewels cannot be socketed.
+    assert_eq!(pair_with_modifiers(&items, Some(books), &unid_jewel, &open_axe, false, false), Decision::Swap);
+
+    // Disallowed target containers (Stash, Cube, Equipped, Ground) and completed Runewords cannot be socketed.
+    for place in [Place::Stash { x: 0, y: 0 }, Place::Cube { x: 0, y: 0 }, Place::Equipped(4), Place::Ground { x: 1, y: 1 }] {
+        let mut moved = open_axe.clone();
+        moved.place = place;
+        assert_eq!(pair_with_modifiers(&items, Some(books), &rune, &moved, false, false), Decision::Swap, "{place:?}");
+    }
+    let rw_axe = normal(26, "hax", ID | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, tail(30, 0, TailField::Value(2), None));
+    assert_eq!(pair_with_modifiers(&items, Some(books), &rune, &rw_axe, false, false), Decision::Swap);
+}

@@ -129,6 +129,26 @@ impl CubePresenter {
         }
     }
 
+    /// Cleanly dismisses the Horadric Cube when the player walks away from the current interaction,
+    /// queueing a single server close (`0x4F 23`) if it was open.
+    pub fn dismiss_on_walk(&mut self, view: Option<&CubeView>) -> bool {
+        if !self.panel.is_open() {
+            return false;
+        }
+        self.dismiss(view);
+        true
+    }
+
+    /// Identifies the Horadric Cube item (`box`) across locales, using confirmed `base_code` first and falling
+    /// back to label/art only when `base_code` is absent.
+    pub fn is_cube_item(base_code: Option<&str>, label: &str, art: Option<&str>) -> bool {
+        if let Some(code) = base_code {
+            return code.trim().eq_ignore_ascii_case("box");
+        }
+        label.to_ascii_lowercase().contains("cube")
+            || art.is_some_and(|a| a.to_ascii_lowercase().contains("cube") || a.to_ascii_lowercase().contains("box"))
+    }
+
     /// The panel is closed locally: remember the open and the unsent server close (once per server open).
     fn closed(&mut self, view: Option<&CubeView>) {
         let opened = view.map(|v| v.opened);
@@ -369,5 +389,23 @@ mod tests {
         p.set_server_cursor(Some(ServerCursor { id: 50, size: Some([1, 1]) }));
         p.panel.activate_cube(&cube, None, (1, 0));
         assert_eq!(p.take_requests(false), vec![], "no page 3 place");
+    }
+
+    #[test]
+    fn walk_away_dismisses_open_cube_once_and_cube_detection_prefers_base_code() {
+        let v = armed(3, true, true);
+        let mut p = shown();
+        assert!(p.dismiss_on_walk(Some(&v)));
+        assert!(!p.is_open());
+        assert_eq!(p.take_requests(false), vec![Action::CloseCube { opened: 3 }]);
+        assert!(!p.dismiss_on_walk(Some(&v)), "already closed");
+        assert_eq!(p.take_requests(false), vec![]);
+
+        // Locale-independent `box` detection wins over translated names; non-box codes are never misidentified.
+        assert!(CubePresenter::is_cube_item(Some("box "), "Horadrim-Wuerfel", None));
+        assert!(!CubePresenter::is_cube_item(Some("cap"), "Horadric Cube", Some("invbox")));
+        assert!(CubePresenter::is_cube_item(None, "Horadric Cube", None));
+        assert!(CubePresenter::is_cube_item(None, "Unknown", Some("items/misc/horadric_cube")));
+        assert!(!CubePresenter::is_cube_item(None, "Small Charm", Some("items/misc/charm_small")));
     }
 }

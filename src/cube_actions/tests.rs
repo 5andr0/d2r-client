@@ -489,3 +489,26 @@ fn transmute_success_and_no_valid_recipe() {
     assert!(!g.view().unwrap().transmute_ready);
     assert_eq!(g.transmute(10_000), Err(CubeRefusal::Empty));
 }
+
+#[test]
+fn polished_transmute_cooldown_and_stash_to_cube_open_handoff() {
+    use d2_gs::cube_commands::{TRANSMUTE_SILENT_TIMEOUT_MS, UPDATEUI_CLOSESTASH};
+    let mut g = Game::new();
+    // Stash open holds the storage page until the server closes stash (0x77 17) and opens Cube (0x77 21).
+    g.stash_open = true;
+    g.sync();
+    assert_eq!(open_page(g.stash_open, g.session.is_open()), Some(StoragePage::Stash));
+    g.stash_open = false;
+    g.trade_ui(UPDATEUI_CLOSESTASH);
+    g.trade_ui(UPDATEUI_OPENCUBE);
+    assert_eq!(open_page(g.stash_open, g.session.is_open()), Some(StoragePage::Cube));
+
+    // Tighter silent-refusal cooldown blocks double-transmute until TRANSMUTE_SILENT_TIMEOUT_MS elapses.
+    let facts = g.facts();
+    assert_eq!(g.buttons.transmute_polished(&facts, &g.items, 2_000, true), Ok(CubeCommand::Transmute));
+    assert!(!g.buttons.transmute_ready(&facts));
+    assert_eq!(g.buttons.transmute_polished(&facts, &g.items, 2_500, true), Err(CubeRefusal::AwaitingConfirmation));
+    assert_eq!(g.buttons.tick(true, &g.items, 2_000 + TRANSMUTE_SILENT_TIMEOUT_MS - 1), None);
+    assert_eq!(g.buttons.tick(true, &g.items, 2_000 + TRANSMUTE_SILENT_TIMEOUT_MS), Some(TransmuteEnd::NoRecipe));
+    assert!(g.buttons.transmute_ready(&g.facts()));
+}

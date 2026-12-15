@@ -184,12 +184,50 @@ impl CursorUses {
     }
 }
 
+/// True when modifier keys permit socketing: holding `Ctrl` or `Shift` prevents accidental socketing.
+pub fn socket_modifiers_safe(ctrl: bool, shift: bool) -> bool {
+    !ctrl && !shift
+}
+
+/// True when `place` is a container where `0x28` socketing is allowed from the bag onto-item path.
+/// Disallows equipped slots, ground, cube, trade, shop, and stash containers (including Shared Stash).
+pub fn socket_target_container_allowed(place: Place) -> bool {
+    matches!(place, Place::Bag { .. })
+}
+
+/// True when socketing is permitted on the given stash tab index: Shared Stash and RotW stackable tabs
+/// (Gems / Materials / Runes) never allow direct socketing.
+pub fn socket_allowed_in_stash_tab(tab: usize) -> bool {
+    tab == d2r_ui::stash_tabs::PERSONAL
+}
+
+/// True when an onto-item command should play its placement sound immediately at send time.
+/// `0x28` (`InsertSocket`) defers audio until server confirmation (`OntoOutcome::Confirmed { opcode: 0x28, .. }`)
+/// so refused attempts stay silent and confirmed insertions never double-play.
+pub fn play_sound_on_send(opcode: u8) -> bool {
+    opcode != 0x28
+}
+
 impl Wire {
     /// play.rs clientwire HOOK: the server cursor item `cursor` clicked at bag cell (`column`, `row`) while no item
     /// request waits. `None`: the inventory planner keeps it (0x18 / 0x1F). `Some(Ok)`: send this message.
     /// `Some(Err(Refusal::Local))`: taken without a send (the throttle, the taken cursor item, a full cube).
     pub fn cursor_onto_item(&mut self, world: &ClientWorld, cursor: u32, column: u8, row: u8, now_ms: u64) -> Option<Result<ClientMessage, Refusal>> {
-        match decide(&world.items, BookRows::installed(), cursor, column, row) {
+        self.cursor_onto_item_with_modifiers(world, cursor, column, row, now_ms, false, false)
+    }
+
+    /// Like [`Self::cursor_onto_item`], refusing accidental `0x28` socketing while `Ctrl` or `Shift` is held.
+    pub fn cursor_onto_item_with_modifiers(
+        &mut self,
+        world: &ClientWorld,
+        cursor: u32,
+        column: u8,
+        row: u8,
+        now_ms: u64,
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<Result<ClientMessage, Refusal>> {
+        match decide_with_modifiers(&world.items, BookRows::installed(), cursor, column, row, ctrl, shift) {
             Decision::Swap => None,
             Decision::CubeFull => {
                 eprintln!("clientwire: item {cursor} not put into the cube: no room (classic: sound 0x13, not ported)");
@@ -218,17 +256,43 @@ pub fn bag_onto_item_on() -> bool {
 
 /// The classic decision for the server cursor item `cursor` placed at bag cell (`column`, `row`) (module note).
 pub fn decide(items: &LiveItems, books: Option<&BookRows>, cursor: u32, column: u8, row: u8) -> Decision {
+    decide_with_modifiers(items, books, cursor, column, row, false, false)
+}
+
+/// Like [`decide`], preventing accidental `0x28` socketing while `Ctrl` or `Shift` is held.
+pub fn decide_with_modifiers(
+    items: &LiveItems,
+    books: Option<&BookRows>,
+    cursor: u32,
+    column: u8,
+    row: u8,
+    ctrl: bool,
+    shift: bool,
+) -> Decision {
     let Some(held) = items.cursor().filter(|c| c.id == cursor) else { return Decision::Swap };
     let Some(size) = items.size_of(held) else { return Decision::Swap };
     let Some(target) = items.bag_swap_partner(size, column, row, cursor).and_then(|id| items.get(id)) else {
         return Decision::Swap;
     };
-    pair(items, books, held, target)
+    pair_with_modifiers(items, books, held, target, ctrl, shift)
 }
 
 /// The same classic onto-item decision (`0x21` / `0x28` / `0x29` / `0x2A`) for an own bag item
 /// `item_id` clicked onto bag cell (`column`, `row`) while the server cursor is empty (normal Inventory local carry).
 pub fn decide_bag_move(items: &LiveItems, books: Option<&BookRows>, item_id: u32, column: u8, row: u8) -> Decision {
+    decide_bag_move_with_modifiers(items, books, item_id, column, row, false, false)
+}
+
+/// Like [`decide_bag_move`], preventing accidental `0x28` socketing while `Ctrl` or `Shift` is held.
+pub fn decide_bag_move_with_modifiers(
+    items: &LiveItems,
+    books: Option<&BookRows>,
+    item_id: u32,
+    column: u8,
+    row: u8,
+    ctrl: bool,
+    shift: bool,
+) -> Decision {
     if items.cursor().is_some() {
         return Decision::Swap;
     }
@@ -239,17 +303,29 @@ pub fn decide_bag_move(items: &LiveItems, books: Option<&BookRows>, item_id: u32
     let Some(target) = items.bag_swap_partner(size, column, row, item_id).and_then(|id| items.get(id)) else {
         return Decision::Swap;
     };
-    pair(items, books, held, target)
+    pair_with_modifiers(items, books, held, target, ctrl, shift)
 }
 
 /// The decision for the cursor item `held` onto the one item `target` (steps 1 to 5 of the module note).
+#[cfg(test)]
 pub(crate) fn pair(items: &LiveItems, books: Option<&BookRows>, held: &LiveItem, target: &LiveItem) -> Decision {
+    pair_with_modifiers(items, books, held, target, false, false)
+}
+
+pub(crate) fn pair_with_modifiers(
+    items: &LiveItems,
+    books: Option<&BookRows>,
+    held: &LiveItem,
+    target: &LiveItem,
+    ctrl: bool,
+    shift: bool,
+) -> Decision {
     let cursor = held.id;
     let (Some(a), Some(b), Some(size)) = (items.entry(held), items.entry(target), items.size_of(held)) else { return Decision::Swap };
     if stackables_equal(held, a, target, b) {
         return Decision::Send(WireCommand::StackItem { cursor, target: Some(target.id) });
     }
-    if can_socket(a, target, b) {
+    if socket_modifiers_safe(ctrl, shift) && can_socket(held, a, target, b) {
         return Decision::Send(WireCommand::InsertSocket { cursor, item: target.id });
     }
     if a.is_type("scro") && b.is_type("book") {
@@ -301,10 +377,13 @@ fn stackables_equal(x: &LiveItem, xe: &ItemEntry, y: &LiveItem, ye: &ItemEntry) 
 }
 
 /// Check socket compatibility. Missing facts return false.
-fn can_socket(cursor: &ItemEntry, target: &LiveItem, te: &ItemEntry) -> bool {
+fn can_socket(cursor_item: &LiveItem, cursor: &ItemEntry, target: &LiveItem, te: &ItemEntry) -> bool {
     let InstanceTail::Decoded { item_level, sockets_filled, tail, .. } = &target.tail else { return false };
     cursor.is_type("sock")
+        && flag(cursor_item, ItemFlags::IDENTIFIED) == Some(true)
+        && socket_target_container_allowed(target.place)
         && flag(target, ItemFlags::SOCKETED) == Some(true)
+        && flag(target, ItemFlags::RUNEWORD) != Some(true)
         && te.has_inventory == Some(true)
         && te.max_sockets(*item_level).is_some_and(|m| m > 0)
         && flag(target, ItemFlags::IDENTIFIED) == Some(true)

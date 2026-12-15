@@ -1,8 +1,20 @@
 use super::{Action, Snapshot, item_hints};
-use crate::presentation::{Location, SharedBank, StashView};
+use crate::presentation::{HoverQuality, ItemView, Location, SharedBank, StashView};
 use d2_gs::stash::{Action as Request, Slot, Tab};
 use d2r_ui::stash_panel::{GoldTransfer, StashMove, StashPanel, StashPlace};
-use d2r_ui::stash_tabs::{AdvancedClick, PERSONAL, SHARED, StashTabs};
+use d2r_ui::stash_tabs::{AdvancedClick, PERSONAL, SHARED, StashTabs, shared_stash_item_allowed};
+
+/// Enforces Shared Stash item rules (no Horadric Cube, no duplicate unique charms per shared tab).
+fn shared_item_allowed(item: &ItemView, dest: &StashView) -> bool {
+    let is_unique = item.hover.quality == Some(HoverQuality::Unique);
+    let existing: Vec<&str> = dest
+        .items
+        .iter()
+        .filter(|other| other.id != item.id && other.hover.quality == Some(HoverQuality::Unique))
+        .filter_map(|other| other.hover.base_code.as_deref())
+        .collect();
+    shared_stash_item_allowed(item.hover.base_code.as_deref(), is_unique, &existing).is_ok()
+}
 
 /// A personal open exists independently of projection success, including in classic.
 fn epoch(snapshot: &Snapshot) -> Option<(u32, bool, Option<(u64, bool)>)> {
@@ -87,6 +99,7 @@ impl PageCarry {
         let StashPlace::Stash { column, row } = request.to else { return None };
         let page = dest.grid(snapshot)?;
         if page.withdraw_only || request.item_id != self.id || request.from != StashPlace::Inventory(self.location)
+            || !shared_item_allowed(item, page)
             || !d2r_ui::stash_panel::fits(&super::StashParts::new(page).inventory(), self.id, item.size, column, row)
         {
             return None;
@@ -196,14 +209,17 @@ impl Target {
         } else {
             &page.items
         };
-        if !items.iter().any(|i| {
+        let Some(item) = items.iter().find(|i| {
             i.id == request.item_id
                 && i.location
                     == (Location::Bag {
                         column: from.x,
                         row: from.y,
                     })
-        }) {
+        }) else {
+            return None;
+        };
+        if matches!(to.tab, Tab::Shared(_)) && from.tab != to.tab && !shared_item_allowed(item, page) {
             return None;
         }
         self.wrap(snapshot, Request::Move { from, to, count: 0 })
@@ -231,8 +247,13 @@ impl Target {
                 return None;
             }
             let personal_grid = ctrl && shift && self.view == (PERSONAL, 0);
+            let is_cube = item
+                .hover
+                .base_code
+                .as_deref()
+                .is_some_and(|code| code.trim().eq_ignore_ascii_case("box"));
             let material = item.hover.base_code.as_deref().is_some_and(|code| tabs.has_material_slot(code));
-            if (!ctrl && shift) || (material && !personal_grid) {
+            if ((!ctrl && shift) || (material && !personal_grid)) && !is_cube {
                 return self.wrap(
                     snapshot,
                     Request::Deposit {
@@ -701,5 +722,64 @@ mod tests {
         snapshot.stash = None;
         assert!(Target::current(&snapshot, &panel).is_none());
         assert_eq!(send(&snapshot), None);
+    }
+
+    #[test]
+    fn shared_stash_refuses_horadric_cube_and_duplicate_unique_charms() {
+        let (mut snapshot, mut panel) = fixture();
+        // Put Horadric Cube in backpack slot (0, 0).
+        {
+            let bag_item = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+            bag_item.hover.base_code = Some("box".into());
+        }
+        let shared_target = Target::current(&snapshot, &panel).unwrap();
+        let move_to_shared = StashMove {
+            item_id: 3,
+            from: StashPlace::Inventory(Location::Bag { column: 0, row: 0 }),
+            to: StashPlace::Stash { column: 0, row: 0 },
+        };
+        assert_eq!(shared_target.movement(&snapshot, move_to_shared), None, "Cube refused in Shared Stash");
+        assert_eq!(shared_target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None, "Ctrl+Click Cube refused in Shared Stash");
+        assert_eq!(shared_target.shortcut(&snapshot, &panel.tabs, Some(3), None, false, true), None, "Shift+Click Cube never deposits to Materials");
+
+        // Personal Stash still accepts the Horadric Cube.
+        assert!(panel.tabs.select(PERSONAL));
+        let personal_target = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(
+            personal_target.movement(&snapshot, move_to_shared),
+            expected(Request::Move {
+                from: Slot { tab: Tab::Backpack, x: 0, y: 0 },
+                to: Slot { tab: Tab::Personal, x: 0, y: 0 },
+                count: 0,
+            })
+        );
+
+        // Unique Small Charm (`cm1`, Annihilus) cannot duplicate into a Shared tab that already has one.
+        assert!(panel.tabs.select(SHARED));
+        panel.tabs.set_page(1);
+        let shared_target = Target::current(&snapshot, &panel).unwrap();
+        {
+            let existing = &mut Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).pages[1].items[0];
+            existing.hover.base_code = Some("cm1".into());
+            existing.hover.quality = Some(HoverQuality::Unique);
+            let bag_item = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+            bag_item.hover.base_code = Some("cm1".into());
+            bag_item.hover.quality = Some(HoverQuality::Unique);
+        }
+        assert_eq!(shared_target.movement(&snapshot, move_to_shared), None, "duplicate unique cm1 refused");
+        assert_eq!(shared_target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
+
+        // A non-unique Small Charm or a different Unique Charm (`cm2` Torch) is allowed.
+        {
+            let bag_item = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+            bag_item.hover.quality = Some(HoverQuality::Magic);
+        }
+        assert!(shared_target.movement(&snapshot, move_to_shared).is_some(), "magic cm1 allowed");
+        {
+            let bag_item = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+            bag_item.hover.base_code = Some("cm2".into());
+            bag_item.hover.quality = Some(HoverQuality::Unique);
+        }
+        assert!(shared_target.movement(&snapshot, move_to_shared).is_some(), "distinct unique cm2 allowed");
     }
 }
