@@ -59,6 +59,8 @@ pub struct Look {
     pub npc_color: [f32; 4],
     /// Stash label colour (`$FontColorWhite`, classic colour 0).
     pub stash_color: [f32; 4],
+    /// Own corpse label colour (`$FontColorRed`).
+    pub corpse_color: [f32; 4],
 }
 
 impl Look {
@@ -89,7 +91,8 @@ impl Look {
         let bg_opacity = jsonc::num(fields.get("unitLabelBackgroundOpacity")).unwrap_or(0.5).clamp(0.0, 1.0);
         let npc_color = style::color(assets, "FontColorGold");
         let stash_color = style::color(assets, "FontColorWhite");
-        Self { point_size, offset, bg_opacity, npc_color, stash_color }
+        let corpse_color = style::color(assets, "FontColorRed");
+        Self { point_size, offset, bg_opacity, npc_color, stash_color, corpse_color }
     }
 }
 
@@ -150,31 +153,41 @@ pub fn draw_into(
     fonts: &mut Fonts,
     dst: &mut DrawList,
 ) -> usize {
-    if labels.is_empty() || !crate::automap_marks::on() {
+    if labels.is_empty() {
+        return 0;
+    }
+    let marks_on = crate::automap_marks::on();
+    if !marks_on && !labels.iter().any(|l| matches!(l.text, LabelText::Corpse(_))) {
         return 0;
     }
     let start = dst.quads.len();
     if let Some([x, y, w, h]) = clip {
         dst.push_clip(Rect::new(x, y, w, h));
     }
-    // Deterministic draw order (NPCs sorted by screen y then x, Stash drawn last on top)
-    // so overlapping town labels never flicker across frames.
+    // Deterministic draw order (NPCs, then Stash, then own Corpse on top; sorted by screen y then x)
+    // so overlapping labels never flicker across frames.
+    let layer = |text: &LabelText| match text {
+        LabelText::Npc(_) => 0u8,
+        LabelText::Stash => 1u8,
+        LabelText::Corpse(_) => 2u8,
+    };
     let mut order: Vec<usize> = (0..labels.len()).collect();
     order.sort_by(|&a, &b| {
-        let sa = matches!(labels[a].text, LabelText::Stash);
-        let sb = matches!(labels[b].text, LabelText::Stash);
-        sa.cmp(&sb)
+        layer(&labels[a].text)
+            .cmp(&layer(&labels[b].text))
             .then_with(|| labels[a].at[1].total_cmp(&labels[b].at[1]))
             .then_with(|| labels[a].at[0].total_cmp(&labels[b].at[0]))
     });
     for idx in order {
         let label = &labels[idx];
         let (text, color) = match &label.text {
-            LabelText::Npc(name) => (name.as_str(), look.npc_color),
-            LabelText::Stash => {
+            LabelText::Npc(name) if marks_on => (name.as_str(), look.npc_color),
+            LabelText::Stash if marks_on => {
                 let Some(s) = stash_text else { continue };
                 (s, look.stash_color)
             }
+            LabelText::Corpse(name) => (name.as_str(), look.corpse_color),
+            _ => continue,
         };
         if text.trim().is_empty() || !label.scale.is_finite() || label.scale <= 0.0 {
             continue;
@@ -195,7 +208,10 @@ pub fn draw_into(
 /// Draws this frame's automap labels and prepends them to `list` (index 0: over the automap pass, beneath the HUD,
 /// panels, tooltips, menus and loading screen). Returns the number of quads prepended.
 pub fn prepend(labels: &[Label], clip: Option<[f32; 4]>, overlay: &mut Overlay, list: &mut DrawList) -> usize {
-    if labels.is_empty() || !crate::automap_marks::on() {
+    if labels.is_empty() {
+        return 0;
+    }
+    if !crate::automap_marks::on() && !labels.iter().any(|l| matches!(l.text, LabelText::Corpse(_))) {
         return 0;
     }
     let look = Look::from_assets(&overlay.assets);
@@ -236,8 +252,10 @@ mod tests {
         assert!(look.point_size >= 22.0 && look.point_size <= 50.0, "Chat Font Size point_size={}", look.point_size);
         let gold = style::color(&assets, "FontColorGold");
         let white = style::color(&assets, "FontColorWhite");
+        let red = style::color(&assets, "FontColorRed");
         assert_eq!(look.npc_color, gold);
         assert_eq!(look.stash_color, white);
+        assert_eq!(look.corpse_color, red);
 
         let stash = stash_string();
         assert_eq!(stash, Some("Stash"), "objects.json id 3315 (0xCF3)");
@@ -256,6 +274,7 @@ mod tests {
         let labels = [
             Label { text: LabelText::Npc("Charsi".into()), at: [600.0, 300.0], scale: 0.5 },
             Label { text: LabelText::Stash, at: [700.0, 400.0], scale: 0.5 },
+            Label { text: LabelText::Corpse("Hero".into()), at: [800.0, 500.0], scale: 0.5 },
         ];
         let added = draw_into(&labels, Some([0.0, 0.0, 1920.0, 1080.0]), &look, stash, &mut fonts, &mut list);
         assert!(added > 2, "expected background + glyph quads, got {added}");
@@ -265,5 +284,6 @@ mod tests {
         assert!(matches!(list.quads[0].tex, Tex::White) && list.quads[0].tint == [0.0, 0.0, 0.0, look.bg_opacity]);
         assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == gold), "NPC label uses FontColorGold");
         assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == white), "Stash label uses FontColorWhite");
+        assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == red), "Corpse label uses FontColorRed");
     }
 }

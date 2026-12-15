@@ -171,6 +171,7 @@ pub struct Label {
 pub enum LabelText {
     Npc(String),
     Stash,
+    Corpse(String),
 }
 
 /// `units.sprite` frame of the NPC cross (`crate::automap_marks` module note: the classic palette order).
@@ -350,37 +351,6 @@ impl Automap {
         })
     }
 
-    /// Screen positions `(px, py, scale, name)` for EACH own corpse
-    /// cross currently visible on the automap, so the overlay draws the red player name directly above each cross.
-    #[allow(unused_variables)]
-    pub fn project_corpse_labels(&self, snapshot: &crate::presentation::Snapshot, size: [u32; 2]) -> Vec<([f32; 2], f32, String)> {
-        #[cfg(feature = "world")]
-        {
-            if !available() {
-                return Vec::new();
-            }
-            let Some(l) = self.live.as_ref() else { return Vec::new() };
-            let (Some(others), Some(start)) = (snapshot.others.as_deref(), snapshot.movement.and_then(|m| m.session_start)) else {
-                return Vec::new();
-            };
-            let now_ms = std::time::Instant::now().saturating_duration_since(start).as_secs_f64() * 1000.;
-            let local_id = snapshot.world_hero.map(|h| h.player);
-            let origin_tiles = l.origin_tiles;
-            let project = |p| plan_ground_hd(crate::world_feed::ground_hd(p), origin_tiles);
-            party::own_corpse_plan_labels(others, now_ms, local_id, snapshot.party.as_deref(), &snapshot.hud.character_name, project)
-                .into_iter()
-                .filter_map(|(plan_hd, name)| {
-                    let (px, scale) = l.map.project_plan_hd(plan_hd, size[0], size[1])?;
-                    Some((px, scale, name))
-                })
-                .collect()
-        }
-        #[cfg(not(feature = "world"))]
-        {
-            Vec::new()
-        }
-    }
-
     /// Once per window frame in the HUD pass, after the world and before the HUD (module note).
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub fn frame(&mut self, store: &d2r_ui::options::store::Shared, snapshot: &crate::presentation::Snapshot, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, format: wgpu::TextureFormat, size: [u32; 2], world_drawn: bool) {
@@ -486,13 +456,22 @@ impl Automap {
             if fast && !l.map.visible {
                 return;
             }
-            let (live_icons, live_primary) = match (snapshot.others.as_deref(), snapshot.movement.and_then(|m| m.session_start)) {
+            let (live_icons, live_primary, corpse_labels) = match (snapshot.others.as_deref(), snapshot.movement.and_then(|m| m.session_start)) {
                 (Some(others), Some(start)) => {
                     let now_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.;
                     let local_id = snapshot.world_hero.map(|h| h.player);
-                    party::live_other_icons(others, now_ms, local_id, snapshot.party.as_deref(), project)
+                    let (icons, primary) = party::live_other_icons(others, now_ms, local_id, snapshot.party.as_deref(), project);
+                    let labels = party::own_corpse_plan_labels(
+                        others,
+                        now_ms,
+                        local_id,
+                        snapshot.party.as_deref(),
+                        &snapshot.hud.character_name,
+                        project,
+                    );
+                    (icons, primary, labels)
                 }
-                _ => (Vec::new(), Vec::new()),
+                _ => (Vec::new(), Vec::new(), Vec::new()),
             };
             let mut icons = match (party_frame, snapshot.world_identity, snapshot.world_level, snapshot.party.as_deref()) {
                 (Some(frame), Some(world), Some(level), Some(roster)) => {
@@ -552,6 +531,13 @@ impl Automap {
             {
                 self.clip = Some(clip);
                 self.labels.push(Label { text: LabelText::Stash, at, scale });
+            }
+            // Own corpse player-name labels follow the same automaphd.json unit-label pipeline and clip rect.
+            for (plan_hd, name) in corpse_labels {
+                if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
+                    self.clip = Some(clip);
+                    self.labels.push(Label { text: LabelText::Corpse(name), at, scale });
+                }
             }
             marks_log(snapshot, &icons, &objects, &self.labels, now, &l.map);
             l.map.encode_with_party_and_objects(queue, encoder, target, size[0], size[1], &icons, &objects);
