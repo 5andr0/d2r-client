@@ -7,6 +7,7 @@ use d2_gs::d2gs::{WorldEvent, decode_world_typed};
 use d2_gs::d2r::{self, ALL_CAPABILITIES};
 
 const ENGORGE: [u8; 15] = [0xe2, 8, 0, 0, 0, 0x7b, 1, 1, 0, 0, 0, 21, 0, 0, 0];
+const BLOOD_BOIL: [u8; 15] = [0xe2, 8, 0, 0, 0, 0x7c, 1, 2, 0, 0, 0, 24, 0, 0, 0];
 const CONSUME: [u8; 15] = [0xe2, 8, 0, 0, 0, 0x7d, 1, 4, 0, 0, 0, 22, 0, 0, 0];
 const BIND: [u8; 15] = [0xe2, 9, 0, 0, 0, 0x7e, 1, 5, 0, 0, 0, 23, 0, 0, 0];
 const ROSTER: [u8; 16] = [0xe1, 9, 0, 0, 0, 1, 23, 0, 0, 0, 19, 0, 0x7e, 1, 3, 1];
@@ -159,4 +160,39 @@ fn warlock_accept_pet_updates_precede_success_and_roster_follows() {
     );
     assert!(claims[1].take());
     assert!(!feed.snapshot(|_| true)[1].take());
+}
+
+#[test]
+fn warlock_accept_blood_boil_success_captures_target_without_replaying_start_sound() {
+    use d2_gs::d2gs::Position;
+    use d2_gs::monsters::ServerUnitId;
+
+    let mut world = ClientWorld::new("Ash");
+    let mut wire = Wire::new();
+    let assign = [0xac, 24, 0, 0, 0, 0xe6, 2, 111, 0, 122, 0, 128, 14, 1];
+    assert_eq!(receive(&mut wire, &mut world, &assign), None);
+    let spawn = world.monsters.get(ServerUnitId(24)).unwrap().spawn;
+
+    for cut in 0..BLOOD_BOIL.len() {
+        assert_eq!(d2r::frame_len(&BLOOD_BOIL[..cut]).unwrap(), None);
+    }
+    let boiled = receive(&mut wire, &mut world, &BLOOD_BOIL).unwrap();
+    assert_eq!(
+        (boiled.owner_id, boiled.skill_id, boiled.serial, boiled.target_id),
+        (8, 380, 2, 24)
+    );
+    assert_eq!(boiled.target_spawn, Some(spawn));
+    assert_eq!(boiled.target_position, Some(Position { x: 111, y: 122 }));
+    // Replaying the same serial is ignored.
+    assert_eq!(receive(&mut wire, &mut world, &BLOOD_BOIL), None);
+    assert_eq!(wire.publish_current().native.warlock_successes.len(), 1);
+
+    // Blood Boil does not set `stsuccessonly = 1`, so `at_send` plays `stsound` immediately and
+    // `WarlockStartSounds` must not replay it when the 0xE2 confirmation arrives.
+    let classes = b"Code\nama\nsor\nnec\npal\nbar\ndru\nass\nwar\n";
+    let skills = b"*Id\tskill\tcharclass\tstsound\tstsoundclass\tstsounddelay\tstsuccessonly\tpassive\n380\tBlood Boil\twar\tWarlock_Skill_Blood_Boil_Cast_01\t\t\t\t\n";
+    let mut rows = CastSounds::parse(skills, classes).unwrap();
+    assert_eq!(rows.at_send(Some(7), 380, None).play, ["Warlock_Skill_Blood_Boil_Cast_01"]);
+    let mut starts = WarlockStartSounds::default();
+    assert_eq!(starts.take_native_start_for_test(&mut rows, ALL_CAPABILITIES, boiled), None);
 }

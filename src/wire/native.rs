@@ -107,7 +107,7 @@ impl WarlockFeed {
     }
 
     fn accepts(&self, skill_id: u16, serial: u32) -> bool {
-        matches!(skill_id, 379 | 381 | 382) && serial > self.last_serial
+        matches!(skill_id, 379 | 380 | 381 | 382) && serial > self.last_serial
     }
 
     fn target(&self, monsters: &MonsterRegistry, target_id: u32) -> Option<(u32, Position)> {
@@ -852,13 +852,15 @@ mod tests {
     fn successes_are_once_per_session_across_owners_skills_and_refreshes() {
         let mut wire = Wire::new();
         assert!(!wire.warlock.accepts(379, 0));
-        for other in [378, 380, 383, u16::MAX] {
+        for other in [378, 383, u16::MAX] {
             assert!(!wire.warlock.accepts(other, 1));
         }
         let mut accepted = Vec::new();
         for (owner_id, skill_id, serial, fresh) in [
             (9, 379, 1, true),
             (9, 379, 1, false),
+            (8, 380, 2, true),
+            (8, 380, 2, false),
             (7, 381, 1, false),
             (7, 381, 4, true),
             (9, 382, 2, false),
