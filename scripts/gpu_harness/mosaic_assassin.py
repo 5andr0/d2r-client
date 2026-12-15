@@ -274,8 +274,8 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
     else:
         steps_path.write_text(build_mosaic_steps(), encoding="utf-8")
 
-    difficulty = args.difficulty or ("hell" if args.all_stacks else "nightmare")
-    monster_class = 9 if args.all_stacks else 5
+    difficulty = args.difficulty or "nightmare"
+    monster_class = 24 if args.all_stacks else 5
 
     server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir)
     client_proc: subprocess.Popen[bytes] | None = None
@@ -308,6 +308,8 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
         }
         if args.record:
             extra_env["D2R_CLIENT_RECORD_DIR"] = str(record_dir)
+            extra_env["D2R_RECORD_CODEC"] = "h264"
+            extra_env["D2R_CLIENT_HUD"] = "0"
             extra_env["D2R_CLOCK_START"] = "day,0.5"
         env = base_env(extra_env)
         with client_log_path.open("wb") as log_file:
@@ -329,7 +331,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                         server,
                         hero_name,
                         monster_class,
-                        ((2, 0), (0, 2), (-2, 0), (0, -2), (3, 2), (-3, 2)),
+                        ((3, 0), (0, 3), (-3, 0), (0, -3), (4, 2), (-4, 2)),
                         debug_events,
                     )
                 else:
@@ -341,7 +343,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                         server,
                         hero_name,
                         monster_class,
-                        ((2, 0), (-2, 0), (0, 2), (2, -2)),
+                        ((3, 0), (-3, 0), (0, 3), (3, -2)),
                         debug_events,
                     )
                 if _wait_log_marker(client_log_path, "mosaic.all_stacks_shot: shot", client_proc, timeout_s=45.0):
@@ -349,7 +351,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                         server,
                         hero_name,
                         monster_class,
-                        ((2, 1), (-2, 1), (1, -2), (-1, -2), (3, 0)),
+                        ((3, 1), (-3, 1), (1, -3), (-1, -3), (4, 0)),
                         debug_events,
                     )
                 if _wait_log_marker(client_log_path, "mosaic.after_talon_meteor: shot", client_proc, timeout_s=45.0):
@@ -357,7 +359,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                         server,
                         hero_name,
                         monster_class,
-                        ((2, 0), (0, 2), (-2, 0), (3, -1), (-3, 1)),
+                        ((3, 0), (0, 3), (-3, 0), (4, -1), (-4, 1)),
                         debug_events,
                     )
                 if _wait_log_marker(client_log_path, "mosaic.after_tail_lightning: shot", client_proc, timeout_s=45.0):
@@ -366,7 +368,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
                         server,
                         hero_name,
                         monster_class,
-                        ((2, 0), (6, 2), (7, 0), (6, -2), (5, 3), (8, 1)),
+                        ((3, 0), (7, 2), (8, 0), (7, -2), (6, 3), (9, 1)),
                         debug_events,
                     )
             else:
@@ -396,7 +398,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
     verdict["server_exit_code"] = server_rc
     verdict["frames"] = sorted(str(p) for p in frames_dir.glob("*.png"))
     if args.record:
-        verdict["recordings"] = sorted(str(p) for p in record_dir.glob("*.mp4"))
+        verdict["recordings"] = sorted(str(p) for p in record_dir.rglob("*.mp4"))
     if error_note:
         verdict["error"] = error_note
     verdict["passed"] = bool(verdict["passed"] and client_rc == 0 and error_note is None)

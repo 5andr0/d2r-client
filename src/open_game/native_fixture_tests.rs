@@ -219,21 +219,68 @@ fn mosaic_claw_record(body_loc: u32, seed: u32, tables: &TxtSaveTables) -> Recor
     Record { item, socketed }
 }
 
+fn equipped_armor_record(
+    code: [u8; 4],
+    body_loc: u32,
+    defense: i64,
+    durability: i64,
+    seed: u32,
+    stats: Vec<Stat>,
+    tables: &TxtSaveTables,
+) -> Record {
+    let model = Item {
+        flags: F_IDENTIFIED | F_JUSTSAVED,
+        format: 101,
+        mode: MODE_EQUIP,
+        ground: None,
+        body_loc,
+        x: body_loc,
+        y: 0,
+        page: 0,
+        code,
+        ear: None,
+        gold: None,
+        quest_diff: None,
+        name: None,
+        realm: None,
+        socketed: Vec::new(),
+        ext: Some(Extended {
+            n_socketed: 0,
+            seed,
+            ilvl: 85,
+            quality: Quality::Normal(NormalData::default()),
+            gfx: None,
+            auto_affix: None,
+            runeword: None,
+            defense: Some(defense),
+            max_dur: Some(durability),
+            cur_dur: Some(durability),
+            gold: None,
+            quantity: None,
+            sockets: None,
+            set_mask: None,
+            lists: vec![stats],
+        }),
+    };
+    let item = d2r_from_item(&model, &D2rItemData::default(), 0, d2r::SAVE_VERSION, tables).unwrap();
+    Record { item, socketed: Vec::new() }
+}
+
 fn build_mosaic_assassin(tables: &TxtSaveTables) -> Vec<u8> {
     let mut save = base_save("MosaicSin", ASSASSIN, 90, 0x6700_1001, [255, 280, 255, 280]);
     fill_stats(
         &mut save,
         [
-            150,
+            220,
             100,
             150,
-            250,
+            400,
             0,
             0,
-            3500 << 8,
-            3500 << 8,
-            1500 << 8,
-            1500 << 8,
+            5000 << 8,
+            5000 << 8,
+            2000 << 8,
+            2000 << 8,
             400 << 8,
             400 << 8,
             90,
@@ -258,6 +305,36 @@ fn build_mosaic_assassin(tables: &TxtSaveTables) -> Vec<u8> {
 
     save.items.player.items.push(mosaic_claw_record(4, 0x1020_3040, tables));
     save.items.player.items.push(mosaic_claw_record(5, 0x2030_4050, tables));
+    // Dusk Shroud (body_loc 3) + Myrmidon Greaves (body_loc 9) for real kick damage and Hell/NM survivability.
+    save.items.player.items.push(equipped_armor_record(
+        *b"uui ",
+        3,
+        460,
+        20,
+        0x2525_3535,
+        vec![
+            Stat { id: 7, param: 0, value: 400 },  // +400 Max Life
+            Stat { id: 36, param: 0, value: 30 },  // 30% Damage Reduced
+            Stat { id: 39, param: 0, value: 75 },  // +75% Fire Res
+            Stat { id: 41, param: 0, value: 75 },  // +75% Lightning Res
+            Stat { id: 43, param: 0, value: 75 },  // +75% Cold Res
+            Stat { id: 45, param: 0, value: 75 },  // +75% Poison Res
+            Stat { id: 60, param: 0, value: 15 },  // 15% Life Leech
+        ],
+        tables,
+    ));
+    save.items.player.items.push(equipped_armor_record(
+        *b"uhb ",
+        9,
+        140,
+        24,
+        0x2626_3636,
+        vec![
+            Stat { id: 96, param: 0, value: 30 },  // 30% Faster Run/Walk
+            Stat { id: 99, param: 0, value: 30 },  // 30% Faster Hit Recovery
+        ],
+        tables,
+    ));
     save.items.player.items.push(tome_record(*b"tbk ", 0, 0, 0x3040_5060, tables));
     save.items.player.items.push(tome_record(*b"ibk ", 1, 0, 0x4050_6070, tables));
     for slot in 0..4u32 {
