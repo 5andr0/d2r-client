@@ -32,7 +32,7 @@ use d2r_ui::bindings::game_keys::GameKeys;
 use d2r_ui::bindings::Input;
 use d2_gs::d2gs::Position;
 
-use crate::monster_view::{GameplayView, CLASSIC_HEIGHT};
+use crate::monster_view::GameplayView;
 use crate::presentation::Action;
 
 /// The Always Run state across games (module note).
@@ -132,17 +132,14 @@ fn bound_keys(keys: &GameKeys, id: u32) -> Vec<u16> {
 
 /// The cursor pixel's ground subtile under `view` (module note); `None` while the pan is unresolved.
 pub fn ground_subtile(view: &GameplayView, pixel: [f32; 2]) -> Option<[f32; 2]> {
-    let origin = view.origin()?;
-    let s = view.size[1] / CLASSIC_HEIGHT;
-    let c = [(pixel[0] - origin[0]) / s, (pixel[1] - origin[1]) / s];
-    // classic pixel = [16 (x - y), 8 (x + y)] (`monster_target::subtile_to_classic`)
-    let (diff, sum) = (c[0] / 16., c[1] / 8.);
-    Some([view.focus[0] + (sum + diff) / 2., view.focus[1] + (sum - diff) / 2.])
+    view.unproject_ground(pixel)
 }
 
 /// The gameplay camera at `focus` (subtiles) for an output of `size` pixels, no side-panel pan (as the world frame).
 pub fn view_at(focus: [f32; 2], size: [f32; 2]) -> Option<GameplayView> {
-    let mut v = GameplayView::new(Some(Position { x: 0, y: 0 }), size, crate::monster_view::ViewPan::Closed)?;
+    let mut v = GameplayView::new(Some(Position { x: 0, y: 0 }), size, crate::monster_view::ViewPan::Closed)?
+        .with_zoom(crate::ui::live::camera_zoom_scale())
+        .with_perspective(crate::ui::live::camera_perspective_on());
     v.focus = focus;
     Some(v)
 }

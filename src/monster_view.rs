@@ -716,6 +716,16 @@ pub const CLASSIC_HEIGHT: f32 = 600.;
 pub const FOCUS_ABOVE_CENTRE_CLASSIC: f32 = 8.;
 /// Screen rise per HD unit of height at a fixed 30 degree pitch.
 pub const COS_PITCH: f32 = 0.866_025_4;
+/// Depth shift per HD unit of height at a fixed 30 degree pitch (`sin 30 deg`).
+const SIN_PITCH: f32 = 0.5;
+/// View-depth change per vertical HD unit along the ground plane (`cot 30 deg = sqrt(3)`).
+const COT_PITCH: f32 = 1.732_050_8;
+/// Original mode-1 camera eye distance from focus in HD units (`d2r_render_core::map_viewer::ORIGINAL_MODE1_DISTANCE`).
+const PERSPECTIVE_DISTANCE_HD: f32 = 885.108_5;
+/// Original perspective vertical scale (`1 / tan(vfov/2) = 1 / 0.03`).
+const PERSPECTIVE_P11: f32 = 33.333_336;
+/// Original projection near plane in HD units.
+const PERSPECTIVE_NEAR_HD: f32 = 10.;
 /// A +x subtile step projects to 16 classic pixels horizontally. Its screen-right component
 /// in HD units is `HD_UNITS_PER_SUBTILE` divided by the square root of two.
 pub const HD_PER_CLASSIC_PIXEL: f32 = HD_UNITS_PER_SUBTILE * std::f32::consts::FRAC_1_SQRT_2 / 16.;
@@ -734,17 +744,21 @@ pub enum ViewPan {
 }
 
 impl ViewPan {
-    /// Horizontal pan in output pixels for an output `h` rows high: -h / 3 for state 1 (camera
-    /// `panel_shift_pixels`: -360 at 1920 x 1080). `None` when unresolved.
-    pub fn pixels(self, h: f32) -> Option<f32> {
+    /// Horizontal pan in classic pixels (`-200` for state 1, `+200` for state 2). `None` when unresolved.
+    pub fn classic(self) -> Option<f32> {
         let q = (CLASSIC_WIDTH as i32 / 4) as f32; // Truncate the panel shift toward zero.
-        let classic = match self {
+        Some(match self {
             ViewPan::Closed => 0.,
             ViewPan::State1 => -q,
             ViewPan::State2 => q,
             ViewPan::Unresolved => return None,
-        };
-        Some(classic * h / CLASSIC_HEIGHT)
+        })
+    }
+
+    /// Horizontal pan in output pixels for an output `h` rows high: -h / 3 for state 1 (camera
+    /// `panel_shift_pixels`: -360 at 1920 x 1080). `None` when unresolved.
+    pub fn pixels(self, h: f32) -> Option<f32> {
+        Some(self.classic()? * h / CLASSIC_HEIGHT)
     }
 }
 
@@ -758,6 +772,8 @@ pub struct GameplayView {
     pub pan: ViewPan,
     /// Live camera zoom scale (`1.0`..=`2.25`) so portal/object projection stays pixel-accurate while zoomed.
     pub zoom: f32,
+    /// Whether the retail `Perspective` option is active (reversed-infinite perspective instead of orthographic).
+    pub perspective: bool,
 }
 
 impl GameplayView {
@@ -765,11 +781,22 @@ impl GameplayView {
     /// output.
     pub fn new(position: Option<Position>, size: [f32; 2], pan: ViewPan) -> Option<Self> {
         let p = position?;
-        (size[0] > 0. && size[1] > 0.).then_some(Self { focus: [f32::from(p.x), f32::from(p.y)], size, pan, zoom: 1.0 })
+        (size[0] > 0. && size[1] > 0.).then_some(Self {
+            focus: [f32::from(p.x), f32::from(p.y)],
+            size,
+            pan,
+            zoom: 1.0,
+            perspective: false,
+        })
     }
 
     pub fn with_zoom(mut self, zoom: f32) -> Self {
         self.zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        self
+    }
+
+    pub fn with_perspective(mut self, perspective: bool) -> Self {
+        self.perspective = perspective;
         self
     }
 
@@ -780,18 +807,66 @@ impl GameplayView {
 
     /// Screen pixel (x right, y down) of the focus point.
     pub fn origin(&self) -> Option<[f32; 2]> {
+        if self.perspective {
+            return self.project(self.focus, 0.);
+        }
         let pan = self.pan.pixels(self.size[1])?;
         Some([self.size[0] / 2. + pan, self.size[1] / 2. - FOCUS_ABOVE_CENTRE_CLASSIC * self.scale()])
     }
 
     /// Screen pixel of `subtile`, `up` HD units above the focus plane. Pass 0: the client has no terrain height.
-    /// `None` while the side-panel pan is unresolved.
+    /// `None` while the side-panel pan is unresolved or behind the perspective near plane.
     pub fn project(&self, subtile: [f32; 2], up: f32) -> Option<[f32; 2]> {
-        let origin = self.origin()?;
         let c = subtile_to_classic([subtile[0] - self.focus[0], subtile[1] - self.focus[1]]);
+        if self.perspective {
+            let pan_classic = self.pan.classic()?;
+            let dy_hd = c[1] * HD_PER_CLASSIC_PIXEL;
+            let x_v = (c[0] + pan_classic / self.zoom) * HD_PER_CLASSIC_PIXEL;
+            let y_v = FOCUS_ABOVE_CENTRE_CLASSIC * HD_PER_CLASSIC_PIXEL - dy_hd + COS_PITCH * up;
+            let z_v = PERSPECTIVE_DISTANCE_HD - dy_hd * COT_PITCH - SIN_PITCH * up;
+            if z_v <= PERSPECTIVE_NEAR_HD {
+                return None;
+            }
+            let p11 = PERSPECTIVE_P11 * self.zoom;
+            let p00 = p11 * (self.size[1] / self.size[0]);
+            let x_ndc = x_v * p00 / z_v;
+            let y_ndc = y_v * p11 / z_v;
+            return Some([self.size[0] * 0.5 * (1. + x_ndc), self.size[1] * 0.5 * (1. - y_ndc)]);
+        }
+        let origin = self.origin()?;
         let rise = COS_PITCH * up / HD_PER_CLASSIC_PIXEL;
         let s = self.scale();
         Some([origin[0] + c[0] * s, origin[1] + (c[1] - rise) * s])
+    }
+
+    /// Inverse of [`Self::project`] on the focus ground plane (`up = 0`), supporting both orthographic and
+    /// `Perspective` projections at any zoom and aspect ratio.
+    pub fn unproject_ground(&self, pixel: [f32; 2]) -> Option<[f32; 2]> {
+        let (cx, cy) = if self.perspective {
+            let pan_classic = self.pan.classic()?;
+            let x_ndc = 2. * pixel[0] / self.size[0] - 1.;
+            let y_ndc = 1. - 2. * pixel[1] / self.size[1];
+            let p11 = PERSPECTIVE_P11 * self.zoom;
+            let p00 = p11 * (self.size[1] / self.size[0]);
+            let denom = p11 - y_ndc * COT_PITCH;
+            if denom.abs() < 1e-6 {
+                return None;
+            }
+            let dy_hd = (p11 * FOCUS_ABOVE_CENTRE_CLASSIC * HD_PER_CLASSIC_PIXEL - y_ndc * PERSPECTIVE_DISTANCE_HD) / denom;
+            let z_v = PERSPECTIVE_DISTANCE_HD - dy_hd * COT_PITCH;
+            if z_v <= PERSPECTIVE_NEAR_HD {
+                return None;
+            }
+            let x_v = x_ndc * z_v / p00;
+            (x_v / HD_PER_CLASSIC_PIXEL - pan_classic / self.zoom, dy_hd / HD_PER_CLASSIC_PIXEL)
+        } else {
+            let origin = self.origin()?;
+            let s = self.scale();
+            ((pixel[0] - origin[0]) / s, (pixel[1] - origin[1]) / s)
+        };
+        // subtile_to_classic: [16 (x - y), 8 (x + y)]
+        let (dx, dy) = ((cx / 16. + cy / 8.) / 2., (cy / 8. - cx / 16.) / 2.);
+        Some([self.focus[0] + dx, self.focus[1] + dy])
     }
 }
 
@@ -1493,6 +1568,44 @@ mod tests {
         assert!(close(ViewPan::State2.pixels(2160.).unwrap(), 720.));
         assert_eq!(ViewPan::Unresolved.pixels(1080.), None);
         assert_eq!(GameplayView::new(None, [1920., 1080.], ViewPan::Closed), None);
+    }
+
+    #[test]
+    fn perspective_projection_and_unproject_cover_off_on_regular_and_zoomed() {
+        let focus = Position { x: 5000, y: 5000 };
+        let base = GameplayView::new(Some(focus), [1920., 1080.], ViewPan::Closed).unwrap();
+        let ortho_reg = base.with_perspective(false).with_zoom(1.0);
+        let ortho_zoom = base.with_perspective(false).with_zoom(2.25);
+        let persp_reg = base.with_perspective(true).with_zoom(1.0);
+        let persp_zoom = base.with_perspective(true).with_zoom(2.25);
+
+        // Round-trip ground project -> unproject across all 4 combinations and side-panel pan.
+        for view in [ortho_reg, ortho_zoom, persp_reg, persp_zoom, GameplayView { pan: ViewPan::State1, ..persp_reg }] {
+            for target in [[5000., 5000.], [4988., 4985.], [5012., 5009.], [4992., 5008.]] {
+                let px = view.project(target, 0.).unwrap();
+                let back = view.unproject_ground(px).unwrap();
+                assert!((back[0] - target[0]).abs() < 1e-3 && (back[1] - target[1]).abs() < 1e-3, "view={view:?} target={target:?} back={back:?}");
+            }
+        }
+
+        // Retail Perspective ON foreshortening vs Orthographic OFF (regular and zoomed):
+        // Far ground (negative dx+dy, top-left of screen) moves inward (+x) and downward (+y).
+        let far_left = [4982., 4988.];
+        let fo = ortho_reg.project(far_left, 0.).unwrap();
+        let fp = persp_reg.project(far_left, 0.).unwrap();
+        assert!(fp[0] > fo[0] && fp[1] > fo[1], "regular far-left: ortho={fo:?} persp={fp:?}");
+
+        // Near ground (positive dx+dy, bottom-left of screen) moves outward (-x) and downward (+y).
+        let near_left = [5005., 5015.];
+        let no = ortho_reg.project(near_left, 0.).unwrap();
+        let np = persp_reg.project(near_left, 0.).unwrap();
+        assert!(np[0] < no[0] && np[1] > no[1], "regular near-left: ortho={no:?} persp={np:?}");
+
+        // Zoomed (2.25x) preserves the same perspective shift direction with scaled screen offset.
+        let far_zoom = [4993., 4996.];
+        let fzo = ortho_zoom.project(far_zoom, 0.).unwrap();
+        let fzp = persp_zoom.project(far_zoom, 0.).unwrap();
+        assert!(fzp[0] > fzo[0] && fzp[1] > fzo[1], "zoomed far-left: ortho={fzo:?} persp={fzp:?}");
     }
 
     /// An explicit `0x15` reassign followed in the same batch by a `0x68`

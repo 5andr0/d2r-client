@@ -290,12 +290,7 @@ pub struct Window {
 
 /// The ground subtile under `cursor` (output pixels): the inverse of `GameplayView::project` at height 0.
 pub fn ground_subtile(view: &GameplayView, cursor: [f32; 2]) -> Option<[f32; 2]> {
-    let origin = view.origin()?;
-    let s = view.scale();
-    let (cx, cy) = ((cursor[0] - origin[0]) / s, (cursor[1] - origin[1]) / s);
-    // subtile_to_classic: [16 (x - y), 8 (x + y)]
-    let (dx, dy) = ((cx / 16. + cy / 8.) / 2., (cy / 8. - cx / 16.) / 2.);
-    Some([view.focus[0] + dx, view.focus[1] + dy])
+    view.unproject_ground(cursor)
 }
 
 /// [`ground_subtile`] rounded to the wire's u16 subtiles (`None` outside the u16 range).

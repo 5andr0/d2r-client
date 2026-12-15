@@ -67,6 +67,14 @@ pub struct PlayerHud {
     /// items: the confirmed stamina potion state (`ResistanceFeed::stamina_potion`), set when the snapshot
     /// is built: the HUD's blue stamina bar.
     pub stamina_potion: bool,
+    /// Server-confirmed projected target life percentage (`0..=100`) from `0x18` while a healing potion is active.
+    pub potion_life_pct: Option<u8>,
+    /// Server-confirmed projected target mana percentage (`0..=100`) from `0x18` while a mana potion is active.
+    pub potion_mana_pct: Option<u8>,
+    /// Provisional target life points from confirmed local potion consumption before the next `0x18` reconciles.
+    pub potion_life_target: Option<u32>,
+    /// Provisional target mana points from confirmed local potion consumption before the next `0x18` reconciles.
+    pub potion_mana_target: Option<u32>,
     pub left_skill: Option<u16>,
     pub right_skill: Option<u16>,
     /// The item GUID paired with each confirmed hand by the server's 0x23; None for an own skill.
@@ -77,6 +85,13 @@ pub struct PlayerHud {
 impl PlayerHud {
     fn clear_hands(&mut self) {
         self.set_hands([None; 2]);
+    }
+
+    fn clear_potion_previews(&mut self) {
+        self.potion_life_pct = None;
+        self.potion_mana_pct = None;
+        self.potion_life_target = None;
+        self.potion_mana_target = None;
     }
 
     fn hands(&self) -> [Option<ConfirmedHand>; 2] {
@@ -122,6 +137,45 @@ pub enum SessionMode {
     /// for the client's game type checks; the classic single player game runs its own local server and has no realm
     /// ticket. D2R parity is a HYPOTHESIS.
     RealmGame,
+}
+
+/// `states.txt` row IDs for active healing and mana potion regeneration effects (1.14d).
+const STATE_HEALTHPOT: u8 = 100;
+const STATE_MANAPOT: u8 = 106;
+
+enum ConsumedPotion {
+    Health(u32),
+    Mana(u32),
+    Rejuvenation,
+}
+
+/// Base restoration points from installed `misc.txt` (`spelldesccalc`) scaled by installed
+/// `charstats.txt` `HealthPotionPercent` / `ManaPotionPercent` for the character class.
+fn consumed_potion_estimate(code: &str, class: Option<u8>) -> Option<ConsumedPotion> {
+    let scale_life = |base: u32| match class {
+        Some(0 | 3 | 6 | 7) => base + (base >> 1),
+        Some(4) => base * 2,
+        _ => base,
+    };
+    let scale_mana = |base: u32| match class {
+        Some(1 | 2 | 5 | 7) => base * 2,
+        Some(0 | 3 | 6) => base + (base >> 1),
+        _ => base,
+    };
+    match code {
+        "hp1" => Some(ConsumedPotion::Health(scale_life(30))),
+        "hp2" => Some(ConsumedPotion::Health(scale_life(60))),
+        "hp3" => Some(ConsumedPotion::Health(scale_life(100))),
+        "hp4" => Some(ConsumedPotion::Health(scale_life(180))),
+        "hp5" => Some(ConsumedPotion::Health(scale_life(320))),
+        "mp1" => Some(ConsumedPotion::Mana(scale_mana(20))),
+        "mp2" => Some(ConsumedPotion::Mana(scale_mana(40))),
+        "mp3" => Some(ConsumedPotion::Mana(scale_mana(80))),
+        "mp4" => Some(ConsumedPotion::Mana(scale_mana(150))),
+        "mp5" => Some(ConsumedPotion::Mana(scale_mana(250))),
+        "rvs" | "rvl" => Some(ConsumedPotion::Rejuvenation),
+        _ => None,
+    }
 }
 
 /// 0x18 has no unit id. Its receiver uses the local player of the current world.
@@ -909,6 +963,64 @@ impl ClientWorld {
         self.hud.mana = Some(mana.into());
         self.hud.stamina = Some(stamina.into());
         self.hud.stamina_q8[0] = Some(u32::from(stamina) << 8);
+        if life == 0 {
+            self.hud.potion_life_pct = None;
+            self.hud.potion_life_target = None;
+        } else if self.hud.potion_life_target.is_some_and(|t| u32::from(life) >= t) {
+            self.hud.potion_life_target = None;
+        }
+        if self.hud.potion_mana_target.is_some_and(|t| u32::from(mana) >= t) {
+            self.hud.potion_mana_target = None;
+        }
+    }
+
+    fn observe_consumed_potion(&mut self, packet: &d2_items::items::ItemPacket) {
+        use d2_items::items::{ItemAction, ItemBase, ItemFlags, ItemMode};
+        let is_belt_consume = packet.action == ItemAction::RemoveFromBelt && packet.item.mode == Some(ItemMode::InBelt);
+        let is_bag_consume = packet.action == ItemAction::RemoveFromContainer && packet.item.mode == Some(ItemMode::Stored);
+        if !(is_belt_consume || is_bag_consume) {
+            return;
+        }
+        if !packet.item.flags.is_some_and(|f| f.has(ItemFlags::REMOVED_FROM_CONTAINER)) {
+            return;
+        }
+        let owned_local = packet.owner.as_ref().is_some_and(|o| o.unit_type == 0 && Some(o.unit_id) == self.player_id)
+            || self.items.get(packet.item_id).is_some_and(|i| self.items.is_local(i));
+        if !owned_local {
+            return;
+        }
+        let code_str = packet.item.base.as_ref().and_then(|b| match b {
+            ItemBase::Code(c) => c.as_str(),
+            ItemBase::Ear { .. } => None,
+        }).or_else(|| self.items.get(packet.item_id).and_then(|i| i.code.as_ref().map(|c| c.as_str())));
+        let Some(code_str) = code_str else { return };
+        let Some(consumed) = consumed_potion_estimate(code_str, self.hud.class) else { return };
+        match consumed {
+            ConsumedPotion::Health(pts) => {
+                let Some(cur) = self.hud.life.filter(|&v| v > 0) else { return };
+                let existing = self.hud.potion_life_target.or_else(|| {
+                    let pct = self.hud.potion_life_pct.filter(|&p| p > 0)?;
+                    let m = self.hud.max_life?;
+                    Some((u64::from(m) * u64::from(pct) / 100) as u32)
+                });
+                let base = existing.unwrap_or(cur).max(cur);
+                self.hud.potion_life_target = Some(base.saturating_add(pts));
+            }
+            ConsumedPotion::Mana(pts) => {
+                let Some(cur) = self.hud.mana else { return };
+                let existing = self.hud.potion_mana_target.or_else(|| {
+                    let pct = self.hud.potion_mana_pct.filter(|&p| p > 0)?;
+                    let m = self.hud.max_mana?;
+                    Some((u64::from(m) * u64::from(pct) / 100) as u32)
+                });
+                let base = existing.unwrap_or(cur).max(cur);
+                self.hud.potion_mana_target = Some(base.saturating_add(pts));
+            }
+            ConsumedPotion::Rejuvenation => {
+                self.hud.potion_life_target = None;
+                self.hud.potion_mana_target = None;
+            }
+        }
     }
 
     pub fn apply(&mut self, event: &WorldEvent) {
@@ -952,6 +1064,7 @@ impl ClientWorld {
                 {
                     self.skills.mark_bonus_stale();
                 }
+                self.observe_consumed_potion(packet);
                 self.items.apply(packet);
             }
             WorldEvent::Ui(d2_gs::ui_commands::ServerUiPacket::WeaponSwitch) => {
@@ -1055,6 +1168,7 @@ impl ClientWorld {
             WorldEvent::UnloadComplete => {
                 self.resistance.tiger_unload();
                 self.vitals18 = None;
+                self.hud.clear_potion_previews();
                 self.position = None;
                 self.area.reset();
                 self.stash_object.reset_act();
@@ -1067,6 +1181,7 @@ impl ClientWorld {
             }
             WorldEvent::ActLoaded { act, area, .. } => {
                 self.vitals18 = None;
+                self.hud.clear_potion_previews();
                 self.position = None;
                 if self.monsters.act().is_some() {
                     self.pets.retire_aim_assignments();
@@ -1079,7 +1194,25 @@ impl ClientWorld {
                 self.items.reset_ground();
                 self.resistance.act_loaded();
             }
-            WorldEvent::UnitState(message) => self.resistance.on_state_message(message),
+            WorldEvent::UnitState(message) => {
+                self.resistance.on_state_message(message);
+                if message.len() >= 7 && message[0] == 0xA9 && message[1] == 0 {
+                    let unit_id = u32::from_le_bytes([message[2], message[3], message[4], message[5]]);
+                    if self.player_id == Some(unit_id) {
+                        match message[6] {
+                            STATE_HEALTHPOT => {
+                                self.hud.potion_life_pct = None;
+                                self.hud.potion_life_target = None;
+                            }
+                            STATE_MANAPOT => {
+                                self.hud.potion_mana_pct = None;
+                                self.hud.potion_mana_target = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             WorldEvent::PlayerAssigned { id, name, class, position } => {
                 let end = name
                     .iter()
@@ -1096,6 +1229,7 @@ impl ClientWorld {
                     }
                     if self.player_id != Some(*id) || self.hud.class != Some(*class) {
                         self.vitals18 = None;
+                        self.hud.clear_potion_previews();
                         let previous = self.hud.skill_owner;
                         if previous.is_some() {
                             self.hud.life = None;
@@ -1156,7 +1290,13 @@ impl ClientWorld {
             }
             WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::VitalsPrediction(_)) => {
                 if let Some(v) = placed_vitals18(event, self.player_id, self.position) {
+                    let potion_life = (v.life > 0 && v.potion_life > 0).then_some(v.potion_life.min(100));
+                    let potion_mana = (v.potion_mana > 0).then_some(v.potion_mana.min(100));
                     self.apply_vitals(v.life, v.mana, v.stamina, d2_gs::d2gs::Position { x: v.x, y: v.y });
+                    self.hud.potion_life_pct = potion_life;
+                    self.hud.potion_mana_pct = potion_mana;
+                    self.hud.potion_life_target = None;
+                    self.hud.potion_mana_target = None;
                     self.vitals18 = Some(v.clone());
                 }
             }
@@ -1204,6 +1344,10 @@ impl ClientWorld {
                     _ => return,
                 };
                 *field = Some(raw >> 8);
+                if *id == 6 && (raw >> 8) == 0 {
+                    self.hud.potion_life_pct = None;
+                    self.hud.potion_life_target = None;
+                }
             }
             WorldEvent::SkillSelected {
                 unit_type: 0,

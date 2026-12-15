@@ -76,7 +76,7 @@ pub const START_EXPORTS: &[&str] = &[
 
 /// The rows the world host applies while the client runs ([`super::live`]; d2r-render, feature `world`).
 pub const WORLD_LIVE: &[&str] = &[
-    "video.vfx_lighting_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd", "video.framerate_cap", "vram",
+    "video.vfx_lighting_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd", "video.framerate_cap", "video.perspective", "vram",
     "gameplay.color_blind_mode", "gameplay.color_blind_strength", "gameplay.camera_shake",
 ];
 

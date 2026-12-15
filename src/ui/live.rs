@@ -11,6 +11,7 @@
 //!     `display_calibration`; the world host's display writes both on its next frame
 //!     (`MapDisplay::sync_sharpening`, clientui HOOK in `world_host/scene.rs`);
 //!   - Framerate Cap -> `framecap::viewer::set` (the original pacer, [`after_present`]);
+//!   - Perspective -> `camera::set_perspective_option` (orthographic when off, reversed-infinite perspective when on);
 //!   - Camera Shake -> `camera::shake::set_option` (read at the next shake start).
 //! - **Window rows** ([`Live::window_rows`], every frame before the swap image is acquired):
 //!   - Vertical Sync -> the surface's present mode (`AutoVsync` / `AutoNoVsync`), reconciled on the current surface;
@@ -75,8 +76,8 @@ pub struct Live {
 }
 
 /// Store rows ([`Live::store_rows`]): Shadow Quality, VFX Lighting Quality, Sharpening, Brightness, Color Blind Mode,
-/// Color Blind Strength, Framerate Cap, Camera Shake.
-const ROWS: usize = 8;
+/// Color Blind Strength, Framerate Cap, Perspective, Camera Shake.
+const ROWS: usize = 9;
 
 /// One store row: its store value, its owner's value, the owner's setter, and the store write for an owner change.
 #[cfg(feature = "world")]
@@ -91,7 +92,7 @@ struct Row {
 
 #[cfg(feature = "world")]
 fn rows() -> [Row; ROWS] {
-    use d2r_render::{camera::shake, display_calibration as cal, framecap, map_display, map_lights, map_shadows};
+    use d2r_render::{camera::{self, shake}, display_calibration as cal, framecap, map_display, map_lights, map_shadows};
     use store::{gameplay, video};
     [
         Row {
@@ -173,6 +174,16 @@ fn rows() -> [Row; ROWS] {
             },
             live: || framecap::viewer::value() as i64,
             set: |v| framecap::viewer::set(v as i32),
+        },
+        Row {
+            label: "Perspective",
+            env: "D2R_PERSPECTIVE",
+            read: |s| s.get_bool(video::ids::PERSPECTIVE) as i64,
+            write: |s, v| {
+                s.set(video::ids::PERSPECTIVE, (v != 0).into());
+            },
+            live: || camera::perspective_option() as i64,
+            set: |v| camera::set_perspective_option(v != 0),
         },
         Row {
             label: "Camera Shake",
@@ -406,6 +417,17 @@ pub fn camera_zoom_scale() -> f32 {
     1.0
 }
 
+/// Whether the live HD camera currently uses retail `Perspective` projection (`video.perspective`).
+pub fn camera_perspective_on() -> bool {
+    #[cfg(feature = "world")]
+    {
+        if enabled() {
+            return d2r_render::camera::perspective_option();
+        }
+    }
+    false
+}
+
 /// Reset live camera zoom cleanly to `1.0x` on Save & Exit / rejoin.
 pub fn reset_zoom() {
     #[cfg(feature = "world")]
@@ -503,5 +525,28 @@ mod tests {
         options.set(id, true.into());
         let keep_override = (Immediate, false, Some(false));
         check("override across a store edit", &options, Immediate, true, keep_override);
+    }
+
+    #[test]
+    fn perspective_option_syncs_live_and_persists_in_store() {
+        use super::{step, Step};
+
+        let id = store::video::ids::PERSPECTIVE;
+        let mut options = store::Store::memory();
+        assert!(!options.get_bool(id), "Perspective defaults off");
+
+        // Initial stored value applies when not overridden by env.
+        options.set(id, true.into());
+        assert_eq!(step(None, 1, 0, false), Step::Set(1));
+        assert_eq!(step(None, 1, 0, true), Step::Keep, "env start wins until user toggles");
+
+        // Toggling in the store updates live camera; discarding reverts back.
+        let snap = options.snapshot();
+        assert_eq!(step(Some((1, 1)), 0, 1, false), Step::Set(0));
+        assert_eq!(step(Some((0, 0)), 1, 0, false), Step::Set(1));
+        options.set(id, false.into());
+        assert!(!options.get_bool(id));
+        options.restore(&snap);
+        assert!(options.get_bool(id));
     }
 }

@@ -212,7 +212,7 @@ impl PointerSnapshot {
     /// before the player is placed.
     pub fn view(&self, size: [f32; 2], pan: ViewPan) -> Option<GameplayView> {
         GameplayView::new(self.player, size, pan)
-            .map(|v| v.with_zoom(crate::ui::live::camera_zoom_scale()))
+            .map(|v| v.with_zoom(crate::ui::live::camera_zoom_scale()).with_perspective(crate::ui::live::camera_perspective_on()))
     }
 }
 

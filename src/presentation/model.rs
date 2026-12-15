@@ -336,13 +336,37 @@ pub fn local_player_poisoned(snapshot: &Snapshot) -> bool {
     player_poisoned(snapshot)
 }
 
+/// Pending target fill fraction (`0..=1`) for an orb while a healing or mana potion is active.
+/// Uses the provisional consumption target until the server's next `0x18` (`potion_life`/`potion_mana`)
+/// reconciles it, and hides once current fill catches up (or on death for life).
+fn pending_orb_fill(pct: Option<u8>, target_pts: Option<u32>, res: Resource, require_alive: bool) -> Option<f32> {
+    let cur = res.current?;
+    let max = res.maximum?.get();
+    if require_alive && cur == 0 {
+        return None;
+    }
+    let cur_frac = (cur as f32 / max as f32).clamp(0., 1.);
+    let target_frac = if let Some(pts) = target_pts {
+        (pts as f32 / max as f32).clamp(0., 1.)
+    } else if let Some(p) = pct.filter(|&p| p > 0) {
+        (f32::from(p.min(100)) / 100.).clamp(0., 1.)
+    } else {
+        return None;
+    };
+    (target_frac > cur_frac + 1e-4).then_some(target_frac)
+}
+
 pub fn lower_hud<'a>(snapshot: &Snapshot, tables: &'a Tables, belt: &BeltParts<'a>, belt_keys: &'a [Option<String>; 4], panels: OpenPanels) -> LowerHud<'a> {
     let hud = &snapshot.hud;
     let sheet = CharacterSheet { experience: experience(snapshot), level_bounds: level_bounds(snapshot, tables), max_level: at_max_level(snapshot, tables), ..Default::default() };
+    let life = resource(hud.life, snapshot.vital_maxima[0].or(hud.max_life));
+    let mana = resource(hud.mana, snapshot.vital_maxima[1].or(hud.max_mana));
     LowerHud {
-        life: resource(hud.life, snapshot.vital_maxima[0].or(hud.max_life)),
+        life,
         poisoned: player_poisoned(snapshot),
-        mana: resource(hud.mana, snapshot.vital_maxima[1].or(hud.max_mana)),
+        mana,
+        life_preview: pending_orb_fill(hud.potion_life_pct, hud.potion_life_target, life, true),
+        mana_preview: pending_orb_fill(hud.potion_mana_pct, hud.potion_mana_target, mana, false),
         stamina: resource(hud.stamina, snapshot.vital_maxima[2].or(hud.max_stamina)),
         stamina_fill: resource(hud.stamina_q8[0], snapshot.vital_max_stamina_q8.or(hud.stamina_q8[1])).fraction(),
         stamina_potion: hud.stamina_potion, // items
@@ -1369,6 +1393,104 @@ mod tests {
         wire3.unit_states.push(((0, 42), vec![10]));
         s.wire = Some(Arc::new(wire3));
         assert!(!lower_hud(&s, &tables, &belt, &keys, OpenPanels::default()).poisoned);
+    }
+
+    #[test]
+    fn potion_pending_fill_stacks_reconciles_with_vitals18_and_clears_on_expiry_or_death() {
+        use crate::world::ClientWorld;
+        use d2_gs::d2gs::{Position, WorldEvent};
+        use d2_gs::d2gs_messages::{s2c, ServerMessage};
+        use d2_items::items::{BodyLoc, ItemAction, ItemBase, ItemBits, ItemCode, ItemFlags, ItemLocation, ItemMode, ItemOwner, ItemPacket};
+
+        let tables = sample();
+        let belt = BeltParts::new(None, &tables);
+        let keys = Default::default();
+        let pos = Position { x: 5100, y: 5100 };
+
+        // Sorceress (class 1): HealthPotionPercent = 100%, ManaPotionPercent = 200%.
+        let mut world = ClientWorld::new("Aria");
+        world.apply(&WorldEvent::PlayerAssigned { id: 7, class: 1, name: b"Aria".to_vec(), position: pos });
+        world.apply(&WorldEvent::Attribute { id: 7, raw: 1000 << 8 }); // max_life = 1000
+        world.apply(&WorldEvent::Attribute { id: 9, raw: 500 << 8 });  // max_mana = 500
+        world.apply(&WorldEvent::Vitals { life: 200, mana: 0, stamina: 100, position: pos });
+
+        let hud_of = |w: &ClientWorld| {
+            let s = Snapshot { hud: w.hud.clone(), ..Default::default() };
+            lower_hud(&s, &tables, &belt, &keys, OpenPanels::default())
+        };
+        assert_eq!((hud_of(&world).life_preview, hud_of(&world).mana_preview), (None, None));
+
+        let belt_drink = |id: u32, code: [u8; 4]| {
+            WorldEvent::Item(ItemPacket {
+                opcode: d2_items::items::ITEM_OWNED,
+                action: ItemAction::RemoveFromBelt,
+                length: 0,
+                component: 0,
+                item_id: id,
+                owner: Some(ItemOwner { unit_type: 0, unit_id: 7 }),
+                item: ItemBits {
+                    flags: Some(ItemFlags(ItemFlags::REMOVED_FROM_CONTAINER)),
+                    mode: Some(ItemMode::InBelt),
+                    location: Some(ItemLocation::Stored { body_loc: BodyLoc::None, x: 0, y: 0, page: None }),
+                    base: Some(ItemBase::Code(ItemCode(code))),
+                    ..Default::default()
+                },
+            })
+        };
+
+        // 1st Super Healing Potion (hp5 = 320 * 100% = 320): 200 -> 520 / 1000 = 0.52.
+        world.apply(&belt_drink(101, *b"hp5 "));
+        let h1 = hud_of(&world);
+        assert!(h1.life_preview.is_some_and(|p| (p - 0.52).abs() < 1e-4), "{:?}", h1.life_preview);
+
+        // 2nd Super Healing Potion stacks: 520 -> 840 / 1000 = 0.84.
+        world.apply(&belt_drink(102, *b"hp5 "));
+        let h2 = hud_of(&world);
+        assert!(h2.life_preview.is_some_and(|p| (p - 0.84).abs() < 1e-4), "{:?}", h2.life_preview);
+
+        // Mana potion at 0 mana (mp4 = 150 * 200% = 300): 0 -> 300 / 500 = 0.60.
+        world.apply(&belt_drink(103, *b"mp4 "));
+        let h3 = hud_of(&world);
+        assert!(h3.mana_preview.is_some_and(|p| (p - 0.60).abs() < 1e-4), "{:?}", h3.mana_preview);
+
+        // Authoritative 0x18 reconciles provisional estimates (e.g. Vitality crit raised life cap to 90%).
+        let v18 = |life, mana, potion_life, potion_mana| {
+            WorldEvent::Message(ServerMessage::VitalsPrediction(s2c::VitalsPrediction {
+                life,
+                mana,
+                stamina: 100,
+                potion_life,
+                potion_mana,
+                x: pos.x,
+                y: pos.y,
+                offset_x: 0,
+                offset_y: 0,
+                padding: 0,
+            }))
+        };
+        world.apply(&v18(250, 50, 90, 70));
+        let h4 = hud_of(&world);
+        assert!(h4.life_preview.is_some_and(|p| (p - 0.90).abs() < 1e-4));
+        assert!(h4.mana_preview.is_some_and(|p| (p - 0.70).abs() < 1e-4));
+
+        // 0x95 ticks life/mana up while preserving the 0x18 target band; once solid catches up, preview hides.
+        world.apply(&WorldEvent::Vitals { life: 600, mana: 350, stamina: 100, position: pos });
+        let h5 = hud_of(&world);
+        assert!(h5.life_preview.is_some_and(|p| (p - 0.90).abs() < 1e-4));
+        assert_eq!(h5.mana_preview, None, "mana caught up to 70%");
+
+        // 0xA9 StateClear for healthpot (100) clears life preview immediately.
+        let mut clear_hp = vec![0xA9, 0];
+        clear_hp.extend_from_slice(&7u32.to_le_bytes());
+        clear_hp.push(100);
+        world.apply(&WorldEvent::UnitState(clear_hp));
+        assert_eq!(hud_of(&world).life_preview, None);
+
+        // Death (life == 0) clears active life preview.
+        world.apply(&v18(300, 100, 80, 50));
+        assert!(hud_of(&world).life_preview.is_some());
+        world.apply(&WorldEvent::Vitals { life: 0, mana: 100, stamina: 100, position: pos });
+        assert_eq!(hud_of(&world).life_preview, None);
     }
 
     /// The two HUD bars from the 1.14d server's own message writers (`d2gs_send`) through the client decoder, with
