@@ -1,5 +1,9 @@
 //! Bundled Tier 3 showcase client mod: **Ragdoll & World Physics** (`ragdoll-physics`).
 //!
+//! Clean-room implementation inspired by **4Spartah**'s original **D2R Ragdoll Physics Mod**
+//! (<https://www.nexusmods.com/diablo2resurrected/mods/1402>). Full concept credit goes to
+//! 4Spartah for the original plugin.
+//!
 //! Wires the clean-room presentation physics engine (`d2r_render::ragdoll`) into `d2-mod`'s
 //! lifecycle and inter-mod hook registry:
 //! - Toggles cleanly on/off from the in-game **Mods** panel (`mods-state.json`) or via
@@ -348,7 +352,7 @@ pub fn bundled_display_meta(id: &str) -> Option<BundledModDisplayMeta> {
     }
     let manifest = bundled_manifest().ok()?;
     Some(BundledModDisplayMeta {
-        author: "Sanctuary Forge".to_owned(),
+        author: "Clean-room port (original concept by 4Spartah: https://www.nexusmods.com/diablo2resurrected/mods/1402)".to_owned(),
         description: manifest.description,
         source_label: "Bundled (mods/ragdoll-physics/mod.toml)".to_owned(),
         layer_summary: "client:ragdoll-physics".to_owned(),
@@ -651,7 +655,7 @@ impl RagdollPhysicsPlugin {
 impl ModPlugin for RagdollPhysicsPlugin {
     fn metadata(&self) -> PluginMetadata {
         let mut meta = PluginMetadata::new(MOD_ID, "Ragdoll & World Physics", "0.1.0");
-        meta.description = "Client-side articulated skeleton death ragdolls, directional hit-lean recoil, spell blast/vortex force fields, and reactive world scenery.".to_owned();
+        meta.description = "Clean-room articulated skeleton death ragdolls, directional hit-lean recoil, spell blast/vortex force fields, and reactive world scenery. Inspired by 4Spartah's original D2R Ragdoll Physics Mod (https://www.nexusmods.com/diablo2resurrected/mods/1402).".to_owned();
         meta.load_order = 50;
         meta
     }

@@ -483,6 +483,11 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ## Bundled Showcase Mod: Ragdoll & World Physics (`ragdoll-physics`)
 
+> **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original
+> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.
+> Our bundled `ragdoll-physics` mod is an independent, clean-room implementation inspired by
+> 4Spartah's original plugin.
+
 `d2r-client` bundles a clean-room Tier 3 presentation showcase mod (`mods/ragdoll-physics/mod.toml`,
 version `0.1.0`, `target = "client"`, `client_plugin = "ragdoll-physics"`). It is **off by default**
 so unmodded runs keep zero runtime overhead and untouched animations, and can be enabled anytime:

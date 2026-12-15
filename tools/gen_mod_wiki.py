@@ -256,7 +256,7 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
         page_slugs=("showcase-mods",),
         primary_href="./showcase-mods.html",
         primary_md="showcase-mods.md",
-        summary="End-to-end walkthroughs of ragdoll-physics, maphack, and TS/AssemblyScript/Rust examples.",
+        summary="End-to-end walkthroughs of ragdoll-physics (inspired by 4Spartah's D2R Ragdoll Physics Mod), maphack, and TS/AssemblyScript/Rust examples.",
         subentries=(
             _sub("ragdoll-physics", "showcase-mods", "ragdoll-physics"),
             _sub("maphack (Tier 2 Wasm)", "showcase-mods", "maphack"),
@@ -1299,6 +1299,9 @@ def render_mod_protocol_md(model: WikiModel) -> str:
             "",
             "## Corpse Transport Walkthrough",
             "",
+            "> **Credits:** `ragdoll-physics` is a clean-room implementation inspired by **4Spartah**'s original",
+            "> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.",
+            "",
             "Defined in `src/mods/ragdoll_physics.rs` (`CorpseTransportMessage`), `ragdoll-physics` syncs",
             "thrown or vortex-swirled corpses with zero per-tick traffic using three compact little-endian",
             "sub-opcodes over its dynamic `0xEC` channel:",
@@ -2042,7 +2045,14 @@ def render_showcase_mods_md(model: WikiModel) -> str:
         "",
         "## `ragdoll-physics`",
         "",
+        "> **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original",
+        "> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.",
+        "> Our bundled `ragdoll-physics` showcase is an independent, clean-room implementation inspired by",
+        "> 4Spartah's original plugin.",
+        "",
         "Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):",
+        "",
+        "- **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)",
         "",
         f"- **Manifest ID:** `{rg['id']}` (`version = \"{rg['version']}\"`, `target = \"{rg.get('target', 'client')}\"`, `enabled = {str(rg.get('enabled', False)).lower()}`)",
         f"- **Environment override:** `{rh['ENV_VAR']}` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)",
@@ -3467,9 +3477,14 @@ class ModWikiTests(unittest.TestCase):
                 resolved = (HTML_DIR / asset_ref).resolve()
                 self.assertIn(resolved, virtual_paths, f"Missing asset {asset_ref} referenced by {fname}")
 
+            allowed_external = {
+                "https://www.nexusmods.com/diablo2resurrected/mods/1402",
+            }
             for href in c.hrefs:
                 self.assertFalse(href.startswith("/"), f"Root-absolute link in {fname}: {href}")
-                self.assertFalse(href.startswith(("http://", "https://")), f"Unexpected external link in {fname}: {href}")
+                if href.startswith(("http://", "https://")):
+                    self.assertIn(href, allowed_external, f"Unexpected external link in {fname}: {href}")
+                    continue
                 path_part, sep, frag = href.partition("#")
                 if not path_part:
                     self.assertIn(frag, c.ids, f"Broken same-page anchor #{frag} in {fname}")
@@ -3480,6 +3495,15 @@ class ModWikiTests(unittest.TestCase):
                     target_name = resolved.name
                     self.assertIn(target_name, collectors, f"Anchor target not HTML: {href}")
                     self.assertIn(frag, collectors[target_name].ids, f"Broken anchor {href} in {fname}")
+
+        for slug in ("showcase-mods", "api-mod-protocol"):
+            html_text = self.outputs[HTML_DIR / f"{slug}.html"]
+            self.assertIn("4Spartah", html_text, f"Missing 4Spartah credit in {slug}.html")
+            self.assertIn(
+                "https://www.nexusmods.com/diablo2resurrected/mods/1402",
+                html_text,
+                f"Missing original Nexus Mods link in {slug}.html",
+            )
 
     def test_search_index_json_and_js_parity_and_coverage(self) -> None:
         raw_json = self.outputs[HTML_DIR / "search-index.json"]

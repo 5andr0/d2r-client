@@ -94,7 +94,7 @@ Clean-room enums, item bitfields, rarity tiers, immunity masks, capabilities, an
 
 ### [Showcase Mods & Examples](showcase-mods.md)
 
-End-to-end walkthroughs of ragdoll-physics, maphack, and TS/AssemblyScript/Rust examples.
+End-to-end walkthroughs of ragdoll-physics (inspired by 4Spartah's D2R Ragdoll Physics Mod), maphack, and TS/AssemblyScript/Rust examples.
 
 - [ragdoll-physics](showcase-mods.md#ragdoll-physics)
 - [maphack (Tier 2 Wasm)](showcase-mods.md#maphack)

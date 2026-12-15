@@ -13,4 +13,11 @@ and [BH 1.9.9 pre-release](https://github.com/youbetterdont/slashdiablo-maphack/
 pages of slashdiablo-maphack, whose source is licensed AGPL-3.0.
 
 Thanks to The Phrozen Keep community for its work on classic game mechanics.
+
+Full credit to **4Spartah**, creator of the original
+[D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods,
+which inspired our clean-room `ragdoll-physics` showcase mod. No code or assets from the original
+closed-source plugin were copied; all physics and protocol support in `d2r-client` and `d2r-engine`
+were written from scratch.
+
 See [third-party notices](NOTICE.md) for attribution and licence terms.

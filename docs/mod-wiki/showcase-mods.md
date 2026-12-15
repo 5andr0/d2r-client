@@ -5,7 +5,14 @@ three tiers of the modding system.
 
 ## `ragdoll-physics`
 
+> **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original
+> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.
+> Our bundled `ragdoll-physics` showcase is an independent, clean-room implementation inspired by
+> 4Spartah's original plugin.
+
 Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):
+
+- **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)
 
 - **Manifest ID:** `ragdoll-physics` (`version = "0.1.0"`, `target = "client"`, `enabled = false`)
 - **Environment override:** `D2R_RAGDOLL_PHYSICS` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)
