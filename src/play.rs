@@ -5550,11 +5550,13 @@ impl Network {
         } else {
             self.pointer.portals_mut().drain_stopped_loops(&mut self.sounds);
         }
-        // Authentic CASC 3D critter
-        // trample squish (`creature_rat_1`/`creature_bug_1`/`creature_larva_1`/`creature_spider_1`), Lut Gholein
-        // beetle wing-flap (`creature_beetle_flaps_hd1`), and dungeon bat (`creature_bat_1`) audio cues.
+        // Always drain ambient critter audio cues so stale cues never accumulate across loading screens,
+        // and play them only while the world is visible.
         #[cfg(feature = "world")]
         for (sound, pos_hd, rel_hd) in d2r_render::world_host::ambient_critters::take_sounds_rel() {
+            if !world_ready {
+                continue;
+            }
             // The critter position is plan-local HD, not a world
             // sub-tile, so `pos_hd * 0.5` put every cue far from the listener (silent beyond the falloff). Place the
             // emitter at the hero plus the hero-relative HD offset / 2. `D2R_CRITTER_SOUND_REL=0` restores the old

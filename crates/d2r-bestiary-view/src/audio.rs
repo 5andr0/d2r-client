@@ -998,6 +998,9 @@ struct Audio {
     emitters_gen: u64,
     /// Object mode sound routine state per preset object (key `oloop<i>`).
     oloops: HashMap<String, ObjectLoopState>,
+    /// Shared voice per resolved `sounds.txt` base row for `Compound < 0` object mode loops
+    /// (torches, braziers, campfires, burning houses), tracking the closest active in-range object.
+    oloop_compound: HashMap<usize, u64>,
     emitter_rng: u32,
     emitter_reject: HashMap<String, Option<PoolRow>>,
     /// emitters: most emitter voices at once (logged per new peak) and starts held by the budget.
@@ -1342,6 +1345,7 @@ impl Audio {
             emitters: HashMap::new(),
             emitters_gen: 0,
             oloops: HashMap::new(),
+            oloop_compound: HashMap::new(),
             emitter_rng: EMITTER_SEED,
             emitter_reject: HashMap::new(),
             emitter_peak: 0,
@@ -2079,7 +2083,7 @@ impl Audio {
             let relative = if self.scope == VoiceScope::Cinematic {
                 cinematic::emitter_relative(s.e.position, listener)
             } else {
-                t::voice_matrix_hd(s.e.position, listener, &f, 0, 0, 2).ok().map(|(_, rel, _)| rel)
+                t::relative_plane_hd(s.e.position, listener).ok()
             };
             s.dist = relative.map_or(f32::INFINITY, |[x, y, z]| (x * x + y * y + z * z).sqrt());
             let rejected = s.dist > reject_px;
@@ -2187,10 +2191,13 @@ impl Audio {
 
     /// Update the fire loops in [`OBJECT_LOOP_ROWS`] on the first tick and each mode change.
     /// Try A, then B, matching the current mode or mode 8 (all modes). Keep a matching sound,
-    /// stop an obsolete one and retry a refused start on the next mode change. These positional
-    /// loops use the normal voice pool. Torches loop in every mode. `object_mode` supplies
-    /// the bonfire mode. Assume the object's lifetime matches its resident piece and stop its
-    /// loop on removal. Retail teardown is uncertain. `D2R_AUDIO_OBJECT_LOOPS=0` disables loops.
+    /// stop an obsolete one and retry a refused start on the next mode change. Rows with
+    /// `sounds.txt` `Compound < 0` (torches, braziers, houses, hell braziers) share one voice
+    /// positioned at the closest active in-range object, matching 1.14d `SOUND_PlaySound` and
+    /// `SOUND_UpdateAllChannels` (`SoundInst.cpp`) so nearby fire objects never stack coherently
+    /// in phase. Torches loop in every mode. `object_mode` supplies the bonfire mode. Assume the
+    /// object's lifetime matches its resident piece and stop its loop on removal.
+    /// `D2R_AUDIO_OBJECT_LOOPS=0` disables loops.
     fn object_loops_tick(&mut self) {
         let off = env_off("D2R_AUDIO_OBJECT_LOOPS");
         let list = if off { None } else { OBJECT_LOOPS.lock().ok().and_then(|g| g.clone()) };
@@ -2198,7 +2205,10 @@ impl Audio {
             if off {
                 self.say_once("oloop off", "906 sound oloop object mode loops OFF (D2R_AUDIO_OBJECT_LOOPS=0)".into());
             }
-            let gone: Vec<u64> = self.oloops.drain().filter_map(|(_, s)| s.voice).collect();
+            let mut gone: Vec<u64> = self.oloops.drain().filter_map(|(_, s)| s.voice).collect();
+            gone.extend(self.oloop_compound.drain().map(|(_, v)| v));
+            gone.sort_unstable();
+            gone.dedup();
             if let Ok(mut m) = cost::lock(&self.mixer) {
                 for v in gone {
                     m.stop(v);
@@ -2208,20 +2218,29 @@ impl Audio {
         };
         self.say_once(
             "oloop rules",
-            "906 sound oloop: object mode loops by the client's per-object sound table (classic sound rows: RogueBonfire 39 object_fire_loop_brazier in mode 1 and mode 2, none in mode 0; torches and the Act II braziers 285 / 286 / 287 object_fire_loop_torch in every mode; FireSmall/Medium/Large object_fire_loop_house; HellBrazier1/2 object_fire_loop_hellbrazier), unit-attached, normal voice pool; HYPOTHESIS: present while the object's piece is resident; D2R_AUDIO_OBJECT_LOOPS=0 off".into(),
+            "906 sound oloop: object mode loops by the client's per-object sound table (classic sound rows: RogueBonfire 39 object_fire_loop_brazier in mode 1 and mode 2, none in mode 0; torches and the Act II braziers 285 / 286 / 287 object_fire_loop_torch in every mode; FireSmall/Medium/Large object_fire_loop_house; HellBrazier1/2 object_fire_loop_hellbrazier), compounded per Compound < 0 row at the closest in-range object, normal 3D voice pool; D2R_AUDIO_OBJECT_LOOPS=0 off".into(),
         );
         let resident = OBJECT_RESIDENT.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let modes = OBJECT_MODES.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let falloffs = self.falloffs.clone();
         let listener = self.listener;
         let area_unloaded = matches!(self.host_area, Some(None));
+        let compound_on = self.compound;
+        // Best (closest) active in-range object per compounded resolved base row:
+        // (dist2, object key, sound name, world position, mode, class).
+        let mut compound_best: HashMap<usize, (f32, &str, &'static str, [f32; 3], u32, &str)> = HashMap::new();
+        let mut compound_members: HashMap<usize, Vec<(String, u32, &'static str)>> = HashMap::new();
+        let shared_voices: HashSet<u64> = self.oloop_compound.values().copied().collect();
         for o in list.iter() {
             let Some(row) = OBJECT_LOOP_ROWS.iter().find(|r| r.id == o.id) else { continue };
             if area_unloaded || !resident.contains(&o.piece) {
                 if let Some(st) = self.oloops.remove(&o.key) {
-                    if let (Some(v), Ok(mut m)) = (st.voice, cost::lock(&self.mixer)) {
+                    if let Some(v) = st.voice
+                        && !shared_voices.contains(&v)
+                        && let Ok(mut m) = cost::lock(&self.mixer)
+                    {
                         m.stop(v);
-                        println!("906 sound oloop t {:.3}s {} {} left the resident pieces: voice {v} stopped (HYPOTHESIS: unit removed)", self.time, o.key, o.class);
+                        println!("906 sound oloop t {:.3}s {} {} left the resident pieces: voice {v} stopped", self.time, o.key, o.class);
                     }
                 }
                 continue;
@@ -2236,31 +2255,51 @@ impl Audio {
                 continue;
             };
             let pick = row.loop_for(mode);
-            // ord18 systemic 3.5x distance rejection on object mode loops (prevents out-of-range torches/braziers
-            // across town from claiming 3D voice slots and restarts them smoothly when walking back into range).
-            let in_range = match (pick, falloffs.as_ref()) {
-                (Some(name), Some(f)) if self.spatial => {
-                    self.bank
-                        .resolve(name)
-                        .ok()
-                        .map(|r| &self.bank.rows[r.base])
-                        .is_none_or(|sr| sr.is_2d || t::within_audible_distance_hd(o.position, listener, f, sr.falloff).unwrap_or(false))
+            let resolved = pick.and_then(|name| self.bank.resolve(name).ok().map(|r| (name, r.base)));
+            let rel = t::relative_plane_hd(o.position, listener).ok();
+            let dist2 = rel.map_or(f32::INFINITY, |[x, y, _]| x * x + y * y);
+            let in_range = match (resolved, falloffs.as_ref()) {
+                (Some((_, base)), Some(f)) if self.spatial => {
+                    let sr = &self.bank.rows[base];
+                    sr.is_2d || rel.zip(f.min_for(sr.falloff)).is_some_and(|(r, min)| d2r_audio::spatial::within_distance(r, min))
                 }
                 _ => true,
             };
-            let effective = if in_range { pick } else { None };
+            let effective = if in_range { resolved } else { None };
+            if let Some((name, base)) = effective
+                && compound_on
+                && self.bank.rows[base].compound < 0
+            {
+                let replace = match compound_best.get(&base) {
+                    None => true,
+                    Some(&(best_d2, best_key, ..)) => {
+                        dist2 < best_d2 || (dist2 == best_d2 && o.key.as_str() < best_key)
+                    }
+                };
+                if replace {
+                    compound_best.insert(base, (dist2, o.key.as_str(), name, o.position, mode, o.class.as_str()));
+                }
+                compound_members.entry(base).or_default().push((o.key.clone(), mode, name));
+                continue;
+            }
+            let effective_name = effective.map(|(n, _)| n);
             let st = self.oloops.entry(o.key.clone()).or_default();
             let first = st.mode.is_none();
             let (voice, sound) = (st.voice, st.sound);
-            let live = voice.is_some_and(|v| cost::lock(&self.mixer).is_ok_and(|m| m.playing(v)));
-            if st.mode == Some(mode) && effective == if live { sound } else { None } {
+            let own_voice = voice.filter(|v| !shared_voices.contains(v));
+            if voice.is_some() && own_voice.is_none() {
+                st.voice = None;
+                st.sound = None;
+            }
+            let live = own_voice.is_some_and(|v| cost::lock(&self.mixer).is_ok_and(|m| m.playing(v)));
+            if st.mode == Some(mode) && effective_name == if live { sound } else { None } {
                 continue;
             }
             st.mode = Some(mode);
-            match effective {
+            match effective_name {
                 Some(name) if live && sound == Some(name) => {}
                 Some(name) => {
-                    if let (Some(v), Ok(mut m)) = (voice, cost::lock(&self.mixer)) {
+                    if let (Some(v), Ok(mut m)) = (own_voice, cost::lock(&self.mixer)) {
                         m.stop(v);
                     }
                     let what = format!("oloop {} {} mode {mode}{}", o.key, o.class, if first { " (first update)" } else { "" });
@@ -2271,7 +2310,7 @@ impl Audio {
                     }
                 }
                 None => {
-                    if let (Some(v), Ok(mut m)) = (voice, cost::lock(&self.mixer)) {
+                    if let (Some(v), Ok(mut m)) = (own_voice, cost::lock(&self.mixer)) {
                         m.stop(v);
                         if !in_range {
                             if event_log() {
@@ -2285,6 +2324,66 @@ impl Audio {
                         st.voice = None;
                         st.sound = None;
                     }
+                }
+            }
+        }
+        // Stop any compounded object loop voice that has no active resident in-range object left.
+        let stale_compound: Vec<usize> = self
+            .oloop_compound
+            .keys()
+            .copied()
+            .filter(|base| !compound_best.contains_key(base))
+            .collect();
+        for base in stale_compound {
+            if let Some(v) = self.oloop_compound.remove(&base)
+                && let Ok(mut m) = cost::lock(&self.mixer)
+            {
+                m.stop(v);
+            }
+        }
+        // Start or smoothly reposition the single shared voice for each active compounded group.
+        let mut active_groups: Vec<(usize, &str, &'static str, [f32; 3], u32, &str)> = compound_best
+            .into_iter()
+            .map(|(base, (_, key, name, pos, mode, class))| (base, key, name, pos, mode, class))
+            .collect();
+        active_groups.sort_unstable_by_key(|(base, ..)| *base);
+        for (base, key, name, pos, mode, class) in active_groups {
+            let existing = self
+                .oloop_compound
+                .get(&base)
+                .copied()
+                .filter(|&v| cost::lock(&self.mixer).is_ok_and(|m| m.playing(v)));
+            let voice = match existing {
+                Some(v) => {
+                    if let Some(p) = self.placed.iter_mut().find(|p| p.voice == v) {
+                        p.emit = Emit::At(pos);
+                    }
+                    if let Some(loader) = self.load.as_mut() {
+                        for waiters in loader.waiting.values_mut() {
+                            for w in waiters.iter_mut().filter(|w| w.id == v) {
+                                w.emit = Some(Emit::At(pos));
+                            }
+                        }
+                    }
+                    Some(v)
+                }
+                None => {
+                    let what = format!("oloop {key} {class} mode {mode}");
+                    let v = self.play_full(&what, name, None, Some(Emit::At(pos)), 1.0, None);
+                    if let Some(v) = v {
+                        self.oloop_compound.insert(base, v);
+                    } else {
+                        self.oloop_compound.remove(&base);
+                    }
+                    v
+                }
+            };
+            if let Some(members) = compound_members.get(&base) {
+                for (member_key, member_mode, member_sound) in members {
+                    let st = self.oloops.entry(member_key.clone()).or_default();
+                    st.mode = Some(*member_mode);
+                    st.voice = voice;
+                    st.sound = voice.map(|_| *member_sound);
                 }
             }
         }
@@ -3682,20 +3781,26 @@ impl Audio {
         }
         let Some(f) = self.falloffs.clone() else { return };
         let mut placed = std::mem::take(&mut self.placed);
-        let gains: Vec<(Option<[f32; 4]>, Option<Steer>)> = placed
+        let gains: Vec<(Option<[f32; 4]>, Option<Steer>, Option<f32>)> = placed
             .iter()
             .map(|p| match self.voice_matrix_at(&p.emit, &f, p.falloff, p.spread, p.channels) {
-                _ if !self.spatial => (None, None), // live: 3D Positional Sound off, centred
-                Ok((m, rel, g)) => (Some(m), self.steer(rel, g, &f, p.spread, p.channels)),
-                Err(_) => (None, None),
+                _ if !self.spatial => (None, None, None), // live: 3D Positional Sound off, centred
+                Ok((m, rel, g)) => (Some(m), self.steer(rel, g, &f, p.spread, p.channels), Some(rel[0] * rel[0] + rel[1] * rel[1])),
+                Err(_) => (None, None, None),
             })
             .collect();
         if let Ok(mut m) = cost::lock(&self.mixer) {
             let mut k = 0;
             placed.retain(|p| {
-                let (g, steer) = gains[k];
+                let (g, steer, dist2) = gains[k];
                 k += 1;
-                m.playing(p.voice) && m.set_matrix(p.voice, g) && m.set_steer(p.voice, steer)
+                if !m.playing(p.voice) {
+                    return false;
+                }
+                if let Some(d2) = dist2 {
+                    m.set_distance(p.voice, d2);
+                }
+                m.set_matrix(p.voice, g) && m.set_steer(p.voice, steer)
             });
         }
         // A tracked unit that left the registry keeps its last position.
@@ -5070,6 +5175,7 @@ impl Audio {
         self.emitters.clear();
         self.emitters_gen = 0;
         self.oloops.clear();
+        self.oloop_compound.clear();
     }
 
     fn discard_gameplay_cues() {
@@ -9229,6 +9335,53 @@ sorceress {sorc:?}");
         a.tick(player, 1.0 / 60.0);
         assert!(a.oloops.is_empty(), "objects of a piece that left are removed");
         assert!(!a.mixer.lock().unwrap().joinable(torch), "torch voice stopped");
+        *OBJECT_LOOPS.lock().unwrap() = None;
+        OBJECT_MODES.lock().unwrap().clear();
+        drop(a);
+    }
+
+    /// Multiple nearby torches share one compounded voice (`sounds.txt` `Compound = -1`) positioned
+    /// at the closest torch, never stacking in-phase copies, and stop when all leave range.
+    #[test]
+    fn oloop_compound_shares_one_voice_tracking_closest_torch() {
+        let _serial = serial();
+        d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("no installed game: {}", e.0));
+        let wav = std::env::temp_dir().join("sound-oloop-compound.wav").display().to_string();
+        let mut a = Audio::open(Kind::Capture(wav)).unwrap_or_else(|e| panic!("open: {e}"));
+        let player = [1000.0f32, 0.0, 1000.0];
+        let lp = |key: &str, id: i32, dx: f32| ObjectLoop {
+            key: key.into(),
+            piece: 7,
+            id,
+            class: "DesertBrazierShort".into(),
+            position: [player[0] + dx, 0.0, player[2]],
+        };
+        *OBJECT_LOOPS.lock().unwrap() = Some(Arc::new(vec![
+            lp("oloop0", 287, 4.0),
+            lp("oloop1", 287, 16.0),
+            lp("oloop2", 286, -12.0),
+        ]));
+        *OBJECT_RESIDENT.lock().unwrap() = [7i64].into_iter().collect();
+        OBJECT_MODES.lock().unwrap().clear();
+        a.tick(player, 1.0 / 60.0);
+        let v0 = a.oloops.get("oloop0").and_then(|s| s.voice).expect("closest torch starts");
+        let v1 = a.oloops.get("oloop1").and_then(|s| s.voice).expect("second torch shares voice");
+        let v2 = a.oloops.get("oloop2").and_then(|s| s.voice).expect("third torch shares voice");
+        assert_eq!(v0, v1);
+        assert_eq!(v0, v2);
+        assert_eq!(a.oloop_compound.len(), 1, "exactly one compounded voice for all three torches");
+        let pos_of = |a: &Audio, v: u64| {
+            a.placed.iter().find(|p| p.voice == v).map(|p| a.emit_pos(&p.emit))
+        };
+        assert_eq!(pos_of(&a, v0), Some([player[0] + 4.0, 0.0, player[2]]));
+        // Move closer to oloop1: same single voice smoothly repositions without restarting.
+        a.tick([player[0] + 18.0, 0.0, player[2]], 1.0 / 60.0);
+        assert_eq!(a.oloops.get("oloop1").and_then(|s| s.voice), Some(v0));
+        assert_eq!(pos_of(&a, v0), Some([player[0] + 16.0, 0.0, player[2]]));
+        // Walk far beyond 3.5x falloff of all three torches: the single voice stops cleanly.
+        a.tick([player[0] + 500.0, 0.0, player[2]], 1.0 / 60.0);
+        assert!(a.oloop_compound.is_empty());
+        assert!(!a.mixer.lock().unwrap().joinable(v0));
         *OBJECT_LOOPS.lock().unwrap() = None;
         OBJECT_MODES.lock().unwrap().clear();
         drop(a);
