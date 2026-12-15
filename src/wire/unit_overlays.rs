@@ -90,7 +90,7 @@ impl UnitOverlays {
 pub fn resolve(pending: Vec<UnitOverlay>, rows: &OverlayRows, missing: &mut Vec<u16>) -> Vec<UnitOverlayCue> {
     pending
         .into_iter()
-        .filter_map(|p| match rows.by_id(p.overlay) {
+        .filter_map(|p| match rows.by_wire_id(p.overlay) {
             Some(overlay) => Some(UnitOverlayCue { unit: p.unit, overlay, sound: p.sound }),
             None => {
                 missing.push(p.overlay);
@@ -157,5 +157,35 @@ hit2	2	common	1
         // The off switch: accepted, no cue.
         let mut off = UnitOverlays { off: true, ..Default::default() };
         assert!(!off.on_frame(&frame(0, 1, 54), &facts, |_| false, Some(400)) && off.pending.is_empty());
+
+        // Compiled wire ID resolution skips Expansion divider rows and resolves declared *IDs (e.g. Apocalypse 296).
+        let exp_txt = "overlay\t*ID\tCharacter\t1ofN\nnull\t0\tcommon\t1\nExpansion\txxx\t\t\napocalypse\t296\tcommon\t1\n";
+        let exp_rows = OverlayRows::parse(exp_txt.as_bytes()).unwrap();
+        let mut exp_missing = Vec::new();
+        let exp_cues = resolve(vec![p((1, 7), 296, None)], &exp_rows, &mut exp_missing);
+        assert!(exp_missing.is_empty());
+        assert_eq!(exp_cues.len(), 1);
+        assert_eq!(
+            (exp_cues[0].overlay.id, exp_cues[0].overlay.name.as_str(), exp_cues[0].overlay.path.as_str()),
+            (296, "apocalypse", "data/hd/overlays/common/apocalypse.json")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
+    fn installed_wire_0x11_apocalypse_overlay_296_resolves_to_apocalypse() {
+        d2r_assets::gamefiles::require();
+        let rows = OverlayRows::installed().expect("installed overlay.txt");
+        let mut missing = Vec::new();
+        let cues = resolve(
+            vec![UnitOverlay { unit: (1, 10), overlay: 296, sound: None }],
+            rows,
+            &mut missing,
+        );
+        assert!(missing.is_empty(), "missing: {missing:?}");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].overlay.id, 296);
+        assert_eq!(cues[0].overlay.name, "apocalypse");
+        assert_eq!(cues[0].overlay.path, "data/hd/overlays/common/apocalypse.json");
     }
 }

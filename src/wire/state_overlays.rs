@@ -346,6 +346,21 @@ impl OverlayRows {
         self.rows.get(usize::from(id)).map(|row| row.reference(id))
     }
 
+    /// Compiled `overlay.bin` wire ID used by S2C 0x11 (matches declared `*ID`, skipping `Expansion` divider rows).
+    pub fn by_wire_id(&self, id: u16) -> Option<OverlayRef> {
+        if let Some(row) = self.rows.iter().find(|r| r.declared_id == Some(id)) {
+            return Some(row.reference(id));
+        }
+        if self.rows.iter().any(|r| r.declared_id.is_some()) {
+            return None;
+        }
+        self.rows
+            .iter()
+            .filter(|r| !r.name.eq_ignore_ascii_case("Expansion"))
+            .nth(usize::from(id))
+            .map(|row| row.reference(id))
+    }
+
     /// The overlay.txt row count (the 0x11 receiver's id check).
     pub fn len(&self) -> usize {
         self.rows.len()
