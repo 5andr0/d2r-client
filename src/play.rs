@@ -3309,6 +3309,9 @@ impl Network {
                     let message = ClientMessage::Interact(c2s::Interact { unit_type: u32::from(unit_type), unit_id });
                     match self.session.send_message(&message) {
                         Ok(()) => {
+                            if self.approach.immediate_interact_stops_walk() {
+                                self.movement.cast_stops_walk(now);
+                            }
                             eprintln!("portals: wrote 0x13 unit type {unit_type} id {unit_id}");
                             self.pointer.portals_mut().on_press_sent(object);
                         }
@@ -3322,8 +3325,13 @@ impl Network {
                 } else if let Some(door) = self.pointer.door_press(object) {
                     use d2_gs::d2gs_messages::{c2s, ClientMessage};
                     let message = ClientMessage::Interact(c2s::Interact { unit_type: 2, unit_id: door });
-                    if let Err(e) = self.session.send_message(&message) {
-                        eprintln!("objects: could not send {message:?}: {e}");
+                    match self.session.send_message(&message) {
+                        Ok(()) => {
+                            if self.approach.immediate_interact_stops_walk() {
+                                self.movement.cast_stops_walk(now);
+                            }
+                        }
+                        Err(e) => eprintln!("objects: could not send {message:?}: {e}"),
                     }
                 }
             }

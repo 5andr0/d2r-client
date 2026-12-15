@@ -678,6 +678,9 @@ impl PointerProducer {
         if self.portals.advance() {
             self.dirty = true;
         }
+        if self.doors.advance() {
+            self.dirty = true;
+        }
         // bug 1: an operating waypoint opens at the end of its animation (client step).
         if self.stash.advance(std::time::Instant::now()) {
             self.dirty = true;

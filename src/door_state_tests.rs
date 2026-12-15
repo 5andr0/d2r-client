@@ -139,3 +139,23 @@ fn door_tables_by_record() {
     assert_eq!(mode_sound(15, 9), None);
     assert_eq!([0, 1, 2, 3, 4, 5, 6].map(door_label_key), ["Door", "ODoor", "ODoor", "ODoor", "BlockedDoor", "BlockedDoor", "LockedDoor"]);
 }
+
+#[test]
+fn well_fountain4_stash_and_trapped_soul_mode_sounds_resolve() {
+    // All 14 OperateFn=22 wells (including Act II Fountain4 record 118) play object_well on Drink 1 & Drink 2, silent on refill.
+    for rec in [111u16, 113, 115, 118, 130, 132, 137, 138, 322, 426, 493, 498, 513, 519] {
+        assert_eq!(mode_sound(rec, 0), None, "well {rec} Neutral");
+        assert_eq!(mode_sound(rec, 1), Some("object_well"), "well {rec} Drink 1");
+        assert_eq!(mode_sound(rec, 2), Some("object_well"), "well {rec} Drink 2");
+    }
+    // Act III hidden stash uses audible object_stash_jungle_2 (not silent none.flac redirect object_stash_jungle_1).
+    for rec in [185u16, 205, 463, 516, 517] {
+        assert_eq!(mode_sound(rec, 1), Some("object_stash_jungle_2"), "stash {rec}");
+    }
+    // CASC combined.timelines PlaySoundById rows for ExplodingCow and Act IV Trapped Souls.
+    assert_eq!(mode_sound(250, 1), Some("gore_heavy_short_hd1"));
+    assert_eq!(mode_sound(380, 1), Some("object_jack_in_the_box_hd"));
+    assert_eq!(mode_sound(381, 1), Some("object_jack_in_the_box_hd"));
+    assert_eq!(mode_sound(383, 1), Some("object_damned_v1_hd"));
+    assert_eq!(mode_sound(384, 1), Some("object_damned_v2_hd"));
+}

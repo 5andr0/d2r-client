@@ -81,8 +81,7 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         547 => [None, Some("object_ancientsdoor"), None, None, None, None, None, None],
         564 => [None, Some("object_summitdoor"), None, None, None, None, None, None],
         563 | 565 | 566 | 569 => [None, Some("object_xportalopen"), Some("object_xportal"), None, None, None, None, None],
-        // Batch 13 quest objects (`sounds.txt` verified HD rows)
-        153 => [None, Some("object_door_duriel"), None, None, None, None, None, None],
+        // Quest objects (`sounds.txt` verified HD rows)
         252 => [None, Some("object_gidbinn_decoy"), None, None, None, None, None, None],
         // The statues awaken in mode 3 (sound 30). The altar (546) is silent.
         // Sound 29, `quest_ancients_cloud`, belongs to the death cloud missile's `TravelSound`.
@@ -112,7 +111,7 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         104 | 105 | 550 | 551 => [None, None, Some("object_armorstand"), None, None, None, None, None],
         106 | 107 | 548 | 549 => [None, None, Some("object_weaponrack"), None, None, None, None, None],
         108 => [None, None, Some("object_malus"), None, None, None, None, None],
-        111 | 113 | 115 | 130 | 132 | 137 | 138 | 322 | 426 | 493 | 498 | 513 | 519 => {
+        111 | 113 | 115 | 118 | 130 | 132 | 137 | 138 | 322 | 426 | 493 | 498 | 513 | 519 => {
             [None, Some("object_well"), Some("object_well"), None, None, None, None, None]
         }
         125 | 222 => [None, Some("object_stash_hell_2"), None, None, None, None, None, None],
@@ -128,7 +127,8 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         174 | 175 => [None, Some("object_stone_small"), None, None, None, None, None, None],
         179 | 180 => [None, None, Some("object_bookshelf"), None, None, None, None, None],
         182 | 354..=356 | 455 | 466 => [None, Some("object_chest_special"), None, None, None, None, None, None],
-        185 | 205 | 463 | 516 | 517 => [None, Some("object_stash_jungle_1"), None, None, None, None, None, None],
+        // `object_stash_jungle_1` redirects to Vol 0/0 `none.flac`; use audible `object_stash_jungle_2`.
+        185 | 205 | 463 | 516 | 517 => [None, Some("object_stash_jungle_2"), None, None, None, None, None, None],
         186 => [None, Some("object_stash_jungle_2"), None, None, None, None, None, None],
         187 => [None, Some("object_stash_jungle_3"), None, None, None, None, None, None],
         188 => [None, Some("object_stash_jungle_4"), None, None, None, None, None, None],
@@ -139,6 +139,7 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         233 => [None, Some("object_stash_hell_1"), None, None, None, None, None, None],
         244 | 246 => [None, Some("object_ratnest_1"), None, None, None, None, None, None],
         247 | 248 | 289 => [None, Some("object_bed"), None, None, None, None, None, None],
+        250 => [None, Some("gore_heavy_short_hd1"), None, None, None, None, None, None],
         259 | 373 | 399 => [None, Some("object_fissure_1"), None, None, None, None, None, None],
         266 => [None, Some("object_goopile_1"), None, None, None, None, None, None],
         360 | 430 | 432 | 433 | 541 | 544 => [None, Some("object_rockpile"), None, None, None, None, None, None],
@@ -146,6 +147,9 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         364 => [None, Some("object_dungeonguy"), None, None, None, None, None, None],
         367 => [None, Some("object_sewer_lever"), None, None, None, None, None, None],
         376 => [None, Some("quest_hellforge_place"), None, None, None, None, None, None],
+        380 | 381 => [None, Some("object_jack_in_the_box_hd"), None, None, None, None, None, None],
+        383 => [None, Some("object_damned_v1_hd"), None, None, None, None, None, None],
+        384 => [None, Some("object_damned_v2_hd"), None, None, None, None, None, None],
         392..=396 => [None, Some("object_diabloseal"), None, None, None, None, None, None],
         404 => [None, Some("compellingorb_death"), None, None, None, None, None, None],
         416 | 500 => [None, Some("object_xhiddenstash"), None, None, None, Some("object_xhiddenstash"), None, None],

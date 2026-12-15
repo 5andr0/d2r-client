@@ -4954,17 +4954,30 @@ mod tests {
             check_pcm(&mut player, econ_cue, false);
         }
 
-        // 2. All 22 Shrines, all 14 Wells (`container_definitions` + `object_well`), Portals, Combat, Hurt/Death, Level-Up, Quest.
+        // 2. All 22 Shrines, all 14 Wells (disjoint across `container_definitions` SubClass 32 + `portal_pick` SubClass 0), Portals, Combat, Hurt/Death, Level-Up, Quest.
         let objects = game.lock().unwrap().read_raw("data/global/excel/objects.txt").expect("objects.txt");
         let index = game.lock().unwrap().read_raw("data/hd/objects/objects.json").expect("objects.json");
-        let containers = crate::door_pick::container_definitions(
-            &String::from_utf8_lossy(&objects),
-            &String::from_utf8_lossy(&index),
-        ).expect("container_definitions");
+        let objects_str = String::from_utf8_lossy(&objects);
+        let index_str = String::from_utf8_lossy(&index);
+        let containers = crate::door_pick::container_definitions(&objects_str, &index_str).expect("container_definitions");
+        let mut portal_tables = crate::portal_pick::Tables::default();
+        portal_tables.parse_objects(&objects_str, &index_str).expect("portal_pick::Tables");
         for well_rec in [111u16, 113, 115, 118, 130, 132, 137, 138, 322, 426, 493, 498, 513, 519] {
+            let in_doors = containers.contains_key(&well_rec);
+            let in_portals = portal_tables.objects.contains_key(&well_rec);
             assert!(
-                containers.contains_key(&well_rec),
-                "ord21: Well record {well_rec} (OperateFn=22) must be admitted by container_definitions"
+                in_doors ^ in_portals,
+                "Well record {well_rec} (OperateFn=22) must have exactly one owner (doors={in_doors}, portals={in_portals})"
+            );
+            assert_eq!(
+                crate::door_state::mode_sound(well_rec, 1),
+                Some("object_well"),
+                "Well record {well_rec} Drink 1 sound"
+            );
+            assert_eq!(
+                crate::door_state::mode_sound(well_rec, 2),
+                Some("object_well"),
+                "Well record {well_rec} Drink 2 sound"
             );
         }
         for code in 1..=22usize {

@@ -266,16 +266,14 @@ pub fn container_definitions(objects: &str, index: &str) -> Result<BTreeMap<u16,
     let header: Vec<&str> = lines.next().ok_or("objects.txt: empty")?.split('\t').collect();
     let col = |name: &str| header.iter().position(|h| h.trim() == name).ok_or_else(|| format!("objects.txt: no column {name}"));
     let (sub, door) = (col("SubClass")?, col("IsDoor")?);
-    let op_fn = header.iter().position(|h| h.trim() == "OperateFn");
     let mut wanted = Vec::new();
     let rows = lines.filter(|line| !line.trim().is_empty() && line.split('\t').next().map(str::trim) != Some("Expansion"));
     for (record, row) in rows.enumerate() {
         let cells: Vec<&str> = row.split('\t').collect();
         let int = |c: usize| cells.get(c).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
-        // Include all 14 `OperateFn == 22` Wells across Acts I–V (9 of them have `SubClass == 0` in CASC
-        // `objects.txt`: 111, 113, 115, 118, 426, 493, 498, 513, 519) alongside `PRESS_SUBCLASSES` containers/wells.
-        let is_well = op_fn.is_some_and(|c| int(c) == 22);
-        if (int(sub) & PRESS_SUBCLASSES != 0 || is_well) && int(sub) & OTHER_BINDING_SUBCLASSES == 0 && int(door) == 0 {
+        // SubClass & 8 containers and SubClass & 32 wells stay here; SubClass == 0 OperateFn == 22 operable wells
+        // belong exclusively to `portal_pick` (ObjectKind::Well) so no record spawns twice.
+        if (int(sub) & PRESS_SUBCLASSES) != 0 && int(sub) & OTHER_BINDING_SUBCLASSES == 0 && int(door) == 0 {
             wanted.push(record);
         }
     }
@@ -422,11 +420,13 @@ struct LiveDoor {
     targetable: Option<bool>,
     /// A door's transition mode (1 or 3) and when it ends; untargetable meanwhile.
     transition: Option<(u8, Instant)>,
+    /// Non-door Operating (mode 1) with non-cycling `operate_ms` and `Mode2`: when the client moves it to Opened (2).
+    opens_at: Option<Instant>,
 }
 
 impl LiveDoor {
-    fn new(key: ObjectKey, record: u16, subtile: [f32; 2], mode: u8, assigned_level: Option<u16>) -> Self {
-        Self { key, record, subtile, assigned_level, mode, sent_ms: None, targetable: None, transition: None }
+    fn new(key: ObjectKey, record: u16, subtile: [f32; 2], mode: u8, assigned_level: Option<u16>, opens_at: Option<Instant>) -> Self {
+        Self { key, record, subtile, assigned_level, mode, sent_ms: None, targetable: None, transition: None, opens_at }
     }
 
     /// The mode drawn at `now`: the transition mode while it plays, else the server mode.
@@ -553,7 +553,10 @@ impl DoorBinding {
                     }
                     let key = ObjectKey { guid: assign.guid, generation: self.generation };
                     let subtile = [f32::from(assign.position.x), f32::from(assign.position.y)];
-                    self.doors.insert(assign.guid, LiveDoor::new(key, assign.class, subtile, assign.mode, level));
+                    let opens_at = (!def.door && assign.mode == 1)
+                        .then(|| def.row.operate_ms.map(|ms| now + Duration::from_millis(u64::from(ms))))
+                        .flatten();
+                    self.doors.insert(assign.guid, LiveDoor::new(key, assign.class, subtile, assign.mode, level, opens_at));
                     if self.feeds_mode(def) {
                         feed_mode(&self.object_input, key, assign.mode);
                     }
@@ -588,7 +591,8 @@ impl DoorBinding {
             d.transition = def.transition(from, mode).map(|t| (t, now + def.play_time(t)));
             d.targetable = Some(targetable);
         } else if let Some(sound) = def.operate_sound {
-            if prev_mode == 0 && matches!(mode, 1 | 2) {
+            let well_second_drink = def.row.operate_fn == 22 && prev_mode == 1 && mode == 2;
+            if (prev_mode == 0 && matches!(mode, 1 | 2)) || well_second_drink {
                 self.sounds.push((sound, d.subtile));
             }
         } else if prev_mode != mode
@@ -598,9 +602,46 @@ impl DoorBinding {
             self.sounds.push((sound, d.subtile));
         }
         d.mode = mode;
+        d.opens_at = (!def.door && mode == 1)
+            .then(|| def.row.operate_ms.map(|ms| now + Duration::from_millis(u64::from(ms))))
+            .flatten();
         let drawn = d.drawn_mode(now);
         feed_mode(&self.object_input, d.key, drawn);
         self.states.push((guid, mode, drawn));
+    }
+
+    /// Client-side Operating (mode 1) -> Opened (mode 2) transition at the end of a non-cycling container or
+    /// operated-object animation (`ObjectRow::operate_ms`), matching classic `OBJMODE_OpenObject` which flips the
+    /// server mode silently without sending a second `0x0E`. Wells (`CycleAnim1 = 1`) and `IsDoor` records have
+    /// `operate_ms = None` and stay unaffected.
+    pub fn advance_at(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for d in self.doors.values_mut() {
+            if d.mode == 1 && d.opens_at.is_some_and(|t| now >= t) {
+                let Some(def) = self.definitions.get(&d.record) else { continue };
+                if def.door {
+                    d.opens_at = None;
+                    continue;
+                }
+                d.mode = 2;
+                d.opens_at = None;
+                if def.operate_sound.is_none()
+                    && crate::door_state::mode_sound(d.record, 1).is_none()
+                    && let Some(sound) = crate::door_state::mode_sound(d.record, 2)
+                {
+                    self.sounds.push((sound, d.subtile));
+                }
+                feed_mode(&self.object_input, d.key, 2);
+                self.states.push((d.key.guid, 2, 2));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// [`Self::advance_at`] at `Instant::now()`.
+    pub fn advance(&mut self) -> bool {
+        self.advance_at(Instant::now())
     }
 
     /// Queued 3D operate sounds for containers & wells since the last call, oldest first.
@@ -1118,11 +1159,20 @@ mod tests {
             assert!(!operated.contains_key(&rec), "extra overlaps operated_definitions on record {rec}");
             assert_ne!(rec, 267, "extra must never overlap Bank/Stash 267");
         }
-        // Check portal_pick zero overlap too.
+        // Check portal_pick zero overlap across every door_pick set (doors, operated, containers, extra).
         let mut portals = crate::portal_pick::Tables::default();
         portals.parse_objects(&objects, &index).unwrap();
-        for &rec in extra.keys() {
-            assert!(!portals.objects.contains_key(&rec), "extra overlaps portal_pick on record {rec}");
+        for &rec in doors.keys().chain(operated.keys()).chain(containers.keys()).chain(extra.keys()) {
+            assert!(!portals.objects.contains_key(&rec), "door_pick overlaps portal_pick on record {rec}");
+            assert_ne!(rec, 267, "door_pick must never overlap Bank/Stash 267");
+        }
+        // All 14 OperateFn=22 wells across Acts I-V are owned cleanly with zero overlap:
+        // 5 SubClass=32 wells in door_pick::container_definitions, 9 SubClass=0 operable wells in portal_pick.
+        for well_rec in [130u16, 132, 137, 138, 322] {
+            assert!(containers.contains_key(&well_rec) && !portals.objects.contains_key(&well_rec), "SubClass 32 well {well_rec}");
+        }
+        for well_rec in [111u16, 113, 115, 118, 426, 493, 498, 513, 519] {
+            assert!(!containers.contains_key(&well_rec) && portals.objects.contains_key(&well_rec), "SubClass 0 operable well {well_rec}");
         }
         // Verify AutoMap cels parsed for wells (322) and sparkling/quest chests (354 -> 318).
         assert_eq!(containers[&322].automap, 309, "Well 322 AutoMap cel 309");
@@ -1171,16 +1221,54 @@ mod tests {
         assert!(b.chest_label_row(key).is_some(), "Neutral well has hover label");
         assert_eq!(cel(&b), Some(309), "Neutral well automap cel 309");
 
-        // Deplete via message 0x15 -> mode 2 (Opened): unselectable, no label, empty automap cel 308.
+        // Deplete via message 0x15 -> mode 1 (Drink 1), then mode 2 (Drink 2 -> empty): both drinks play object_well.
+        b.on_event_at(&state(77, SHRINE_STATE_MESSAGE, true, 1), t0);
+        assert_eq!(b.press(key), Some(77), "Half-full well (mode 1) remains selectable");
+        assert!(b.chest_label_row(key).is_some(), "Half-full well keeps hover label");
+        assert_eq!(b.take_sounds(), vec![("object_well", [30.0, 40.0])], "Drink 1 plays object_well");
+
         b.on_event_at(&state(77, SHRINE_STATE_MESSAGE, false, 2), t0);
         assert_eq!(b.press(key), None, "Opened well unselectable");
         assert!(b.chest_label_row(key).is_none(), "Opened well hides hover label");
         assert_eq!(cel(&b), Some(308), "Opened well automap cel 308");
+        assert_eq!(b.take_sounds(), vec![("object_well", [30.0, 40.0])], "Drink 2 plays object_well");
 
-        // Refill via message 3 -> mode 0 (Neutral): everything restored cleanly!
+        // Refill via message 3 -> mode 0 (Neutral): everything restored cleanly, silent on refill.
         b.on_event_at(&state(77, STATE_MESSAGE, true, 0), t0);
         assert_eq!(b.press(key), Some(77), "Refilled well selectable again");
         assert!(b.chest_label_row(key).is_some(), "Refilled well hover label restored");
         assert_eq!(cel(&b), Some(309), "Refilled well automap cel 309 restored");
+        assert!(b.take_sounds().is_empty(), "Refill does not play drink sound");
+    }
+
+    #[test]
+    fn non_door_operating_containers_advance_to_opened_while_wells_stay_in_mode_1() {
+        let mut t = String::from(
+            "Class\tName\t*ID\tToken\tSelectable0\tSelectable1\tSelectable2\tSelectable3\tSelectable4\tSelectable5\tSelectable6\tSelectable7\tSizeX\tSizeY\tNameOffset\tOperateFn\tIsDoor\tSubClass\tMode2\tFrameCnt1\tFrameDelta1\tCycleAnim1",
+        );
+        // 0: non-cycling container (FrameCnt1=6, FrameDelta1=256 -> 5 ticks = 200 ms).
+        t.push_str("\r\nCasket\tCasket\t0\tzz\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t-80\t1\t0\t8\t1\t6\t256\t0");
+        // 1: cycling SubClass 32 well (CycleAnim1=1 -> operate_ms=None, must stay in mode 1 after Drink 1).
+        t.push_str("\r\nWell\tWell\t1\tzz\t1\t1\t0\t0\t0\t0\t0\t0\t2\t2\t-80\t22\t0\t32\t1\t10\t128\t1");
+        let idx = "{\n  \"casket\": { \"asset_path\": \"chests\" },\n  \"well\": { \"asset_path\": \"wells\" }\n}";
+        let defs = container_definitions(&t, idx).unwrap();
+        assert_eq!(defs[&0].row.operate_ms, Some(200));
+        assert_eq!(defs[&1].row.operate_ms, None);
+        let mut b = DoorBinding::new(defs);
+        let t0 = Instant::now();
+        b.on_event_at(&assign(10, 0, 0), t0);
+        b.on_event_at(&assign(11, 1, 0), t0);
+        b.on_event_at(&state(10, STATE_MESSAGE, false, 1), t0);
+        b.on_event_at(&state(11, STATE_MESSAGE, true, 1), t0);
+        let _ = b.take_states();
+        let _ = b.take_sounds();
+
+        assert!(!b.advance_at(t0 + Duration::from_millis(199)));
+        assert!(b.advance_at(t0 + Duration::from_millis(200)));
+        assert_eq!(b.take_states(), vec![(10, 2, 2)], "container advances mode 1 -> 2 after operate_ms");
+        assert!(b.take_sounds().is_empty(), "advancing 1 -> 2 does not replay mode-1 operate sound");
+        // Well stayed in mode 1 even long after.
+        assert!(!b.advance_at(t0 + Duration::from_secs(10)));
+        assert_eq!(b.live().iter().find(|x| x.0.guid == 11).unwrap().2, 1);
     }
 }
