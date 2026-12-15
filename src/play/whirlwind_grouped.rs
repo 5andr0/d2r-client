@@ -133,7 +133,8 @@ fn audio_fixture_net(session: Session, world: ClientWorld, sounds: ItemSounds) -
         #[cfg(feature = "world")]
         state_holds: Default::default(),
         teleport_lock_until: 0,
-        pending_weapon_swap: None,
+        weapon_swap: Default::default(),
+        stash_gold_pair: Default::default(),
         spend_all: None,
         pending_onto_item: None,
         full_bag_refusal: Default::default(),

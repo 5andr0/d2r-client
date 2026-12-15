@@ -1718,9 +1718,43 @@ impl UiState {
             if let Some(direction) = transfer && self.snapshot.shared_negotiated {
                 let Some(target) = shared_bank::Target::current(&self.snapshot, &self.stash) else { return };
                 let Some(max) = target.limit(&self.snapshot, direction) else { return };
+                if stash_tab_polish_on() && max == 0 {
+                    let bank_gold = match self.stash.tabs.tab() {
+                        d2r_ui::stash_tabs::SHARED => self
+                            .snapshot
+                            .shared_bank
+                            .as_deref()
+                            .and_then(|b| b.pages.get(usize::from(self.stash.tabs.page())))
+                            .and_then(|p| p.gold_bank),
+                        _ => self.snapshot.stash.as_deref().and_then(|s| s.gold_bank),
+                    };
+                    let msg = match direction {
+                        GoldTransfer::Deposit => {
+                            if self.snapshot.gold.unwrap_or(0) == 0 {
+                                "No carried gold to deposit."
+                            } else {
+                                "Stash gold limit reached."
+                            }
+                        }
+                        GoldTransfer::Withdraw => {
+                            if bank_gold.unwrap_or(0) == 0 {
+                                "No gold in stash to withdraw."
+                            } else {
+                                "Carried gold limit reached."
+                            }
+                        }
+                    };
+                    self.message_log.push_local(msg, 1);
+                    self.chat_window.push_local(msg, [1.0, 0.35, 0.35, 1.0]);
+                }
                 self.bank_dialog = Some(target);
                 self.gold_for = transfer;
                 self.gold.open_transfer(Some(max));
+                return;
+            }
+            if transfer.is_some() && self.snapshot.stash.as_deref().is_some_and(|s| s.gold_transfer_pending) {
+                // Wait for the in-flight stash gold transfer's confirmed carried and bank updates before
+                // opening another transfer dialog against stale pre-transfer limits.
                 return;
             }
             self.gold_for = transfer;
@@ -12546,6 +12580,7 @@ fn ctrl_quick_move_routes_inventory_stash_cube_and_ground() {
         max_withdraw: None,
         incomplete_footprints: false,
         withdraw_only: false,
+        gold_transfer_pending: false,
     };
     let cube = CubeView {
         opened: 9,
@@ -15175,6 +15210,7 @@ mod slot_tests {
             max_withdraw: None,
             incomplete_footprints: false,
             withdraw_only: false,
+            gold_transfer_pending: false,
         };
         assert_eq!(
             ctrl_quick_move_action(Some(10), None, None, Some(&inv), Some(&full_stash), None, false),

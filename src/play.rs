@@ -394,6 +394,148 @@ pub(crate) fn confirmed_gold(attributes: &std::collections::BTreeMap<u8, u32>, s
     })
 }
 
+/// Retry window (ms) for an unanswered `0x60` weapon swap request. The 1.14d server silently drops
+/// `0x60` while the player is casting, attacking, or in hit recovery; `UiCommandGuard` keeps a
+/// pending swap for 2000 ms, so retrying a queued or repeated request after this window avoids a
+/// 2-second input lockout without double-toggling under normal RTT.
+const WEAPON_SWAP_RETRY_MS: u64 = 350;
+
+/// Queued weapon-set swap and in-flight timestamp for avoiding silent drops and 2-second lockouts.
+#[derive(Clone, Copy, Debug, Default)]
+struct WeaponSwapState {
+    pending: Option<WeaponSet>,
+    sent_at_ms: Option<u64>,
+}
+
+impl WeaponSwapState {
+    fn is_queued(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+        self.sent_at_ms = None;
+    }
+
+    fn sync_pending(&mut self, ui: &UiCommandGuard) {
+        if ui.pending() != Some(UiCommand::SwapWeaponSets) {
+            self.sent_at_ms = None;
+        }
+    }
+
+    fn note_sent(&mut self, ui: &UiCommandGuard, now: u64) {
+        self.sent_at_ms = (ui.pending() == Some(UiCommand::SwapWeaponSets)).then_some(now);
+    }
+
+    fn target(set: WeaponSet) -> ActiveWeaponSet {
+        match set {
+            WeaponSet::One => ActiveWeaponSet::First,
+            WeaponSet::Two => ActiveWeaponSet::Second,
+        }
+    }
+
+    fn request(
+        &mut self,
+        ui: &mut UiCommandGuard,
+        set: WeaponSet,
+        item_or_belt_busy: bool,
+        now: u64,
+    ) -> Result<Option<UiCommand>, d2_gs::ui_commands::Refusal> {
+        self.sync_pending(ui);
+        if item_or_belt_busy {
+            self.pending = Some(set);
+            return Ok(None);
+        }
+        if ui.pending() == Some(UiCommand::SwapWeaponSets) {
+            if self.sent_at_ms.is_some_and(|sent| now.saturating_sub(sent) >= WEAPON_SWAP_RETRY_MS) {
+                ui.cancel();
+                self.sent_at_ms = None;
+            } else {
+                self.pending = Some(set);
+                return Ok(None);
+            }
+        } else if ui.pending().is_some() {
+            self.pending = Some(set);
+            return Ok(None);
+        }
+        self.pending = None;
+        ui.set_item_transfer_pending(false);
+        ui.swap_to(Self::target(set), now)
+    }
+
+    fn flush(
+        &mut self,
+        ui: &mut UiCommandGuard,
+        item_or_belt_busy: bool,
+        now: u64,
+    ) -> Result<Option<UiCommand>, d2_gs::ui_commands::Refusal> {
+        self.sync_pending(ui);
+        if item_or_belt_busy {
+            return Ok(None);
+        }
+        let Some(set) = self.pending else {
+            return Ok(None);
+        };
+        if ui.pending() == Some(UiCommand::SwapWeaponSets) {
+            if !self.sent_at_ms.is_some_and(|sent| now.saturating_sub(sent) >= WEAPON_SWAP_RETRY_MS) {
+                return Ok(None);
+            }
+            ui.cancel();
+            self.sent_at_ms = None;
+        } else if ui.pending().is_some() {
+            return Ok(None);
+        }
+        self.pending = None;
+        ui.set_item_transfer_pending(false);
+        ui.swap_to(Self::target(set), now)
+    }
+}
+
+/// Safety bound (ms) for waiting on the paired `STAT_GOLD` (14) update after `STAT_GOLDBANK` (15)
+/// confirms a personal stash gold transfer, so repeated deposits never open against half-updated balances.
+const STASH_GOLD_PAIR_WAIT_MS: u64 = 250;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StashGoldPairState {
+    carried_baseline: Option<u32>,
+    awaiting_carried_until_ms: Option<u64>,
+}
+
+impl StashGoldPairState {
+    fn on_started(&mut self, carried: Option<u32>) {
+        self.carried_baseline = carried;
+        self.awaiting_carried_until_ms = None;
+    }
+
+    fn on_carried_updated(&mut self, carried: u32) {
+        if self.carried_baseline.is_some_and(|before| before != carried) {
+            self.carried_baseline = None;
+            self.awaiting_carried_until_ms = None;
+        }
+    }
+
+    fn on_bank_confirmed(&mut self, now: u64) {
+        if self.carried_baseline.is_some() {
+            self.awaiting_carried_until_ms = Some(now.saturating_add(STASH_GOLD_PAIR_WAIT_MS));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.carried_baseline = None;
+        self.awaiting_carried_until_ms = None;
+    }
+
+    fn tick(&mut self, now: u64) {
+        if self.awaiting_carried_until_ms.is_some_and(|until| now >= until) {
+            self.clear();
+        }
+    }
+
+    fn awaiting(&self, now: u64) -> bool {
+        self.awaiting_carried_until_ms.is_some_and(|until| now < until)
+    }
+}
+
 fn confirmed_gold_attributes(attributes: &std::collections::BTreeMap<u8, u32>) -> std::borrow::Cow<'_, std::collections::BTreeMap<u8, u32>> {
     if !zero_gold_display_on()
         || !attributes.contains_key(&12)
@@ -1334,8 +1476,10 @@ struct Network {
     teleport_lock_until: u64,
     /// Cast/attack animation breakpoint lock (play ms) for ALL non-repeat skills
     /// so rapid clicks cannot overlap cast animations/sounds before the server finishes the active cast.
-    /// Queued weapon-set swap requested while an immediate cursor lift (`0x1C` / `0x19`) is in flight.
-    pending_weapon_swap: Option<WeaponSet>,
+    /// Queued weapon-set swap and in-flight retry tracking for `0x60` responsiveness.
+    weapon_swap: WeaponSwapState,
+    /// Tracks paired `STAT_GOLD` / `STAT_GOLDBANK` confirmation during personal stash gold transfers.
+    stash_gold_pair: StashGoldPairState,
     /// An assign-all stat spend in progress: (attribute, unspent points before the last
     /// request, requests sent). The next 0x3A goes out once the previous one is confirmed (`tick_spend_all`).
     spend_all: Option<(d2_gs::ui_commands::SpendableStat, u32, u8)>,
@@ -1580,7 +1724,29 @@ impl Network {
     }
 
     fn stash_facts(&self) -> StashFacts {
-        self.world.stash_facts(self.stash.is_open(), self.ui.trading())
+        let mut facts = self.world.stash_facts(self.stash.is_open(), self.ui.trading());
+        facts.gold = confirmed_gold(&self.world.hud.attributes, crate::stash_view::STAT_GOLD);
+        facts.gold_bank = confirmed_gold(&self.world.hud.attributes, crate::stash_view::STAT_GOLDBANK);
+        facts
+    }
+
+    fn stash_gold_transfer_pending(&self, now: u64) -> bool {
+        matches!(
+            self.stash_guard.pending(),
+            Some(d2_gs::stash_commands::StashCommand::Withdraw { .. } | d2_gs::stash_commands::StashCommand::Deposit { .. })
+        ) || self.stash_gold_pair.awaiting(now)
+    }
+
+    fn flush_pending_weapon_swap(&mut self, now: u64) {
+        let busy = self.inventory.busy() || self.belt.busy();
+        match self.weapon_swap.flush(&mut self.ui, busy, now) {
+            Ok(Some(command)) => {
+                self.send_ui(command);
+                self.weapon_swap.note_sent(&self.ui, now);
+            }
+            Ok(None) => {}
+            Err(why) => eprintln!("ui: deferred weapon swap not sent: {why:?}"),
+        }
     }
 
     /// The interactions the client holds now (no NPC or stash click is written while one is held).
@@ -1600,7 +1766,7 @@ impl Network {
         }
     }
 
-    fn stash_done(&mut self, done: Option<StashCompletion>) {
+    fn stash_done(&mut self, done: Option<StashCompletion>, now: u64) {
         if let Some(done) = done {
             if done.outcome == StashOutcome::Confirmed {
                 // Stash gold deposit / withdraw plays authentic `item_gold` (`item_gold_hd`).
@@ -1609,10 +1775,14 @@ impl Network {
                 // restores the gold cue on every confirmation.
                 use d2_gs::stash_commands::StashCommand;
                 let gold = matches!(done.command, StashCommand::Withdraw { .. } | StashCommand::Deposit { .. });
+                if gold {
+                    self.stash_gold_pair.on_bank_confirmed(now);
+                }
                 if gold || std::env::var_os("D2R_STASH_OPEN_NO_GOLD").is_some_and(|v| v == "0") {
                     self.sounds.play_resolved(crate::item_sounds::TRADE_SOLD_SOUND);
                 }
             } else {
+                self.stash_gold_pair.clear();
                 eprintln!("stash: {:?} not answered by the server ({:?})", done.command, done.outcome);
             }
         }
@@ -3016,18 +3186,12 @@ impl Network {
             }
             Action::SelectWeaponSet(set) => {
                 self.fire_bolt_hold = None;
-                let target = match set {
-                    WeaponSet::One => ActiveWeaponSet::First,
-                    WeaponSet::Two => ActiveWeaponSet::Second,
-                };
-                if crate::inventory_actions::equip_pickup_cursor_on() && self.inventory.busy() && !self.belt.busy() {
-                    self.pending_weapon_swap = Some(set);
-                    return Ok(true);
-                }
-                self.pending_weapon_swap = None;
-                self.ui.set_item_transfer_pending(self.inventory.busy() || self.belt.busy());
-                match self.ui.swap_to(target, now) {
-                    Ok(Some(command)) => self.send_ui(command),
+                let busy = self.inventory.busy() || self.belt.busy();
+                match self.weapon_swap.request(&mut self.ui, set, busy, now) {
+                    Ok(Some(command)) => {
+                        self.send_ui(command);
+                        self.weapon_swap.note_sent(&self.ui, now);
+                    }
                     Ok(None) => {}
                     Err(why) => eprintln!("ui: weapon swap not sent: {why:?}"),
                 }
@@ -3053,7 +3217,7 @@ impl Network {
             // The window's drop gold dialog (automap `inventory::gold_drop`) sends this only on OK / Enter with an
             // amount the user entered, above 0 and clamped to `max_gold_drop`. The guard keeps the ui-commands checks
             // (gold, 10000 x level, trade) that would otherwise make the server abort the client.
-            Action::DropGold { .. } if self.stash_guard.pending().is_some() => {
+            Action::DropGold { .. } if self.stash_guard.pending().is_some() || self.stash_gold_pair.awaiting(now) => {
                 eprintln!("ui: {action:?} ignored, a stash request is still waiting for the server");
             }
             Action::DropGold { amount } => match self.ui.player() {
@@ -3460,7 +3624,7 @@ impl Network {
                     let busy = self.inventory.busy() || self.belt.busy() || self.wire.item_use.waiting(now)
                         || self.inventory.cursor() != d2_gs::item_commands::Cursor::Empty
                         || self.world.items.cursor().is_some() || self.inventory.targeting().is_some()
-                        || self.pending_onto_item.is_some() || self.pending_weapon_swap.is_some()
+                        || self.pending_onto_item.is_some() || self.weapon_swap.is_queued()
                         || self.ui.trading() || self.ui.pending().is_some() || self.trade.pending().is_some()
                         || self.cube_buttons.pending() || self.stash_guard.pending().is_some();
                     if shared_enabled(self.session.d2r_profile())
@@ -3528,7 +3692,15 @@ impl Network {
             Action::StashWithdraw { .. } | Action::StashDeposit { .. } if matches!(self.ui.pending(), Some(UiCommand::DropGold { .. })) => {
                 eprintln!("stash: {action:?} ignored, a gold drop is still waiting for the server");
             }
-            Action::StashWithdraw { amount, .. } | Action::StashDeposit { amount, .. } => {
+            Action::StashWithdraw { opened, amount } | Action::StashDeposit { opened, amount } => {
+                if self.stash.opened() != Some(opened) {
+                    eprintln!("[stash-gold] {action:?} ignored, stash open {:?} does not match {opened}", self.stash.opened());
+                    return Ok(true);
+                }
+                if self.stash_gold_pair.awaiting(now) {
+                    eprintln!("[stash-gold] {action:?} ignored, previous transfer still awaiting paired carried gold update");
+                    return Ok(true);
+                }
                 let facts = self.stash_facts();
                 let request = match action {
                     Action::StashWithdraw { .. } => self.stash_guard.withdraw(amount, &facts, now),
@@ -3536,12 +3708,17 @@ impl Network {
                 };
                 match request {
                     Ok(command) => {
+                        self.stash_gold_pair.on_started(facts.gold);
                         if let Err(e) = self.session.send_stash(&command) {
                             eprintln!("stash: could not send {command:?}: {e}");
                             self.stash_guard.cancel();
+                            self.stash_gold_pair.clear();
                         }
                     }
-                    Err(why) => eprintln!("stash: {action:?} not sent: {why:?}"),
+                    Err(why) => eprintln!(
+                        "[stash-gold] {action:?} not sent: {why:?} (carried={:?}, bank={:?}, level={:?})",
+                        facts.gold, facts.gold_bank, facts.level
+                    ),
                 }
             }
             Action::AddSkillPoint(skill) => {
@@ -8829,6 +9006,7 @@ impl Network {
         }
         if previous_skill_owner.is_some() && !selection_owner_is_current(&self.world, previous_skill_owner) {
             self.ui.retire_weapon_set();
+            self.weapon_swap.clear();
         }
         if self.world.player_id != self.player {
             if let Some(id) = self.world.player_id {
@@ -8898,21 +9076,7 @@ impl Network {
             _ => Step::default(),
         };
         self.handle(step);
-        if !self.inventory.busy()
-            && !self.belt.busy()
-            && let Some(set) = self.pending_weapon_swap.take()
-        {
-            let target = match set {
-                WeaponSet::One => ActiveWeaponSet::First,
-                WeaponSet::Two => ActiveWeaponSet::Second,
-            };
-            self.ui.set_item_transfer_pending(false);
-            match self.ui.swap_to(target, now) {
-                Ok(Some(command)) => self.send_ui(command),
-                Ok(None) => {}
-                Err(why) => eprintln!("ui: deferred weapon swap not sent: {why:?}"),
-            }
-        }
+        self.flush_pending_weapon_swap(now);
         let done = match *event {
             // 0x2C unit sound events (sound / move): local player events use `unit_event`; another connected
             // player's (`OtherPlayer`) Numpad 0..=7 emotes, voice lines, and level-up fanfare play 3D positioned.
@@ -8943,8 +9107,11 @@ impl Network {
             }
             // The 0x1D..0x1F stat updates describe the receiving client's own player.
             WorldEvent::Attribute { id, raw } => {
+                if id == crate::stash_view::STAT_GOLD {
+                    self.stash_gold_pair.on_carried_updated(raw);
+                }
                 let stash_res = self.stash_guard.on_attribute(id, raw);
-                self.stash_done(stash_res);
+                self.stash_done(stash_res, now);
                 self.ui.on_attribute(id, raw)
             }
             WorldEvent::Ui(packet) => {
@@ -8961,12 +9128,24 @@ impl Network {
                         // Authentic Town Stash open sound (`object_chest_small` -> `object_chest_small_hd1..`).
                         self.sounds.play_resolved("object_chest_small");
                     }
+                    if !self.stash.is_open() {
+                        self.stash_gold_pair.clear();
+                    }
                     // ui: 21 opens the cube, 12 ends the interaction (`d2_gs::cube_commands`).
                     self.cube.on_trade_ui(action);
-                    self.stash_done(done);
+                    self.stash_done(done, now);
                     self.sync_stash_page();
                 }
-                self.ui.on_server_packet(packet)
+                let done = self.ui.on_server_packet(packet);
+                if matches!(packet, ServerUiPacket::GoldGain(_))
+                    && let Some(&gold) = self.world.hud.attributes.get(&crate::stash_view::STAT_GOLD)
+                {
+                    self.stash_gold_pair.on_carried_updated(gold);
+                    if self.ui.gold().is_none() {
+                        let _ = self.ui.on_attribute(crate::stash_view::STAT_GOLD, gold);
+                    }
+                }
+                done
             }
             WorldEvent::InteractionStopped { unit_type, .. } if unit_type == d2_gs::cube_commands::UNIT_ITEM => {
                 self.cube.on_interaction_stop(unit_type);
@@ -8976,6 +9155,7 @@ impl Network {
             WorldEvent::ActLoaded { .. } => {
                 // An act change leaves town and ends the stash interaction (stash_view note).
                 self.stash.close();
+                self.stash_gold_pair.clear();
                 // ui: the host closes the cube with it too (HYPOTHESIS; the next 0x77 21 opens it again).
                 self.cube.close();
                 self.sync_stash_page();
@@ -9012,6 +9192,7 @@ impl Network {
             _ => None,
         };
         Self::ui_done(done);
+        self.flush_pending_weapon_swap(now);
         self.npc_revive.observe(self.revive_owner(), now, Some(event));
         self.finish_revive_observe(now);
         Ok(())
@@ -9025,6 +9206,9 @@ impl Network {
 
     /// The item guard's open page follows the stash session, else the cube session (ui `crate::cube_actions`).
     fn sync_stash_page(&mut self) {
+        if !self.stash.is_open() {
+            self.stash_gold_pair.clear();
+        }
         self.inventory.set_stash_generation(self.stash.opened());
         self.inventory.set_open_page(
             crate::cube_actions::open_page(self.stash.is_open(), self.cube.is_open())
@@ -9054,44 +9238,17 @@ impl Network {
             let checked = self.torso_runeword_requirements(birth.id);
             let step = self.inventory.finish_torso_check(self.world.player_id, &self.world.items, now, checked);
             self.handle(step);
-        if !self.inventory.busy()
-            && !self.belt.busy()
-            && let Some(set) = self.pending_weapon_swap.take()
-        {
-            let target = match set {
-                WeaponSet::One => ActiveWeaponSet::First,
-                WeaponSet::Two => ActiveWeaponSet::Second,
-            };
-            self.ui.set_item_transfer_pending(false);
-            match self.ui.swap_to(target, now) {
-                Ok(Some(command)) => self.send_ui(command),
-                Ok(None) => {}
-                Err(why) => eprintln!("ui: deferred weapon swap not sent: {why:?}"),
-            }
-        }
+            self.flush_pending_weapon_swap(now);
         }
         let step = self.inventory.tick(&self.world.items, now);
         self.handle(step);
-        if !self.inventory.busy()
-            && !self.belt.busy()
-            && let Some(set) = self.pending_weapon_swap.take()
-        {
-            let target = match set {
-                WeaponSet::One => ActiveWeaponSet::First,
-                WeaponSet::Two => ActiveWeaponSet::Second,
-            };
-            self.ui.set_item_transfer_pending(false);
-            match self.ui.swap_to(target, now) {
-                Ok(Some(command)) => self.send_ui(command),
-                Ok(None) => {}
-                Err(why) => eprintln!("ui: deferred weapon swap not sent: {why:?}"),
-            }
-        }
         let done = self.belt.tick(now);
         self.belt_done(done);
         Self::ui_done(self.ui.tick(now));
+        self.flush_pending_weapon_swap(now);
         let stash_tick = self.stash_guard.tick(now);
-        self.stash_done(stash_tick);
+        self.stash_done(stash_tick, now);
+        self.stash_gold_pair.tick(now);
         // ui: a waiting transmute ends by the cube page's item updates, a timeout or the cube's close.
         match self.cube_buttons.tick(self.cube.is_open(), &self.world.items, now) {
             // The original's feedback is the server's own: the items, and its 0x2C event 4 (`item_sounds`).
@@ -9334,7 +9491,8 @@ impl PlayNetwork {
                 #[cfg(feature = "world")]
                 state_holds: Default::default(),
                 teleport_lock_until: 0,
-                pending_weapon_swap: None,
+                weapon_swap: Default::default(),
+                stash_gold_pair: Default::default(),
                 spend_all: None,
                 pending_onto_item: None,
                 full_bag_refusal: Default::default(),
@@ -9770,7 +9928,14 @@ impl PlayNetwork {
                 let max_gold_drop = net.ui.max_gold_drop();
                 let stat_point_offers = net.ui.stat_point_offers();
                 let stash_attrs = confirmed_gold_attributes(&net.world.hud.attributes);
-                let stash = net.stash_views.publish_grid(&net.stash, &mut net.world.items, stash_attrs.as_ref(), net.stash_grid);
+                let stash_gold_pending = net.stash_gold_transfer_pending(net.now_ms());
+                let stash = net.stash_views.publish_grid_with_pending(
+                    &net.stash,
+                    &mut net.world.items,
+                    stash_attrs.as_ref(),
+                    net.stash_grid,
+                    stash_gold_pending,
+                );
                 #[cfg(all(windows, feature = "world"))]
                 let shared_negotiated = shared_enabled(net.session.d2r_profile());
                 #[cfg(not(all(windows, feature = "world")))]
@@ -10311,6 +10476,77 @@ mod player_state_tests {
         attrs.insert(14, 1234);
         assert_eq!(confirmed_gold(&attrs, 14), Some(1234));
         assert_eq!(confirmed_gold(&attrs, 15), Some(0));
+    }
+
+    #[test]
+    fn weapon_swap_queues_while_busy_and_retries_unanswered_swap() {
+        let mut ui = UiCommandGuard::new();
+        ui.set_player(7);
+        ui.set_expansion(true);
+        ui.on_load_complete();
+        let mut swap = WeaponSwapState::default();
+
+        // While inventory or belt is busy, queue the swap instead of dropping it, then flush on clear.
+        assert_eq!(swap.request(&mut ui, WeaponSet::Two, true, 100), Ok(None));
+        assert!(swap.is_queued());
+        assert_eq!(swap.flush(&mut ui, true, 120), Ok(None));
+        assert_eq!(swap.flush(&mut ui, false, 150), Ok(Some(UiCommand::SwapWeaponSets)));
+        swap.note_sent(&ui, 150);
+        assert!(!swap.is_queued());
+
+        // Rapid repeat click within RTT queues without cancelling; once 0x97 confirms Set II, flush is a no-op (no double toggle).
+        assert_eq!(swap.request(&mut ui, WeaponSet::Two, false, 200), Ok(None));
+        assert!(swap.is_queued());
+        ui.on_server_packet(ServerUiPacket::WeaponSwitch);
+        assert_eq!(ui.weapon_set(), Some(ActiveWeaponSet::Second));
+        assert_eq!(swap.flush(&mut ui, false, 220), Ok(None));
+        assert!(!swap.is_queued());
+        assert_eq!(ui.pending(), None);
+
+        // If the server silently ignores 0x60 during cast/hit recovery, retry after WEAPON_SWAP_RETRY_MS instead of locking out 2s.
+        assert_eq!(swap.request(&mut ui, WeaponSet::One, false, 1000), Ok(Some(UiCommand::SwapWeaponSets)));
+        swap.note_sent(&ui, 1000);
+        assert_eq!(swap.request(&mut ui, WeaponSet::One, false, 1100), Ok(None));
+        assert_eq!(swap.flush(&mut ui, false, 1349), Ok(None));
+        assert_eq!(swap.flush(&mut ui, false, 1350), Ok(Some(UiCommand::SwapWeaponSets)));
+        swap.note_sent(&ui, 1350);
+
+        // A queued swap also survives while another UI command (e.g. stat spend) awaits confirmation.
+        ui.on_server_packet(ServerUiPacket::WeaponSwitch);
+        assert_eq!(ui.weapon_set(), Some(ActiveWeaponSet::First));
+        ui.on_attribute(d2_gs::ui_commands::stat::STAT_POINTS, 5);
+        ui.on_attribute(d2_gs::ui_commands::stat::STRENGTH, 10);
+        assert!(ui.spend_stat_point(d2_gs::ui_commands::SpendableStat::Strength, 2000).is_ok());
+        assert_eq!(swap.request(&mut ui, WeaponSet::Two, false, 2010), Ok(None));
+        assert_eq!(swap.flush(&mut ui, false, 2050), Ok(None));
+        ui.on_attribute(d2_gs::ui_commands::stat::STAT_POINTS, 4);
+        ui.on_attribute(d2_gs::ui_commands::stat::STRENGTH, 11);
+        assert_eq!(swap.flush(&mut ui, false, 2060), Ok(Some(UiCommand::SwapWeaponSets)));
+    }
+
+    #[test]
+    fn stash_gold_pair_waits_for_both_balances_and_expires_safely() {
+        let mut pair = StashGoldPairState::default();
+        // Order A: STAT_GOLD arrives before STAT_GOLDBANK -> no extra wait after bank confirms.
+        pair.on_started(Some(50_000));
+        pair.on_carried_updated(40_000);
+        pair.on_bank_confirmed(100);
+        assert!(!pair.awaiting(100));
+
+        // Order B: STAT_GOLDBANK arrives before STAT_GOLD -> waits until STAT_GOLD arrives.
+        pair.on_started(Some(40_000));
+        pair.on_bank_confirmed(200);
+        assert!(pair.awaiting(200));
+        assert!(pair.awaiting(449));
+        pair.on_carried_updated(30_000);
+        assert!(!pair.awaiting(210));
+
+        // Safety expiry if server omits STAT_GOLD.
+        pair.on_started(Some(30_000));
+        pair.on_bank_confirmed(500);
+        assert!(pair.awaiting(749));
+        pair.tick(750);
+        assert!(!pair.awaiting(750));
     }
 
     #[test]

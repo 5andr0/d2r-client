@@ -145,6 +145,7 @@ pub fn build(items: &mut LiveItems, attributes: &BTreeMap<u8, u32>, size: [u8; 2
         max_deposit: max_deposit(gold, gold_bank, level),
         opened: 0,
         close_deferrals: 0,
+        gold_transfer_pending: false,
     }
 }
 
@@ -163,7 +164,7 @@ struct SharedProjection {
     bank: Option<Arc<crate::presentation::SharedBank>>,
 }
 
-type Key = (u64, [u8; 2], [Option<u32>; 3], u32, u32);
+type Key = (u64, [u8; 2], [Option<u32>; 3], u32, u32, bool);
 
 impl StashViews {
     /// The published stash while `session` is open; None while closed.
@@ -176,19 +177,37 @@ impl StashViews {
         &mut self, session: &StashSession, items: &mut LiveItems,
         attributes: &BTreeMap<u8, u32>, size: [u8; 2],
     ) -> Option<Arc<StashView>> {
+        self.publish_grid_with_pending(session, items, attributes, size, false)
+    }
+
+    /// Like [`Self::publish_grid`], also publishing whether a personal stash gold transfer awaits server confirmation.
+    pub fn publish_grid_with_pending(
+        &mut self, session: &StashSession, items: &mut LiveItems,
+        attributes: &BTreeMap<u8, u32>, size: [u8; 2], gold_transfer_pending: bool,
+    ) -> Option<Arc<StashView>> {
         if !session.is_open() {
             self.cache = None;
             self.shared = None;
             return None;
         }
-        let key = (items.revision(), size, [STAT_GOLD, STAT_GOLDBANK, STAT_LEVEL].map(|r| attributes.get(&r).copied()), session.opens, session.close_deferrals);
+        let key = (
+            items.revision(),
+            size,
+            [STAT_GOLD, STAT_GOLDBANK, STAT_LEVEL].map(|r| attributes.get(&r).copied()),
+            session.opens,
+            session.close_deferrals,
+            gold_transfer_pending,
+        );
         if let Some((k, view)) = &self.cache
             && *k == key
         {
             return Some(view.clone());
         }
         let view = Arc::new(StashView {
-            opened: session.opens, close_deferrals: session.close_deferrals, ..build(items, attributes, size)
+            opened: session.opens,
+            close_deferrals: session.close_deferrals,
+            gold_transfer_pending,
+            ..build(items, attributes, size)
         });
         self.shared = None;
         self.cache = Some((key, view.clone()));

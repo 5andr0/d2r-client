@@ -890,7 +890,8 @@ fn starter_network(session: Session, world: ClientWorld) -> Box<Network> {
         #[cfg(feature = "world")]
         state_holds: Default::default(),
         teleport_lock_until: 0,
-        pending_weapon_swap: None,
+        weapon_swap: Default::default(),
+        stash_gold_pair: Default::default(),
         spend_all: None,
         pending_onto_item: None,
         full_bag_refusal: Default::default(),
