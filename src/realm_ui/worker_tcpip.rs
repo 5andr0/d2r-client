@@ -76,6 +76,23 @@ impl Saves {
             Self::In(dirs) => offline_roster::saves_in(dirs.clone()),
         }
     }
+
+    fn duplicate_paths(&self, name: &str) -> Vec<PathBuf> {
+        match self {
+            Self::Nearby => offline_roster::nearby_duplicate_paths(name),
+            Self::In(dirs) => offline_roster::duplicate_paths_in(dirs.clone(), name),
+        }
+    }
+
+    fn primary_classic_dir(&self) -> Result<PathBuf, String> {
+        match self {
+            Self::Nearby => Ok(offline_roster::create_scan::executable_dir()?.join(offline_roster::CLASSIC_DIR)),
+            Self::In(dirs) => dirs
+                .first()
+                .cloned()
+                .ok_or_else(|| "No 1.14d save directory configured.".into()),
+        }
+    }
 }
 
 impl Worker {
@@ -189,21 +206,53 @@ fn check_upload_size(d2r: bool, name: &str, size: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Format a duplicate offline character error with the exact character name and colliding `.d2s` paths.
+pub(super) fn duplicate_name_error(name: &str, paths: &[PathBuf]) -> String {
+    let message = if paths.is_empty() {
+        format!("Duplicate offline character name \"{name}\". Resolve the duplicates and refresh the list.")
+    } else {
+        let joined: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        format!(
+            "Duplicate offline character name \"{name}\" in: {}. Resolve the duplicates and refresh the list.",
+            joined.join(" and ")
+        )
+    };
+    eprintln!("tcpip-ui: {message}");
+    message
+}
+
 /// The native TCP/IP host admits edition 3 across all classes. Save version,
 /// expansion status and negotiated capabilities alone cannot identify that edition.
 /// Keep other v105 editions visible for inspection and check the rescan first.
 fn check_roster_admission(listed: &[LocalCharacter], c: &LocalCharacter) -> Result<(), String> {
-    use d2_save::d2r::game_version::WARLOCK;
+    check_roster_admission_with_source(listed, c, None)
+}
+
+fn check_roster_admission_with_source(listed: &[LocalCharacter], c: &LocalCharacter, saves: Option<&Saves>) -> Result<(), String> {
+    use d2_save::d2r::game_version::{EXPANSION, WARLOCK};
 
     let Some(edition) = c.native_edition else { return Ok(()) };
     const CHANGED: &str = "The selected 3.4 character or edition changed. Refresh the character list.";
     let folded = c.row.name.to_lowercase();
-    let mut matching = listed.iter().filter(|old| old.row.name.to_lowercase() == folded);
-    let old = matching.next().ok_or(CHANGED)?;
+    let matching: Vec<&LocalCharacter> = listed
+        .iter()
+        .filter(|old| old.row.name.to_lowercase() == folded)
+        .collect();
+    let Some(&old) = matching.first() else {
+        return Err(CHANGED.into());
+    };
     // The display scan retains a single winner without a birth on conflicts.
     // The strict creation scan can instead supply all competing rows.
-    if c.native_birth.is_none() || old.native_birth.is_none() || matching.next().is_some() {
-        return Err("Duplicate offline character names. Resolve the duplicates and refresh the list.".into());
+    if c.native_birth.is_none() || old.native_birth.is_none() || matching.len() > 1 {
+        let mut paths: Vec<PathBuf> = if matching.len() > 1 {
+            matching.iter().map(|m| m.path.clone()).collect()
+        } else {
+            saves.map(|s| s.duplicate_paths(&c.row.name)).unwrap_or_default()
+        };
+        if paths.is_empty() && !c.path.as_os_str().is_empty() {
+            paths.push(c.path.clone());
+        }
+        return Err(duplicate_name_error(&c.row.name, &paths));
     }
     if old.path != c.path
         || old.row.name != c.row.name
@@ -216,6 +265,11 @@ fn check_roster_admission(listed: &[LocalCharacter], c: &LocalCharacter) -> Resu
         return Err(CHANGED.into());
     }
     if edition != WARLOCK {
+        if edition == EXPANSION {
+            return Err(format!(
+                "3.4 TCP/IP requires a Reign of the Warlock save (edition {WARLOCK}). This save is edition {edition}. Use the Convert button on Character Select to upgrade it (a .edition2.bak backup is saved first)."
+            ));
+        }
         return Err(format!(
             "3.4 TCP/IP requires a Reign of the Warlock save (edition {WARLOCK}). This save is edition {edition}."
         ));
@@ -247,17 +301,22 @@ fn recheck_native(saves: &[LocalCharacter], c: &LocalCharacter, bytes: &[u8], di
 /// Recheck the file against the selected mode after reading it from the roster path.
 #[cfg(test)]
 pub(crate) fn choose(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
-    choose_inner(listed, saves, name, difficulty)
+    choose_inner(listed, saves, name, difficulty, None)
 }
 
 #[cfg(not(test))]
 fn choose(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
-    choose_inner(listed, saves, name, difficulty)
+    choose_inner(listed, saves, name, difficulty, None)
 }
 
-fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+fn choose_with_source(listed: &[LocalCharacter], source: &Saves, name: &str, difficulty: Option<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+    let saves = source.read();
+    choose_inner(listed, &saves, name, difficulty, Some(source))
+}
+
+fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str, difficulty: Option<u8>, source: Option<&Saves>) -> Result<(LocalCharacter, Vec<u8>), String> {
     let c = saves.iter().find(|c| c.row.name.eq_ignore_ascii_case(name)).ok_or_else(|| format!("{name} has no save file here any more."))?;
-    check_roster_admission(listed, c)?;
+    check_roster_admission_with_source(listed, c, source)?;
     check_playable(c, name, difficulty)?;
     // A vanished executable-side slot must not silently select a namesake
     // from the working directory. The player can accept it by refreshing.
@@ -330,7 +389,7 @@ impl<L: server::Launch> Tcpip<L> {
     }
 
     fn host(&mut self, character: &str, difficulty: u8, choice: HostChoice, terror_zones: bool, tx: &Sender<Reply>) -> Reply {
-        let (c, save) = match choose(&self.listed, &self.saves.read(), character, Some(difficulty)) {
+        let (c, save) = match choose_with_source(&self.listed, &self.saves, character, Some(difficulty)) {
             Ok(x) => x,
             Err(e) => return failure(e),
         };
@@ -365,7 +424,7 @@ impl<L: server::Launch> Tcpip<L> {
             Ok(a) => a,
             Err(e) => return failure(e.message()),
         };
-        let (c, save) = match choose(&self.listed, &self.saves.read(), character, None) {
+        let (c, save) = match choose_with_source(&self.listed, &self.saves, character, None) {
             Ok(x) => x,
             Err(e) => return failure(e),
         };
@@ -389,6 +448,146 @@ impl<L: server::Launch> Tcpip<L> {
         }
         let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
         self.hand_over(game, &c, save, resolved, None)
+    }
+
+    fn delete_character(&mut self, name: &str, tx: &Sender<Reply>) {
+        if self.game.is_some() || self.returns.active() {
+            let _ = tx.send(failure("Cannot delete a character while a game is running."));
+            return;
+        }
+        let Some(c) = self.listed.iter().find(|c| c.row.name.eq_ignore_ascii_case(name)).cloned() else {
+            let _ = tx.send(failure(format!("{name} is no longer in the character list.")));
+            return;
+        };
+        if !offline_roster::plain_save_path(&c.path) {
+            let _ = tx.send(failure(format!("Refused to delete {}: unsafe save path.", c.row.name)));
+            return;
+        }
+        if let Err(err) = open::delete_local_save(&c.path) {
+            eprintln!("tcpip-ui: delete {:?} ({}) failed: {err}", c.row.name, c.path.display());
+            let _ = tx.send(failure(err));
+            return;
+        }
+        eprintln!("tcpip-ui: deleted character {:?} ({})", c.row.name, c.path.display());
+        let listed = self.saves.read();
+        let looks = local_looks(&listed);
+        self.publish_characters(listed, looks, tx);
+    }
+
+    fn convert_character(&mut self, name: &str, tx: &Sender<Reply>) {
+        use d2_save::d2r::game_version::{EXPANSION, WARLOCK};
+
+        if self.game.is_some() || self.returns.active() {
+            let _ = tx.send(failure("Cannot convert a character while a game is running."));
+            return;
+        }
+        if !crate::ruleset::d2r() {
+            let _ = tx.send(failure("Edition conversion is only available in 3.4 (--d2r) TCP/IP mode."));
+            return;
+        }
+        let fresh = self.saves.read();
+        let Some(c) = fresh.iter().find(|c| c.row.name.eq_ignore_ascii_case(name)) else {
+            let _ = tx.send(failure(format!("{name} has no save file here any more.")));
+            return;
+        };
+        let Some(old) = self.listed.iter().find(|o| o.row.name.eq_ignore_ascii_case(name)) else {
+            let _ = tx.send(failure("The selected 3.4 character changed. Refresh the character list."));
+            return;
+        };
+        if c.native_birth.is_none() || old.native_birth.is_none() {
+            let paths = self.saves.duplicate_paths(&c.row.name);
+            let _ = tx.send(failure(duplicate_name_error(&c.row.name, &paths)));
+            return;
+        }
+        if !same_character(old, c) || old.native_birth != c.native_birth {
+            let _ = tx.send(failure("The selected 3.4 character or edition changed. Refresh the character list."));
+            return;
+        }
+        match c.native_edition {
+            Some(EXPANSION) => {}
+            Some(WARLOCK) => {
+                let _ = tx.send(failure(format!("{} is already a Reign of the Warlock save (edition {WARLOCK}).", c.row.name)));
+                return;
+            }
+            Some(other) => {
+                let _ = tx.send(failure(format!("Converting edition {other} saves to Reign of the Warlock is not supported.")));
+                return;
+            }
+            None => {
+                let _ = tx.send(failure("Selected save is not a 3.4 v105 character."));
+                return;
+            }
+        }
+        match open::convert_edition2_file(&c.path, &c.row.name, c.row.class) {
+            Ok(backup) => {
+                eprintln!(
+                    "tcpip-ui: converted {:?} ({}) from edition 2 to edition 3 (backup: {})",
+                    c.row.name,
+                    c.path.display(),
+                    backup.display()
+                );
+                let listed = self.saves.read();
+                let looks = local_looks(&listed);
+                self.publish_characters(listed, looks, tx);
+            }
+            Err(err) => {
+                eprintln!("tcpip-ui: convert {:?} ({}) failed: {err}", c.row.name, c.path.display());
+                let _ = tx.send(failure(err));
+            }
+        }
+    }
+
+    fn create_classic_character(&mut self, new_char: &d2r_ui::frontend::character_create::NewCharacter, tx: &Sender<Reply>) {
+        if self.game.is_some() || self.returns.active() {
+            let _ = tx.send(failure("Cannot create a character while a game is running."));
+            return;
+        }
+        if crate::ruleset::d2r() {
+            let _ = tx.send(failure("Use the 3.4 character creation flow in --d2r mode."));
+            return;
+        }
+        let result = (|| -> Result<PathBuf, String> {
+            d2r_ui::frontend::character_create::validate_character_name(&new_char.name)
+                .map_err(str::to_string)?;
+            if crate::warlock_writer::reserved_device_stem(&new_char.name) {
+                return Err("That character name is a reserved Windows device name.".into());
+            }
+            if new_char.ladder {
+                return Err("Offline characters cannot be Ladder.".into());
+            }
+            if new_char.class > 6 {
+                return Err("Warlock requires 3.4 (--d2r) TCP/IP mode.".into());
+            }
+            if matches!(new_char.class, 5 | 6) && !new_char.expansion {
+                return Err("Druid and Assassin require Expansion.".into());
+            }
+            let existing = self.saves.read();
+            let folded = new_char.name.to_lowercase();
+            if self.listed.iter().chain(&existing).any(|c| c.row.name.to_lowercase() == folded) {
+                return Err(format!("A character named \"{}\" already exists.", new_char.name));
+            }
+            let dir = self.saves.primary_classic_dir()?;
+            let bytes = build_classic_starter(new_char)?;
+            open::write_new_classic_save(&dir, &new_char.name, &bytes)
+        })();
+        match result {
+            Ok(path) => {
+                eprintln!(
+                    "tcpip-ui: created 1.14d character {:?} (class {}, expansion={}) at {}",
+                    new_char.name,
+                    new_char.class,
+                    new_char.expansion,
+                    path.display()
+                );
+                let listed = self.saves.read();
+                let looks = local_looks(&listed);
+                self.publish_characters(listed, looks, tx);
+            }
+            Err(err) => {
+                eprintln!("tcpip-ui: create 1.14d character {:?} failed: {err}", new_char.name);
+                let _ = tx.send(failure(err));
+            }
+        }
     }
 
     /// The window's game ended: the leave save, the server's stop, the fresh roster, then any failure.
@@ -461,6 +660,319 @@ fn notices(report: &SinkReport, expansion: bool) -> Vec<String> {
     out
 }
 
+/// Build an initialized level-1 1.14d v96 character save from installed `charstats.txt` and base item tables,
+/// then verify full round-trip parse via `d2_save::character::read`.
+fn build_classic_starter(new_char: &d2r_ui::frontend::character_create::NewCharacter) -> Result<Vec<u8>, String> {
+    use d2_items::d2r_item_codec::D2rItemData;
+    use d2_items::item_codec::{
+        Extended, F_COMPACT, F_IDENTIFIED, F_JUSTSAVED, F_NEW, F_STARTER, Item, MODE_BELT, MODE_EQUIP,
+        MODE_STORED, NormalData, Quality, Stat,
+    };
+    use d2_save::SaveFormat;
+    use d2_save::character::{Character, ClassicData, Golem, Header, Items, Mercenary, SavedItem};
+    use d2_save::layout::char_stats::{CharStat, CharStats};
+    use d2_save::layout::head::{PlayerIntro, QuestRecord, Quests, SkillKey, SkillSelection, WaypointRecord, Waypoints};
+    use d2_tables::{SaveTables, TxtSaveTables, table::Table};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SINGLE_SKILL: u32 = 107;
+
+    let files = d2r_assets::gamefiles::active()
+        .ok_or_else(|| "Installed game files are required to create a 1.14d character.".to_owned())?;
+    let read_table = |path: &str| -> Result<Table, String> {
+        let raw = files.read(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+        let bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        Ok(Table::parse(path, bytes))
+    };
+    let charstats = read_table("data/global/excel/charstats.txt")?;
+    let skills = read_table("data/global/excel/skills.txt")?;
+    let types = read_table("data/global/excel/itemtypes.txt")?;
+    let weapons = read_table("data/global/excel/weapons.txt")?;
+    let armor = read_table("data/global/excel/armor.txt")?;
+    let misc = read_table("data/global/excel/misc.txt")?;
+    let bodylocs = read_table("data/global/excel/bodylocs.txt")?;
+    let isc = match d2_tables::classic114::prepare() {
+        d2_tables::classic114::Outcome::Set { path, .. } => {
+            let raw = std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+            let bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+            Table::parse("itemstatcost", bytes)
+        }
+        _ => read_table("data/global/excel/itemstatcost.txt")?,
+    };
+    let tables = TxtSaveTables::from_tables(&isc, &types, [&weapons, &armor, &misc]);
+
+    let row = charstats
+        .records()
+        .get(usize::from(new_char.class))
+        .copied()
+        .ok_or_else(|| format!("Unknown character class {}.", new_char.class))?;
+    let val = |col: &str| -> Result<u64, String> {
+        charstats
+            .get(row, col)
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid charstats.{col}"))
+    };
+    let strength = val("str")?;
+    let energy = val("int")?;
+    let dexterity = val("dex")?;
+    let vitality = val("vit")?;
+    let hp_add = val("hpadd")?;
+    let stamina = val("stamina")?;
+    let hp = (vitality + hp_add) << 8;
+    let mp = energy << 8;
+    let sp = stamina << 8;
+    let stat_values = [strength, energy, dexterity, vitality, 0, 0, hp, hp, mp, mp, sp, sp, 1, 0, 0, 0];
+
+    let start_skill_name = charstats.get(row, "StartSkill").trim();
+    let start_skill: u16 = if start_skill_name.is_empty() || start_skill_name == "0" {
+        0
+    } else {
+        skills
+            .records()
+            .into_iter()
+            .position(|r| skills.get(r, "skill").eq_ignore_ascii_case(start_skill_name))
+            .map(|i| i as u16)
+            .unwrap_or(0)
+    };
+
+    let body_loc_id = |code: &str| -> Option<u32> {
+        let code = code.trim();
+        if code.is_empty() {
+            return None;
+        }
+        bodylocs
+            .records()
+            .into_iter()
+            .position(|r| bodylocs.get(r, "Code").eq_ignore_ascii_case(code))
+            .map(|i| i as u32)
+    };
+
+    let mut player_items = Vec::new();
+    let mut belt_slot = 0u32;
+    let mut inv_x = 0u32;
+    let mut seed = d2_bnet::session::random_u32().max(1);
+    let item_format = if new_char.expansion { 101 } else { 2 };
+
+    for idx in 1..=10usize {
+        let code_str = charstats.get(row, &format!("item{idx}")).trim();
+        if code_str.is_empty() || code_str == "0" || code_str.len() > 4 {
+            continue;
+        }
+        let count: usize = charstats
+            .get(row, &format!("item{idx}count"))
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        let loc_str = charstats.get(row, &format!("item{idx}loc")).trim();
+        let mut code = *b"    ";
+        code[..code_str.len()].copy_from_slice(code_str.as_bytes());
+        let Some(base) = tables.base(code) else { continue };
+
+        let (table_ref, item_row) = if let Some(r) = weapons.records().into_iter().find(|r| weapons.get(r, "code") == code_str) {
+            (&weapons, r)
+        } else if let Some(r) = armor.records().into_iter().find(|r| armor.get(r, "code") == code_str) {
+            (&armor, r)
+        } else if let Some(r) = misc.records().into_iter().find(|r| misc.get(r, "code") == code_str) {
+            (&misc, r)
+        } else {
+            continue;
+        };
+        if !new_char.expansion && table_ref.int(item_row, "version") >= 100 {
+            continue;
+        }
+        let compact = table_ref.int(item_row, "compactsave") != 0;
+        let autobelt = table_ref.int(item_row, "autobelt") != 0;
+        let kind = table_ref.get(item_row, "type");
+        let beltable = types
+            .records()
+            .into_iter()
+            .find(|r| types.get(r, "Code") == kind)
+            .is_some_and(|r| types.int(r, "Beltable") != 0);
+
+        for _ in 0..count {
+            let (mode, body_loc, x, y, page) = if let Some(bl) = body_loc_id(loc_str) {
+                (MODE_EQUIP, bl, bl, 0, 0)
+            } else if beltable && autobelt && belt_slot < 4 {
+                let s = belt_slot;
+                belt_slot += 1;
+                (MODE_BELT, 0, s, 0, 0)
+            } else {
+                let x = inv_x;
+                inv_x += 1;
+                (MODE_STORED, 0, x, 0, 1)
+            };
+            let ext = if compact {
+                None
+            } else {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223).max(1);
+                let dur = table_ref.int(item_row, "durability").clamp(0, 255);
+                let nodur = table_ref.int(item_row, "nodurability") != 0;
+                let defense = base.armor.then(|| table_ref.int(item_row, "minac").max(0));
+                let (max_dur, cur_dur) = if base.armor || base.weapon {
+                    if nodur || dur == 0 {
+                        (Some(0), None)
+                    } else {
+                        (Some(dur), Some(dur))
+                    }
+                } else {
+                    (None, None)
+                };
+                let quantity = base.stackable.then(|| {
+                    let spawn = table_ref.int(item_row, "spawnstack");
+                    let min_s = table_ref.int(item_row, "minstack");
+                    let max_s = table_ref.int(item_row, "maxstack");
+                    let q = if spawn > 0 { spawn } else if min_s > 0 { min_s } else { max_s.max(1) };
+                    q.clamp(1, i64::from(u32::MAX)) as u32
+                });
+                let lists = if idx == 1 && start_skill != 0 {
+                    vec![vec![Stat {
+                        id: SINGLE_SKILL,
+                        param: u32::from(start_skill),
+                        value: 1,
+                    }]]
+                } else {
+                    Vec::new()
+                };
+                Some(Extended {
+                    n_socketed: 0,
+                    seed,
+                    ilvl: 1,
+                    quality: Quality::Normal(NormalData::default()),
+                    gfx: None,
+                    auto_affix: None,
+                    runeword: None,
+                    defense,
+                    max_dur,
+                    cur_dur,
+                    gold: None,
+                    quantity,
+                    sockets: None,
+                    set_mask: None,
+                    lists,
+                })
+            };
+            let flags = F_IDENTIFIED | F_STARTER | F_NEW | F_JUSTSAVED | if ext.is_none() { F_COMPACT } else { 0 };
+            player_items.push(SavedItem {
+                item: Item {
+                    flags,
+                    format: item_format,
+                    mode,
+                    ground: None,
+                    body_loc,
+                    x,
+                    y,
+                    page,
+                    code,
+                    ear: None,
+                    gold: None,
+                    quest_diff: None,
+                    name: None,
+                    realm: None,
+                    socketed: Vec::new(),
+                    ext,
+                },
+                pad_bits: 0,
+                d2r: D2rItemData::default(),
+                socketed: Vec::new(),
+            });
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+        .unwrap_or(946_684_800);
+    // Offline characters never carry the online Ladder flag.
+    let status = u8::from(new_char.hardcore) * 0x04;
+    let mut stats: Vec<CharStat> = stat_values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| CharStat {
+            id: i as u16,
+            param: Some(0),
+            value: Some(v),
+        })
+        .collect();
+    stats.push(CharStat {
+        id: 511,
+        ..Default::default()
+    });
+
+    let character = Character {
+        header: Header {
+            name: new_char.name.as_bytes().to_vec(),
+            weapon_switch: 0,
+            status,
+            expansion: new_char.expansion,
+            progression: 0,
+            unk_26: 0,
+            class: new_char.class,
+            stats: 16,
+            skills: 30,
+            level: 1,
+            create_time: now,
+            last_time: now,
+            play_time: 0,
+            skill_keys: vec![SkillKey { skill: u16::MAX, key: 0 }; 16],
+            selected_skills: [0u16, start_skill, 0, 0]
+                .map(|skill| SkillSelection { skill, item_index: 0 })
+                .to_vec(),
+            component: vec![0xff; 16],
+            comp_color: vec![0xff; 16],
+            town: vec![0x80, 0, 0],
+            map_seed: d2_bnet::session::random_u32(),
+            merc: Mercenary::default(),
+        },
+        quests: Quests {
+            version: 6,
+            size: 298,
+            records: vec![QuestRecord { words: vec![0; 48] }; 3],
+        },
+        waypoints: Waypoints {
+            unk_02: 1,
+            size: 80,
+            records: vec![
+                WaypointRecord {
+                    history: vec![0x102, 1, 0, 0, 0, 0, 0, 0],
+                    ..Default::default()
+                };
+                3
+            ],
+        },
+        intro: PlayerIntro {
+            size: 52,
+            quest_intro: vec![vec![0; 8]; 3],
+            npc_intro: vec![vec![0; 8]; 3],
+        },
+        stats: CharStats { stats, trailing: Vec::new(), pad_bits: 0 },
+        skills: vec![0; 30],
+        items: Items {
+            player: player_items,
+            corpses: Vec::new(),
+            mercenary: new_char.expansion.then_some(None),
+            golem: new_char.expansion.then_some(Golem { present: 0, item: None }),
+        },
+        trailing: Vec::new(),
+        classic: ClassicData::default(),
+        d2r: None,
+    };
+
+    let bytes = d2_save::character::write(&character, SaveFormat::Classic, &tables)
+        .map_err(|e| format!("Failed to encode 1.14d starter save: {e}"))?;
+    // Verify complete round-trip parse before writing to disk.
+    let parsed = d2_save::character::read(&bytes, &tables)
+        .map_err(|e| format!("1.14d starter save round-trip verification failed: {e}"))?;
+    if parsed.name() != new_char.name || parsed.header.class != new_char.class {
+        return Err("1.14d starter save identity verification mismatch.".into());
+    }
+    Ok(bytes)
+}
+
 /// The game process of a build without the embedded game (`d2r-client play`) cannot upload the save: only the
 /// embedded game plays an open game.
 const EMBEDDED: bool = cfg!(all(windows, feature = "world"));
@@ -517,6 +1029,19 @@ fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
             Ok(Cmd::RefreshWarlocks { generation }) => creator.refresh(&mut t, generation, &tx),
             Ok(Cmd::CreateWarlock { generation, profile, name, class, edition }) => {
                 creator.submit(&mut t, generation, profile, name, class, edition, &tx);
+            }
+            Ok(Cmd::DeleteCharacter(name)) => {
+                creator.invalidate();
+                t.delete_character(&name, &tx);
+                creator.ready(&t, &tx);
+            }
+            Ok(Cmd::ConvertCharacter(name)) => {
+                creator.invalidate();
+                t.convert_character(&name, &tx);
+                creator.ready(&t, &tx);
+            }
+            Ok(Cmd::CreateCharacter(new_char)) => {
+                t.create_classic_character(&new_char, &tx);
             }
             Ok(other) => {
                 eprintln!("tcpip-ui: {other:?} has no TCP/IP meaning");
@@ -867,6 +1392,35 @@ mod tests {
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Error(e)) if e.contains(&expect("not an address"))));
         w.send(Cmd::HostTcpip { character: "Nobody".into(), difficulty: 0, public: false, port: 4000, terror_zones: false });
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Error(e)) if e.contains(&expect("no save file"))));
+        drop(w);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_name_error_lists_character_and_colliding_paths() {
+        let p1 = PathBuf::from("C:/saves/WarlockTest.d2s");
+        let p2 = PathBuf::from("C:/other/warlock-1234-5678.d2s");
+        let msg = duplicate_name_error("WarlockTest", &[p1.clone(), p2.clone()]);
+        assert!(msg.contains("WarlockTest"), "{msg}");
+        assert!(msg.contains("WarlockTest.d2s"), "{msg}");
+        assert!(msg.contains("warlock-1234-5678.d2s"), "{msg}");
+    }
+
+    #[test]
+    fn worker_delete_character_removes_file_and_refreshes_roster() {
+        let dir = std::env::temp_dir().join(format!("tcpip-ui-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = dir.join("Scout.d2s");
+        std::fs::write(&save, live::v96_save("Scout", 3)).unwrap();
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.len() == 1));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.len() == 1 && r[0].0.name == "Scout"));
+        w.send(Cmd::DeleteCharacter("Scout".into()));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.is_empty()));
+        assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.is_empty()));
+        assert!(!save.exists(), "deleted .d2s must be removed from disk");
         drop(w);
         std::fs::remove_dir_all(&dir).unwrap();
     }

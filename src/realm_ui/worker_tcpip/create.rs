@@ -108,17 +108,23 @@ fn roots(saves: &Saves) -> Result<Roots, String> {
 // from a folded-name collision in the duplicate-preserving scanner.
 fn ordered(mut saves: Vec<LocalCharacter>) -> Result<Vec<LocalCharacter>, String> {
     saves.sort_by_cached_key(|c| c.row.name.to_lowercase());
-    if saves
+    if let Some(pair) = saves
         .windows(2)
-        .any(|p| p[0].row.name.to_lowercase() == p[1].row.name.to_lowercase())
+        .find(|p| p[0].row.name.to_lowercase() == p[1].row.name.to_lowercase())
     {
-        return Err("Duplicate offline character names. Resolve the duplicates and refresh the list.".into());
+        let folded = pair[0].row.name.to_lowercase();
+        let paths: Vec<std::path::PathBuf> = saves
+            .iter()
+            .filter(|c| c.row.name.to_lowercase() == folded)
+            .map(|c| c.path.clone())
+            .collect();
+        return Err(super::duplicate_name_error(&pair[0].row.name, &paths));
     }
     Ok(saves)
 }
 
 fn selected(profile: Profile, class: u8, edition: u8, name: &str, listed: &[LocalCharacter]) -> Result<(), String> {
-    if !supports_profile(profile) || class != CLASS || edition != WARLOCK {
+    if !supports_profile(profile) || class > CLASS || edition != WARLOCK {
         return Err(UNAVAILABLE.into());
     }
     let names: Vec<_> = listed.iter().map(|c| c.row.name.as_str()).collect();
@@ -130,6 +136,7 @@ fn reconcile(
     listed: &[LocalCharacter],
     refreshed: Vec<LocalCharacter>,
     name: &str,
+    class: u8,
     slot: &Path,
 ) -> Result<Vec<LocalCharacter>, String> {
     let saves = ordered(refreshed)?;
@@ -138,7 +145,7 @@ fn reconcile(
     };
     let c = &saves[index];
     if c.path.as_os_str() != slot.as_os_str()
-        || c.row.class != CLASS
+        || c.row.class != class
         || c.native_edition != Some(WARLOCK)
         || c.row.level != 1
         || c.progression != 0
@@ -188,13 +195,16 @@ impl Creator {
         }
         let Some(generation) = next_generation() else { return };
         self.latest = Some(generation);
-        let profile = self
-            .snapshot(&worker.saves, Some(&worker.listed))
-            .ok()
-            .map(|(profile, root, _)| {
+        let profile = match self.snapshot(&worker.saves, Some(&worker.listed)) {
+            Ok((profile, root, _)) => {
                 self.offer = Some((generation, root));
-                profile
-            });
+                Some(profile)
+            }
+            Err(reason) => {
+                eprintln!("tcpip-ui: 3.4 offline character creation not ready: {reason}");
+                None
+            }
+        };
         if tx.send(Reply::WarlockReady { generation, profile }).is_err() {
             self.invalidate();
         }
@@ -272,9 +282,9 @@ impl Creator {
             item_seed: d2_bnet::session::random_u32(),
         };
         let root = root.prepare_for_publish()?;
-        let slot = create_new::warlock(root.directory(), writer, request, || root.refresh())?;
+        let slot = create_new::native_character(root.directory(), writer, class, request, || root.refresh())?;
         let confirm = || -> Result<CreatedWarlock, String> {
-            let saves = reconcile(&worker.listed, root.read()?, &name, &slot)?;
+            let saves = reconcile(&worker.listed, root.read()?, &name, class, &slot)?;
             let created = CreatedWarlock {
                 name,
                 looks: local_looks(&saves),
@@ -525,7 +535,7 @@ mod tests {
             (Profile::new(93847, 3), 7, 3, "Hero"),
             (Profile { layout: 1, ..p }, 7, 3, "Hero"),
             (Profile { save_version: 104, ..p }, 7, 3, "Hero"),
-            (p, 6, 3, "Hero"),
+            (p, 8, 3, "Hero"),
             (p, 7, 2, "Hero"),
             (p, 7, 3, "aLREADY"),
             (p, 7, 3, "He/ro"),
@@ -542,15 +552,15 @@ mod tests {
         let listed = std::slice::from_ref(&old);
         let added = hero("Hero", "new.d2s");
         let current = vec![old.clone(), added.clone()];
-        let saves = reconcile(listed, current.clone(), "Hero", &added.path).unwrap();
+        let saves = reconcile(listed, current.clone(), "Hero", CLASS, &added.path).unwrap();
         assert_eq!(saves, [added.clone(), old.clone()]);
-        assert!(reconcile(listed, current.clone(), "hero", &added.path).is_err());
-        assert!(reconcile(listed, current.clone(), "Hero", &old.path).is_err());
-        assert!(reconcile(listed, vec![added.clone()], "Hero", &added.path).is_err());
+        assert!(reconcile(listed, current.clone(), "hero", CLASS, &added.path).is_err());
+        assert!(reconcile(listed, current.clone(), "Hero", CLASS, &old.path).is_err());
+        assert!(reconcile(listed, vec![added.clone()], "Hero", CLASS, &added.path).is_err());
         for duplicate in [hero("heRO", "other.d2s"), hero("ZED", "another.d2s")] {
             let mut torn = current.clone();
             torn.push(duplicate);
-            assert!(reconcile(listed, torn, "Hero", &added.path).is_err());
+            assert!(reconcile(listed, torn, "Hero", CLASS, &added.path).is_err());
         }
         for field in 0..9 {
             let mut torn = current.clone();
@@ -565,7 +575,7 @@ mod tests {
                 7 => torn[1].row.hardcore = true,
                 _ => torn[1].row.ladder = true,
             }
-            assert!(reconcile(listed, torn, "Hero", &added.path).is_err());
+            assert!(reconcile(listed, torn, "Hero", CLASS, &added.path).is_err());
         }
     }
 
@@ -674,7 +684,7 @@ mod tests {
         assert_eq!(fs::read_dir(&primary).unwrap().count(), 0);
         let first = ready();
         assert!(first > mismatch);
-        creator.submit(&mut t, first, profile, "QaHero".into(), 6, WARLOCK, &tx);
+        creator.submit(&mut t, first, profile, "QaHero".into(), 8, WARLOCK, &tx);
         rejected(first);
         let second = ready();
         creator.submit(&mut t, first, profile, "QaHero".into(), CLASS, WARLOCK, &tx);

@@ -28,7 +28,7 @@ struct Root {
 
 /// Keep direct launches on the original path. Only the launcher's own
 /// junction may be resolved, before appending either save directory.
-pub(super) fn executable_dir() -> Result<PathBuf> {
+pub(in crate::realm_ui) fn executable_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(io_error)?;
     let dir = exe.parent().ok_or(UNSAFE)?;
     #[cfg(windows)]
@@ -212,9 +212,26 @@ impl Roots {
                 let path = root.path.join(leaf);
                 check_path(&path)?;
                 let bytes = read_image(&dir.join(leaf))?;
-                let c = LocalCharacter::native(path.clone(), &bytes).ok_or("Invalid 3.4 save header.")?;
-                (self.validate)(&bytes, &c.row.name, c.row.class, c.native_edition)
-                    .map_err(|_| "Cannot validate a complete 3.4 save.")?;
+                // Skip non-v105 saves (e.g. classic 1.14d v96 or older D2R v97..104) that the
+                // 3.4 roster ignores, so stray incompatible files never silently disable Create New.
+                if let Ok(fmt) = d2_save::SaveFormat::detect(&bytes)
+                    && fmt != d2_save::SaveFormat::D2r(crate::ruleset::D2R_SAVE_VERSION)
+                {
+                    eprintln!(
+                        "tcpip-ui: skipping non-3.4 save {} (version {}) during 3.4 roster scan",
+                        path.display(),
+                        fmt.version()
+                    );
+                    continue;
+                }
+                let c = LocalCharacter::native(path.clone(), &bytes).ok_or_else(|| {
+                    eprintln!("tcpip-ui: create_scan rejected {}: invalid 3.4 save header", path.display());
+                    "Invalid 3.4 save header.".to_owned()
+                })?;
+                (self.validate)(&bytes, &c.row.name, c.row.class, c.native_edition).map_err(|why| {
+                    eprintln!("tcpip-ui: create_scan rejected {}: {why}", path.display());
+                    "Cannot validate a complete 3.4 save.".to_owned()
+                })?;
                 // Consume each old image during comparison. The submission
                 // retains one bounded image per save, never two entire rosters.
                 if let Some(prior) = &mut state.images {
@@ -223,7 +240,7 @@ impl Roots {
                         None if published
                             && !addition
                             && index == 0
-                            && c.row.class == 7
+                            && c.row.class <= 7
                             && c.native_edition == Some(d2_save::d2r::game_version::WARLOCK) =>
                         {
                             // The writer also verifies name, contents and exact path.

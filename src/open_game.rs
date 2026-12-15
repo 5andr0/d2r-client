@@ -401,6 +401,149 @@ pub fn sibling(path: &Path, ext: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Delete a pinned local `.d2s` save file after verifying all parent directories and the file itself
+/// are ordinary non-link entries.
+pub(crate) fn delete_local_save(path: &Path) -> Result<(), String> {
+    if !d2r_client_core::save_path::ordinary(path) {
+        return Err("Refused to delete save: unsafe save path.".into());
+    }
+    let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("Cannot access save file: {e}"))?;
+    if !meta.is_file() || linked(&meta) {
+        return Err("Refused to delete save: target is not a regular file.".into());
+    }
+    std::fs::remove_file(path).map_err(|e| format!("Failed to delete save file: {e}"))
+}
+
+/// Convert a v105 Lord of Destruction (edition 2) save image in memory to Reign of the Warlock (edition 3),
+/// appending the empty demon section, resealing size/checksum and verifying exact round-trip parse.
+pub(crate) fn convert_edition2_bytes(bytes: &[u8], tables: &TxtSaveTables) -> Result<Vec<u8>, String> {
+    use d2_save::d2r::{D2rSave, game_version};
+    use d2_save::layout::{d2r_head::HeaderLadder, d2r_item_lists::DemonSection};
+
+    let mut save = D2rSave::parse_native(bytes, tables).map_err(|e| format!("Cannot parse edition 2 save: {e}"))?;
+    if save.version() != D2R_SAVE_VERSION {
+        return Err(format!("Expected save version {D2R_SAVE_VERSION}, found {}.", save.version()));
+    }
+    if save.game_version() != game_version::EXPANSION {
+        return Err(format!("Expected Lord of Destruction save (edition 2), found edition {}.", save.game_version()));
+    }
+    if save.class() > 6 {
+        return Err(format!("Unexpected class {} in edition 2 save.", save.class()));
+    }
+    if !save.items.trailing.is_empty() {
+        return Err("Cannot safely convert save: unexpected trailing bytes after item sections.".into());
+    }
+    match &mut save.head.header.ladder {
+        HeaderLadder::LadderV104(ladder) => ladder.game_version = game_version::WARLOCK,
+        _ => return Err("Cannot safely convert save: missing v105 ladder header.".into()),
+    }
+    save.items.tail.get_or_insert_default().demon = Some(DemonSection {
+        section_version: 1,
+        ..Default::default()
+    });
+    let converted = save
+        .encode_native(tables)
+        .map_err(|e| format!("Edition 3 round-trip verification failed: {e}"))?;
+    if converted.len() >= D2R_UPLOAD_LIMIT as usize {
+        return Err("Converted save exceeds the 3.4 upload limit.".into());
+    }
+    Ok(converted)
+}
+
+/// Safely convert a pinned local v105 edition-2 `.d2s` file to edition 3 (Reign of the Warlock):
+/// verifies round-trip parse first, writes and verifies a `.edition2.bak` backup, then atomically replaces the save.
+pub(crate) fn convert_edition2_file(path: &Path, expected_name: &str, expected_class: u8) -> Result<PathBuf, String> {
+    use d2_save::d2r::game_version;
+
+    if !d2r_client_core::save_path::ordinary(path) {
+        return Err("Refused to convert save: unsafe save path.".into());
+    }
+    check_write_back_ready(path)?;
+    let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    let bytes = existing(path)
+        .map_err(|e| format!("Cannot read save file: {e}"))?
+        .ok_or_else(|| format!("{expected_name}'s save file no longer exists."))?;
+    let tables = native_tables()?;
+    validate_with_tables(&bytes, expected_name, expected_class, game_version::EXPANSION, tables)?;
+    let converted = convert_edition2_bytes(&bytes, tables)?;
+    validate_with_tables(&converted, expected_name, expected_class, game_version::WARLOCK, tables)?;
+
+    // Always write and verify a fresh .edition2.bak backup before replacing the .d2s file.
+    let backup_path = {
+        let primary = sibling(path, "edition2.bak");
+        if std::fs::symlink_metadata(&primary).is_err() {
+            primary
+        } else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            sibling(path, &format!("edition2.{stamp}.bak"))
+        }
+    };
+    {
+        let mut bak_file = std::fs::File::create_new(&backup_path)
+            .map_err(|e| format!("Failed to create backup {}: {e}", backup_path.display()))?;
+        bak_file
+            .write_all(&bytes)
+            .and_then(|()| bak_file.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&backup_path);
+                format!("Failed to write backup {}: {e}", backup_path.display())
+            })?;
+    }
+    let bak_check = std::fs::read(&backup_path)
+        .map_err(|e| format!("Failed to verify backup {}: {e}", backup_path.display()))?;
+    if bak_check != bytes {
+        return Err(format!("Backup verification failed for {}. Original save left untouched.", backup_path.display()));
+    }
+
+    let mut staged = Staged::new(sibling(path, "tmp"), &converted)
+        .map_err(|e| format!("Failed to stage converted save: {e}"))?;
+    staged
+        .install(path)
+        .map_err(|e| format!("Failed to install converted save (backup kept at {}): {e}", backup_path.display()))?;
+    Ok(backup_path)
+}
+
+/// Exclusively write a newly created 1.14d v96 save file into `dir` without overwriting any existing save.
+pub(crate) fn write_new_classic_save(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    classic_only(bytes)?;
+    if !dir.is_absolute() || !d2r_client_core::save_path::ordinary(dir) {
+        return Err("Choose an absolute local 1.14d-saves directory.".into());
+    }
+    if !dir.exists() {
+        std::fs::create_dir(dir).map_err(|e| format!("Cannot create save directory {}: {e}", dir.display()))?;
+    }
+    let filename = format!("{name}.d2s");
+    let target = dir.join(&filename);
+    if !d2r_client_core::save_path::ordinary(&target) {
+        return Err("Unsafe save filename.".into());
+    }
+    let _guards = guard_save_path(&target).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    let folded = filename.to_lowercase();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("Cannot read save directory: {e}"))? {
+        let entry = entry.map_err(|e| format!("Cannot inspect save directory: {e}"))?;
+        if entry.file_name().to_string_lossy().to_lowercase() == folded {
+            return Err(format!("A save file for {name} already exists in {}.", dir.display()));
+        }
+    }
+    let mut file = std::fs::File::create_new(&target)
+        .map_err(|e| format!("Cannot create save {}: {e}", target.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&target);
+            format!("Cannot write save {}: {e}", target.display())
+        })?;
+    let verify = std::fs::read(&target).map_err(|e| format!("Cannot verify save {}: {e}", target.display()))?;
+    if verify != bytes {
+        let _ = std::fs::remove_file(&target);
+        return Err("New save verification failed.".into());
+    }
+    Ok(target)
+}
+
 /// Only a full-sized, plausible native checkpoint prefix may be superseded.
 /// Remember the phase of the first part even if Leave arrives between parts.
 #[derive(Debug, Default, Clone, Copy)]
@@ -1370,5 +1513,51 @@ mod tests {
         assert!(take(Ipv4Addr::LOCALHOST, 4123, "Hero").is_none(), "taken once");
         retire(&sink);
         assert!(active().is_none());
+    }
+
+    #[test]
+    fn convert_edition2_bytes_upgrades_and_round_trips() {
+        use d2_save::d2r::{D2rSave, game_version};
+        use d2_save::save_header::{MAGIC, checksum};
+
+        let mut bytes = vec![0u8; 833];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&105u32.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&[6, 16, 30, 12]); // Assassin, level 12
+        bytes[0xf8] = game_version::EXPANSION;
+        bytes[0x12b..0x12b + 8].copy_from_slice(b"Assassin");
+        bytes[403..413].copy_from_slice(b"Woo!\x06\0\0\0\x2a\x01");
+        bytes[701..709].copy_from_slice(b"WS\x01\0\0\0\x50\0");
+        bytes[781..785].copy_from_slice(b"\x01\x77\x34\0");
+        bytes.extend_from_slice(b"gf\xff\x01if");
+        bytes.extend_from_slice(&[0; 30]);
+        bytes.extend_from_slice(b"JM\0\0JM\0\0jfkf\0");
+        let size = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&size.to_le_bytes());
+        let sum = checksum(&bytes);
+        bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+
+        let tables = TxtSaveTables::default();
+        let converted = convert_edition2_bytes(&bytes, &tables).unwrap();
+        let parsed = D2rSave::parse_native(&converted, &tables).unwrap();
+        assert_eq!(parsed.name(), "Assassin");
+        assert_eq!(parsed.class(), 6);
+        assert_eq!(parsed.level(), 12);
+        assert_eq!(parsed.game_version(), game_version::WARLOCK);
+        assert!(parsed.items.tail.as_ref().and_then(|t| t.demon.as_ref()).is_some_and(|d| d.section_version == 1 && d.present == 0));
+        // Already edition 3 is refused.
+        assert!(convert_edition2_bytes(&converted, &tables).is_err());
+    }
+
+    #[test]
+    fn delete_local_save_removes_plain_d2s_and_rejects_traversal() {
+        let d = dir("delete-local");
+        let save = d.join("TempHero.d2s");
+        std::fs::write(&save, b"save").unwrap();
+        assert!(delete_local_save(&d.join("../TempHero.d2s")).is_err());
+        assert!(delete_local_save(&d.join("TempHero.txt")).is_err());
+        delete_local_save(&save).unwrap();
+        assert!(!save.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

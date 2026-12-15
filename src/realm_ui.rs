@@ -287,7 +287,31 @@ impl Frontend {
     fn tcpip_from_settings(settings: &Settings) -> Self {
         let mut front = Self::tcpip(false, tcpip::DEFAULT_PORT);
         front.sync_tcpip(settings);
+        front.sync_tcpip_buttons();
         front
+    }
+
+    pub(super) fn sync_tcpip_buttons(&mut self) {
+        if self.select.tcpip.is_none() {
+            self.select.tcpip_create = false;
+            self.select.tcpip_convertible.clear();
+            return;
+        }
+        if crate::ruleset::d2r() {
+            // When a creation offer token is active, `draw_warlock_entry` owns the Create button.
+            // When no token is active (e.g. blocked by a duplicate save), keep Create clickable so
+            // clicking it triggers a refresh that surfaces the exact blocker to the user.
+            self.select.tcpip_create = self.warlock.is_bound() && !self.warlock.has_token();
+            let ed2 = offline_roster::nearby_edition_two_names();
+            self.select.tcpip_convertible = self
+                .offline_rows
+                .iter()
+                .map(|row| row.expansion && ed2.contains(&row.name.to_lowercase()))
+                .collect();
+        } else {
+            self.select.tcpip_create = true;
+            self.select.tcpip_convertible.clear();
+        }
     }
 
     fn set_tcpip_public(&mut self, settings: &Settings, public: bool) {
@@ -373,6 +397,7 @@ impl Frontend {
                 if self.select.tcpip.is_some() {
                     // The Offline tab shows the TCP/IP roster, row for row
                     self.offline_rows = rows.iter().map(|(row, _)| row.clone()).collect();
+                    self.sync_tcpip_buttons();
                 }
                 let previous_rows = std::mem::replace(&mut self.rows, rows);
                 self.busy = self.return_fence.returning() || (matches!(self.private_play, Some(PrivatePlay::Starting(_))) && self.screen == Screen::Select);
@@ -659,9 +684,9 @@ impl Frontend {
     }
 
     pub fn on_select(&mut self, e: SelectEvent) {
-        // The TCP/IP roster plays and joins; the realm's character requests have no meaning there
+        // The TCP/IP roster supports local play, join, create, delete and convert; Lobby and Online tab switching are realm-only.
         let tcpip = self.select.tcpip.is_some();
-        let realm_only = matches!(e, SelectEvent::Lobby(_) | SelectEvent::Create | SelectEvent::Delete(_) | SelectEvent::Convert(_) | SelectEvent::Roster(_));
+        let realm_only = matches!(e, SelectEvent::Lobby(_) | SelectEvent::Roster(_));
         if (tcpip && realm_only) || (!tcpip && self.select.roster() == RosterTab::Offline
             && matches!(e, SelectEvent::Play(_) | SelectEvent::EnterPlay(_) | SelectEvent::Lobby(_) | SelectEvent::Create | SelectEvent::Delete(_) | SelectEvent::Convert(_) | SelectEvent::Join(_)))
         {
@@ -712,19 +737,32 @@ impl Frontend {
             }
             SelectEvent::Play(_) | SelectEvent::EnterPlay(_) | SelectEvent::Lobby(_) => {}
             SelectEvent::Create => {
-                self.create = CharacterCreate::default();
-                self.screen = Screen::Create;
+                if tcpip && crate::ruleset::d2r() {
+                    let _ = self.refresh_warlocks();
+                } else if !self.busy && self.private_play.is_none() {
+                    let class_labels = self.create.class_labels;
+                    self.create = CharacterCreate { offline: tcpip, class_labels, ..CharacterCreate::default() };
+                    self.screen = Screen::Create;
+                }
             }
-            SelectEvent::Delete(i) => {
+            SelectEvent::Delete(i) if !self.busy && self.private_play.is_none() && !self.warlock.waiting() => {
                 if let Some(name) = self.name(i) {
+                    if tcpip {
+                        self.invalidate_warlock();
+                    }
                     self.send(Cmd::DeleteCharacter(name));
                 }
             }
-            SelectEvent::Convert(i) => {
+            SelectEvent::Delete(_) => {}
+            SelectEvent::Convert(i) if !self.busy && self.private_play.is_none() && !self.warlock.waiting() => {
                 if let Some(name) = self.name(i) {
+                    if tcpip {
+                        self.invalidate_warlock();
+                    }
                     self.send(Cmd::ConvertCharacter(name));
                 }
             }
+            SelectEvent::Convert(_) => {}
             SelectEvent::Exit | SelectEvent::ExitGame => self.exit = true,
             SelectEvent::Options | SelectEvent::Cinematics | SelectEvent::Credits => self.host_events.push(e),
         }
@@ -751,10 +789,13 @@ impl Frontend {
     }
 
     pub fn on_create(&mut self, e: CreateEvent) {
-        if self.select.tcpip.is_some() || self.warlock.open() { return; }
+        if self.warlock.open() || (self.select.tcpip.is_some() && crate::ruleset::d2r()) { return; }
         match e {
             CreateEvent::Back => self.screen = Screen::Select,
-            CreateEvent::Create(c) => {
+            CreateEvent::Create(mut c) => {
+                if self.select.tcpip.is_some() {
+                    c.ladder = false;
+                }
                 self.pending_created_name = Some(c.name.clone());
                 self.send(Cmd::CreateCharacter(c));
             }
@@ -836,7 +877,7 @@ impl Frontend {
                     self.draw_warlock_entry(ui, l);
                 }
             }
-            Screen::Create if self.select.tcpip.is_some() || self.warlock.open() => {
+            Screen::Create if self.warlock.open() => {
                 self.draw_warlock_form(ui, l, screen_keys);
             }
             Screen::Create => {
@@ -1135,6 +1176,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         let mut front = Frontend::tcpip_from_settings(&overlay.options.store);
         if crate::ruleset::d2r() {
             front.warlock = warlock_dialog::State::bound(crate::ruleset::d2r_profile());
+            front.sync_tcpip_buttons();
         }
         front
     } else {

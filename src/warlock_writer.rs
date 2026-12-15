@@ -168,11 +168,34 @@ pub(crate) fn supports_profile(profile: Profile) -> bool {
     matches!(profile.build, 93847 | 95032) && profile == Profile::new(profile.build, d2r::ALL_CAPABILITIES)
 }
 
+#[derive(Clone, Debug)]
+struct StarterItemSpec {
+    code: [u8; 4],
+    mode: u32,
+    body_loc: u32,
+    x: u32,
+    page: u32,
+    compact: bool,
+    defense: Option<i64>,
+    max_dur: Option<i64>,
+    cur_dur: Option<i64>,
+    quantity: Option<u32>,
+    grant_skill: Option<u16>,
+}
+
+#[derive(Clone, Debug)]
+struct ClassSpec {
+    stats: [u64; 16],
+    start_skill: u16,
+    items: Vec<StarterItemSpec>,
+}
+
 pub struct Writer {
     profile: Profile,
     tables: TxtSaveTables,
     stats: [u64; 16],
     durability: i64,
+    classes: Vec<ClassSpec>,
 }
 
 impl Writer {
@@ -319,7 +342,8 @@ impl Writer {
             (5..=10).all(|i| field(&format!("item{i}")) == "0"),
             "extra starter entries",
         )?;
-        ordinal(&excel("bodylocs")?, 4, "Code", "rarm")?;
+        let bodylocs = excel("bodylocs")?;
+        ordinal(&bodylocs, 4, "Code", "rarm")?;
         let first = entry(&weapons, "code", "dgr")?;
         let kind = entry(&types, "Code", weapons.get(first, "type"))?;
         let durability = weapons
@@ -357,12 +381,331 @@ impl Writer {
                 "invalid starting consumable",
             )?;
         }
+        let mut class_specs = Vec::with_capacity(8);
+        for class_idx in 0..8usize {
+            let crow = classes.records()[class_idx];
+            let cval = |k: &str| {
+                classes
+                    .get(crow, k)
+                    .trim()
+                    .parse::<u8>()
+                    .map(u64::from)
+                    .map_err(|_| format!("invalid {k} for class {class_idx}"))
+            };
+            let [cs, ce, cd, cv, chp, cst] = [
+                cval("str")?,
+                cval("int")?,
+                cval("dex")?,
+                cval("vit")?,
+                cval("hpadd")?,
+                cval("stamina")?,
+            ];
+            let ch = (cv + chp) << 8;
+            let cm = ce << 8;
+            let csp = cst << 8;
+            let cstats = [cs, ce, cd, cv, 0, 0, ch, ch, cm, cm, csp, csp, 1, 0, 0, 0];
+            let start_name = classes.get(crow, "StartSkill").trim();
+            let cskill = if start_name.is_empty() || start_name == "0" {
+                0
+            } else {
+                skills
+                    .records()
+                    .into_iter()
+                    .position(|r| skills.get(r, "skill").eq_ignore_ascii_case(start_name))
+                    .map(|i| i as u16)
+                    .ok_or_else(|| format!("unknown StartSkill {start_name:?} for class {class_idx}"))?
+            };
+            let mut citems = Vec::new();
+            let mut belt_slot = 0u32;
+            let mut inv_x = 0u32;
+            for item_i in 1..=10usize {
+                let code_str = classes.get(crow, &format!("item{item_i}")).trim();
+                if code_str.is_empty() || code_str == "0" || code_str.len() > 4 {
+                    continue;
+                }
+                let count: usize = classes
+                    .get(crow, &format!("item{item_i}count"))
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                if count == 0 {
+                    continue;
+                }
+                let loc_str = classes.get(crow, &format!("item{item_i}loc")).trim();
+                let mut code = *b"    ";
+                code[..code_str.len()].copy_from_slice(code_str.as_bytes());
+                let Some(base) = tables.base(code) else { continue };
+                let (tbl, irow) = if let Some(r) = weapons.records().into_iter().find(|r| weapons.get(r, "code") == code_str) {
+                    (&weapons, r)
+                } else if let Some(r) = armor.records().into_iter().find(|r| armor.get(r, "code") == code_str) {
+                    (&armor, r)
+                } else if let Some(r) = misc.records().into_iter().find(|r| misc.get(r, "code") == code_str) {
+                    (&misc, r)
+                } else {
+                    continue;
+                };
+                let compact = tbl.int(irow, "compactsave") != 0;
+                let autobelt = tbl.int(irow, "autobelt") != 0;
+                let ikind = tbl.get(irow, "type");
+                let beltable = types
+                    .records()
+                    .into_iter()
+                    .find(|r| types.get(r, "Code") == ikind)
+                    .is_some_and(|r| types.int(r, "Beltable") != 0);
+                let body_loc = if loc_str.is_empty() {
+                    None
+                } else {
+                    bodylocs
+                        .records()
+                        .into_iter()
+                        .position(|r| bodylocs.get(r, "Code").eq_ignore_ascii_case(loc_str))
+                        .map(|i| i as u32)
+                };
+                let dur = tbl.int(irow, "durability").clamp(0, 255);
+                let nodur = tbl.int(irow, "nodurability") != 0;
+                let defense = (!compact && base.armor).then(|| tbl.int(irow, "minac").max(0));
+                let (max_dur, cur_dur) = if !compact && (base.armor || base.weapon) {
+                    if nodur || dur == 0 {
+                        (Some(0), None)
+                    } else {
+                        (Some(dur), Some(dur))
+                    }
+                } else {
+                    (None, None)
+                };
+                let quantity = (!compact && base.stackable).then(|| {
+                    let spawn = tbl.int(irow, "spawnstack");
+                    let min_s = tbl.int(irow, "minstack");
+                    let max_s = tbl.int(irow, "maxstack");
+                    let q = if spawn > 0 { spawn } else if min_s > 0 { min_s } else { max_s.max(1) };
+                    q.clamp(1, i64::from(u32::MAX)) as u32
+                });
+                let grant_skill = (!compact && item_i == 1 && cskill != 0).then_some(cskill);
+                for _ in 0..count {
+                    let (mode, bl, x, page) = if let Some(bl) = body_loc {
+                        (MODE_EQUIP, bl, bl, 0)
+                    } else if beltable && autobelt && belt_slot < 4 {
+                        let s = belt_slot;
+                        belt_slot += 1;
+                        (MODE_BELT, 0, s, 0)
+                    } else {
+                        let x = inv_x;
+                        inv_x += 1;
+                        (MODE_STORED, 0, x, 1)
+                    };
+                    citems.push(StarterItemSpec {
+                        code,
+                        mode,
+                        body_loc: bl,
+                        x,
+                        page,
+                        compact,
+                        defense,
+                        max_dur,
+                        cur_dur,
+                        quantity,
+                        grant_skill,
+                    });
+                }
+            }
+            class_specs.push(ClassSpec {
+                stats: cstats,
+                start_skill: cskill,
+                items: citems,
+            });
+        }
         Ok(Self {
             profile,
             tables,
             stats,
             durability,
+            classes: class_specs,
         })
+    }
+
+    /// Encode any of the 8 native classes (0 Amazon .. 7 Warlock) as an initialized level-1
+    /// Reign of the Warlock (edition 3) save from installed `charstats.txt` tables.
+    pub fn encode_class(&self, class: u8, request: Request<'_>, occupied: &[&str]) -> Result<Vec<u8>> {
+        if class == CLASS {
+            return self.encode(request, occupied);
+        }
+        check_new_name(request.name, occupied)?;
+        require(
+            request.created != 0 && request.item_seed != 0,
+            "supply a creation timestamp and fresh item seed",
+        )?;
+        let model = self.model_for_class(class, request)?;
+        let bytes = model.encode_native(&self.tables).map_err(|e| e.to_string())?;
+        self.verify_class(class, request, &bytes)?;
+        Ok(bytes)
+    }
+
+    fn model_for_class(&self, class: u8, request: Request<'_>) -> Result<D2rSave> {
+        let spec = self
+            .classes
+            .get(usize::from(class))
+            .ok_or("unsupported native class")?;
+        let mut save = D2rSave::default();
+        let head = &mut save.head;
+        let h = &mut head.header;
+        h.version = d2r::SAVE_VERSION;
+        h.class = class;
+        h.level = 1;
+        h.stats = 16;
+        h.skills = 30;
+        h.create_time = request.created;
+        h.last_time = h.create_time;
+        h.skill_keys = vec![
+            SkillKey {
+                skill: u16::MAX,
+                key: 0,
+            };
+            16
+        ];
+        h.selected_skills = [0, spec.start_skill, 0, 0]
+            .map(|skill| SkillSelection { skill, item_index: 0 })
+            .to_vec();
+        h.component = vec![0xff; 16];
+        h.comp_color = vec![0xff; 16];
+        h.town = vec![0x80, 0, 0];
+        h.preview_name = vec![0; 96];
+        h.preview_name[..request.name.len()].copy_from_slice(request.name);
+        h.preview_items.resize(4, Default::default());
+        h.ladder = HeaderLadder::LadderV104(LadderV104 {
+            game_version: game_version::WARLOCK,
+            save_times: vec![0; 6],
+            experiences: vec![0; 6],
+            ..Default::default()
+        });
+        head.quests.version = 6;
+        head.quests.size = 298;
+        head.quests.records = vec![QuestRecord { words: vec![0; 48] }; 3];
+        head.waypoints.unk_02 = 1;
+        head.waypoints.size = 80;
+        head.waypoints.records = vec![
+            WaypointRecord {
+                history: vec![0x102, 1, 0, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            3
+        ];
+        head.intro.size = 52;
+        head.intro.quest_intro = vec![vec![0; 8]; 3];
+        head.intro.npc_intro = vec![vec![0; 8]; 3];
+
+        save.stats.stats = spec
+            .stats
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| CharStat {
+                id: i as u16,
+                param: Some(0),
+                value: Some(v),
+            })
+            .collect();
+        save.stats.stats.push(CharStat {
+            id: 511,
+            ..Default::default()
+        });
+        save.skills.ranks = vec![0; 30];
+        save.items.tail.get_or_insert_default().demon = Some(DemonSection {
+            section_version: 1,
+            ..Default::default()
+        });
+        let mut seed = request.item_seed;
+        for s in &spec.items {
+            let ext = if s.compact {
+                None
+            } else {
+                let item_seed = seed;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223).max(1);
+                let lists = s
+                    .grant_skill
+                    .map(|skill| {
+                        vec![vec![Stat {
+                            id: u32::from(SINGLE_SKILL),
+                            param: u32::from(skill),
+                            value: 1,
+                        }]]
+                    })
+                    .unwrap_or_default();
+                Some(Extended {
+                    n_socketed: 0,
+                    seed: item_seed,
+                    ilvl: 1,
+                    quality: Quality::Normal(NormalData::default()),
+                    gfx: None,
+                    auto_affix: None,
+                    runeword: None,
+                    defense: s.defense,
+                    max_dur: s.max_dur,
+                    cur_dur: s.cur_dur,
+                    gold: None,
+                    quantity: s.quantity,
+                    sockets: None,
+                    set_mask: None,
+                    lists,
+                })
+            };
+            let model = Item {
+                flags: F_IDENTIFIED | F_STARTER | F_NEW | F_JUSTSAVED | if ext.is_none() { F_COMPACT } else { 0 },
+                format: 101,
+                mode: s.mode,
+                ground: None,
+                body_loc: s.body_loc,
+                x: s.x,
+                y: 0,
+                page: s.page,
+                code: s.code,
+                ear: None,
+                gold: None,
+                quest_diff: None,
+                name: None,
+                realm: None,
+                socketed: Vec::new(),
+                ext,
+            };
+            let item = d2r_from_item(&model, &D2rItemData::default(), 0, 105, &self.tables)?;
+            save.items.player.items.push(Record {
+                item,
+                socketed: Vec::new(),
+            });
+        }
+        save.items.player.count = save.items.player.items.len() as u16;
+        Ok(save)
+    }
+
+    pub fn verify_class(&self, class: u8, request: Request<'_>, bytes: &[u8]) -> Result<()> {
+        if class == CLASS {
+            return self.verify(request, bytes);
+        }
+        let name = check_new_name(request.name, &[])?;
+        require(
+            request.created != 0 && request.item_seed != 0,
+            "invalid starter identity",
+        )?;
+        require(
+            (403..D2R_UPLOAD_LIMIT as usize).contains(&bytes.len()),
+            "invalid native length",
+        )?;
+        let save = D2rSave::parse_native(bytes, &self.tables).map_err(|e| e.to_string())?;
+        let h = &save.head.header;
+        require(
+            save.name() == name
+                && save.class() == class
+                && save.expansion()
+                && save.game_version() == game_version::WARLOCK
+                && h.level == 1
+                && h.create_time == request.created,
+            "unexpected native starter identity",
+        )?;
+        let mut expected = self.model_for_class(class, request)?;
+        expected.head.header.size = h.size;
+        expected.head.header.checksum = h.checksum;
+        require(
+            save == expected && save.encode_native(&self.tables).map_err(|e| e.to_string())? == bytes,
+            "noncanonical native starter",
+        )
     }
 
     /// The caller still owns exclusive name reservation and fresh-file creation.

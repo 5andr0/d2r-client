@@ -17,6 +17,7 @@ struct Pending {
     profile: Profile,
     generation: u64,
     name: String,
+    class: u8,
 }
 
 #[derive(Default)]
@@ -50,6 +51,14 @@ impl State {
         self.form.is_some()
     }
 
+    pub(super) fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub(super) fn is_bound(&self) -> bool {
+        self.installed.is_some()
+    }
+
     pub(super) fn waiting(&self) -> bool {
         self.pending.is_some() || self.refreshing.is_some()
     }
@@ -76,7 +85,7 @@ impl CreateNew for State {
     fn try_enqueue_new(&mut self, identity: Identity<'_>) -> bool {
         if !self.supports_no_replace()
             || self.verified_writer_profile() != Some(identity.profile)
-            || identity.class != CLASS
+            || identity.class > CLASS
             || identity.edition != game_version::WARLOCK
             || crate::warlock_writer::check_new_name(identity.name.as_bytes(), &[]).is_err()
         {
@@ -89,6 +98,7 @@ impl CreateNew for State {
             profile: identity.profile,
             generation,
             name: identity.name.to_owned(),
+            class: identity.class,
         });
         true
     }
@@ -145,6 +155,7 @@ impl Frontend {
             self.busy = false;
             self.outbox.retain(|cmd| !cmd.is_warlock());
         }
+        self.sync_tcpip_buttons();
     }
 
     pub(super) fn detach_warlock(&mut self) {
@@ -230,6 +241,7 @@ impl Frontend {
         self.rows = roster.rows;
         self.looks = roster.looks;
         self.warlock.token = Some(next);
+        self.sync_tcpip_buttons();
     }
 
     pub(super) fn warlock_ready(&mut self, generation: u64, profile: Option<Profile>) {
@@ -261,6 +273,7 @@ impl Frontend {
             }
             _ => {}
         }
+        self.sync_tcpip_buttons();
     }
 
     pub(super) fn commit_warlock_return(&mut self, committed: &CommittedReturn) {
@@ -274,6 +287,7 @@ impl Frontend {
             && !self.return_fence.in_use()
         {
             self.warlock.token = Some(generation);
+            self.sync_tcpip_buttons();
         }
     }
 
@@ -323,7 +337,7 @@ impl Frontend {
                     generation: request.generation,
                     profile: request.profile,
                     name: request.name.clone(),
-                    class: CLASS,
+                    class: request.class,
                     edition: game_version::WARLOCK,
                 });
             }
@@ -383,7 +397,7 @@ impl Frontend {
             }
             Ok(created) => created,
         };
-        let Some(index) = verified_selection(&created, &request.name, &self.rows) else {
+        let Some(index) = verified_selection(&created, &request.name, request.class, &self.rows) else {
             self.notice = Some(Modal::message(
                 "Could not verify the new character in the offline roster. Close this message and press F5 to refresh.",
             ));
@@ -394,6 +408,7 @@ impl Frontend {
         self.looks = created.looks;
         self.chosen = None;
         self.select.selected = Some(index);
+        self.sync_tcpip_buttons();
     }
 }
 
@@ -408,6 +423,7 @@ fn consistent_rows(rows: &[(CharacterRow, u8)], looks: &[worker::Look]) -> bool 
 fn verified_selection(
     created: &worker::CreatedWarlock,
     draft: &str,
+    class: u8,
     previous: &[(CharacterRow, u8)],
 ) -> Option<usize> {
     if created.name != draft || !consistent_rows(&created.rows, &created.looks) {
@@ -416,7 +432,7 @@ fn verified_selection(
     let mut selected = None;
     for (index, (row, difficulty)) in created.rows.iter().enumerate() {
         if row.name == draft {
-            if row.class != CLASS
+            if row.class != class
                 || row.level != 1
                 || !row.expansion
                 || row.hardcore
@@ -567,9 +583,7 @@ mod tests {
         f.reply(Reply::Characters(Vec::new()));
         ready(&mut f, 1, Some(PROFILE));
         assert_eq!(f.warlock.token, None);
-        f.on_select(SelectEvent::Create);
-        f.on_create(create());
-        assert!(f.outbox.is_empty() && f.screen == Screen::Select);
+        assert!(!f.warlock.try_enqueue_new(draft()));
         f.warlock = State::bound(unsupported);
         ready(&mut f, 2, Some(PROFILE));
         assert_eq!(f.warlock.token, None);
@@ -580,7 +594,7 @@ mod tests {
         assert_eq!(f.warlock.token, None);
         ready(&mut f, 4, Some(PROFILE));
         for id in [
-            Identity { class: 6, ..draft() },
+            Identity { class: 8, ..draft() },
             Identity { edition: 2, ..draft() },
             Identity {
                 profile: unsupported,

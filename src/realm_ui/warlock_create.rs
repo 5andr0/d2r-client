@@ -37,7 +37,7 @@ pub(super) struct Dialog {
 
 struct Draft {
     profile: Profile,
-    selected: bool,
+    selected: Option<u8>,
     name: String,
 }
 
@@ -60,7 +60,7 @@ pub(super) struct Labels<'a> {
 }
 
 impl<'a> Context<'a> {
-    fn panel(&self) -> Option<(Profile, Labels<'a>)> {
+    fn panel(&self, selected: Option<u8>) -> Option<(Profile, Labels<'a>)> {
         let profile = self.native?;
         if self.busy
             || self.select.tcpip.is_none()
@@ -75,7 +75,7 @@ impl<'a> Context<'a> {
         // of the realm panel's two-entry Classic/Expansion dropdown.
         let strings = self.strings;
         let text = |key: &str| strings.get(key).map(String::as_str).filter(|s| !s.trim().is_empty());
-        let index = usize::from(WARLOCK);
+        let index = usize::from(selected.filter(|&c| c <= WARLOCK).unwrap_or(WARLOCK));
         let labels = Labels {
             title: text("strSelectHeroClass")?,
             class_label: text(CLASS_KEYS[index])?,
@@ -103,8 +103,8 @@ impl Draft {
     fn identity(&self, rows: &[CharacterRow]) -> Option<Identity<'_>> {
         // Match native logon byte limits and the offline roster's lowercase lookup.
         // Keep the original UTF-8 bytes for the identity. Never interpret them as a path.
-        if !self.selected
-            || !(1..=15).contains(&self.name.len())
+        let class = self.selected.filter(|&c| c <= WARLOCK)?;
+        if !(1..=15).contains(&self.name.len())
             || crate::warlock_writer::reserved_device_stem(&self.name)
         {
             return None;
@@ -116,7 +116,7 @@ impl Draft {
         Some(Identity {
             profile: self.profile,
             name: &self.name,
-            class: WARLOCK,
+            class,
             edition: game_version::WARLOCK,
         })
     }
@@ -126,7 +126,11 @@ impl Dialog {
     /// Recheck the roster and bound profile on each event, including a passive refresh.
     /// A closed dialog only accepts an explicit Open. Losing the context discards any draft.
     pub(super) fn update<'a>(&'a mut self, ctx: &Context<'a>, action: Action<'_>) -> Option<View<'a>> {
-        let Some((profile, labels)) = ctx.panel() else {
+        let preview_class = match action {
+            Action::Select(class) => (class <= WARLOCK).then_some(class),
+            _ => self.draft.as_ref().and_then(|d| d.selected),
+        };
+        let Some((profile, labels)) = ctx.panel(preview_class) else {
             self.draft = None;
             return None;
         };
@@ -141,11 +145,11 @@ impl Dialog {
             Action::Open => {
                 self.draft.get_or_insert_with(|| Draft {
                     profile,
-                    selected: false,
+                    selected: None,
                     name: String::new(),
                 });
             }
-            Action::Select(class) => self.draft.as_mut()?.selected = class == WARLOCK,
+            Action::Select(class) => self.draft.as_mut()?.selected = (class <= WARLOCK).then_some(class),
             Action::Edit(name) => {
                 // The installed field holds at most 15 characters. Keep multibyte
                 // edits visible for correction even when they exceed 15 bytes.
@@ -160,7 +164,7 @@ impl Dialog {
         let draft = self.draft.as_ref()?;
         Some(View {
             labels,
-            selected_class: draft.selected.then_some(WARLOCK),
+            selected_class: draft.selected,
             name: &draft.name,
             identity: draft.identity(ctx.rows),
             create_enabled: false,
@@ -292,7 +296,7 @@ mod tests {
             })
         );
         assert!(!selected.create_enabled);
-        for other in [0, 6, 8, u8::MAX] {
+        for other in [8, u8::MAX] {
             let view = dialog.update(&ctx, Action::Select(other)).unwrap();
             assert!(view.identity.is_none() && view.selected_class.is_none());
         }

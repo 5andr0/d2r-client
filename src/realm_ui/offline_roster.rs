@@ -56,8 +56,136 @@ impl LocalCharacter {
     }
 }
 
-const CLASSIC_DIR: &str = "1.14d-saves";
-const NATIVE_DIR: &str = "d2r-saves";
+pub(super) const CLASSIC_DIR: &str = "1.14d-saves";
+pub(super) const NATIVE_DIR: &str = "d2r-saves";
+
+fn canonical_path_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    #[cfg(windows)]
+    {
+        let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        PathBuf::from(norm)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// All distinct `.d2s` save paths in `directories` whose internal character name matches `name` case-insensitively.
+pub(super) fn duplicate_paths_in(directories: impl IntoIterator<Item = PathBuf>, name: &str) -> Vec<PathBuf> {
+    let roster = Roster::current();
+    let folded = name.to_lowercase();
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut seen_files = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in directories {
+        if !plain_directory(&dir) || !seen_dirs.insert(canonical_path_key(&dir)) {
+            continue;
+        }
+        let Ok(files) = read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = files
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("d2s")))
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(metadata) = entry.metadata() else { continue };
+            if !metadata.is_file() || is_link(&metadata) {
+                continue;
+            }
+            let path = entry.path();
+            if !seen_files.insert(canonical_path_key(&path)) {
+                continue;
+            }
+            if let Some(c) = roster.read(path, &mut |_, _, _| {})
+                && c.row.name.to_lowercase() == folded
+            {
+                out.push(c.path);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn nearby_duplicate_paths(name: &str) -> Vec<PathBuf> {
+    let roster = Roster::current();
+    duplicate_paths_in(roster.nearby_dirs(nearby_roots()), name)
+}
+
+/// Lowercase character names of unambiguous v105 edition-2 (LoD) saves in the nearby `d2r-saves/` directories.
+pub(super) fn nearby_edition_two_names() -> std::collections::HashSet<String> {
+    use d2_save::d2r::game_version;
+    use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
+
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut seen_files = std::collections::BTreeSet::new();
+    // None means duplicated name (never offer Convert on ambiguous duplicates).
+    let mut by_name: BTreeMap<String, Option<u8>> = BTreeMap::new();
+    for dir in nearby_roots().map(|root| root.join(NATIVE_DIR)) {
+        if !plain_directory(&dir) || !seen_dirs.insert(canonical_path_key(&dir)) {
+            continue;
+        }
+        let Ok(files) = read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = files
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("d2s")))
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(metadata) = entry.metadata() else { continue };
+            if !metadata.is_file() || is_link(&metadata) {
+                continue;
+            }
+            let path = entry.path();
+            if !seen_files.insert(canonical_path_key(&path)) {
+                continue;
+            }
+            let Ok(mut file) = create_scan::open_file(&path) else { continue };
+            let Ok(size) = file.metadata().map(|m| m.len()) else { continue };
+            if size < 833 || size >= u64::from(d2_gs::open_game::D2R_UPLOAD_LIMIT) {
+                continue;
+            }
+            let mut head_bytes = [0u8; 833];
+            if file.read_exact(&mut head_bytes).is_err() {
+                continue;
+            }
+            let Ok(head) = D2rHead::read(&mut Reader::new(&head_bytes), &Params::default()) else {
+                continue;
+            };
+            let h = head.header;
+            if h.version != crate::ruleset::D2R_SAVE_VERSION || u64::from(h.size) != size {
+                continue;
+            }
+            let HeaderLadder::LadderV104(ladder) = h.ladder else { continue };
+            let Some(end) = h.preview_name.iter().position(|&b| b == 0) else { continue };
+            if !(1..=15).contains(&end) || h.preview_name[end..].iter().any(|&b| b != 0) {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(&h.preview_name[..end]) else { continue };
+            let folded = name.to_lowercase();
+            let edition = (ladder.game_version == game_version::EXPANSION && h.class <= 6)
+                .then_some(ladder.game_version);
+            by_name
+                .entry(folded)
+                .and_modify(|slot| *slot = None)
+                .or_insert(edition);
+        }
+    }
+    by_name
+        .into_iter()
+        .filter_map(|(name, ed)| ed.is_some().then_some(name))
+        .collect()
+}
+
+pub(super) fn plain_save_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("d2s"))
+        && !path.components().any(|c| c == std::path::Component::ParentDir)
+        && path.parent().is_some_and(plain_directory)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link(&m))
+}
 
 /// Only staged copies belong to the default roster. A loose file is never a
 /// candidate, even when both save directories are absent.
@@ -114,16 +242,15 @@ impl Roster {
         mut observe: impl FnMut(&Path, &str, &[u8]),
     ) -> Vec<LocalCharacter> {
         let mut rows = BTreeMap::new();
-        let mut native_dirs = std::collections::BTreeSet::new();
+        let mut seen_dirs = std::collections::BTreeSet::new();
+        let mut seen_files = std::collections::BTreeSet::new();
         for dir in directories {
             if !plain_directory(&dir) {
                 continue;
             }
-            // Executable and working directories can name the same root.
-            // Do not mistake a second visit for a duplicate native identity.
-            if matches!(self, Self::Native(_))
-                && !native_dirs.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone()))
-            {
+            // Executable and working directories can name the same root (even with different drive casing or slashes).
+            // Do not mistake a second visit for a duplicate identity.
+            if !seen_dirs.insert(canonical_path_key(&dir)) {
                 continue;
             }
             let Ok(files) = read_dir(dir) else { continue };
@@ -139,6 +266,9 @@ impl Roster {
                     continue;
                 }
                 let path = entry.path();
+                if !seen_files.insert(canonical_path_key(&path)) {
+                    continue;
+                }
                 // Only an eligible save can claim a name, even across folders.
                 if let Some(c) = self.read(path, &mut observe) {
                     // Keep the display winner. A second eligible native file

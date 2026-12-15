@@ -212,7 +212,7 @@ impl Flow {
             return self.close(ctx, Step::Refused);
         };
         let queued = ready(ctx, creator)
-            && identity.class == CLASS
+            && identity.class <= CLASS
             && identity.edition == game_version::WARLOCK
             && creator.try_enqueue_new(identity);
         // Consume even a rejected request. Held Enter or a late release cannot replay it.
@@ -239,10 +239,18 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
                 let area = tree::rect(ui, node, at);
                 if ui.interact(id(&[SCOPE, &node.name]), area, true).clicked {
-                    // Other portraits clear selection. Never substitute a Warlock.
                     click = Click::Select(class as u8);
-                    if class == usize::from(CLASS) && view.selected_class.is_none() {
-                        ui.sounds.push("cursor_warlock_select_hd".into());
+                    if view.selected_class != Some(class as u8) {
+                        if let Some(prev) = view.selected_class {
+                            ui.sounds.push(format!(
+                                "cursor_{}_deselect_hd",
+                                CLASS_KEYS[usize::from(prev)].to_ascii_lowercase()
+                            ));
+                        }
+                        ui.sounds.push(format!(
+                            "cursor_{}_select_hd",
+                            CLASS_KEYS[class].to_ascii_lowercase()
+                        ));
                     }
                 }
             }
@@ -251,9 +259,13 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
         match node.name.as_str() {
             "Title" => tree::label(ui, node, at, labels.title),
             "NameLabel" => tree::label(ui, node, at, labels.name_label),
-            "ClassTitle" => tree::label(ui, node, at, labels.class_label),
+            "ClassTitle" => {
+                if view.selected_class.is_some() {
+                    tree::label(ui, node, at, labels.class_label);
+                }
+            }
             "ClassDescription" => {
-                if view.selected_class == Some(CLASS) {
+                if view.selected_class.is_some() {
                     wrapped_label(ui, node, at, labels.description);
                 }
             }
@@ -525,7 +537,7 @@ mod tests {
         let mut flow = selected(&ctx, &mut local);
         let enter = [TextKey::Enter];
         assert_eq!(
-            frame(&mut flow, &ctx, &mut local, &keys("Kel"), Click::Select(6)),
+            frame(&mut flow, &ctx, &mut local, &keys("Kel"), Click::Select(8)),
             Step::Editing(None)
         );
         assert_eq!(

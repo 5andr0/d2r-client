@@ -16,8 +16,8 @@ pub(super) fn compatible_identity<'a>(
     let id = view.identity?;
     if ctx.native != Some(id.profile)
         || !supports_profile(id.profile)
-        || view.selected_class != Some(7)
-        || id.class != 7
+        || id.class > 7
+        || view.selected_class != Some(id.class)
         || id.edition != game_version::WARLOCK
         || view.name != original
         || id.name != original
@@ -192,7 +192,7 @@ mod tests {
         assert!(compatible_identity(&mut d, &ctx, "Kel").is_none());
         ctx.rows = &[];
         assert!(compatible_identity(&mut d, &ctx, "Kel").is_some());
-        d.update(&ctx, Action::Select(6)).unwrap();
+        d.update(&ctx, Action::Select(8)).unwrap();
         assert!(compatible_identity(&mut d, &ctx, "Kel").is_none());
         d.update(&ctx, Action::Select(7)).unwrap();
         assert!(d.update(&ctx, Action::Back).is_none());
