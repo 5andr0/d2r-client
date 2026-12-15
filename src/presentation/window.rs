@@ -1954,9 +1954,9 @@ impl UiState {
             || (npc_service_safety_on() && wire_any_panel_open(self.snapshot.wire.as_deref()))
     }
 
-    /// Esc or Clear Screen over a shown NPC quest speech: the key puts the line away and, after the last line, the
-    /// NPC menu comes back (`NpcMenuPresenter::skip_quest_by_key`). True: the key was taken and nothing else closes
-    /// (classic: the text key handler breaks the handler chain).
+    /// Esc or Clear Screen over a shown NPC type-0 speech: puts the line away and advances to any remaining line.
+    /// After the last line, NPC introduction speech reopens the NPC menu while quest speech closes the interaction
+    /// (`NpcMenuPresenter::skip_quest_by_key`). True: the key was taken and nothing else closes.
     fn skip_quest_speech_by_key(&mut self) -> bool {
         if !self.npc_menu.skip_quest_by_key(self.snapshot.npc_menu.as_deref()) {
             return false;
@@ -6326,8 +6326,8 @@ impl App {
             }
             ui.npc_menu.choose(entry, ui.snapshot.npc_menu.as_deref());
         }
-        // A free click advances type-0 quest speech or closes the interaction after the last line.
-        // Consume the click so the hero stays put.
+        // A free click outside the subtitle panel advances type-0 speech. After the last line, NPC intro speech
+        // reopens the NPC menu while quest speech closes the interaction. Consume the click so the hero stays put.
         let quest_click_eaten = quest_speech_click_on()
             && ui.drawn_quest.is_some()
             && ui.npc_menu.quest_shown()
@@ -7661,6 +7661,7 @@ impl App {
             || npc_menu_was != ui.npc_menu.is_open()
             || ui.npc_menu.is_speaking(ui.snapshot.npc_menu.as_deref())
             || ui.drawn_quest.is_some()
+            || quest_click_eaten
             // A held walk and a predicted walk animate without input events
             || ui.moves.wants_frames() || !ui.mouse_presses.is_empty() || pointer_moved_after_press
             || ui.ui.quick.active()
