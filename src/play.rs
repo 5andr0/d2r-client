@@ -8379,7 +8379,8 @@ impl Network {
             now,
             event,
         );
-        // 3D positional cast, warcry & weapon swing/bow/throw audio for remote connected players (`OtherPlayer`).
+        // 3D positional cast, warcry & weapon swing/bow/throw audio for remote connected players (`OtherPlayer`),
+        // plus local Amazon passive Dodge (13), Avoid (18), and Evade (29) server-triggered procs.
         match event {
             WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
                 if Some(*unit_id) != self.world.player_id =>
@@ -8390,6 +8391,16 @@ impl Network {
                 if Some(*unit_id) != self.world.player_id =>
             {
                 self.remote_cast_sound(*unit_id, *skill);
+            }
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
+                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29) =>
+            {
+                crate::cast_sounds::play(&mut self.sounds, self.world.hud.class, u32::from(*skill), None, None);
+            }
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, .. })
+                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29) =>
+            {
+                crate::cast_sounds::play(&mut self.sounds, self.world.hud.class, *skill, None, None);
             }
             _ => {}
         }

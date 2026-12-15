@@ -1493,6 +1493,13 @@ pub fn weapon_attack_sound_for_unit(items: &crate::live_items::LiveItems, unit_i
     if CLIPLESS_SWING_SKILLS.contains(&skill) {
         return player_hit_class(items, unit_id).and_then(weapon_event_sound);
     }
+    if skill == 19 {
+        // Amazon `Impale_Seq` binds `1ht_impale` (absent from `combined.timelines`, no HD weapon event) for 1HT
+        // javelins while `2ht_attack2` already carries its own HD weapon event (`skills.txt` `weaponsnd = 1`).
+        return player_hit_class(items, unit_id)
+            .filter(|&hc| hc == 6)
+            .and_then(weapon_event_sound);
+    }
     if !WEAPON_RELEASE_SKILLS.contains(&skill) {
         return None;
     }
@@ -1592,10 +1599,9 @@ pub fn play_ranged_attack(
         sounds.play_hero_after(row, release);
         return;
     }
-    // weapon_xbow_1 / weapon_throw_1: the release; a clipless melee skill's swing (CLIPLESS_SWING_SKILLS): the
-    // classic melee tick.
+    // weapon_xbow_1 / weapon_throw_1: the release; clipless melee swings (Jab / 1HT Impale): classic melee tick.
     let is_xbow = row == "weapon_xbow_1";
-    let release_tick = !CLIPLESS_SWING_SKILLS.contains(&skill);
+    let release_tick = !CLIPLESS_SWING_SKILLS.contains(&skill) && skill != 19;
     let release = if delay_on() {
         anim_attack_trigger_ticks(ad, class, mode, anim_ctx, delay, release_tick, is_xbow)
     } else {
