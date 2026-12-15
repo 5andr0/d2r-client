@@ -180,6 +180,11 @@ impl HirelingPresenter {
         self.panel.hovered_item().filter(|_| self.panel.is_open())
     }
 
+    /// Screen footprint of the hovered equipment slot from the last drawn frame.
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        self.panel.hovered_tooltip_anchor(item_id).filter(|_| self.panel.is_open())
+    }
+
     /// The open panel's rect, for the belt's pointer pass (None while closed).
     pub fn bounds(&self, u: &Ui<'_>) -> Option<Rect> {
         self.layout.as_ref().filter(|_| self.panel.is_open()).map(|l| HirelingPanel::bounds(u, l))

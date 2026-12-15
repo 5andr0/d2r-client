@@ -237,6 +237,7 @@ pub struct TradePresenter {
     /// Hovered item id in either trade grid (for tooltips) and in `grid_us` (for Ctrl+Click).
     hovered: Option<u32>,
     hovered_own: Option<u32>,
+    hovered_anchor: Option<(u32, Rect)>,
 }
 
 /// Prompt for the trade gold dialog.
@@ -276,7 +277,7 @@ impl TradePresenter {
             })
             .map_err(|e| eprintln!("d2r-client presentation: trade gold dialog: {e}"))
             .ok();
-        TradePresenter { layout, requests: Vec::new(), gold_layout, gold: GoldDropDialog::default(), carry: TradeCarry::default(), ui_flag: false, facts_sent: None, hovered: None, hovered_own: None }
+        TradePresenter { layout, requests: Vec::new(), gold_layout, gold: GoldDropDialog::default(), carry: TradeCarry::default(), ui_flag: false, facts_sent: None, hovered: None, hovered_own: None, hovered_anchor: None }
     }
 
     /// Reload trade panel and trade gold modal layouts live when Large Font Mode toggles.
@@ -301,6 +302,11 @@ impl TradePresenter {
 
     pub fn hovered_own_item(&self) -> Option<u32> {
         self.hovered_own
+    }
+
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        let (id, area) = self.hovered_anchor?;
+        (id == item_id).then_some(area)
     }
 
     /// `(item_id, is_ours, centre)` of all drawn items in both trade grids.
@@ -388,6 +394,7 @@ impl TradePresenter {
     fn draw_panel(&mut self, u: &mut Ui<'_>, trade: Option<&TradeView>, items: Option<&TradeItems>, local_name: &str) -> Option<Rect> {
         self.hovered = None;
         self.hovered_own = None;
+        self.hovered_anchor = None;
         let (Some(l), Some(t)) = (&self.layout, trade) else { return None };
         if !(3..=7).contains(&t.window_state) {
             return None;
@@ -433,6 +440,7 @@ impl TradePresenter {
                     draw_item(u, item, rect);
                     if !self.gold.is_open() && rect.contains(u.input.cursor) {
                         self.hovered = Some(item.id);
+                        self.hovered_anchor = Some((item.id, rect));
                         if ours {
                             self.hovered_own = Some(item.id);
                         }

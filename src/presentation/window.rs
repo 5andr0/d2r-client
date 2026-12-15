@@ -5632,16 +5632,20 @@ impl App {
                 vendor_card_order(&mut lines, &mut hint_rows, compare_hint.map(|h| item_tooltip::Line::new(h.as_str(), Tint::Substring)), shop);
                 let look = item_tooltip::Look::from_assets(u.assets);
                 let card = item_tooltip::Card::new(lines, hint_rows);
-                let primary_rect = if spot == item_hints::Spot::Stash {
-                    stash.hovered_tooltip_anchor(item.id).and_then(|anchor| item_tooltip::draw_card_below(u, &look, anchor, &card))
+                let anchor = if spot == item_hints::Spot::Stash {
+                    stash.hovered_tooltip_anchor(item.id)
                 } else {
-                    let anchor = layout
+                    layout
                         .and_then(|l| panel.hovered_bag_tooltip_anchor(u, l, &inventory, item.id))
                         .or_else(|| layout.and_then(|l| panel.hovered_equipment_tooltip_anchor(u, l, &inventory, item.id)))
+                        .or_else(|| cube.hovered_tooltip_anchor(item.id))
+                        .or_else(|| hireling.hovered_tooltip_anchor(item.id))
+                        .or_else(|| trade.hovered_tooltip_anchor(item.id))
+                        .or_else(|| vendor.hovered_tooltip_anchor(item.id))
                         .or_else(|| belt_hover.filter(|h| h.item_id == item.id).map(|h| h.cell)) // Belt hover
-                        .unwrap_or_else(|| item_tooltip::cursor_anchor(u));
-                    item_tooltip::draw_card(u, &look, anchor, &card)
+                        .or_else(|| Some(item_tooltip::cursor_anchor(u)))
                 };
+                let primary_rect = anchor.and_then(|anchor| item_tooltip::draw_card(u, &look, anchor, &card));
                 #[cfg(test)]
                 if let Some(rect) = primary_rect {
                     cards_drawn.push(item_hints::DrawnCard::of(&card.body, &card.hints, rect));
@@ -13037,7 +13041,7 @@ fn build_item_tooltip_lines<'a>(
         d2r_ui::item_tooltip::ItemFacts {
             name: &item.label,
             quality: Some(d2r_ui::item_tooltip::Tint::Default),
-            identified: Some(true),
+            identified: Some(false),
             ..Default::default()
         }
     } else {
@@ -13156,7 +13160,9 @@ fn compare_equipped_targets<'a>(
         .filter(|other| {
             other.id != hovered.id
                 && matches!(other.location, Location::Equipment(loc) if candidate_locs.contains(&loc))
-                && (!is_arm_slot || tables.shields.contains(&other.hover) == hovered_is_shield)
+                // 1H weapons can equip into main-hand or off-hand (or replace a shield), so compare
+                // against both arm slots; shields still compare only against equipped shields.
+                && (!is_arm_slot || !hovered_is_shield || tables.shields.contains(&other.hover))
         })
         .collect();
     matches.sort_by_key(|it| match it.location {
@@ -15464,6 +15470,12 @@ mod slot_tests {
         // Non-equippable potion returns no compare targets.
         let pot = mk(40, "Minor Healing Potion", "hp1", Location::Bag { column: 2, row: 0 });
         assert!(compare_equipped_targets(&pot, false, Some(&inv), &tables).is_empty());
+        // 1H weapon compares against both main-hand weapon and off-hand shield/weapon.
+        let mut with_shield = inv.clone();
+        with_shield.items.push(mk(6, "Equipped Shield", "uit", Location::Equipment(body_loc::LEFT_ARM)));
+        let stashed_dagger = mk(50, "Dagger", "ssd", Location::Bag { column: 0, row: 0 });
+        let hand_cmp = compare_equipped_targets(&stashed_dagger, false, Some(&with_shield), &tables);
+        assert_eq!(hand_cmp.iter().map(|i| i.id).collect::<Vec<_>>(), vec![4, 6]);
     }
 }
 

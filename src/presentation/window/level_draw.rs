@@ -100,6 +100,8 @@ fn installed_item_level_tooltips() {
             if enabled {
                 wanted.push(expected);
             }
+            let unid = tables.item_modifier("ItemStats1b").unwrap_or_else(|| "ItemStats1b".into());
+            wanted.push(unid.as_str());
             assert_eq!(body, wanted);
             assert_eq!(hints.len(), 1);
             assert_eq!(hints[0].text, "Buy");

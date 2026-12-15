@@ -166,6 +166,10 @@ impl CubePresenter {
         self.panel.hovered_item()
     }
 
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        self.panel.hovered_tooltip_anchor(item_id).filter(|_| self.panel.is_open())
+    }
+
     /// Draws the open cube with the published items.
     pub fn draw(
         &mut self,

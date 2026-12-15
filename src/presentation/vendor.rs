@@ -538,6 +538,11 @@ impl VendorPresenter {
         self.panel.draw_sockets(u, layout, &store, SERVER_GRID, item_id, &super::model::socket_pictures(&s.item))
     }
 
+    /// Screen footprint of the hovered store or bag item from the last drawn frame.
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        self.panel.hovered_tooltip_anchor(item_id).filter(|_| self.panel.is_open())
+    }
+
     /// The hovered store or bag item and its shop lines (module note).
     pub fn hover<'v>(&self, view: Option<&'v VendorView>) -> VendorTip<'v> {
         // classes: the repair cursor's line of the character's bag or worn item ([`super::vendor_repair`])
