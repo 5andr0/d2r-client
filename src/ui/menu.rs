@@ -16,7 +16,8 @@ use std::sync::OnceLock;
 use d2r_ui::bindings::Input;
 use d2r_ui::overlay::{Overlay, Screen, VK_ESCAPE};
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::{boot, support, switch_on, Window, BESTIARY_ENV, OPTIONS_ENV, PAUSE_ENV};
 
@@ -110,8 +111,29 @@ pub fn open_from_hud(o: &mut Overlay) {
     o.open(if switch_on(PAUSE_ENV) { Screen::Pause } else { Screen::Options });
 }
 
-/// The Windows virtual-key code of a key event for the overlay's screens (named keys, letters, digits; F-keys as
-/// hidden aliases only).
+/// Unified gameplay/capture virtual-key resolution for a winit `KeyEvent`:
+/// consults `logical_key`, `key_without_modifiers()`, and the physical W3C key code via
+/// `d2r_ui::bindings::game_keys::vk_for_with_unmodified` so Options -> Controls capture and gameplay
+/// dispatch always resolve to the exact same VK across US, QWERTZ, AZERTY, dead keys, AltGr, and Numpad.
+pub fn key_event_vk(event: &KeyEvent) -> Option<u16> {
+    let logical = match event.logical_key.as_ref() {
+        Key::Character(c) => c.chars().next(),
+        _ => None,
+    };
+    let unmodified = match event.key_without_modifiers().as_ref() {
+        Key::Character(c) => c.chars().next(),
+        _ => None,
+    };
+    let code = match event.physical_key {
+        PhysicalKey::Code(k) => format!("{k:?}"),
+        PhysicalKey::Unidentified(_) => String::new(),
+    };
+    d2r_ui::bindings::game_keys::vk_for_with_unmodified(logical, unmodified, &code)
+}
+
+/// The Windows virtual-key code of a key event for the overlay's non-capture screens (Pause navigation,
+/// Bestiary search typing). Controls keybind capture uses [`key_event_vk`] directly so bound keys match
+/// gameplay dispatch identically on international keyboards and Numpad.
 pub fn vk_of(event: &KeyEvent) -> Option<usize> {
     let named = |n: NamedKey| -> Option<usize> {
         Some(match n {
@@ -130,9 +152,14 @@ pub fn vk_of(event: &KeyEvent) -> Option<usize> {
             NamedKey::ArrowDown => 0x28,
             NamedKey::Delete => 0x2E,
             NamedKey::Insert => 0x2D,
+            NamedKey::Pause => 0x13,
+            NamedKey::CapsLock => 0x14,
+            NamedKey::PrintScreen => 0x2C,
+            NamedKey::NumLock => 0x90,
+            NamedKey::ScrollLock => 0x91,
             NamedKey::Shift => 0x10,
             NamedKey::Control => 0x11,
-            NamedKey::Alt => 0x12,
+            NamedKey::Alt | NamedKey::AltGraph => 0x12,
             NamedKey::F1 => 0x70,
             NamedKey::F2 => 0x71,
             NamedKey::F3 => 0x72,
@@ -145,11 +172,23 @@ pub fn vk_of(event: &KeyEvent) -> Option<usize> {
             NamedKey::F10 => 0x79,
             NamedKey::F11 => 0x7A,
             NamedKey::F12 => 0x7B,
+            NamedKey::F13 => 0x7C,
+            NamedKey::F14 => 0x7D,
+            NamedKey::F15 => 0x7E,
+            NamedKey::F16 => 0x7F,
+            NamedKey::F17 => 0x80,
+            NamedKey::F18 => 0x81,
+            NamedKey::F19 => 0x82,
+            NamedKey::F20 => 0x83,
+            NamedKey::F21 => 0x84,
+            NamedKey::F22 => 0x85,
+            NamedKey::F23 => 0x86,
+            NamedKey::F24 => 0x87,
             _ => return None,
         })
     };
     match event.logical_key.as_ref() {
-        Key::Named(n) => named(n),
+        Key::Named(n) => named(n).or_else(|| key_event_vk(event).map(usize::from)),
         Key::Character(c) => {
             let ch = c.chars().next()?.to_ascii_uppercase();
             match ch {
@@ -157,22 +196,22 @@ pub fn vk_of(event: &KeyEvent) -> Option<usize> {
                 ' ' => Some(0x20),
                 '-' => Some(0xBD),
                 '=' | '+' => Some(0xBB),
-                _ => {
-                    let code = match event.physical_key {
-                        winit::keyboard::PhysicalKey::Code(k) => format!("{k:?}"),
-                        winit::keyboard::PhysicalKey::Unidentified(_) => String::new(),
-                    };
-                    d2r_ui::bindings::game_keys::vk_for(None, &code).map(usize::from)
-                }
+                _ => key_event_vk(event).map(usize::from),
             }
         }
+        Key::Dead(_) => key_event_vk(event).map(usize::from),
         _ => None,
     }
 }
 
 /// A key press while a screen is open (module note). Returns whether the overlay took it.
 pub fn key(o: &mut Overlay, event: &KeyEvent) -> bool {
-    let Some(vk) = vk_of(event) else { return false };
+    let vk = if o.screen == Screen::Options && o.options.capturing() {
+        key_event_vk(event).map(usize::from)
+    } else {
+        vk_of(event)
+    };
+    let Some(vk) = vk else { return false };
     key_vk(o, vk)
 }
 
@@ -202,6 +241,12 @@ pub fn exit_requested(o: &Overlay) -> bool {
 /// it out (module note). Returns whether a command ran.
 pub fn viewer_key(w: &mut Window, o: &Overlay, vk: usize, shift: bool, auto_map: [Option<Input>; 2]) -> bool {
     let input = if shift { Input::ShiftKey(vk as u16) } else { Input::Key(vk as u16) };
+    viewer_key_input(w, o, input, auto_map)
+}
+
+/// Dispatches a keyboard or mouse-button binding (`Input::Key`, `Input::ShiftKey`, `Input::Mouse`)
+/// to client-supported viewer commands (Automap, HUD toggle, Zoom).
+pub fn viewer_key_input(w: &mut Window, o: &Overlay, input: Input, auto_map: [Option<Input>; 2]) -> bool {
     if w.automap.key(super::automap::map_key(o.options.bindings(), auto_map, input), &o.options.store) {
         return true;
     }

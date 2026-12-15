@@ -1535,6 +1535,12 @@ impl UiState {
             let old_modifiers = (self.ctrl, self.shift);
             self.shift &= hand::os_shift().or_else(|| crate::casts::os_key_down(0x10)).unwrap_or(true);
             self.ctrl &= crate::casts::os_key_down(0x11).unwrap_or(true);
+            if !hand::active() {
+                self.alt &= crate::casts::os_key_down(0x12).unwrap_or(true);
+            }
+            if old_modifiers != (self.ctrl, self.shift) {
+                self.moves.force_modifiers_changed(&self.keys, old_modifiers, (self.ctrl, self.shift));
+            }
             // A Shift release this probe sees first takes the same rule as the
             // event (`shift_released`: a Shift+LMB hold walks on); the later event finds nothing left to do.
             if old_modifiers.1 && !self.shift {
@@ -1551,6 +1557,22 @@ impl UiState {
                     self.held_trace.rearm();
                 }
                 eprintln!("d2r-client input: key {vk:#04x} up by the OS state (its release event was lost)");
+            }
+            if !hand::active() {
+                for b in self.moves.resync_mouse(crate::casts::os_mouse_button_down) {
+                    eprintln!("d2r-client input: mouse button {b} up by the OS state (its release event was lost)");
+                }
+                let show_watch = &mut self.moves.release_watch;
+                for vk in self.show_items_keys.resync_keys(|vk| {
+                    show_watch.lost(0x1000 + u32::from(vk), true, crate::casts::os_key_down(vk), event_time_ms).map(|_| false)
+                }) {
+                    eprintln!("d2r-client input: Show Items key {vk:#04x} up by the OS state (its release event was lost)");
+                }
+                for b in self.show_items_keys.resync_mouse(|b| {
+                    show_watch.lost(0x2000 + u32::from(b), true, crate::casts::os_mouse_button_down(b), event_time_ms).map(|_| false)
+                }) {
+                    eprintln!("d2r-client input: Show Items mouse button {b} up by the OS state (its release event was lost)");
+                }
             }
             if let Some(timers) = timers {
                 for (id, before) in timers.into_iter().flatten() {
@@ -4386,8 +4408,11 @@ impl App {
             }
             (picks, labels, ui.loot.alerts().map(str::to_owned).collect::<Vec<_>>())
         };
-        // The Show Items key of this frame (`d2r_ui::ground_labels`: Hold / Toggle / Timed).
-        let (show_held, show_pressed) = ui.show_items_keys.take(d2r_ui::ground_labels::show_items_keys(&ui.keys));
+        // The Show Items key / side-mouse state of this frame (`d2r_ui::ground_labels`: Hold / Toggle / Timed).
+        let (show_held, show_pressed) = ui.show_items_keys.take_for_mode(
+            d2r_ui::ground_labels::show_items_keys(&ui.keys),
+            ui.show_items.mode,
+        );
         // Timed keeps a press's labels for the Timed duration (`ground_labels` module rules).
         let show_all = ui.show_items.update_timed(show_held, show_pressed, show_dt,
             d2r_ui::ground_labels::timed_secs());
@@ -6958,7 +6983,9 @@ impl App {
         let press_plane = input.pressed && pointer.is_some_and(|p| p.ground_edge.is_some())
             && move_input::press_plane(config.world_units.is_some(), world_bounds.is_some());
         let held_plane = engine_ground.is_none() && move_input::held_plane_on() && config.world_units.is_some() && !stash_blocks_movement
-            && window_focused && (press_plane || ui.down && ui.ground_down_edge.is_some() && ui.moves.mouse_walk_active());
+            && window_focused && (press_plane
+                || ui.down && ui.ground_down_edge.is_some() && ui.moves.mouse_walk_active()
+                || (crate::casts::force_move_on() && ui.moves.force_moving(&ui.keys, ui.ctrl, ui.shift)));
         let engine_ground = if held_plane {
             world_pointer.as_ref().and_then(|p| p.player).and_then(|hero| walk_plane(input.cursor, hero))
         } else {
@@ -11139,6 +11166,18 @@ impl App {
                         #[cfg(all(windows, feature = "world"))]
                         { ui.loot_reveal = Default::default(); }
                         ui.presented_players = PresentedPlayers::default();
+                        ui.invalidate_ground_button("window-occlusion");
+                        ui.left_button_from(false, "window-occlusion");
+                        ui.released = false;
+                        ui.wheel = 0;
+                        ui.sorc.right_down = false;
+                        ui.shift = false;
+                        ui.ctrl = false;
+                        ui.alt = false;
+                        ui.show_items_keys.clear();
+                        ui.moves.clear();
+                        ui.bestiary_pointer.clear_keys();
+                        ui.overlay.options.cancel_capture();
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
                         ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
@@ -11327,7 +11366,13 @@ impl App {
                     ui.trace_release(MouseButton::Left, "focus-loss");
                     ui.trace_release(MouseButton::Right, "focus-loss");
                     ui.left_button_from(false, "focus-loss");
+                    ui.released = false;
+                    ui.wheel = 0;
+                    ui.hand_ctrl = None;
+                    ui.bag_pointer = None;
                     ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
+                    ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
+                    ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
                     ui.discard_presses("focus-loss");
                     ui.presented_players = PresentedPlayers::default();
                     ui.shift = false;
@@ -11336,6 +11381,8 @@ impl App {
                     ui.belt_pointer = BeltPointer::default();
                     ui.gold_keys.clear();
                     ui.show_items_keys.clear();
+                    ui.bestiary_pointer.clear_keys();
+                    ui.overlay.options.cancel_capture();
                     #[cfg(all(windows, feature = "world"))]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
@@ -11398,33 +11445,144 @@ impl App {
                 }
                 self.redraw();
             }
-            // Forward Middle / Back (Mouse4) / Forward (Mouse5) mouse buttons into Options ->
-            // Controls key capture when waiting for a binding.
-            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
+            // Middle / Back (Mouse4) / Forward (Mouse5) mouse buttons: Options -> Controls key capture,
+            // loot reveal, Show Items, movement holds (Force Move / Stand Still / Run / Run Lock), and bound commands.
+            WindowEvent::MouseInput { state, button, .. }
                 if matches!(button, MouseButton::Middle | MouseButton::Back | MouseButton::Forward) =>
             {
+                let code = match button {
+                    MouseButton::Middle => 3u8,
+                    MouseButton::Back => 4u8,
+                    MouseButton::Forward => 5u8,
+                    _ => return,
+                };
+                let quick_vk = 0x100 + u16::from(code - 3);
+                let Some(ui) = self.ui.as_mut() else { return };
+                if state == ElementState::Released {
+                    ui.show_items_keys.mouse(code, false);
+                    ui.moves.mouse_event(code, false, &ui.keys, ui.ctrl, ui.shift);
+                    ui.ui.quick.key(quick_vk, false);
+                    self.redraw();
+                    return;
+                }
                 if controls_capture_polish_on()
-                    && let Some(ui) = self.ui.as_mut()
                     && ui.overlay.screen == Screen::Options
                     && ui.overlay.options.capturing()
                 {
-                    let code = match button {
-                        MouseButton::Middle => 3,
-                        MouseButton::Back => 4,
-                        MouseButton::Forward => 5,
-                        _ => 3,
-                    };
                     ui.overlay.options.capture_key(d2r_ui::bindings::Input::Mouse(code));
                     self.redraw();
                     return;
                 }
                 #[cfg(all(windows, feature = "world"))]
-                if loot_ready && let Some(ui) = self.ui.as_mut()
-                    && let Some(code) = loot_keys::button(button)
+                if loot_ready
                     && ui.loot_pointer(KeyInput::Mouse(code), loot_keys::Source::Mouse(code))
                 {
                     self.redraw();
+                    return;
                 }
+                let text_focused = chat_key_repeat_on() && text_input_owns_keys(ui);
+                let modal_blocked = ui.overlay.screen != Screen::Closed
+                    || ui.gameplay_key_blocked(true, text_focused)
+                    || ui.chat_box.is_open()
+                    || ui.gold.is_open()
+                    || ui.trade.gold_open()
+                    || ui.assign_all.is_open()
+                    || (death_recovery_on() && dead_blocks_gameplay_key(ui.snapshot.movement));
+                if modal_blocked {
+                    return;
+                }
+                ui.show_items_keys.mouse(code, true);
+                ui.moves.mouse_event(code, true, &ui.keys, ui.ctrl, ui.shift);
+                let input = KeyInput::Mouse(code);
+                if let Some(command) = ui.keys.command_of(input, &KEY_COMMANDS) {
+                    let mut action = None;
+                    match command {
+                        G::Belt(n @ 1..=4) => match ui.belt_key(BeltKey::Use(n - 1)) {
+                            Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
+                            Some(intent) => action = belt_action(intent),
+                            None => {}
+                        },
+                        G::BeltShow => {
+                            if let Some(BeltIntent::ToggleBelt) = ui.belt_key(BeltKey::Show) {
+                                ui.toggle_belt();
+                            }
+                        }
+                        G::Inventory => ui.toggle_inventory(),
+                        G::Character => ui.toggle_character(),
+                        G::QuestLog => ui.toggle_quest_log(),
+                        G::ClearScreen => {
+                            if !ui.skip_quest_speech_by_key() {
+                                if ui.picker.esc() && picker_close_clean_on() {
+                                    ui.sorc.picker_hover = None;
+                                }
+                                ui.close_panels();
+                            }
+                        }
+                        G::SkillTree => ui.toggle_skill_tree(),
+                        G::SkillPick => {
+                            if ui.snapshot.weapon_set.is_some() && ui.snapshot.skills.is_some() {
+                                ui.picker.toggle(Side::Right);
+                                if picker_close_clean_on() && ui.picker.open.is_none() {
+                                    ui.sorc.picker_hover = None;
+                                }
+                            }
+                        }
+                        G::Skill(_) => {
+                            let qc_blocked = crate::ui::quick_cast::QuickCast::modal_blocked(
+                                ui.vendor.is_open(),
+                                ui.stash.is_open(),
+                                ui.cube.is_open(),
+                                ui.trade.ui_flag || ui.trade.gold_open(),
+                                ui.waypoint.is_open(),
+                                ui.npc_menu.is_open(),
+                                ui.gold.is_open() || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()),
+                                ui.snapshot.wire.as_deref().is_some_and(|w| w.hire.open.is_some()),
+                                ui.chat_box.is_open(),
+                                ui.chat_window.wants_keys(),
+                                ui.overlay.screen != Screen::Closed,
+                                ui.picker.open.is_some(),
+                            );
+                            let on = crate::ui::quick_cast::enabled(&ui.overlay.options.store);
+                            let sel = ui.skill_key(command);
+                            if matches!(sel, Some(Action::SelectSkill { .. })) { ui.ui.cycle.activated(command.hotkey_slot()) }
+                            if on && qc_blocked {
+                                action = None;
+                            } else {
+                                action = crate::ui::quick_cast::on_key(&mut ui.ui.quick, on, quick_vk, sel, &ui.snapshot);
+                            }
+                        }
+                        G::SwapWeapons => {
+                            ui.ui.quick.release_all();
+                            if crate::inventory_actions::equip_pickup_cursor_on()
+                                && ui.snapshot.cursor_item.is_none()
+                                && let Some(birth) = ui.bag_pick
+                            {
+                                let _ = self.actions.send(Action::PickBagItem(birth));
+                            }
+                            action = swap_weapons(ui.snapshot.weapon_set);
+                        }
+                        _ => {}
+                    }
+                    if let Some(a) = action {
+                        let _ = self.actions.send(a);
+                    }
+                } else {
+                    let steps = crate::ui::skill_cycle::key_steps(&ui.keys, input);
+                    if steps != 0 {
+                        if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
+                            let _ = self.actions.send(a);
+                        }
+                    } else if ui.keys.by_id(HIRELING_COMMAND).contains(&Some(input)) {
+                        ui.toggle_hireling();
+                    } else if ui.keys.by_id(PARTY_COMMAND).contains(&Some(input)) {
+                        ui.toggle_party();
+                    } else if message_log_toggle_on() && ui.keys.by_id(MESSAGE_LOG_COMMAND).contains(&Some(input)) {
+                        ui.message_log.toggle();
+                    } else {
+                        let _ = crate::ui::menu::viewer_key_input(&mut ui.ui, &ui.overlay, input, ui.keys.inputs(G::AutoMap));
+                    }
+                }
+                self.redraw();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: _synthetic_key, .. } if event.state == ElementState::Pressed => {
                 // Standard `Alt+Enter` borderless fullscreen <-> windowed toggle.
@@ -11767,17 +11925,8 @@ impl App {
                 if death_recovery_on() && dead_blocks_gameplay_key(ui.snapshot.movement) {
                     return;
                 }
-                // The game's key bindings (module note): the logical letter or digit, else the physical key (Shift + 1
-                // is `!` as a logical key and still the 1 key). Shift stays a modifier: the belt's hireling use.
-                let logical = match event.logical_key.as_ref() {
-                    Key::Character(c) => c.chars().next(),
-                    _ => None,
-                };
-                let code = match event.physical_key {
-                    PhysicalKey::Code(k) => format!("{k:?}"),
-                    PhysicalKey::Unidentified(_) => String::new(),
-                };
-                let Some(vk) = game_keys::vk_for(logical, &code) else { return };
+                // Unified layout-aware VK resolution (logical -> unmodified -> physical W3C code).
+                let Some(vk) = key_vk(&event) else { return };
                 #[cfg(all(windows, feature = "world"))]
                 if let Some(action) = loot_key {
                     if loot_ready && !_synthetic_key && !event.repeat
@@ -11895,6 +12044,7 @@ impl App {
                     // The other weapon set, as the inventory's swap tabs ask; only with a known active set. The
                     // product's swap guard refuses it outside Expansion or while another request waits.
                     G::SwapWeapons => {
+                        ui.ui.quick.release_all();
                         if crate::inventory_actions::equip_pickup_cursor_on()
                             && ui.snapshot.cursor_item.is_none()
                             && let Some(birth) = ui.bag_pick
@@ -12058,15 +12208,7 @@ fn os_client_cursor(window: &winit::window::Window) -> Option<[f64; 2]> {
 }
 
 fn key_vk(event: &winit::event::KeyEvent) -> Option<u16> {
-    let logical = match event.logical_key.as_ref() {
-        Key::Character(c) => c.chars().next(),
-        _ => None,
-    };
-    let code = match event.physical_key {
-        PhysicalKey::Code(k) => format!("{k:?}"),
-        PhysicalKey::Unidentified(_) => String::new(),
-    };
-    game_keys::vk_for(logical, &code)
+    crate::ui::menu::key_event_vk(event)
 }
 
 /// prep's title colours (name and base line) of decoded item facts (`d2r_ui::item_title`); the hover

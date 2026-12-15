@@ -251,12 +251,37 @@ pub fn os_button_down(right: bool) -> Option<bool> {
 }
 
 /// The OS state of a virtual key (`GetAsyncKeyState`, the current layout's key of that code). None off Windows.
+/// Also accepts the key file's Mouse 3/4/5 codes (`0x100..=0x102`) mapped to `VK_MBUTTON`/`VK_XBUTTON1`/`VK_XBUTTON2`.
 pub fn os_key_down(vk: u16) -> Option<bool> {
+    if (0x100..=0x102).contains(&vk) {
+        return os_mouse_button_down((vk - 0x100 + 3) as u8);
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         // SAFETY: a plain Win32 query without pointers; the high bit is the current state.
         Some(unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        None
+    }
+}
+
+/// The OS state of mouse button 3 (middle), 4 (back / X1) or 5 (forward / X2). None off Windows or out of range.
+pub fn os_mouse_button_down(button: u8) -> Option<bool> {
+    let vk: i32 = match button {
+        3 => 0x04, // VK_MBUTTON
+        4 => 0x05, // VK_XBUTTON1
+        5 => 0x06, // VK_XBUTTON2
+        _ => return None,
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // SAFETY: a plain Win32 query without pointers; the high bit is the current state.
+        Some(unsafe { GetAsyncKeyState(vk) } < 0)
     }
     #[cfg(not(windows))]
     {

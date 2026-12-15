@@ -125,38 +125,33 @@ pub fn client_defaults() -> Bindings {
     b
 }
 
-/// Step 3 (module note): a Skill 1-16 row of the client's Controls page that differs from the client's defaults
-/// replaces that skill's keys, also when the user's keys equal the viewer's defaults (a Skill 1 on the digit 1 is the
-/// user's own choice in the client). The other game command rows go through `GameKeys::apply_overrides`, with the
-/// rows at the client's defaults given as the viewer's defaults (only the Zoom and Swap Weapons rows' defaults differ
-/// between the two hosts, so a user's key set back to the viewer's J or G there is the one choice that comparison
-/// cannot see). Returns the changed skill numbers.
+/// Step 3 (module note): any Controls row that differs from the client's defaults replaces that game command's
+/// keys directly — including when a user rebinds a client row to what happened to be the viewer's default (for
+/// example Skill 1 on digit `1`, Swap Weapons on `G`, or Zoom on `J`). Returns the changed skill numbers.
 pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u8> {
     let d = client_defaults();
-    let mut rest = bindings.clone();
     let mut own_skills = Vec::new();
-    for (ci, slots) in rest.slots.iter_mut().enumerate() {
+    for (ci, slots) in bindings.slots.iter().enumerate() {
+        if d.slots.get(ci) == Some(slots) {
+            continue;
+        }
         let skill = COMMANDS[ci].id.strip_prefix("skill").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=16).contains(n));
         if let Some(n) = skill {
-            if d.slots.get(ci) != Some(slots) {
-                keys.set_inputs(GameCommand::Skill(n), *slots);
-                keys.notes.push(format!("override: Skill {n} from the client's Controls tab"));
-                own_skills.push(n);
-            }
-            *slots = COMMANDS[ci].defaults;
+            keys.set_inputs(GameCommand::Skill(n), *slots);
+            keys.notes.push(format!("override: Skill {n} from the client's Controls tab"));
+            own_skills.push(n);
         } else if let Some((_, id)) = HOST_SCREEN_IDS.iter().find(|(id, _)| *id == COMMANDS[ci].id) {
-            // ui: a Party / Mercenary row changed in Controls (also cleared) replaces the key file's keys,
+            // A Party / Mercenary row changed in Controls (also cleared) replaces the key file's keys,
             // so the screen never opens on a key the list does not name for it.
-            if d.slots.get(ci) != Some(slots) {
-                keys.set_by_id(*id, *slots);
-                keys.notes.push(format!("override: {} from the client's Controls tab", COMMANDS[ci].id));
+            keys.set_by_id(*id, *slots);
+            keys.notes.push(format!("override: {} from the client's Controls tab", COMMANDS[ci].id));
+        } else if let Some(game_name) = COMMANDS[ci].game_name {
+            if let Some(cmd) = GameCommand::all().into_iter().find(|c| c.game_name() == game_name) {
+                keys.set_inputs(cmd, *slots);
+                keys.notes.push(format!("override: {game_name} from the client's Controls tab"));
             }
-            *slots = COMMANDS[ci].defaults;
-        } else if d.slots.get(ci) == Some(slots) {
-            *slots = COMMANDS[ci].defaults;
         }
     }
-    keys.apply_overrides(&rest);
     own_skills
 }
 
@@ -323,5 +318,38 @@ mod loot_tests {
         assert!(b.unbound(row("loot_filter").unwrap()));
         assert!(b.unbound(row("show_items_unfiltered").unwrap()));
         assert_eq!(loot_action(&GameKeys::defaults(), &b, Input::Key(0xdc)), None);
+    }
+
+    #[test]
+    fn client_overrides_apply_viewer_default_rebinds_side_mouse_numpad_and_reset() {
+        let mut b = client_defaults();
+        let weapons = row("weapons").unwrap();
+        let zoom = row("zoom").unwrap();
+        let skill1 = row("skill1").unwrap();
+        let skill2 = row("skill2").unwrap();
+
+        // Rebinding Swap Weapons to G (0x47, viewer default) and Zoom to J (0x4A, viewer default) must apply.
+        b.assign(weapons, 0, Input::Key(0x47));
+        b.assign(zoom, 0, Input::Key(0x4A));
+        // Rebinding Skill 1 to Mouse 4 and Skill 2 to Numpad 3 must survive client_keys().
+        b.assign(skill1, 0, Input::Mouse(4));
+        b.assign(skill2, 0, Input::Key(0x63));
+
+        let keys = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys.inputs(GameCommand::SwapWeapons), [Some(Input::Key(0x47)), None]);
+        assert_eq!(keys.inputs(GameCommand::Zoom), [Some(Input::Key(0x4A)), None]);
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [Some(Input::Mouse(4)), None]);
+        assert_eq!(keys.inputs(GameCommand::Skill(2)), [Some(Input::Key(0x63)), None]);
+
+        // Unbinding Swap Weapons clears it completely instead of falling back to W.
+        b.clear(weapons, 0);
+        let keys_unbound = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys_unbound.inputs(GameCommand::SwapWeapons), [None, None]);
+
+        // Resetting to client_defaults restores W (Swap Weapons), F (Zoom), and default skill letters.
+        let reset = client_keys(GameKeys::defaults(), &client_defaults());
+        assert_eq!(reset.inputs(GameCommand::SwapWeapons), [Some(Input::Key(SWAP_KEY)), None]);
+        assert_eq!(reset.inputs(GameCommand::Zoom), [Some(Input::Key(ZOOM_KEY)), None]);
+        assert_eq!(reset.inputs(GameCommand::Skill(1))[0], Some(Input::Key(SKILL_KEYS[0])));
     }
 }

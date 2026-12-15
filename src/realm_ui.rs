@@ -2442,7 +2442,16 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CursorMoved { position, .. } => self.input.cursor = [position.x as f32, position.y as f32],
             WindowEvent::CursorLeft { .. } => self.input.cursor = [-1., -1.],
             WindowEvent::Focused(false) => {
-                if self.cinema.screen.is_some() { self.input.cut_cinema_gesture(); }
+                if self.cinema.screen.is_some() {
+                    self.input.cut_cinema_gesture();
+                } else {
+                    self.input.down = false;
+                    self.input.pressed = false;
+                    self.input.released = false;
+                    self.input.wheel = 0;
+                }
+                self.shift = false;
+                self.overlay.options.cancel_capture();
                 self.cinema.focus_lost();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if self.cinema.screen.is_none() => {
@@ -2453,6 +2462,20 @@ impl ApplicationHandler<Wake> for App {
                     }
                 } else {
                     self.front.lobby_ext.right_click = Some(self.input.cursor);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
+                if matches!(button, MouseButton::Middle | MouseButton::Back | MouseButton::Forward) =>
+            {
+                let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
+                if realm_opt_keys && self.overlay.screen == OverlayScreen::Options && self.overlay.options.capturing() {
+                    let code = match button {
+                        MouseButton::Middle => 3,
+                        MouseButton::Back => 4,
+                        MouseButton::Forward => 5,
+                        _ => 3,
+                    };
+                    self.overlay.options.capture_key(d2r_ui::bindings::Input::Mouse(code));
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
@@ -2473,9 +2496,28 @@ impl ApplicationHandler<Wake> for App {
                     MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.).round() as i32,
                 };
-                self.input.wheel += notches;
+                let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
+                if realm_opt_keys
+                    && notches != 0
+                    && self.overlay.screen == OverlayScreen::Options
+                    && self.overlay.options.capturing()
+                {
+                    let input = if notches > 0 {
+                        d2r_ui::bindings::Input::WheelUp
+                    } else {
+                        d2r_ui::bindings::Input::WheelDown
+                    };
+                    self.overlay.options.capture_key(input);
+                } else {
+                    self.input.wheel += notches;
+                }
             }
-            WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.shift = m.state().shift_key();
+                if self.overlay.screen == OverlayScreen::Options {
+                    self.overlay.options.capture_shift_held(self.shift);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");
                 if realm_opt_keys && self.overlay.screen != OverlayScreen::Closed && event.state == ElementState::Pressed && !event.repeat {

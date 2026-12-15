@@ -117,10 +117,7 @@ impl Reveal {
 pub(super) fn focus_lost(reveal: &mut Reveal, options: &mut d2r_ui::options::Options) {
     *reveal = Reveal::default();
     // A lost Shift-up must neither bind Shift nor turn the next key into a chord.
-    // Use Controls' Escape path to cancel only the pending cell, keeping other edits.
-    if options.capturing() {
-        options.capture_key(KeyInput::Key(0x1b));
-    }
+    options.cancel_capture();
 }
 
 fn allowed(screen: Screen, typing: bool, capturing: bool, modal: bool) -> bool {

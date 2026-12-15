@@ -205,6 +205,12 @@ impl PreviewPointer {
         }
     }
 
+    /// Focus lost: clear held W/S zoom keys and pending taps so the preview never zooms on its own.
+    pub fn clear_keys(&mut self) {
+        self.held = [false; 2];
+        self.tapped = [false; 2];
+    }
+
     /// A key press (no repeat) while a menu screen is open: `true` when the focused preview takes W / S (the menu's
     /// key path then does not see it).
     pub fn take_key(&mut self, ov: &Overlay, vk: u16) -> bool {
@@ -318,5 +324,16 @@ mod tests {
             assert!(overlay.screen == expected);
             assert!(!overlay.bestiary.search_focused() && overlay.bestiary.search.is_empty());
         }
+    }
+
+    #[test]
+    fn clear_keys_releases_held_zoom_keys_on_focus_loss() {
+        let mut p = PreviewPointer::default();
+        p.key_state(VK_W, true);
+        p.key_state(VK_S, true);
+        assert_eq!(p.held, [true, true]);
+        p.clear_keys();
+        assert_eq!(p.held, [false, false]);
+        assert_eq!(p.tapped, [false, false]);
     }
 }

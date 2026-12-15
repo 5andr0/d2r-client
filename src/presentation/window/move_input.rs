@@ -116,7 +116,7 @@ fn measured_default(id: u32) -> Option<Input> {
     }
 }
 
-/// The keyboard keys bound to `id` (mouse inputs are not keys here).
+/// The keyboard keys bound to `id` (mouse inputs are handled by [`bound_mouse_buttons`]).
 fn bound_keys(keys: &GameKeys, id: u32) -> Vec<u16> {
     let slots = keys.by_id(id);
     let slots = if slots == [None, None] { [measured_default(id), None] } else { slots };
@@ -125,6 +125,18 @@ fn bound_keys(keys: &GameKeys, id: u32) -> Vec<u16> {
         .flatten()
         .filter_map(|i| match i {
             Input::Key(vk) | Input::ShiftKey(vk) => Some(vk),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The mouse buttons (3..=5) bound to `id` in the active key bindings.
+fn bound_mouse_buttons(keys: &GameKeys, id: u32) -> Vec<u8> {
+    keys.by_id(id)
+        .into_iter()
+        .flatten()
+        .filter_map(|i| match i {
+            Input::Mouse(b @ 3..=5) => Some(b),
             _ => None,
         })
         .collect()
@@ -370,6 +382,7 @@ pub struct MoveInput {
     /// Outcome of the last frame evaluation, consumed only by private input tracing.
     pub frame_reason: &'static str,
     held: HashSet<u16>,
+    mouse_held: HashSet<u8>,
     /// A free press started a walk and the left button is still down.
     mouse_walk: bool,
     /// The ground press holds the selection lock ([`hold_select_lock_on`]).
@@ -427,6 +440,11 @@ pub struct ReleaseWatch {
 impl ReleaseWatch {
     pub fn up_since(&self, id: u32) -> Option<u64> {
         self.up_since.get(&id).copied()
+    }
+
+    /// Clear pending OS-up observation timers on focus loss while preserving session counters.
+    pub fn clear_pending(&mut self) {
+        self.up_since.clear();
     }
 
     /// One frame of `id`: Some(ms the OS reported it up) when the release is lost (the window releases it), else None.
@@ -499,7 +517,7 @@ impl Default for MoveInput {
 
 impl MoveInput {
     pub fn new(run_lock: bool) -> Self {
-        Self { run_lock, frame_reason: "idle", held: HashSet::new(), mouse_walk: false, select_lock: hold_select_lock_on(), unit_gone_walk: hold_unit_gone_walk_on(), stand_release_walk: false,
+        Self { run_lock, frame_reason: "idle", held: HashSet::new(), mouse_held: HashSet::new(), mouse_walk: false, select_lock: hold_select_lock_on(), unit_gone_walk: hold_unit_gone_walk_on(), stand_release_walk: false,
             ground_press: None, ground_route: None,
             ground_serial: 0, last_attempt: None, force_refusal: ForceRefusal::None,
             last_endpoint: None, denied_streak: 0, missing_ground: false, run_held: false,
@@ -579,10 +597,49 @@ impl MoveInput {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Focus lost: no key stays held, the walk ends.
+    /// Side/middle mouse button (3..=5) transition for movement commands (Force Move, Stand Still, Run, Run Lock).
+    pub fn mouse_event(&mut self, button: u8, pressed: bool, keys: &GameKeys, ctrl: bool, shift: bool) {
+        if !(3..=5).contains(&button) {
+            return;
+        }
+        let track = self.force_refusal != ForceRefusal::None;
+        let was_force = track && self.force_moving(keys, ctrl, shift);
+        if pressed {
+            if self.mouse_held.insert(button) && bound_mouse_buttons(keys, RUN_LOCK).contains(&button) {
+                self.toggle_always_run();
+            }
+        } else {
+            self.mouse_held.remove(&button);
+        }
+        if track {
+            self.force_transition(was_force, self.force_moving(keys, ctrl, shift), true);
+        }
+    }
+
+    /// Release held side/middle mouse buttons whose release events were lost.
+    pub fn resync_mouse(&mut self, os_down: impl Fn(u8) -> Option<bool>) -> Vec<u8> {
+        let now = self.now_ms();
+        let mut held: Vec<u8> = self.mouse_held.iter().copied().collect();
+        held.sort_unstable();
+        let lost: Vec<u8> = held
+            .into_iter()
+            .filter(|&b| self.release_watch.lost(0x100 + u32::from(b), true, os_down(b), now).is_some())
+            .collect();
+        for b in &lost {
+            self.mouse_held.remove(b);
+        }
+        lost
+    }
+
+    /// Focus lost: no key or side mouse button stays held, the walk and pending timers end.
+    /// `run_held` is preserved so the next frame sends `Action::RunKey { down: false }` if Run was held.
     pub fn clear(&mut self) {
         self.held.clear();
+        self.mouse_held.clear();
         self.mouse_walk = false;
+        self.stand_release_walk = false;
+        self.held_watch = HeldWalkWatch::default();
+        self.release_watch.clear_pending();
         self.clear_route();
     }
 
@@ -716,6 +773,7 @@ impl MoveInput {
 
     fn holding(&self, keys: &GameKeys, id: u32, f: &MoveFrame) -> bool {
         bound_keys(keys, id).iter().any(|vk| self.held.contains(vk) || (*vk == 0x11 && f.ctrl) || (*vk == 0x10 && f.shift))
+            || bound_mouse_buttons(keys, id).iter().any(|b| self.mouse_held.contains(b))
     }
 
     /// Force Move is held; a left press then never attacks
@@ -959,9 +1017,9 @@ impl MoveInput {
         self.frame_with_path(now, f, keys, from, route)
     }
 
-    /// A held walk or a held key may need a request without an input event: the window keeps drawing.
+    /// A held walk or a held key / mouse binding may need a request without an input event: the window keeps drawing.
     pub fn wants_frames(&self) -> bool {
-        self.mouse_walk || !self.held.is_empty()
+        self.mouse_walk || !self.held.is_empty() || !self.mouse_held.is_empty()
     }
 
     /// The Esc key: resurrect while the server published the player dead (`MovementView::can_resurrect`).
@@ -1784,5 +1842,82 @@ mod tests {
             ..exhausted
         };
         assert_eq!(m.frame(2 * RESEND_MS, recovered, &keys), Some(Action::Move { target: goal, run: true }));
+    }
+
+    #[test]
+    fn focus_loss_clears_held_keys_side_mouse_timers_and_emits_run_key_up() {
+        let mut keys = GameKeys::defaults();
+        keys.set_by_id(FORCE_MOVE, [Some(Input::Key(0x45)), Some(Input::Mouse(4))]);
+        keys.set_by_id(RUN_LOCK, [Some(Input::Key(0x52)), Some(Input::Mouse(5))]);
+        let mut m = MoveInput::new(false);
+
+        // Hold Ctrl (Run), Force Move (E + Mouse 4), and start a held mouse walk + stand-release walk.
+        m.key(0x11, true, &keys);
+        m.key(0x45, true, &keys);
+        m.mouse_event(4, true, &keys, true, false);
+        assert_eq!(m.run_key_edge(&keys, &free([5010., 5000.])), Some(Action::RunKey { down: true, always_run: false }));
+        assert!(m.frame(0, free([5010., 5000.]), &keys).is_some());
+        m.walk_after_stand_release();
+        // Start a pending OS-up watch timer before focus loss.
+        assert_eq!(m.release_watch.lost(1, true, Some(false), 10), None);
+        assert_eq!(m.release_watch.up_since(1), Some(10));
+        assert!(m.wants_frames());
+
+        // Focus loss clears all held keys, mouse holds, mouse walk, stand_release_walk, and pending watch timers.
+        m.clear();
+        assert!(!m.mouse_walk_active());
+        assert!(!m.force_moving(&keys, false, false));
+        assert!(!m.wants_frames());
+        assert_eq!(m.release_watch.up_since(1), None);
+        // Preserving `run_held` lets the next frame emit RunKey { down: false } cleanly to the server.
+        let idle = MoveFrame { free_press: false, left_down: false, ..free([5012., 5000.]) };
+        assert_eq!(m.run_key_edge(&keys, &idle), Some(Action::RunKey { down: false, always_run: false }));
+        assert_eq!(m.frame(200, idle, &keys), None);
+    }
+
+    #[test]
+    fn force_move_through_monsters_stand_still_priority_and_rapid_run_toggles() {
+        let mut keys = GameKeys::defaults();
+        keys.set_by_id(FORCE_MOVE, [Some(Input::Key(0x45)), Some(Input::Mouse(4))]);
+        keys.set_by_id(RUN_LOCK, [Some(Input::Key(0x52)), Some(Input::Mouse(5))]);
+        let mut m = MoveInput::new(false);
+
+        // Holding Force Move over a dense monster (`over_unit = true`) moves directly to cursor without pausing.
+        m.mouse_event(4, true, &keys, false, false);
+        assert!(m.force_moving(&keys, false, false));
+        let over_monster = MoveFrame {
+            free_press: false,
+            left_down: false,
+            over_unit: true,
+            ..free([5012., 5000.])
+        };
+        assert_eq!(
+            m.frame(0, over_monster, &keys),
+            Some(Action::Move { target: Position { x: 5012, y: 5000 }, run: false })
+        );
+
+        // Holding Stand Still (Shift) overrides Force Move cleanly.
+        assert_eq!(m.frame(100, MoveFrame { shift: true, ..over_monster }, &keys), None);
+
+        // Rapid Run/Walk toggles via both keyboard R and Mouse 5 while Force Move is held flip immediately.
+        m.key(0x52, true, &keys);
+        m.key(0x52, true, &keys); // repeat ignored
+        assert!(m.run_lock);
+        m.key(0x52, false, &keys);
+        assert_eq!(
+            m.frame(400, MoveFrame { cursor_ground: Some([5015., 5000.]), ..over_monster }, &keys),
+            Some(Action::Move { target: Position { x: 5015, y: 5000 }, run: true })
+        );
+        m.mouse_event(5, true, &keys, false, false);
+        assert!(!m.run_lock);
+        m.mouse_event(5, false, &keys, false, false);
+        assert_eq!(
+            m.frame(800, MoveFrame { cursor_ground: Some([5018., 5000.]), ..over_monster }, &keys),
+            Some(Action::Move { target: Position { x: 5018, y: 5000 }, run: false })
+        );
+
+        // Lost Mouse 4 release is recovered via release_watch after LOST_RELEASE_MS.
+        assert_eq!(m.release_watch.lost(0x104, true, Some(false), 1000), None);
+        assert_eq!(m.release_watch.lost(0x104, true, Some(false), 1000 + LOST_RELEASE_MS), Some(LOST_RELEASE_MS));
     }
 }
