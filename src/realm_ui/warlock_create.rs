@@ -10,6 +10,17 @@ use d2r_ui::frontend::{
 
 const WARLOCK: u8 = 7;
 
+/// Maximum selectable class ID for a native v105 edition:
+/// Classic (1): 0..=4, Expansion (2): 0..=6, Reign of the Warlock (3): 0..=7.
+pub(super) fn max_class_for_edition(edition: u8) -> Option<u8> {
+    match edition {
+        game_version::CLASSIC => Some(4),
+        game_version::EXPANSION => Some(6),
+        game_version::WARLOCK => Some(WARLOCK),
+        _ => None,
+    }
+}
+
 pub(super) struct Context<'a> {
     /// Some only after explicit native startup and successful installed profile binding.
     pub native: Option<Profile>,
@@ -23,6 +34,7 @@ pub(super) struct Context<'a> {
 pub(super) enum Action<'a> {
     Open,
     Select(u8),
+    Edition(u8),
     /// Whole field, so a failed edit can never silently confirm a shortened name.
     Edit(&'a str),
     Refresh,
@@ -38,6 +50,7 @@ pub(super) struct Dialog {
 struct Draft {
     profile: Profile,
     selected: Option<u8>,
+    edition: u8,
     name: String,
 }
 
@@ -53,14 +66,16 @@ pub(super) struct Labels<'a> {
     pub title: &'a str,
     pub class_label: &'a str,
     pub description: &'a str,
+    #[allow(dead_code)]
     pub edition_label: &'a str,
+    pub edition_labels: [&'a str; 3],
     pub name_label: &'a str,
     pub create_label: &'a str,
     pub back_label: &'a str,
 }
 
 impl<'a> Context<'a> {
-    fn panel(&self, selected: Option<u8>) -> Option<(Profile, Labels<'a>)> {
+    fn panel(&self, selected: Option<u8>, edition: u8) -> Option<(Profile, Labels<'a>)> {
         let profile = self.native?;
         if self.busy
             || self.select.tcpip.is_none()
@@ -71,16 +86,18 @@ impl<'a> Context<'a> {
         {
             return None;
         }
-        // Installed charactercreatepanelhd keys. Edition 3 is fixed, independent
-        // of the realm panel's two-entry Classic/Expansion dropdown.
+        // Installed charactercreatepanelhd keys for all three v105 editions.
         let strings = self.strings;
         let text = |key: &str| strings.get(key).map(String::as_str).filter(|s| !s.trim().is_empty());
+        let edition_labels = [text("Classic")?, text("Expansion")?, text("RotWLong")?];
+        let edition_idx = usize::from(edition.saturating_sub(1)).min(2);
         let index = usize::from(selected.filter(|&c| c <= WARLOCK).unwrap_or(WARLOCK));
         let labels = Labels {
             title: text("strSelectHeroClass")?,
             class_label: text(CLASS_KEYS[index])?,
             description: text(CLASS_DESCRIPTIONS[index])?,
-            edition_label: text("RotWLong")?,
+            edition_label: edition_labels[edition_idx],
+            edition_labels,
             name_label: text("strCharacterName")?,
             create_label: text("UICreate")?,
             back_label: text("UIBack")?,
@@ -93,6 +110,7 @@ pub(super) struct View<'a> {
     pub labels: Labels<'a>,
     /// Show the class description and selected pose only after explicit selection.
     pub selected_class: Option<u8>,
+    pub edition: u8,
     pub name: &'a str,
     /// A preview only. Listed rows cannot prove that a new file can be created safely.
     pub identity: Option<Identity<'a>>,
@@ -103,7 +121,8 @@ impl Draft {
     fn identity(&self, rows: &[CharacterRow]) -> Option<Identity<'_>> {
         // Match native logon byte limits and the offline roster's lowercase lookup.
         // Keep the original UTF-8 bytes for the identity. Never interpret them as a path.
-        let class = self.selected.filter(|&c| c <= WARLOCK)?;
+        let max_class = max_class_for_edition(self.edition)?;
+        let class = self.selected.filter(|&c| c <= max_class)?;
         if !(1..=15).contains(&self.name.len())
             || crate::warlock_writer::reserved_device_stem(&self.name)
         {
@@ -117,7 +136,7 @@ impl Draft {
             profile: self.profile,
             name: &self.name,
             class,
-            edition: game_version::WARLOCK,
+            edition: self.edition,
         })
     }
 }
@@ -126,11 +145,22 @@ impl Dialog {
     /// Recheck the roster and bound profile on each event, including a passive refresh.
     /// A closed dialog only accepts an explicit Open. Losing the context discards any draft.
     pub(super) fn update<'a>(&'a mut self, ctx: &Context<'a>, action: Action<'_>) -> Option<View<'a>> {
+        let preview_edition = match action {
+            Action::Edition(ed) if max_class_for_edition(ed).is_some() => ed,
+            _ => self.draft.as_ref().map_or(game_version::WARLOCK, |d| d.edition),
+        };
         let preview_class = match action {
-            Action::Select(class) => (class <= WARLOCK).then_some(class),
+            Action::Select(class) => max_class_for_edition(preview_edition)
+                .filter(|&max| class <= max)
+                .map(|_| class),
+            Action::Edition(_) => self
+                .draft
+                .as_ref()
+                .and_then(|d| d.selected)
+                .filter(|&c| max_class_for_edition(preview_edition).is_some_and(|max| c <= max)),
             _ => self.draft.as_ref().and_then(|d| d.selected),
         };
-        let Some((profile, labels)) = ctx.panel(preview_class) else {
+        let Some((profile, labels)) = ctx.panel(preview_class, preview_edition) else {
             self.draft = None;
             return None;
         };
@@ -146,10 +176,24 @@ impl Dialog {
                 self.draft.get_or_insert_with(|| Draft {
                     profile,
                     selected: None,
+                    edition: game_version::WARLOCK,
                     name: String::new(),
                 });
             }
-            Action::Select(class) => self.draft.as_mut()?.selected = (class <= WARLOCK).then_some(class),
+            Action::Edition(ed) => {
+                if let Some(max) = max_class_for_edition(ed) {
+                    let draft = self.draft.as_mut()?;
+                    draft.edition = ed;
+                    if draft.selected.is_some_and(|c| c > max) {
+                        draft.selected = None;
+                    }
+                }
+            }
+            Action::Select(class) => {
+                let draft = self.draft.as_mut()?;
+                let max = max_class_for_edition(draft.edition).unwrap_or(WARLOCK);
+                draft.selected = (class <= max).then_some(class);
+            }
             Action::Edit(name) => {
                 // The installed field holds at most 15 characters. Keep multibyte
                 // edits visible for correction even when they exceed 15 bytes.
@@ -165,6 +209,7 @@ impl Dialog {
         Some(View {
             labels,
             selected_class: draft.selected,
+            edition: draft.edition,
             name: &draft.name,
             identity: draft.identity(ctx.rows),
             create_enabled: false,
@@ -178,10 +223,12 @@ mod tests {
     use d2_gs::d2r::ALL_CAPABILITIES;
 
     const PROFILE: Profile = Profile::new(93847, ALL_CAPABILITIES);
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 9] = [
         "strSelectHeroClass",
         "Warlock",
         "strWarlockDesc",
+        "Classic",
+        "Expansion",
         "RotWLong",
         "strCharacterName",
         "UICreate",
@@ -304,7 +351,34 @@ mod tests {
         assert!(dialog.update(&ctx, Action::Back).is_none());
         assert!(dialog.update(&ctx, Action::Refresh).is_none());
         let reopened = dialog.update(&ctx, Action::Open).unwrap();
-        assert_eq!((reopened.name, reopened.selected_class), ("", None));
+        assert_eq!((reopened.name, reopened.selected_class, reopened.edition), ("", None, 3));
+    }
+
+    #[test]
+    fn edition_switching_gates_classes_and_clears_incompatible_selection() {
+        let (select, mut strings) = (offline(), strings());
+        for (&key, &desc) in CLASS_KEYS.iter().zip(CLASS_DESCRIPTIONS.iter()) {
+            strings.insert(key.into(), format!("@{key}"));
+            strings.insert(desc.into(), format!("@{desc}"));
+        }
+        let ctx = context(&select, &strings);
+        let mut dialog = Dialog::default();
+        dialog.update(&ctx, Action::Open).unwrap();
+        dialog.update(&ctx, Action::Edit("Hero")).unwrap();
+        let v = dialog.update(&ctx, Action::Select(7)).unwrap();
+        assert_eq!(v.identity.unwrap().edition, 3);
+        // Switching to Edition 2 (Expansion) clears Warlock (7) and accepts Assassin (6).
+        let v = dialog.update(&ctx, Action::Edition(2)).unwrap();
+        assert_eq!((v.edition, v.selected_class, v.labels.edition_label), (2, None, "@Expansion"));
+        assert!(dialog.update(&ctx, Action::Select(7)).unwrap().selected_class.is_none());
+        let v = dialog.update(&ctx, Action::Select(6)).unwrap();
+        assert_eq!(v.identity.unwrap(), Identity { profile: PROFILE, name: "Hero", class: 6, edition: 2 });
+        // Switching to Edition 1 (Classic) clears Assassin (6) and accepts Barbarian (4).
+        let v = dialog.update(&ctx, Action::Edition(1)).unwrap();
+        assert_eq!((v.edition, v.selected_class, v.labels.edition_label), (1, None, "@Classic"));
+        assert!(dialog.update(&ctx, Action::Select(5)).unwrap().selected_class.is_none());
+        let v = dialog.update(&ctx, Action::Select(4)).unwrap();
+        assert_eq!(v.identity.unwrap(), Identity { profile: PROFILE, name: "Hero", class: 4, edition: 1 });
     }
 
     #[test]

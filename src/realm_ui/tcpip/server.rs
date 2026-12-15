@@ -605,7 +605,7 @@ impl<L: Launch> Warm<L> {
                     run.bye = true;
                 }
             }
-            Event::Game { .. } | Event::Error { .. } | Event::Status { .. } | Event::Other { .. } => {}
+            Event::Game { .. } | Event::Prepared { .. } | Event::Error { .. } | Event::Status { .. } | Event::Other { .. } => {}
         }
         if event.id().is_some_and(|id| self.commands.iter().any(|c| c == id)) {
             self.replies.push_back(event.clone());

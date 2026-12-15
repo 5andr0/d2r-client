@@ -302,11 +302,16 @@ impl Frontend {
             // When no token is active (e.g. blocked by a duplicate save), keep Create clickable so
             // clicking it triggers a refresh that surfaces the exact blocker to the user.
             self.select.tcpip_create = self.warlock.is_bound() && !self.warlock.has_token();
-            let ed2 = offline_roster::nearby_edition_two_names();
+            let convertible = offline_roster::nearby_convertible_editions();
             self.select.tcpip_convertible = self
                 .offline_rows
                 .iter()
-                .map(|row| row.expansion && ed2.contains(&row.name.to_lowercase()))
+                .map(|row| {
+                    convertible.get(&row.name.to_lowercase()).is_some_and(|&ed| {
+                        (ed == d2_save::d2r::game_version::CLASSIC && !row.expansion)
+                            || (ed == d2_save::d2r::game_version::EXPANSION && row.expansion)
+                    })
+                })
                 .collect();
         } else {
             self.select.tcpip_create = true;

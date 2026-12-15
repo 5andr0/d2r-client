@@ -101,6 +101,62 @@ fn native_tables() -> Result<&'static TxtSaveTables, String> {
     Ok(TABLES.get_or_init(|| tables))
 }
 
+/// Read installed `data/global/excel/base/` widths once for Classic (edition 1) and
+/// Expansion (edition 2) native v105 saves.
+fn native_base_tables() -> Result<&'static TxtSaveTables, String> {
+    use d2_tables::table::Table;
+    use d2r_assets::gamefiles;
+
+    #[cfg(all(test, windows, feature = "world"))]
+    if let Some(tables) = SYNTHETIC_TABLES.get() {
+        return Ok(tables);
+    }
+
+    static BASE_TABLES: std::sync::OnceLock<TxtSaveTables> = std::sync::OnceLock::new();
+    if let Some(tables) = BASE_TABLES.get() {
+        return Ok(tables);
+    }
+    let files = match gamefiles::active() {
+        Some(files) => files,
+        None => gamefiles::init_from_env().map_err(|e| e.to_string())?.ok_or("no active D2R game files")?,
+    };
+    let read = |name: &str| {
+        let path = format!("data/global/excel/base/{name}.txt");
+        let bytes = files.read(&path).map_err(|e| format!("{path}: {e}"))?;
+        Ok::<_, String>(Table::parse(&path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
+    };
+    let bases = [read("weapons")?, read("armor")?, read("misc")?];
+    let tables = TxtSaveTables::from_d2r_base(&read("itemstatcost")?, &read("itemtypes")?, bases.each_ref())?;
+    Ok(BASE_TABLES.get_or_init(|| tables))
+}
+
+/// Select the installed native D2R save table bank for a v105 edition:
+/// `excel/base/` for editions 1 (Classic) and 2 (Expansion), `excel/` for edition 3 (Reign of the Warlock).
+pub(crate) fn native_tables_for_edition(edition: u8) -> Result<&'static TxtSaveTables, String> {
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+    match edition {
+        CLASSIC | EXPANSION => native_base_tables(),
+        WARLOCK => native_tables(),
+        _ => Err(format!("Unsupported 3.4 save edition {edition}.")),
+    }
+}
+
+fn peek_native_edition(bytes: &[u8]) -> Result<u8, String> {
+    use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
+    let head = D2rHead::read(&mut Reader::new(bytes), &Params::default())
+        .map_err(|e| format!("Invalid 3.4 save header: {e}"))?;
+    if head.header.version != D2R_SAVE_VERSION {
+        return Err(format!(
+            "3.4 requires save version {D2R_SAVE_VERSION}. This save is version {}.",
+            head.header.version
+        ));
+    }
+    match head.header.ladder {
+        HeaderLadder::LadderV104(ladder) => Ok(ladder.game_version),
+        _ => Err("Invalid 3.4 save header: missing v105 ladder block.".into()),
+    }
+}
+
 #[derive(Debug)]
 struct NativeImage {
     identity: Identity,
@@ -163,7 +219,7 @@ pub fn validate_upload(bytes: &[u8], name: &str, class: u8, native_edition: Opti
         return classic_only(bytes);
     }
     let edition = native_edition.ok_or("Missing 3.4 edition for the selected character.")?;
-    validate_with_tables(bytes, name, class, edition, native_tables()?)
+    validate_with_tables(bytes, name, class, edition, native_tables_for_edition(edition)?)
 }
 
 fn validate_with_tables(bytes: &[u8], name: &str, class: u8, edition: u8, tables: &TxtSaveTables) -> Result<(), String> {
@@ -415,13 +471,110 @@ pub(crate) fn delete_local_save(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| format!("Failed to delete save file: {e}"))
 }
 
+/// Convert a v105 Classic (edition 1) save image in memory to Lord of Destruction (edition 2),
+/// appending the empty expansion item tail, resealing size/checksum and verifying exact round-trip parse.
+pub(crate) fn convert_edition1_bytes(bytes: &[u8], tables: &TxtSaveTables) -> Result<Vec<u8>, String> {
+    use d2_save::d2r::{D2rSave, game_version};
+    use d2_save::layout::d2r_head::HeaderLadder;
+
+    let mut save = D2rSave::parse_native(bytes, tables).map_err(|e| format!("Cannot parse edition 1 save: {e}"))?;
+    if save.version() != D2R_SAVE_VERSION {
+        return Err(format!("Expected save version {D2R_SAVE_VERSION}, found {}.", save.version()));
+    }
+    if save.game_version() != game_version::CLASSIC {
+        return Err(format!("Expected Classic save (edition 1), found edition {}.", save.game_version()));
+    }
+    if save.class() > 4 {
+        return Err(format!("Unexpected class {} in edition 1 save.", save.class()));
+    }
+    if !save.items.trailing.is_empty() {
+        return Err("Cannot safely convert save: unexpected trailing bytes after item sections.".into());
+    }
+    match &mut save.head.header.ladder {
+        HeaderLadder::LadderV104(ladder) => ladder.game_version = game_version::EXPANSION,
+        _ => return Err("Cannot safely convert save: missing v105 ladder header.".into()),
+    }
+    save.head.header.status |= 0x20;
+    save.items.tail = Some(Default::default());
+    let converted = save
+        .encode_native(tables)
+        .map_err(|e| format!("Edition 2 round-trip verification failed: {e}"))?;
+    if converted.len() >= D2R_UPLOAD_LIMIT as usize {
+        return Err("Converted save exceeds the 3.4 upload limit.".into());
+    }
+    Ok(converted)
+}
+
+/// Safely convert a pinned local v105 edition-1 `.d2s` file to edition 2 (Lord of Destruction):
+/// verifies round-trip parse first, writes and verifies an `.edition1.bak` backup, then atomically replaces the save.
+pub(crate) fn convert_edition1_file(path: &Path, expected_name: &str, expected_class: u8) -> Result<PathBuf, String> {
+    use d2_save::d2r::game_version;
+
+    if !d2r_client_core::save_path::ordinary(path) {
+        return Err("Refused to convert save: unsafe save path.".into());
+    }
+    check_write_back_ready(path)?;
+    let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    let bytes = existing(path)
+        .map_err(|e| format!("Cannot read save file: {e}"))?
+        .ok_or_else(|| format!("{expected_name}'s save file no longer exists."))?;
+    let base_tables = native_tables_for_edition(game_version::CLASSIC)?;
+    validate_with_tables(&bytes, expected_name, expected_class, game_version::CLASSIC, base_tables)?;
+    let converted = convert_edition1_bytes(&bytes, base_tables)?;
+    validate_with_tables(&converted, expected_name, expected_class, game_version::EXPANSION, base_tables)?;
+
+    let backup_path = {
+        let primary = sibling(path, "edition1.bak");
+        if std::fs::symlink_metadata(&primary).is_err() {
+            primary
+        } else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            sibling(path, &format!("edition1.{stamp}.bak"))
+        }
+    };
+    {
+        let mut bak_file = std::fs::File::create_new(&backup_path)
+            .map_err(|e| format!("Failed to create backup {}: {e}", backup_path.display()))?;
+        bak_file
+            .write_all(&bytes)
+            .and_then(|()| bak_file.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&backup_path);
+                format!("Failed to write backup {}: {e}", backup_path.display())
+            })?;
+    }
+    let bak_check = std::fs::read(&backup_path)
+        .map_err(|e| format!("Failed to verify backup {}: {e}", backup_path.display()))?;
+    if bak_check != bytes {
+        return Err(format!("Backup verification failed for {}. Original save left untouched.", backup_path.display()));
+    }
+
+    let mut staged = Staged::new(sibling(path, "tmp"), &converted)
+        .map_err(|e| format!("Failed to stage converted save: {e}"))?;
+    staged
+        .install(path)
+        .map_err(|e| format!("Failed to install converted save (backup kept at {}): {e}", backup_path.display()))?;
+    Ok(backup_path)
+}
+
 /// Convert a v105 Lord of Destruction (edition 2) save image in memory to Reign of the Warlock (edition 3),
 /// appending the empty demon section, resealing size/checksum and verifying exact round-trip parse.
+#[cfg(test)]
 pub(crate) fn convert_edition2_bytes(bytes: &[u8], tables: &TxtSaveTables) -> Result<Vec<u8>, String> {
+    convert_edition2_bytes_with(bytes, tables, tables)
+}
+
+fn convert_edition2_bytes_with(
+    bytes: &[u8],
+    base_tables: &TxtSaveTables,
+    rotw_tables: &TxtSaveTables,
+) -> Result<Vec<u8>, String> {
     use d2_save::d2r::{D2rSave, game_version};
     use d2_save::layout::{d2r_head::HeaderLadder, d2r_item_lists::DemonSection};
 
-    let mut save = D2rSave::parse_native(bytes, tables).map_err(|e| format!("Cannot parse edition 2 save: {e}"))?;
+    let mut save = D2rSave::parse_native(bytes, base_tables).map_err(|e| format!("Cannot parse edition 2 save: {e}"))?;
     if save.version() != D2R_SAVE_VERSION {
         return Err(format!("Expected save version {D2R_SAVE_VERSION}, found {}.", save.version()));
     }
@@ -443,7 +596,7 @@ pub(crate) fn convert_edition2_bytes(bytes: &[u8], tables: &TxtSaveTables) -> Re
         ..Default::default()
     });
     let converted = save
-        .encode_native(tables)
+        .encode_native(rotw_tables)
         .map_err(|e| format!("Edition 3 round-trip verification failed: {e}"))?;
     if converted.len() >= D2R_UPLOAD_LIMIT as usize {
         return Err("Converted save exceeds the 3.4 upload limit.".into());
@@ -464,10 +617,11 @@ pub(crate) fn convert_edition2_file(path: &Path, expected_name: &str, expected_c
     let bytes = existing(path)
         .map_err(|e| format!("Cannot read save file: {e}"))?
         .ok_or_else(|| format!("{expected_name}'s save file no longer exists."))?;
-    let tables = native_tables()?;
-    validate_with_tables(&bytes, expected_name, expected_class, game_version::EXPANSION, tables)?;
-    let converted = convert_edition2_bytes(&bytes, tables)?;
-    validate_with_tables(&converted, expected_name, expected_class, game_version::WARLOCK, tables)?;
+    let base_tables = native_tables_for_edition(game_version::EXPANSION)?;
+    let rotw_tables = native_tables_for_edition(game_version::WARLOCK)?;
+    validate_with_tables(&bytes, expected_name, expected_class, game_version::EXPANSION, base_tables)?;
+    let converted = convert_edition2_bytes_with(&bytes, base_tables, rotw_tables)?;
+    validate_with_tables(&converted, expected_name, expected_class, game_version::WARLOCK, rotw_tables)?;
 
     // Always write and verify a fresh .edition2.bak backup before replacing the .d2s file.
     let backup_path = {
@@ -758,7 +912,7 @@ impl SaveSink {
                 Err(e) => Self::with_target(path, Target::Refused(e)),
             };
         }
-        let target = match native_tables() {
+        let target = match peek_native_edition(bytes).and_then(native_tables_for_edition) {
             Ok(tables) => Target::native(bytes, tables),
             Err(e) => Target::Refused(e),
         };
@@ -1320,7 +1474,8 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
 // Exercise the same native branch and installed tables without changing other tests.
 #[cfg(test)]
 pub(crate) fn validate_native_for_qa(bytes: &[u8], name: &str, class: u8, edition: Option<u8>) -> Result<(), String> {
-    validate_with_tables(bytes, name, class, edition.ok_or("Missing native edition")?, native_tables()?)
+    let edition = edition.ok_or("Missing native edition")?;
+    validate_with_tables(bytes, name, class, edition, native_tables_for_edition(edition)?)
 }
 
 #[cfg(all(test, windows))]
@@ -1513,6 +1668,43 @@ mod tests {
         assert!(take(Ipv4Addr::LOCALHOST, 4123, "Hero").is_none(), "taken once");
         retire(&sink);
         assert!(active().is_none());
+    }
+
+    #[test]
+    fn convert_edition1_bytes_upgrades_and_round_trips() {
+        use d2_save::d2r::{D2rSave, game_version};
+        use d2_save::save_header::{MAGIC, checksum};
+
+        let mut bytes = vec![0u8; 833];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&105u32.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&[3, 16, 30, 12]); // Paladin, level 12
+        bytes[0xf8] = game_version::CLASSIC;
+        bytes[0x12b..0x12b + 7].copy_from_slice(b"Paladin");
+        bytes[403..413].copy_from_slice(b"Woo!\x06\0\0\0\x2a\x01");
+        bytes[701..709].copy_from_slice(b"WS\x01\0\0\0\x50\0");
+        bytes[781..785].copy_from_slice(b"\x01\x77\x34\0");
+        bytes.extend_from_slice(b"gf\xff\x01if");
+        bytes.extend_from_slice(&[0; 30]);
+        bytes.extend_from_slice(b"JM\0\0JM\0\0");
+        let size = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&size.to_le_bytes());
+        let sum = checksum(&bytes);
+        bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+
+        let tables = TxtSaveTables::default();
+        let converted = convert_edition1_bytes(&bytes, &tables).unwrap();
+        let parsed = D2rSave::parse_native(&converted, &tables).unwrap();
+        assert_eq!(parsed.name(), "Paladin");
+        assert_eq!(parsed.class(), 3);
+        assert_eq!(parsed.level(), 12);
+        assert!(parsed.expansion());
+        assert_eq!(parsed.game_version(), game_version::EXPANSION);
+        assert!(parsed.items.tail.as_ref().is_some_and(|t| t.demon.is_none()));
+        // Already edition 2 is refused by edition-1 converter, and can then upgrade to edition 3.
+        assert!(convert_edition1_bytes(&converted, &tables).is_err());
+        let rotw = convert_edition2_bytes(&converted, &tables).unwrap();
+        assert_eq!(D2rSave::parse_native(&rotw, &tables).unwrap().game_version(), game_version::WARLOCK);
     }
 
     #[test]

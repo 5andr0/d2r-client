@@ -240,8 +240,8 @@ impl Roots {
                         None if published
                             && !addition
                             && index == 0
-                            && c.row.class <= 7
-                            && c.native_edition == Some(d2_save::d2r::game_version::WARLOCK) =>
+                            && c.native_edition
+                                .is_some_and(|ed| crate::warlock_writer::check_edition_class(ed, c.row.class).is_ok()) =>
                         {
                             // The writer also verifies name, contents and exact path.
                             addition = true;

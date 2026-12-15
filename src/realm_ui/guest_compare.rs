@@ -219,6 +219,7 @@ fn two_normal_leaves_reuse_the_seat_without_billing_the_guest_to_the_worker() {
             difficulty: 0,
             hardcore: false,
             classic: false,
+            edition: None,
             native_creator: None,
         },
     };

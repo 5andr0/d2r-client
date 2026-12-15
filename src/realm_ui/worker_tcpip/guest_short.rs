@@ -115,6 +115,7 @@ fn check_return(deliver_leave: bool) {
                 difficulty: 0,
                 hardcore: false,
                 classic: false,
+                edition: None,
                 native_creator: None,
             },
         };

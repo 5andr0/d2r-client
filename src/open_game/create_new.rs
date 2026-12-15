@@ -23,22 +23,21 @@ pub(crate) fn warlock(
     request: Request<'_>,
     refresh: impl FnMut() -> Result<Rows>,
 ) -> Result<PathBuf> {
-    native_character(directory, writer, 7, request, refresh)
+    native_character(directory, writer, 7, game_version::WARLOCK, request, refresh)
 }
 
 pub(crate) fn native_character(
     directory: &Path,
     writer: &Writer,
     class: u8,
+    edition: u8,
     request: Request<'_>,
     refresh: impl FnMut() -> Result<Rows>,
 ) -> Result<PathBuf> {
     if !crate::ruleset::d2r() || d2r_assets::gamefiles::active().is_none() {
         return Err("Character creation requires offline TCP/IP with 3.4 rules and installed game data.".into());
     }
-    if class > 7 {
-        return Err(format!("Unsupported 3.4 character class {class}."));
-    }
+    crate::warlock_writer::check_edition_class(edition, class)?;
     crate::ruleset::bind_installed_profile()?;
     let profile = crate::ruleset::d2r_profile();
     if writer.profile() != profile {
@@ -49,10 +48,10 @@ pub(crate) fn native_character(
         profile,
         request,
         refresh,
-        |occupied| writer.encode_class(class, request, occupied),
+        |occupied| writer.encode_for_edition(class, edition, request, occupied),
         |bytes, name| {
-            writer.verify_class(class, request, bytes)?;
-            super::validate_upload(bytes, name, class, Some(game_version::WARLOCK))
+            writer.verify_for_edition(class, edition, request, bytes)?;
+            super::validate_upload(bytes, name, class, Some(edition))
         },
     )
 }

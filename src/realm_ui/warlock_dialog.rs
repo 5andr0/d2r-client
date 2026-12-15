@@ -1,6 +1,6 @@
 //! Native offline creation. The installed binding and the worker's single-use
 //! permission must agree. Only a tagged, complete roster can finish a request.
-use super::warlock_create::{Context, Identity};
+use super::warlock_create::{Context, Identity, max_class_for_edition};
 use super::warlock_create_flow::{CreateNew, Flow, Step};
 use super::{
     CharacterRow, Cmd, CommittedReturn, Frontend, GameKey, Layouts, Modal, ReturnFence, ReturnTo, RosterTab, Screen,
@@ -18,6 +18,7 @@ struct Pending {
     generation: u64,
     name: String,
     class: u8,
+    edition: u8,
 }
 
 #[derive(Default)]
@@ -83,10 +84,10 @@ impl CreateNew for State {
     }
 
     fn try_enqueue_new(&mut self, identity: Identity<'_>) -> bool {
+        let valid_class = max_class_for_edition(identity.edition).is_some_and(|max| identity.class <= max);
         if !self.supports_no_replace()
             || self.verified_writer_profile() != Some(identity.profile)
-            || identity.class > CLASS
-            || identity.edition != game_version::WARLOCK
+            || !valid_class
             || crate::warlock_writer::check_new_name(identity.name.as_bytes(), &[]).is_err()
         {
             return false;
@@ -99,6 +100,7 @@ impl CreateNew for State {
             generation,
             name: identity.name.to_owned(),
             class: identity.class,
+            edition: identity.edition,
         });
         true
     }
@@ -338,7 +340,7 @@ impl Frontend {
                     profile: request.profile,
                     name: request.name.clone(),
                     class: request.class,
-                    edition: game_version::WARLOCK,
+                    edition: request.edition,
                 });
             }
         }
@@ -397,7 +399,7 @@ impl Frontend {
             }
             Ok(created) => created,
         };
-        let Some(index) = verified_selection(&created, &request.name, request.class, &self.rows) else {
+        let Some(index) = verified_selection(&created, &request.name, request.class, request.edition, &self.rows) else {
             self.notice = Some(Modal::message(
                 "Could not verify the new character in the offline roster. Close this message and press F5 to refresh.",
             ));
@@ -424,17 +426,19 @@ fn verified_selection(
     created: &worker::CreatedWarlock,
     draft: &str,
     class: u8,
+    edition: u8,
     previous: &[(CharacterRow, u8)],
 ) -> Option<usize> {
     if created.name != draft || !consistent_rows(&created.rows, &created.looks) {
         return None;
     }
+    let expected_expansion = edition != game_version::CLASSIC;
     let mut selected = None;
     for (index, (row, difficulty)) in created.rows.iter().enumerate() {
         if row.name == draft {
             if row.class != class
                 || row.level != 1
-                || !row.expansion
+                || row.expansion != expected_expansion
                 || row.hardcore
                 || row.dead
                 || row.ladder
@@ -596,6 +600,9 @@ mod tests {
         for id in [
             Identity { class: 8, ..draft() },
             Identity { edition: 2, ..draft() },
+            Identity { class: 5, edition: 1, ..draft() },
+            Identity { edition: 0, ..draft() },
+            Identity { edition: 4, ..draft() },
             Identity {
                 profile: unsupported,
                 ..draft()

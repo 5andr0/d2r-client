@@ -11,14 +11,13 @@ mod rename_qa;
 use super::super::{CreatedWarlock, WarlockRoster};
 use super::{LocalCharacter, Reply, Saves, Sender, Tcpip, local_looks, offline_roster::create_scan::Roots, rows};
 use crate::open_game::create_new;
-use crate::warlock_writer::{INPUTS, Input, Request, Writer, check_new_name, supports_profile};
+use crate::warlock_writer::{BASE_INPUTS, INPUTS, Input, Request, Writer, check_edition_class, check_new_name, supports_profile};
 use d2_gs::d2r::Profile;
-use d2_save::d2r::game_version::WARLOCK;
+use d2_save::d2r::game_version::CLASSIC;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CLASS: u8 = 7;
 const STALE: &str = "The offline character list changed. Refresh it before creating a character.";
 const UNAVAILABLE: &str = "Warlock creation requires verified offline game data for build 93847 or 95032.";
 
@@ -89,7 +88,21 @@ fn installed_writer(profile: Profile) -> Result<Writer, String> {
             key: *key,
         })
         .collect();
-    Writer::from_installed(profile, &inputs)
+    let mut base_raw = Vec::with_capacity(BASE_INPUTS.len());
+    for name in BASE_INPUTS {
+        let path = format!("data/global/excel/base/{name}.txt");
+        let key = files.content_key_bytes(&path).ok_or(UNAVAILABLE)?;
+        base_raw.push((name, files.read(&path).map_err(|e| e.to_string())?, key));
+    }
+    let base_inputs: Vec<_> = base_raw
+        .iter()
+        .map(|(name, bytes, key)| Input {
+            name: *name,
+            bytes,
+            key: *key,
+        })
+        .collect();
+    Writer::from_installed_with_base(profile, &inputs, &base_inputs)
 }
 
 fn roots(saves: &Saves) -> Result<Roots, String> {
@@ -124,7 +137,7 @@ fn ordered(mut saves: Vec<LocalCharacter>) -> Result<Vec<LocalCharacter>, String
 }
 
 fn selected(profile: Profile, class: u8, edition: u8, name: &str, listed: &[LocalCharacter]) -> Result<(), String> {
-    if !supports_profile(profile) || class > CLASS || edition != WARLOCK {
+    if !supports_profile(profile) || check_edition_class(edition, class).is_err() {
         return Err(UNAVAILABLE.into());
     }
     let names: Vec<_> = listed.iter().map(|c| c.row.name.as_str()).collect();
@@ -137,6 +150,7 @@ fn reconcile(
     refreshed: Vec<LocalCharacter>,
     name: &str,
     class: u8,
+    edition: u8,
     slot: &Path,
 ) -> Result<Vec<LocalCharacter>, String> {
     let saves = ordered(refreshed)?;
@@ -144,12 +158,13 @@ fn reconcile(
         return Err(STALE.into());
     };
     let c = &saves[index];
+    let expected_expansion = edition != CLASSIC;
     if c.path.as_os_str() != slot.as_os_str()
         || c.row.class != class
-        || c.native_edition != Some(WARLOCK)
+        || c.native_edition != Some(edition)
         || c.row.level != 1
         || c.progression != 0
-        || !c.row.expansion
+        || c.row.expansion != expected_expansion
         || c.row.dead
         || c.row.hardcore
         || c.row.ladder
@@ -282,9 +297,9 @@ impl Creator {
             item_seed: d2_bnet::session::random_u32(),
         };
         let root = root.prepare_for_publish()?;
-        let slot = create_new::native_character(root.directory(), writer, class, request, || root.refresh())?;
+        let slot = create_new::native_character(root.directory(), writer, class, edition, request, || root.refresh())?;
         let confirm = || -> Result<CreatedWarlock, String> {
-            let saves = reconcile(&worker.listed, root.read()?, &name, class, &slot)?;
+            let saves = reconcile(&worker.listed, root.read()?, &name, class, edition, &slot)?;
             let created = CreatedWarlock {
                 name,
                 looks: local_looks(&saves),
@@ -335,10 +350,13 @@ mod tests {
     use super::super::{GameReturns, ReturnTo, ServerConfig, Spawner, Warm};
     use super::*;
     use d2_gs::d2r::ALL_CAPABILITIES;
+    use d2_save::d2r::game_version::WARLOCK;
     use d2r_ui::frontend::CharacterRow;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    const CLASS: u8 = 7;
 
     fn hero(name: &str, path: &str) -> LocalCharacter {
         LocalCharacter {
@@ -528,6 +546,8 @@ mod tests {
         let listed = [hero("Already", "old.d2s")];
         let p = profile_93847();
         assert!(selected(p, 7, 3, "Qa-Hero", &listed).is_ok());
+        assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
+        assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
         assert!(selected(Profile::new(95032, ALL_CAPABILITIES), 7, 3, "Qa-Hero", &listed).is_ok());
         for (profile, class, edition, name) in [
             (Profile::new(95033, ALL_CAPABILITIES), 7, 3, "Hero"),
@@ -537,6 +557,9 @@ mod tests {
             (Profile { save_version: 104, ..p }, 7, 3, "Hero"),
             (p, 8, 3, "Hero"),
             (p, 7, 2, "Hero"),
+            (p, 5, 1, "Hero"),
+            (p, 0, 0, "Hero"),
+            (p, 0, 4, "Hero"),
             (p, 7, 3, "aLREADY"),
             (p, 7, 3, "He/ro"),
             (p, 7, 3, "Hero "),
@@ -552,15 +575,15 @@ mod tests {
         let listed = std::slice::from_ref(&old);
         let added = hero("Hero", "new.d2s");
         let current = vec![old.clone(), added.clone()];
-        let saves = reconcile(listed, current.clone(), "Hero", CLASS, &added.path).unwrap();
+        let saves = reconcile(listed, current.clone(), "Hero", CLASS, WARLOCK, &added.path).unwrap();
         assert_eq!(saves, [added.clone(), old.clone()]);
-        assert!(reconcile(listed, current.clone(), "hero", CLASS, &added.path).is_err());
-        assert!(reconcile(listed, current.clone(), "Hero", CLASS, &old.path).is_err());
-        assert!(reconcile(listed, vec![added.clone()], "Hero", CLASS, &added.path).is_err());
+        assert!(reconcile(listed, current.clone(), "hero", CLASS, WARLOCK, &added.path).is_err());
+        assert!(reconcile(listed, current.clone(), "Hero", CLASS, WARLOCK, &old.path).is_err());
+        assert!(reconcile(listed, vec![added.clone()], "Hero", CLASS, WARLOCK, &added.path).is_err());
         for duplicate in [hero("heRO", "other.d2s"), hero("ZED", "another.d2s")] {
             let mut torn = current.clone();
             torn.push(duplicate);
-            assert!(reconcile(listed, torn, "Hero", CLASS, &added.path).is_err());
+            assert!(reconcile(listed, torn, "Hero", CLASS, WARLOCK, &added.path).is_err());
         }
         for field in 0..9 {
             let mut torn = current.clone();
@@ -575,7 +598,7 @@ mod tests {
                 7 => torn[1].row.hardcore = true,
                 _ => torn[1].row.ladder = true,
             }
-            assert!(reconcile(listed, torn, "Hero", CLASS, &added.path).is_err());
+            assert!(reconcile(listed, torn, "Hero", CLASS, WARLOCK, &added.path).is_err());
         }
     }
 

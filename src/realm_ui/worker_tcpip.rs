@@ -221,15 +221,14 @@ pub(super) fn duplicate_name_error(name: &str, paths: &[PathBuf]) -> String {
     message
 }
 
-/// The native TCP/IP host admits edition 3 across all classes. Save version,
-/// expansion status and negotiated capabilities alone cannot identify that edition.
-/// Keep other v105 editions visible for inspection and check the rescan first.
+/// The native TCP/IP host admits editions 1 (Classic), 2 (Expansion) and 3 (Reign of the Warlock).
+/// Verify identity, birth, and valid class/expansion pairing against the displayed roster before upload.
 fn check_roster_admission(listed: &[LocalCharacter], c: &LocalCharacter) -> Result<(), String> {
     check_roster_admission_with_source(listed, c, None)
 }
 
 fn check_roster_admission_with_source(listed: &[LocalCharacter], c: &LocalCharacter, saves: Option<&Saves>) -> Result<(), String> {
-    use d2_save::d2r::game_version::{EXPANSION, WARLOCK};
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
 
     let Some(edition) = c.native_edition else { return Ok(()) };
     const CHANGED: &str = "The selected 3.4 character or edition changed. Refresh the character list.";
@@ -264,14 +263,16 @@ fn check_roster_admission_with_source(listed: &[LocalCharacter], c: &LocalCharac
     {
         return Err(CHANGED.into());
     }
-    if edition != WARLOCK {
-        if edition == EXPANSION {
-            return Err(format!(
-                "3.4 TCP/IP requires a Reign of the Warlock save (edition {WARLOCK}). This save is edition {edition}. Use the Convert button on Character Select to upgrade it (a .edition2.bak backup is saved first)."
-            ));
-        }
+    let valid = match edition {
+        CLASSIC => c.row.class <= 4 && !c.row.expansion,
+        EXPANSION => c.row.class <= 6 && c.row.expansion,
+        WARLOCK => c.row.class <= 7 && c.row.expansion,
+        _ => false,
+    };
+    if !valid {
         return Err(format!(
-            "3.4 TCP/IP requires a Reign of the Warlock save (edition {WARLOCK}). This save is edition {edition}."
+            "Unsupported 3.4 save edition {edition} for class {}.",
+            c.row.class
         ));
     }
     Ok(())
@@ -338,9 +339,15 @@ fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str,
 /// Recheck against the validated upload selected by choose(). The server makes
 /// the final decision. A change to the roster can never turn an opt-out on.
 fn host_spec(c: &LocalCharacter, difficulty: u8, choice: HostChoice, requested: bool) -> HostSpec {
+    let classic = match c.native_edition {
+        Some(edition) => edition == d2_save::d2r::game_version::CLASSIC,
+        None => !c.row.expansion,
+    };
     let native_creator = c.native_edition.map(|_| NativeCreator {
         name: c.row.name.clone(),
-        terror_zones: requested && c.terror_difficulties().is_some_and(|d| d.get(usize::from(difficulty)) == Some(&true)),
+        terror_zones: !classic
+            && requested
+            && c.terror_difficulties().is_some_and(|d| d.get(usize::from(difficulty)) == Some(&true)),
     });
     HostSpec {
         bind: tcpip::bind(choice),
@@ -349,7 +356,8 @@ fn host_spec(c: &LocalCharacter, difficulty: u8, choice: HostChoice, requested: 
             name: server::game_name(&c.row.name),
             difficulty,
             hardcore: c.row.hardcore,
-            classic: !c.row.expansion,
+            classic,
+            edition: c.native_edition,
             native_creator,
         },
     }
@@ -475,7 +483,7 @@ impl<L: server::Launch> Tcpip<L> {
     }
 
     fn convert_character(&mut self, name: &str, tx: &Sender<Reply>) {
-        use d2_save::d2r::game_version::{EXPANSION, WARLOCK};
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
 
         if self.game.is_some() || self.returns.active() {
             let _ = tx.send(failure("Cannot convert a character while a game is running."));
@@ -503,27 +511,30 @@ impl<L: server::Launch> Tcpip<L> {
             let _ = tx.send(failure("The selected 3.4 character or edition changed. Refresh the character list."));
             return;
         }
-        match c.native_edition {
-            Some(EXPANSION) => {}
+        let (target_edition, result) = match c.native_edition {
+            Some(CLASSIC) => (EXPANSION, open::convert_edition1_file(&c.path, &c.row.name, c.row.class)),
+            Some(EXPANSION) => (WARLOCK, open::convert_edition2_file(&c.path, &c.row.name, c.row.class)),
             Some(WARLOCK) => {
                 let _ = tx.send(failure(format!("{} is already a Reign of the Warlock save (edition {WARLOCK}).", c.row.name)));
                 return;
             }
             Some(other) => {
-                let _ = tx.send(failure(format!("Converting edition {other} saves to Reign of the Warlock is not supported.")));
+                let _ = tx.send(failure(format!("Converting edition {other} saves is not supported.")));
                 return;
             }
             None => {
                 let _ = tx.send(failure("Selected save is not a 3.4 v105 character."));
                 return;
             }
-        }
-        match open::convert_edition2_file(&c.path, &c.row.name, c.row.class) {
+        };
+        match result {
             Ok(backup) => {
                 eprintln!(
-                    "tcpip-ui: converted {:?} ({}) from edition 2 to edition 3 (backup: {})",
+                    "tcpip-ui: converted {:?} ({}) from edition {:?} to edition {} (backup: {})",
                     c.row.name,
                     c.path.display(),
+                    c.native_edition,
+                    target_edition,
                     backup.display()
                 );
                 let listed = self.saves.read();
@@ -1106,7 +1117,25 @@ mod tests {
                 assert_eq!(spec.bind, tcpip::bind(choice));
             }
             c.baal[2] = false;
-            assert!(!host_spec(&c, 2, choice, true).game.native_creator.unwrap().terror_zones);
+            let spec = host_spec(&c, 2, choice, true);
+            assert_eq!(spec.game.edition, Some(d2_save::d2r::game_version::WARLOCK));
+            assert!(!spec.game.classic);
+            assert!(!spec.game.native_creator.unwrap().terror_zones);
+            // Edition 2 (Expansion) carries edition 2 and supports Terror Zones.
+            c.native_edition = Some(d2_save::d2r::game_version::EXPANSION);
+            c.baal = [true, false, true];
+            let exp_spec = host_spec(&c, 2, choice, true);
+            assert_eq!(exp_spec.game.edition, Some(d2_save::d2r::game_version::EXPANSION));
+            assert!(!exp_spec.game.classic);
+            assert!(exp_spec.game.native_creator.unwrap().terror_zones);
+            // Edition 1 (Classic) carries edition 1, classic=true, and disables Terror Zones.
+            c.native_edition = Some(d2_save::d2r::game_version::CLASSIC);
+            c.row.expansion = false;
+            let cls_spec = host_spec(&c, 0, choice, true);
+            assert_eq!(cls_spec.game.edition, Some(d2_save::d2r::game_version::CLASSIC));
+            assert!(cls_spec.game.classic);
+            assert!(!cls_spec.game.native_creator.unwrap().terror_zones);
+            c.row.expansion = true;
         }
     }
 
@@ -1254,31 +1283,54 @@ mod tests {
     }
 
     #[test]
-    fn native_edition_admit_host_and_join_require_edition_three_before_upload() {
+    fn native_edition_admit_supports_all_three_editions_and_validates_class_and_rescan() {
         use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
 
-        // Same class, name, path and expansion flag for both expansion editions.
-        // Empty paths make an accidental attempt to read an upload fail the test.
         let mut selected = character("Scout", PathBuf::new(), 0);
         selected.native_edition = Some(WARLOCK);
         selected.native_birth = Some(123);
+        // All three editions are directly admitted with valid classes and expansion flags.
+        for (edition, class, expansion) in [
+            (CLASSIC, 0, false),
+            (CLASSIC, 4, false),
+            (EXPANSION, 0, true),
+            (EXPANSION, 6, true),
+            (WARLOCK, 0, true),
+            (WARLOCK, 7, true),
+        ] {
+            let mut candidate = selected.clone();
+            candidate.native_edition = Some(edition);
+            candidate.row.class = class;
+            candidate.row.expansion = expansion;
+            check_roster_admission(std::slice::from_ref(&candidate), &candidate).unwrap();
+        }
+        // Invalid class/expansion pairings or unknown editions are rejected.
+        for (edition, class, expansion) in [
+            (CLASSIC, 5, false),
+            (CLASSIC, 7, false),
+            (CLASSIC, 0, true),
+            (EXPANSION, 7, true),
+            (EXPANSION, 0, false),
+            (WARLOCK, 8, true),
+            (0, 0, false),
+            (4, 0, true),
+        ] {
+            let mut bad = selected.clone();
+            bad.native_edition = Some(edition);
+            bad.row.class = class;
+            bad.row.expansion = expansion;
+            assert!(check_roster_admission(std::slice::from_ref(&bad), &bad).is_err(), "edition={edition} class={class} exp={expansion}");
+        }
+        // Changing edition between list and rescan still requires refreshing the roster.
         for edition in [CLASSIC, EXPANSION] {
             let mut other = selected.clone();
             other.native_edition = Some(edition);
             other.row.expansion = edition != CLASSIC;
             let current = std::slice::from_ref(&other);
             for difficulty in [None, Some(0)] {
-                let err = choose(current, current, "Scout", difficulty).unwrap_err();
-                assert!(err.contains("3.4 TCP/IP requires a Reign of the Warlock save (edition 3)"), "{err}");
-                assert!(err.contains(&format!("is edition {edition}")), "{err}");
                 let changed = choose(std::slice::from_ref(&selected), current, "Scout", difficulty).unwrap_err();
                 assert!(changed.contains("edition changed"), "{changed}");
             }
-        }
-        // Edition 3 also admits an Amazon. The class number is not the edition.
-        for class in [0, 7] {
-            selected.row.class = class;
-            check_roster_admission(std::slice::from_ref(&selected), &selected).unwrap();
         }
         let classic = character("Scout", PathBuf::new(), 0);
         check_roster_admission(&[], &classic).unwrap();
@@ -1633,6 +1685,7 @@ mod hosted_accounting_tests {
                     difficulty: 0,
                     hardcore: true,
                     classic: false,
+                    edition: None,
                     native_creator: None,
                 },
             };

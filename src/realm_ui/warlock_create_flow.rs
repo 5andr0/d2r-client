@@ -5,7 +5,7 @@
 #[path = "../open_game/created_hero_tests.rs"]
 mod created_hero_tests;
 
-use super::warlock_create::{Action, Context, Dialog, Identity, View};
+use super::warlock_create::{Action, Context, Dialog, Identity, View, max_class_for_edition};
 use super::warlock_input::compatible_identity;
 use crate::warlock_writer::supports_profile;
 use d2_gs::d2r::Profile;
@@ -43,6 +43,7 @@ enum Click {
     #[default]
     None,
     Select(u8),
+    Edition(u8),
     Back,
     Create,
 }
@@ -202,6 +203,12 @@ impl Flow {
                     None => self.close(ctx, Step::Back),
                 };
             }
+            Click::Edition(edition) => {
+                return match self.dialog.update(ctx, Action::Edition(edition)) {
+                    Some(v) => Step::Editing(v.selected_class),
+                    None => self.close(ctx, Step::Back),
+                };
+            }
             Click::None if keys.last() != Some(&TextKey::Enter) => return Step::Editing(selection),
             Click::None | Click::Create => {}
         }
@@ -211,9 +218,9 @@ impl Flow {
         let Some(identity) = compatible_identity(&mut self.dialog, ctx, self.name.text()) else {
             return self.close(ctx, Step::Refused);
         };
+        let valid_class = max_class_for_edition(identity.edition).is_some_and(|max| identity.class <= max);
         let queued = ready(ctx, creator)
-            && identity.class <= CLASS
-            && identity.edition == game_version::WARLOCK
+            && valid_class
             && creator.try_enqueue_new(identity);
         // Consume even a rejected request. Held Enter or a late release cannot replay it.
         self.close(ctx, if queued { Step::Queued } else { Step::Refused })
@@ -234,11 +241,12 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
     let at = [0.; 2];
     let mut click = Click::None;
     let labels = &view.labels;
+    let max_class = max_class_for_edition(view.edition).unwrap_or(CLASS);
     walk(ui, &layouts.create, at, &hidden, |ui, _, node| {
         if node.kind == "HDCharacterSelectorWidget" {
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
                 let area = tree::rect(ui, node, at);
-                if ui.interact(id(&[SCOPE, &node.name]), area, true).clicked {
+                if ui.interact(id(&[SCOPE, &node.name]), area, (class as u8) <= max_class).clicked {
                     click = Click::Select(class as u8);
                     if view.selected_class != Some(class as u8) {
                         if let Some(prev) = view.selected_class {
@@ -275,16 +283,18 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
                 name.draw(ui, area, &style, true, style.color, &[]);
             }
             "GameVersionDropdown" => {
-                let mut fixed = 0;
-                let _ = tree::dropdown(
-                    ui,
-                    SCOPE,
-                    node,
-                    at,
-                    &mut fixed,
-                    &[labels.edition_label.to_owned()],
-                    false,
-                );
+                let mut index = usize::from(view.edition.saturating_sub(1)).min(2);
+                let items = [
+                    labels.edition_labels[0].to_owned(),
+                    labels.edition_labels[1].to_owned(),
+                    labels.edition_labels[2].to_owned(),
+                ];
+                if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true) {
+                    let next = (index as u8) + 1;
+                    if next != view.edition {
+                        click = Click::Edition(next);
+                    }
+                }
             }
             "ToMainMenu" => {
                 if tree::button(ui, SCOPE, node, at, true) {
@@ -361,6 +371,8 @@ mod tests {
                 "strSelectHeroClass",
                 "Warlock",
                 "strWarlockDesc",
+                "Classic",
+                "Expansion",
                 "RotWLong",
                 "strCharacterName",
                 "UICreate",
@@ -625,6 +637,41 @@ mod tests {
             assert_eq!(local.attempts, [(PROFILE, "Ash-Veil".to_owned(), 7, 3)]);
             assert!(flow.name.is_empty());
         }
+    }
+
+    #[test]
+    fn edition_dropdown_queues_classic_and_expansion_characters_with_class_gates() {
+        let mut f = Fixture::offline();
+        for (&key, &desc) in d2r_ui::frontend::CLASS_KEYS
+            .iter()
+            .zip(d2r_ui::frontend::CLASS_DESCRIPTIONS.iter())
+        {
+            f.strings.insert(key.into(), format!("@{key}"));
+            f.strings.insert(desc.into(), format!("@{desc}"));
+        }
+        let ctx = f.context();
+        let mut local = Local::connected();
+        // Edition 1 (Classic): Paladin (3) succeeds, Druid (5) is blocked.
+        let mut flow = Flow::default();
+        assert!(flow.open(&ctx, Some(&local)));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Edition(1)), Step::Editing(None));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Select(5)), Step::Editing(None));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Select(3)), Step::Editing(Some(3)));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &keys("Paladin"), Click::Create), Step::Queued);
+        // Edition 2 (Expansion): Assassin (6) succeeds, Warlock (7) is blocked.
+        let mut flow = Flow::default();
+        assert!(flow.open(&ctx, Some(&local)));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Edition(2)), Step::Editing(None));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Select(7)), Step::Editing(None));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Select(6)), Step::Editing(Some(6)));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &keys("Natalya"), Click::Create), Step::Queued);
+        assert_eq!(
+            local.attempts,
+            [
+                (PROFILE, "Paladin".to_owned(), 3, 1),
+                (PROFILE, "Natalya".to_owned(), 6, 2),
+            ]
+        );
     }
 
     #[test]

@@ -9,15 +9,33 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
 
+const CLASSIC_SOFT: &str = "ClassicSharedStashSoftCoreV2.d2i";
+const CLASSIC_HARD: &str = "ClassicSharedStashHardCoreV2.d2i";
+const EXPANSION_SOFT: &str = "SharedStashSoftCoreV2.d2i";
+const EXPANSION_HARD: &str = "SharedStashHardCoreV2.d2i";
 const SOFT: &str = "ModernSharedStashSoftCoreV2.d2i";
 const HARD: &str = "ModernSharedStashHardCoreV2.d2i";
 
+fn stash_filename(edition: u8, hardcore: bool) -> Option<&'static str> {
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+    match (edition, hardcore) {
+        (CLASSIC, false) => Some(CLASSIC_SOFT),
+        (CLASSIC, true) => Some(CLASSIC_HARD),
+        (EXPANSION, false) => Some(EXPANSION_SOFT),
+        (EXPANSION, true) => Some(EXPANSION_HARD),
+        (WARLOCK, false) => Some(SOFT),
+        (WARLOCK, true) => Some(HARD),
+        _ => None,
+    }
+}
+
 pub(super) fn pending_journal_path(character: &Path, identity: &Identity) -> Option<PathBuf> {
-    if identity.edition != 3 || identity.mode & !0x44 != 0 || !character.is_absolute() {
+    if identity.mode & !0x44 != 0 || !character.is_absolute() {
         return None;
     }
     let hardcore = identity.mode & 4 != 0;
-    let stash = character.with_file_name(if hardcore { HARD } else { SOFT });
+    let leaf = stash_filename(identity.edition, hardcore)?;
+    let stash = character.with_file_name(leaf);
     Some(super::sibling(&stash, "pair"))
 }
 
@@ -82,9 +100,9 @@ fn single_file(file: &File) -> io::Result<()> {
 // key also covers drive aliases, short names and non-ASCII case variants.
 // The primary file ID cannot be the key: first use and atomic replacement
 // must stay covered by the same reservation.
-fn reserve(dir: &FileId, hardcore: bool) -> io::Result<OwnedHandle> {
+fn reserve(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<OwnedHandle> {
     let key = u128::from_le_bytes(dir.index);
-    let name: Vec<u16> = format!("Global\\D2R-OpenStash-{:016x}-{key:032x}-{hardcore}\0", dir.volume)
+    let name: Vec<u16> = format!("Global\\D2R-OpenStash-{:016x}-{key:032x}-e{edition}-{hardcore}\0", dir.volume)
         .encode_utf16()
         .collect();
     // SAFETY: valid terminated name, default security, no thread ownership.
@@ -161,14 +179,17 @@ pub(super) struct StashSlot {
 impl StashSlot {
     /// Caller supplies the identity from the admitted native_image, never a roster hint.
     pub(super) fn acquire(character: &Path, identity: &Identity, max_bytes: usize) -> io::Result<Self> {
-        if identity.edition != 3 || identity.mode & !0x44 != 0 || !character.is_absolute() {
-            return Err(invalid("A local modern 3.4 character is required for shared stash access."));
+        let hardcore = identity.mode & 4 != 0;
+        let leaf = if identity.mode & !0x44 == 0 && character.is_absolute() {
+            stash_filename(identity.edition, hardcore)
+        } else {
+            None
         }
+        .ok_or_else(|| invalid("A local 3.4 character (edition 1, 2, or 3) is required for shared stash access."))?;
         let directories = guard_save_path(character)?;
         let dir = directories.last().ok_or_else(|| invalid("Missing shared stash directory."))?;
-        let hardcore = identity.mode & 4 != 0;
-        let path = character.with_file_name(if hardcore { HARD } else { SOFT });
-        let reservation = reserve(&file_id(dir)?, hardcore)?;
+        let path = character.with_file_name(leaf);
+        let reservation = reserve(&file_id(dir)?, identity.edition, hardcore)?;
         let snapshot = read_slot(&path, max_bytes)?;
         Ok(Self { character: character.to_owned(), path, max: max_bytes, snapshot, _reservation: reservation, directories })
     }
@@ -246,16 +267,31 @@ mod tests {
     }
 
     #[test]
-    fn only_modern_and_no_legacy_fallback() {
+    fn editions_use_separate_shared_stash_files_without_fallback() {
         let d = Scratch::new();
-        fs::write(d.0.join("SharedStashSoftCoreV2.d2i"), b"old").unwrap();
-        for edition in [0, 1, 2, 4] {
+        fs::write(d.0.join(EXPANSION_SOFT), b"lod").unwrap();
+        for edition in [0, 4] {
             let other = Identity { edition, ..identity(0) };
             assert!(StashSlot::acquire(&d.0.join("Hero.d2s"), &other, 4).is_err());
         }
         assert!(d.acquire(1).is_err());
-        assert_eq!(d.acquire(0).unwrap().bytes(), None);
+        // Edition 3 does not fall back to Edition 2's SharedStashSoftCoreV2.d2i.
+        let rotw_sc = d.acquire(0).unwrap();
+        assert_eq!(rotw_sc.path(), d.0.join(SOFT));
+        assert_eq!(rotw_sc.bytes(), None);
         assert!(!d.0.join(SOFT).exists());
+        // Edition 2 reads SharedStashSoftCoreV2.d2i independently of Edition 3's reservation.
+        let lod_sc = StashSlot::acquire(&d.0.join("LodHero.d2s"), &Identity { edition: 2, ..identity(0) }, 4).unwrap();
+        assert_eq!(lod_sc.path(), d.0.join(EXPANSION_SOFT));
+        assert_eq!(lod_sc.bytes(), Some(&b"lod"[..]));
+        // Edition 1 uses its own Classic shared stash file independently of Editions 2 & 3.
+        let classic_sc = StashSlot::acquire(&d.0.join("ClassicHero.d2s"), &Identity { edition: 1, ..identity(0) }, 4).unwrap();
+        assert_eq!(classic_sc.path(), d.0.join(CLASSIC_SOFT));
+        assert_eq!(classic_sc.bytes(), None);
+        let classic_hc = StashSlot::acquire(&d.0.join("ClassicHc.d2s"), &Identity { edition: 1, ..identity(4) }, 4).unwrap();
+        assert_eq!(classic_hc.path(), d.0.join(CLASSIC_HARD));
+        let lod_hc = StashSlot::acquire(&d.0.join("LodHc.d2s"), &Identity { edition: 2, ..identity(4) }, 4).unwrap();
+        assert_eq!(lod_hc.path(), d.0.join(EXPANSION_HARD));
     }
 
     #[test]

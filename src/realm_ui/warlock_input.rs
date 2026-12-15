@@ -1,8 +1,7 @@
 //! Name and profile compatibility only. This passive check cannot open or submit
 //! a dialog. An identity here says nothing about installed tables or writer readiness.
-use super::warlock_create::{Action, Context, Dialog, Identity};
+use super::warlock_create::{Action, Context, Dialog, Identity, max_class_for_edition};
 use crate::warlock_writer::{check_new_name, supports_profile};
-use d2_save::d2r::game_version;
 
 /// Supply the entire edit before any filtering by the realm character-name widget.
 /// Imported names and existing roster selection never go through this check.
@@ -14,11 +13,12 @@ pub(super) fn compatible_identity<'a>(
     // Refresh first so a context change cannot resurrect a previously valid draft.
     let view = dialog.update(ctx, Action::Refresh)?;
     let id = view.identity?;
+    let max_class = max_class_for_edition(id.edition)?;
     if ctx.native != Some(id.profile)
         || !supports_profile(id.profile)
-        || id.class > 7
+        || id.class > max_class
         || view.selected_class != Some(id.class)
-        || id.edition != game_version::WARLOCK
+        || view.edition != id.edition
         || view.name != original
         || id.name != original
     {
@@ -57,6 +57,8 @@ mod tests {
                 "strSelectHeroClass",
                 "Warlock",
                 "strWarlockDesc",
+                "Classic",
+                "Expansion",
                 "RotWLong",
                 "strCharacterName",
                 "UICreate",

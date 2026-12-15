@@ -34,9 +34,14 @@ impl LocalCharacter {
         Some(Self { row, path, progression, native_edition: Some(edition), native_birth: Some(birth), baal })
     }
 
-    /// Only an unambiguous supported native creator can offer this choice.
+    /// Only an unambiguous supported Expansion or Reign of the Warlock native creator
+    /// can offer Terror Zones. Classic (edition 1) has no Terror Zones.
     pub(super) fn terror_difficulties(&self) -> Option<[bool; 3]> {
-        if self.native_edition != Some(d2_save::d2r::game_version::WARLOCK) || self.native_birth.is_none() {
+        if !matches!(
+            self.native_edition,
+            Some(d2_save::d2r::game_version::EXPANSION | d2_save::d2r::game_version::WARLOCK)
+        ) || self.native_birth.is_none()
+        {
             return None;
         }
         let max = usize::from(self.max_difficulty());
@@ -115,8 +120,9 @@ pub(super) fn nearby_duplicate_paths(name: &str) -> Vec<PathBuf> {
     duplicate_paths_in(roster.nearby_dirs(nearby_roots()), name)
 }
 
-/// Lowercase character names of unambiguous v105 edition-2 (LoD) saves in the nearby `d2r-saves/` directories.
-pub(super) fn nearby_edition_two_names() -> std::collections::HashSet<String> {
+/// Lowercase character names and editions of unambiguous convertible v105 saves
+/// (edition 1 Classic -> Expansion, edition 2 Expansion -> RotW) in nearby `d2r-saves/` directories.
+pub(super) fn nearby_convertible_editions() -> std::collections::HashMap<String, u8> {
     use d2_save::d2r::game_version;
     use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
 
@@ -166,8 +172,11 @@ pub(super) fn nearby_edition_two_names() -> std::collections::HashSet<String> {
             }
             let Ok(name) = std::str::from_utf8(&h.preview_name[..end]) else { continue };
             let folded = name.to_lowercase();
-            let edition = (ladder.game_version == game_version::EXPANSION && h.class <= 6)
-                .then_some(ladder.game_version);
+            let edition = match ladder.game_version {
+                game_version::CLASSIC if h.class <= 4 => Some(game_version::CLASSIC),
+                game_version::EXPANSION if h.class <= 6 => Some(game_version::EXPANSION),
+                _ => None,
+            };
             by_name
                 .entry(folded)
                 .and_modify(|slot| *slot = None)
@@ -176,7 +185,7 @@ pub(super) fn nearby_edition_two_names() -> std::collections::HashSet<String> {
     }
     by_name
         .into_iter()
-        .filter_map(|(name, ed)| ed.is_some().then_some(name))
+        .filter_map(|(name, ed)| ed.map(|e| (name, e)))
         .collect()
 }
 
@@ -905,6 +914,10 @@ mod tests {
         assert_eq!(c.terror_difficulties(), None);
         c.native_birth = Some(0);
         c.native_edition = Some(EXPANSION);
+        assert_eq!(c.terror_difficulties(), Some([true, false, false]));
+        c.progression = 15;
+        assert_eq!(c.terror_difficulties(), Some([true, false, true]));
+        c.native_edition = Some(CLASSIC);
         assert_eq!(c.terror_difficulties(), None);
     }
 

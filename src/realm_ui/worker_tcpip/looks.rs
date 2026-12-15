@@ -307,7 +307,9 @@ fn native_look_from_reader(save: &LocalCharacter, input: impl Read, size: u64) -
         let Some(header_eq) = read_preview(save, bytes.as_slice(), size, true) else {
             return listed_look(save, None);
         };
-        if let Some((equipment, worn)) = installed::native_worn_equipment(save.row.class, &bytes, header_eq) {
+        if let Some((equipment, worn)) =
+            installed::native_worn_equipment(save.row.class, save.native_edition, &bytes, header_eq)
+        {
             let mut row = listed_look(save, Some(equipment));
             row.worn = worn;
             return row;
@@ -505,22 +507,8 @@ mod installed {
         Ok(())
     }
 
-    pub(super) fn native_save_tables() -> Option<&'static d2_tables::TxtSaveTables> {
-        use d2_tables::{TxtSaveTables, table::Table};
-        use d2r_assets::item_catalog::{ARMOR, ITEMSTATCOST, ITEMTYPES, MISC, WEAPONS};
-
-        static TABLES: OnceLock<TxtSaveTables> = OnceLock::new();
-        if let Some(tables) = TABLES.get() {
-            return Some(tables);
-        }
-        let files = d2r_assets::gamefiles::active()?;
-        let read = |path: &str| {
-            let bytes = files.read(path).ok()?;
-            Some(Table::parse(path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
-        };
-        let bases = [read(WEAPONS)?, read(ARMOR)?, read(MISC)?];
-        let tables = TxtSaveTables::from_d2r(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref()).ok()?;
-        Some(TABLES.get_or_init(|| tables))
+    pub(super) fn native_save_tables(edition: u8) -> Option<&'static d2_tables::TxtSaveTables> {
+        crate::open_game::native_tables_for_edition(edition).ok()
     }
 
     fn loaded_items() -> Option<&'static Items> {
@@ -536,15 +524,16 @@ mod installed {
 
     pub(super) fn native_worn_equipment(
         class: u8,
+        edition: Option<u8>,
         bytes: &[u8],
         header: super::Equipment,
     ) -> Option<(super::Equipment, Vec<(String, String)>)> {
         use d2_items::d2r_item_codec::item_from_d2r;
         use d2_items::item_codec::MODE_EQUIP;
         use d2_items::items::ItemFlags;
-        use d2_save::d2r::D2rSave;
+        use d2_save::d2r::{D2rSave, game_version};
 
-        let tables = native_save_tables()?;
+        let tables = native_save_tables(edition.unwrap_or(game_version::WARLOCK))?;
         let items = loaded_items()?;
         let parsed = D2rSave::parse_native(bytes, tables).ok()?;
         let (rarm_loc, larm_loc) = if parsed.head.header.weapon_switch & 1 != 0 {
@@ -1389,7 +1378,8 @@ mod tests {
 
         let root = d2r_assets::gamefiles::require().mirror();
         let items = Items::load(&mut ExtractedFolder::new(root).unwrap()).unwrap();
-        let tables = super::installed::native_save_tables().expect("installed native save tables");
+        let tables = super::installed::native_save_tables(d2_save::d2r::game_version::WARLOCK)
+            .expect("installed native save tables");
 
         let make_save = |name: &str, weapon_switch: u32, header_rh: u8, equipped: Option<([u8; 4], u32)>| -> (LocalCharacter, Vec<u8>) {
             let created = 0x6700_3001;

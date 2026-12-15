@@ -39,8 +39,9 @@ pub(in crate::realm_ui) struct Seat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::realm_ui) enum Event {
     Ready { protocol: u64, server: String, data: String, data_build: Option<u64>, load_ms: u64 },
+    Prepared { difficulty: String, classic: bool, edition: Option<u8>, ms: u64 },
     Listening { id: Option<String>, addr: String },
-    Game { id: Option<String>, name: String, difficulty: String, hardcore: bool, classic: bool },
+    Game { id: Option<String>, name: String, difficulty: String, hardcore: bool, classic: bool, edition: Option<u8> },
     Joined { id: Option<String>, seat: u8, name: String, class: String },
     /// `cause`: left, dropped, timeout, disconnected or ended
     Left { id: Option<String>, seat: u8, name: String, cause: String },
@@ -64,7 +65,7 @@ impl Event {
             Self::Listening { id, .. } | Self::Game { id, .. } | Self::Joined { id, .. } | Self::Left { id, .. }
             | Self::Save { id, .. } | Self::HostEnded { id, .. } | Self::Error { id, .. } | Self::Status { id, .. }
             | Self::Other { id, .. } => id.as_deref(),
-            Self::Ready { .. } | Self::Bye => None,
+            Self::Ready { .. } | Self::Prepared { .. } | Self::Bye => None,
         }
     }
 }
@@ -95,6 +96,17 @@ fn seat(v: &Value, event: &'static str) -> Result<u8, ParseError> {
     number(v, event, "seat").and_then(|s| u8::try_from(s).map_err(|_| ParseError::Field { event, field: "seat" }))
 }
 
+fn optional_edition(v: &Value, event: &'static str) -> Result<Option<u8>, ParseError> {
+    match v.get("edition") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .map(Some)
+            .ok_or(ParseError::Field { event, field: "edition" }),
+    }
+}
+
 /// The optional `id`: absent or null is None; another type is a field error.
 fn id(v: &Value, event: &'static str) -> Result<Option<String>, ParseError> {
     match v.get("id") {
@@ -121,6 +133,12 @@ pub(in crate::realm_ui) fn parse(line: &str) -> Result<Event, ParseError> {
             data_build: v.get("data_build").and_then(Value::as_u64),
             load_ms: v.get("load_ms").and_then(Value::as_u64).unwrap_or(0),
         },
+        "prepared" => Event::Prepared {
+            difficulty: text(&v, "prepared", "difficulty")?,
+            classic: flag(&v, "prepared", "classic")?,
+            edition: optional_edition(&v, "prepared")?,
+            ms: number(&v, "prepared", "ms")?,
+        },
         "listening" => Event::Listening { id: id(&v, "listening")?, addr: text(&v, "listening", "addr")? },
         "game" => Event::Game {
             id: id(&v, "game")?,
@@ -128,6 +146,7 @@ pub(in crate::realm_ui) fn parse(line: &str) -> Result<Event, ParseError> {
             difficulty: text(&v, "game", "difficulty")?,
             hardcore: flag(&v, "game", "hardcore")?,
             classic: flag(&v, "game", "classic")?,
+            edition: optional_edition(&v, "game")?,
         },
         "player" => match text(&v, "player", "kind")?.as_str() {
             "joined" => Event::Joined { id: id(&v, "player")?, seat: seat(&v, "player")?, name: text(&v, "player", "name")?, class: text(&v, "player", "class")? },
@@ -167,6 +186,9 @@ pub(in crate::realm_ui) struct GameSpec {
     pub difficulty: u8,
     pub hardcore: bool,
     pub classic: bool,
+    /// Native D2R v105 edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock).
+    /// Absent on the 1.14d path.
+    pub edition: Option<u8>,
     /// Absent on the 1.14d path, including expansion games using D2R data.
     pub native_creator: Option<NativeCreator>,
 }
@@ -205,6 +227,9 @@ impl Command {
                         "hardcore": g.hardcore,
                         "classic": g.classic,
                     });
+                    if let Some(edition) = g.edition {
+                        game["edition"] = json!(edition);
+                    }
                     if let Some(creator) = &g.native_creator {
                         game["creator"] = Value::String(creator.name.clone());
                         game["terror_zones"] = Value::Bool(creator.terror_zones);
@@ -234,9 +259,15 @@ mod tests {
                 Event::Ready { protocol: 1, server: "00d5ff9d".into(), data: "d2r".into(), data_build: Some(91636), load_ms: 812 }),
             (r#"{"event":"ready","protocol":1,"server":"00d5ff9d","data":"legacy","data_build":null,"load_ms":640}"#,
                 Event::Ready { protocol: 1, server: "00d5ff9d".into(), data: "legacy".into(), data_build: None, load_ms: 640 }),
+            (r#"{"event":"prepared","difficulty":"normal","classic":false,"ms":12}"#,
+                Event::Prepared { difficulty: "normal".into(), classic: false, edition: None, ms: 12 }),
+            (r#"{"event":"prepared","difficulty":"normal","classic":true,"edition":1,"ms":18}"#,
+                Event::Prepared { difficulty: "normal".into(), classic: true, edition: Some(1), ms: 18 }),
             (r#"{"event":"listening","id":"g1","addr":"127.0.0.1:50123"}"#, Event::Listening { id: id("g1"), addr: "127.0.0.1:50123".into() }),
             (r#"{"event":"game","id":"g1","name":"Hero","difficulty":"nightmare","hardcore":true,"classic":false}"#,
-                Event::Game { id: id("g1"), name: "Hero".into(), difficulty: "nightmare".into(), hardcore: true, classic: false }),
+                Event::Game { id: id("g1"), name: "Hero".into(), difficulty: "nightmare".into(), hardcore: true, classic: false, edition: None }),
+            (r#"{"event":"game","id":"g1","name":"Hero","difficulty":"normal","hardcore":false,"classic":false,"edition":2}"#,
+                Event::Game { id: id("g1"), name: "Hero".into(), difficulty: "normal".into(), hardcore: false, classic: false, edition: Some(2) }),
             (r#"{"event":"player","kind":"joined","id":"g1","seat":0,"name":"Hero","class":"paladin"}"#,
                 Event::Joined { id: id("g1"), seat: 0, name: "Hero".into(), class: "paladin".into() }),
             (r#"{"event":"player","kind":"left","id":"g1","seat":0,"name":"Hero","cause":"left"}"#,
@@ -262,8 +293,8 @@ mod tests {
     #[test]
     fn unknown_events_and_fields_are_ignored_and_bad_lines_refused() {
         // The server may add events and fields within protocol 1.
-        let prepared = r#"{"event":"prepared","id":"g1","ms":12}"#;
-        assert_eq!(parse(prepared), Ok(Event::Other { event: "prepared".into(), id: Some("g1".into()), fields: serde_json::from_str(prepared).unwrap() }));
+        let warmed = r#"{"event":"warmed","id":"g1","ms":12}"#;
+        assert_eq!(parse(warmed), Ok(Event::Other { event: "warmed".into(), id: Some("g1".into()), fields: serde_json::from_str(warmed).unwrap() }));
         let moved = r#"{"event":"player","kind":"moved","id":"g1"}"#;
         assert_eq!(parse(moved), Ok(Event::Other { event: "player/moved".into(), id: Some("g1".into()), fields: serde_json::from_str(moved).unwrap() }));
         // Keep the draft debug reply intact for the command that caused it.
@@ -282,6 +313,8 @@ mod tests {
         assert_eq!(parse(r#"{"event":"listening","id":7,"addr":"x"}"#), Err(ParseError::Field { event: "listening", field: "id" }));
         assert_eq!(parse(r#"{"event":"player","kind":"joined","id":"g","seat":300,"name":"A","class":"amazon"}"#), Err(ParseError::Field { event: "player", field: "seat" }));
         assert_eq!(parse(r#"{"event":"error","id":"x","code":"internal"}"#).map(|e| e.id().map(str::to_string)), Ok(Some("x".into())), "message optional");
+        assert_eq!(parse(r#"{"event":"game","id":"g1","name":"Hero","difficulty":"normal","hardcore":false,"classic":false,"edition":"bad"}"#), Err(ParseError::Field { event: "game", field: "edition" }));
+        assert_eq!(parse(r#"{"event":"prepared","difficulty":"normal","classic":false,"edition":300,"ms":5}"#), Err(ParseError::Field { event: "prepared", field: "edition" }));
         assert_eq!(parse(r#"{"event":"bye"}"#).unwrap().id(), None);
     }
 
@@ -292,12 +325,23 @@ mod tests {
             listen: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             seats: 1,
             game_seed: None,
-            game: Some(GameSpec { name: "Hero".into(), difficulty: 2, hardcore: true, classic: false, native_creator: None }),
+            game: Some(GameSpec { name: "Hero".into(), difficulty: 2, hardcore: true, classic: false, edition: None, native_creator: None }),
         };
         let v: Value = serde_json::from_str(&host.line()).unwrap();
         assert_eq!(v, json!({"cmd":"host","id":"g3","listen":"127.0.0.1:0","seats":1,"game_seed":null,
             "game":{"name":"Hero","difficulty":"hell","hardcore":true,"classic":false}}));
         assert!(!host.line().contains('\n'));
+        for (edition, classic) in [(1u8, true), (2, false), (3, false)] {
+            let native = Command::Host {
+                id: "g5".into(),
+                listen: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                seats: 1,
+                game_seed: None,
+                game: Some(GameSpec { name: "Hero".into(), difficulty: 0, hardcore: false, classic, edition: Some(edition), native_creator: None }),
+            };
+            let v: Value = serde_json::from_str(&native.line()).unwrap();
+            assert_eq!(v["game"], json!({"name":"Hero","difficulty":"normal","hardcore":false,"classic":classic,"edition":edition}));
+        }
         let public = Command::Host { id: "g4".into(), listen: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 4000), seats: 12, game_seed: Some(7), game: None };
         let v: Value = serde_json::from_str(&public.line()).unwrap();
         assert_eq!((v["listen"].as_str(), v["seats"].as_u64(), v["game_seed"].as_u64(), v["game"].is_null()), (Some("0.0.0.0:4000"), Some(8), Some(7), true));

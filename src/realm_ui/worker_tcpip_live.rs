@@ -444,7 +444,7 @@ fn paired_departure_case(check_party: bool, external: Option<SocketAddrV4>, leav
         let spec = HostSpec {
             bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             seats: if check_party { 2 } else { 8 },
-            game: GameSpec { name: "Livemp".into(), difficulty: 0, hardcore: false, classic: false, native_creator: None },
+            game: GameSpec { name: "Livemp".into(), difficulty: 0, hardcore: false, classic: false, edition: None, native_creator: None },
         };
         let hosted = warm.host(&spec, &mut |w| eprintln!("live: {w:?}")).unwrap_or_else(|e| panic!("host: {}", e.message()));
         eprintln!("live: {hosted:?} (ready {:?})", warm.ready_info());
@@ -744,7 +744,7 @@ fn live_warm_server_hosts_five_games_in_a_row() {
         let spec = HostSpec {
             bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             seats: 1,
-            game: GameSpec { name: format!("Cycle{n}"), difficulty: n % 3, hardcore: n == 4, classic: n == 3, native_creator: None },
+            game: GameSpec { name: format!("Cycle{n}"), difficulty: n % 3, hardcore: n == 4, classic: n == 3, edition: None, native_creator: None },
         };
         let t = Instant::now();
         let hosted = warm.host(&spec, &mut |_| {}).unwrap_or_else(|e| panic!("host {n}: {}", e.message()));
@@ -953,7 +953,7 @@ fn live_town_services_preserve_initial_inventory_across_charsi_larzuk_anya() {
         let spec = HostSpec {
             bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             seats: 1,
-            game: GameSpec { name: "NoSavedBit".into(), difficulty: 0, hardcore: false, classic: false, native_creator: None },
+            game: GameSpec { name: "NoSavedBit".into(), difficulty: 0, hardcore: false, classic: false, edition: None, native_creator: None },
         };
         let hosted = warm.host(&spec, &mut |_| {}).expect("host negative control");
         let address: SocketAddrV4 = hosted.addr.parse().unwrap();
@@ -1005,7 +1005,7 @@ fn live_town_services_preserve_initial_inventory_across_charsi_larzuk_anya() {
         let spec = HostSpec {
             bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             seats: 1,
-            game: GameSpec { name: char_name.into(), difficulty: 0, hardcore: false, classic: false, native_creator: None },
+            game: GameSpec { name: char_name.into(), difficulty: 0, hardcore: false, classic: false, edition: None, native_creator: None },
         };
         let hosted = warm.host(&spec, &mut |_| {}).unwrap_or_else(|e| panic!("host {char_name}: {}", e.message()));
         let address: SocketAddrV4 = hosted.addr.parse().unwrap();

@@ -243,7 +243,7 @@ fn warm(launcher: &Launcher) -> Warm<Launcher> {
 }
 
 fn spec(name: &str, seats: u8) -> HostSpec {
-    HostSpec { bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), seats, game: GameSpec { name: name.into(), difficulty: 1, hardcore: false, classic: false, native_creator: None } }
+    HostSpec { bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), seats, game: GameSpec { name: name.into(), difficulty: 1, hardcore: false, classic: false, edition: None, native_creator: None } }
 }
 
 fn quiet(_: Waiting) {}
