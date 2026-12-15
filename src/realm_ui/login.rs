@@ -334,6 +334,11 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             stage.signing_in = None;
             stage.form.busy = false;
             stage.form.clear_password();
+            stage.form.focus = match &cause {
+                CloseCause::AccountLogon { code: logon::NO_ACCOUNT, .. } => login::Field::Account,
+                _ if stage.form.account.is_empty() => login::Field::Account,
+                _ => login::Field::Password,
+            };
             // After REGISTER the sign-in ends with no message (account module note)
             stage.account.commands = None;
             stage.account.open = false;
@@ -344,6 +349,9 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             } else {
                 Some(Message::Error(sign_in_text(&why, &cause)))
             };
+            front.games.clear();
+            front.details = None;
+            front.lobby.selected = None;
             None
         }
         Reply::Email(r) => {
@@ -362,6 +370,9 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             }
             stage.form.clear_password();
             stage.account.commands = None;
+            front.games.clear();
+            front.details = None;
+            front.lobby.selected = None;
             front.login = None;
             Some(Reply::Account(a))
         }
@@ -467,6 +478,7 @@ fn sign_in_text(why: &str, cause: &CloseCause) -> String {
         CloseCause::AccountLogon { code: logon::WRONG_PASSWORD, .. } => "@strwrongpassword".into(),
         CloseCause::AccountLogon { code: logon::CLOSED, info } => format!("This account has been closed. {}", info.as_deref().unwrap_or("")).trim_end().to_string(),
         CloseCause::Connection => "@strcantconnectserver".into(),
+        _ if why.trim().is_empty() => "Connection to the realm was lost.".into(),
         _ => why.to_string(),
     }
 }
@@ -679,6 +691,58 @@ mod tests {
         let version = RealmError::Refused { step: "version check", code: 1, info: None };
         assert_eq!(create_text(&version, false), "The realm did not accept this client's Diablo II 1.14d version answer. (code 0x001)");
         assert_eq!(text(RealmError::Refused { step: "version check", code: 0x200, info: None }), "The realm asks for a valid classic CD key. This client does not send CD keys. (code 0x200)");
+        assert_eq!(sign_in_text("   ", &CloseCause::Other), "Connection to the realm was lost.");
+    }
+
+    #[test]
+    fn login_failure_recovers_focus_and_clears_stale_games_on_reconnect() {
+        use super::super::Frontend;
+        use d2r_ui::frontend::lobby::{GameDetailsRow, GameRow};
+
+        let mut f = Frontend { login: Some(bare_login("realm.test")), ..Frontend::default() };
+        f.games = vec![GameRow { name: "old-game".into(), players: 2 }];
+        f.details = Some(GameDetailsRow { name: "old-game".into(), ..Default::default() });
+        f.lobby.selected = Some("old-game".into());
+
+        // Wrong password clears password, focuses Password box, and clears stale game list.
+        {
+            let st = f.login.as_mut().unwrap();
+            st.form.account.set_text("acc");
+            st.form.set_password("badpw");
+            st.form.focus = login::Field::Account;
+            st.form.busy = true;
+            st.signing_in = Some("acc".into());
+        }
+        let wrong = RealmError::Refused { step: "account logon", code: logon::WRONG_PASSWORD, info: None };
+        f.reply(Reply::Closed(worker::describe(&wrong), CloseCause::of(&wrong)));
+        assert_eq!(f.login.as_ref().unwrap().form.focus, login::Field::Password);
+        assert!(f.games.is_empty() && f.details.is_none() && f.lobby.selected.is_none());
+
+        // Unknown account focuses Account box so user can immediately fix the typo.
+        {
+            let st = f.login.as_mut().unwrap();
+            st.form.set_password("pw");
+            st.form.focus = login::Field::Password;
+            st.form.busy = true;
+            st.signing_in = Some("acc".into());
+        }
+        let missing = RealmError::Refused { step: "account logon", code: logon::NO_ACCOUNT, info: None };
+        f.reply(Reply::Closed(worker::describe(&missing), CloseCause::of(&missing)));
+        assert_eq!(f.login.as_ref().unwrap().form.focus, login::Field::Account);
+
+        // Successful reconnect also clears any stale game list / details / selection.
+        f.games = vec![GameRow { name: "stale-again".into(), players: 1 }];
+        f.details = Some(GameDetailsRow { name: "stale-again".into(), ..Default::default() });
+        f.lobby.selected = Some("stale-again".into());
+        {
+            let st = f.login.as_mut().unwrap();
+            st.form.set_password("goodpw");
+            st.form.busy = true;
+            st.signing_in = Some("acc".into());
+        }
+        f.reply(Reply::Account("acc".into()));
+        assert!(f.login.is_none());
+        assert!(f.games.is_empty() && f.details.is_none() && f.lobby.selected.is_none());
     }
 
     /// The screen's state flow over the realm worker's replies (no server: the replies are fed in).

@@ -93,7 +93,10 @@ impl LobbyWorker {
     /// One chat event; `me` is the account's own unique name (SID_ENTERCHAT). The account is not a member of its own
     /// strip: its chat name is `me` or "Character*me".
     pub fn event(&mut self, e: &bs::ChatEvent, me: Option<&str>) {
-        let own = me.is_some_and(|me| e.username == me || e.username.split_once('*').is_some_and(|(_, a)| a.eq_ignore_ascii_case(me)));
+        let own = me.is_some_and(|me| {
+            e.username.eq_ignore_ascii_case(me)
+                || e.username.split_once('*').is_some_and(|(_, a)| a.eq_ignore_ascii_case(me))
+        });
         match e.event_id {
             ev::CHANNEL => {
                 self.members.clear();
@@ -101,21 +104,21 @@ impl LobbyWorker {
             }
             ev::SHOW_USER | ev::JOIN if !own => {
                 let m = member(e);
-                match self.members.iter_mut().find(|x| x.user == m.user) {
+                match self.members.iter_mut().find(|x| x.user.eq_ignore_ascii_case(&m.user)) {
                     Some(x) => *x = m,
                     None => self.members.push(m),
                 }
                 self.changed = true;
             }
             ev::USER_FLAGS => {
-                if let Some(x) = self.members.iter_mut().find(|x| x.user == e.username) {
+                if let Some(x) = self.members.iter_mut().find(|x| x.user.eq_ignore_ascii_case(&e.username)) {
                     x.user_flags = e.flags;
                     self.changed = true;
                 }
             }
             ev::LEAVE => {
                 let before = self.members.len();
-                self.members.retain(|x| x.user != e.username);
+                self.members.retain(|x| !x.user.eq_ignore_ascii_case(&e.username));
                 self.changed |= self.members.len() != before;
             }
             _ => {}
@@ -140,8 +143,8 @@ impl Realm {
     pub(super) fn lobby_cmd(&mut self, c: LobbyCmd) -> RealmResult<Reply> {
         match c {
             LobbyCmd::Filter { difficulty, search } => {
-                self.lobby.difficulty = Some(difficulty);
-                self.lobby.search = search;
+                self.lobby.difficulty = Some(difficulty.min(2));
+                self.lobby.search = search.trim().to_string();
                 self.games()
             }
             LobbyCmd::Rank { member, by_class } => self.rank(&member, by_class),
@@ -215,5 +218,28 @@ mod tests {
         assert!(m.len() == 1 && m[0].squelched());
         w.flush(&tx);
         assert!(rx.try_recv().is_err(), "no change, no reply");
+    }
+
+    #[test]
+    fn members_match_case_insensitively_across_events() {
+        let mut w = LobbyWorker::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        w.event(&event(ev::CHANNEL, "", 0, b"Diablo II"), Some("MyAcct"));
+        w.event(&event(ev::SHOW_USER, "myacct", 0, b"PX2D"), Some("MyAcct"));
+        w.event(&event(ev::SHOW_USER, "Hero*MyAcct", 0, &statstring("Hero", 1, 10, 0x20)), Some("myacct"));
+        w.event(&event(ev::SHOW_USER, "Pala*Acct", 0, &statstring("Pala", 3, 50, 0x20)), Some("MyAcct"));
+        // Case-only update replaces rather than duplicating.
+        w.event(&event(ev::JOIN, "pala*acct", 0, &statstring("Pala", 3, 51, 0x20)), Some("MyAcct"));
+        w.event(&event(ev::USER_FLAGS, "PALA*ACCT", 0x20, b""), Some("MyAcct"));
+        w.flush(&tx);
+        let Ok(Reply::Lobby(LobbyReply::Members(m))) = rx.try_recv() else { panic!("no member list") };
+        assert_eq!(m.len(), 1, "own entries excluded and case variants deduplicated");
+        assert_eq!(m[0].level, 51);
+        assert!(m[0].squelched());
+
+        w.event(&event(ev::LEAVE, "Pala*ACCT", 0, b""), Some("MyAcct"));
+        w.flush(&tx);
+        let Ok(Reply::Lobby(LobbyReply::Members(m))) = rx.try_recv() else { panic!("no leave update") };
+        assert!(m.is_empty(), "case-insensitive LEAVE must remove member");
     }
 }
