@@ -31,10 +31,13 @@
 //!   panel (`scrollspeechpanelhd.json`, see below); a click on the panel outside its scroll bar ends the line
 //!   ([`super::Action::NpcTalkDone`], once per line). With audio only or missing text, the voice owns completion.
 //!   Esc and Clear Screen still cancel the interaction.
-//! - Quest speech (type-0 lines before the menu, [`NpcMenuPresenter::draw_quest`]): a click puts the shown line away
-//!   and closes the interaction after the last one; Esc, Clear Screen ([`NpcMenuPresenter::skip_quest_by_key`]) and
-//!   the natural end of the scroll ([`NpcMenuPresenter::complete_quest_scroll`]) put it away too but bring the menu
-//!   back after the last one (classic `NPCMENU_OnScrollComplete` dismiss/reason rule).
+//! - Quest speech (type-0 lines before the menu, [`NpcMenuPresenter::draw_quest`]): clicking (inside or outside the
+//!   subtitle panel, [`NpcMenuPresenter::advance_quest`]) or pressing Esc / Clear Screen
+//!   ([`NpcMenuPresenter::skip_quest_by_key`]) puts the shown line away and advances to any remaining line. After the
+//!   last line, an NPC's first-meeting introduction speech (e.g. Warriv, Kashya) keeps the interaction open so the
+//!   NPC menu shows next, whereas a quest assignment/update/reward speech (e.g. Akara's Den of Evil) closes the
+//!   interaction (`0x30`) without showing the NPC menu. Natural scroll end
+//!   ([`NpcMenuPresenter::complete_quest_scroll`]) brings the menu back after the last line for NPCs with menu rows.
 //! - Layout (`d2r_ui::npc_dialog_panel`)
 //!   - The menu and the Talk rows use the installed `npcdialogpanelhd.json` `NpcDialogPanel` (SOURCE): tooltip
 //!     nine-tile border on black 0.70, padding 32 / 24, rows white (`$FontColorWhite`) at `$StyleNPCDialogueSize`,
@@ -438,7 +441,7 @@ impl NpcMenuPresenter {
         let frame = QuestTextFrame { line, quads: start..u.top.quads.len() };
         if u.input.pressed && drawn.rect.contains(u.input.cursor) {
             u.consumed = true;
-            if !drawn.over_bar && !self.advance_quest(view) {
+            if !drawn.over_bar && !self.advance_quest(view) && !self.is_open() {
                 return None;
             }
         } else if drawn.finished && !self.complete_quest_scroll(view) {
@@ -495,41 +498,51 @@ impl NpcMenuPresenter {
         line
     }
 
-    /// A mouse click dismisses the held line (the click is consumed). Return true when the next frame will show
-    /// another line. After the last line, cancel the interaction (client 0x30) and return false.
-    ///
-    /// Classic (`Text.cpp` `INPUT_TextClickHandler` sets the dismiss flag, then `TEXT_HandleEscapeKey` calls
-    /// `NPCMENU_OnScrollComplete(reason 1, dismissed 1)`): with no unhandled line left, the interaction closes. A key
-    /// press dismisses with the flag clear and reopens the menu instead ([`Self::skip_quest_by_key`]).
+    /// Whether dismissing the last type-0 speech line should reopen the NPC menu instead of closing the interaction.
+    /// Retail D2R reopens the NPC menu after an NPC's first-meeting introduction speech (e.g. Warriv, Kashya) and
+    /// closes the interaction without showing the menu after quest speech (e.g. Akara's Den of Evil).
+    fn reopen_menu_after_speech(&self, view: Option<&NpcMenuView>) -> bool {
+        let Some(v) = view else { return false };
+        if v.rows.is_empty() && v.respec_at.is_none() {
+            return false;
+        }
+        !self.quest_finished.is_empty()
+            && self.quest_finished.iter().all(|l| is_npc_intro_speech(v.class, l.text))
+    }
+
+    /// A mouse click (inside or outside the subtitle panel) dismisses the held type-0 speech line (the click is
+    /// consumed). Returns true when the next frame will show another line. After the last line:
+    /// - an NPC's first-meeting introduction speech keeps the interaction open so the NPC menu shows next;
+    /// - a quest speech (or an NPC with no menu rows) cancels the interaction (client 0x30) without showing the menu.
     pub fn advance_quest(&mut self, view: Option<&NpcMenuView>) -> bool {
         match self.put_away_quest(true) {
             Some(true) => true,
             Some(false) => {
-                self.cancel(view);
+                if self.reopen_menu_after_speech(view) {
+                    self.drawn = None;
+                } else {
+                    self.cancel(view);
+                }
                 false
             }
             None => false,
         }
     }
 
-    /// Esc or Clear Screen while a quest line is shown: the line is put away like a click, but after the last line
-    /// the NPC menu shows again instead of the interaction closing. Returns true when the key was taken (a line was
-    /// shown); the caller then closes nothing else.
-    ///
-    /// Classic (legacy code reconstruction, Redivivus `Text.cpp` / `npcmenu.cpp`, STATIC): `INPUT_TextKeyHandler`
-    /// (every key but the Automap key and F4) -> `INPUT_TextDismiss` -> `TEXT_HandleEscapeKey`, which calls
-    /// `NPCMENU_OnScrollComplete(reason 1, dismissed 0)`; the dismiss flag is set only by `INPUT_TextClickHandler`.
-    /// The callback shows the next unhandled line whatever the reason; after the last one, `!nReason ||
-    /// !nScrollState` reopens the menu (`NPCMENU_HandleMenuSelection(1, npc)`) for an NPC with an enabled menu, and
-    /// otherwise closes the interaction. A natural scroll end (reason 0) also reopens it
-    /// ([`Self::complete_quest_scroll`]). Only Esc and Clear Screen route here; other keys keep
-    /// their own commands (KNOWN DIFFERENCE). An NPC whose menu draws no row is closed as before.
+    /// Esc or Clear Screen while a type-0 speech line is shown: puts the line away and advances to any remaining line.
+    /// After the last line, reopens the NPC menu for an NPC's first-meeting introduction speech (e.g. Warriv, Kashya)
+    /// and cancels the interaction without showing the menu for quest speech (e.g. Akara's Den of Evil) or an NPC
+    /// with no menu rows. Returns true when the key was taken (a line was shown); the caller then closes nothing else.
     pub fn skip_quest_by_key(&mut self, view: Option<&NpcMenuView>) -> bool {
         if !self.quest_shown() {
             return false;
         }
-        if self.put_away_quest(true) == Some(false) && view.is_none_or(|v| v.rows.is_empty() && v.respec_at.is_none()) {
-            self.cancel(view);
+        if self.put_away_quest(true) == Some(false) {
+            if self.reopen_menu_after_speech(view) {
+                self.drawn = None;
+            } else {
+                self.cancel(view);
+            }
         }
         true
     }
@@ -1006,9 +1019,32 @@ impl NpcMenuPresenter {
     }
 }
 
-/// ui: the same quest text of the same NPC open (the 0x27 offer serial left out).
+/// The same quest text of the same NPC open (the 0x27 offer serial left out).
 fn same_text(a: &QuestLine, b: &QuestLine) -> bool {
     a.actor == b.actor && a.opened == b.opened && a.text == b.text
+}
+
+/// Whether `string_id` is a first-meeting introduction line of town NPC `class` (as opposed to a quest
+/// assignment, update or reward speech). Side/quest-only NPCs (flag 0 in `NPC_MENUS`) and NPCs without
+/// a Talk row never reopen a town menu after speech.
+fn is_npc_intro_speech(class: u16, string_id: u16) -> bool {
+    let has_town_talk = d2_gs::npc_menu::NPC_MENUS
+        .iter()
+        .find(|&&(c, _, _)| c == class)
+        .is_some_and(|&(_, entries, flag)| flag != 0 && entries.contains(&MenuEntry::Talk));
+    if !has_town_talk {
+        return false;
+    }
+    let matches_record = |record: &d2_gs::npc_menu::talk::TalkRecord| -> bool {
+        if !record.introduction {
+            return false;
+        }
+        let intro_prefix = record.lines.iter().take_while(|l| l.key.contains("Intro"));
+        let class_intro = record.class_intro.and_then(|(_, idx)| record.lines.get(usize::from(idx)));
+        intro_prefix.chain(class_intro).any(|l| l.string == string_id)
+    };
+    d2_gs::npc_menu::talk::talk_of_all_acts(class).is_some_and(matches_record)
+        || d2_gs::npc_menu::talk::talk_of(class).is_some_and(matches_record)
 }
 
 #[cfg(test)]
@@ -1172,41 +1208,141 @@ mod tests {
         assert!(p.is_open());
     }
 
-    /// Classic `TEXT_HandleEscapeKey` dismiss flag (`skip_quest_by_key` note): Esc / Clear Screen put each quest line
-    /// away like a click, but after the last line the menu comes back instead of the interaction closing.
+    /// Retail D2R type-0 speech dismissal rule:
+    /// - Quest speech (e.g. Akara's Den of Evil 64, alone or paired with her intro 11/12): Esc / Clear Screen
+    ///   and clicks advance through earlier lines, then close the interaction (0x30) after the last line without
+    ///   reopening the NPC menu.
+    /// - First-meeting NPC introduction speech (e.g. Warriv 0/1, Kashya 24/25): Esc / Clear Screen and clicks
+    ///   (including clicks outside the subtitle window) reopen the NPC menu afterwards without sending 0x30.
     #[test]
-    fn a_key_skip_of_the_last_quest_line_brings_the_menu_back() {
+    fn key_and_click_dismiss_close_after_quest_speech_and_reopen_after_npc_intro() {
         use crate::monster_view::ActorKey;
-        let view = akara(7);
-        let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
-        let line = |offer, text| QuestLine { actor, opened: view.opened, offer, text };
-        let mut p = NpcMenuPresenter::default();
-        p.follow(Some(&view));
-        assert!(!p.skip_quest_by_key(Some(&view)), "no speech: the key is not taken (Esc closes the menu as before)");
-        assert_eq!(p.current_quest_for_test(&[(line(1, 64), false), (line(1, 12), false)]), Some(line(1, 64)));
-        assert!(p.skip_quest_by_key(Some(&view)), "the first line is put away");
-        assert!(p.is_open() && p.take_requests().is_empty() && p.take_cancels().is_empty());
-        assert_eq!(p.current_quest_for_test(&[(line(2, 64), false), (line(2, 12), false)]), Some(line(2, 12)), "64 is put away");
-        assert!(p.skip_quest_by_key(Some(&view)), "the last line is put away");
-        p.follow(Some(&view));
-        assert!(p.is_open() && !p.quest_shown(), "the menu of the same open shows again");
-        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty(), "no 0x30");
-        assert_eq!(p.current_quest_for_test(&[(line(3, 64), true), (line(3, 12), true)]), None, "no line comes back");
-        // The next Esc, with no speech shown, is the menu's ordinary cancel.
-        assert!(!p.skip_quest_by_key(Some(&view)));
-        p.cancel(Some(&view));
-        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+        let talk_only = |class: u16, npc: u32, opened: u32| NpcMenuView {
+            npc,
+            class,
+            rows: vec![NpcMenuRow { entry: MenuEntry::Talk, string_id: MenuEntry::Talk.string_id(), available: true }],
+            respec_at: None,
+            ..gheed(opened)
+        };
 
-        // An NPC whose menu has no row closes after its last line, as the classic does for an NPC without a menu.
-        let bare = NpcMenuView { rows: Vec::new(), respec_at: None, ..akara(9) };
+        // 1. Akara initial quest speech (Sorceress pair [12, 64] and non-Sorceress pair [64, 11]):
+        //    Esc advances line 1 -> line 2, then closes without showing the NPC menu.
+        for (opened, pair) in [(7, [12u16, 64]), (8, [64, 11])] {
+            let view = akara(opened);
+            let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+            let line = |offer, text| QuestLine { actor, opened: view.opened, offer, text };
+            let mut p = NpcMenuPresenter::default();
+            p.follow(Some(&view));
+            assert!(!p.skip_quest_by_key(Some(&view)), "no speech: key not taken");
+            assert_eq!(p.current_quest_for_test(&[(line(1, pair[0]), false), (line(1, pair[1]), false)]), Some(line(1, pair[0])));
+            assert!(p.skip_quest_by_key(Some(&view)), "first line put away");
+            assert!(p.is_open() && p.take_requests().is_empty() && p.take_cancels().is_empty());
+            assert_eq!(p.current_quest_for_test(&[(line(2, pair[0]), false), (line(2, pair[1]), false)]), Some(line(2, pair[1])));
+            assert!(p.skip_quest_by_key(Some(&view)), "last line of quest speech closes without menu");
+            p.follow(Some(&view));
+            assert!(!p.is_open() && !p.quest_shown(), "Akara quest speech must close without reopening menu");
+            assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+        }
+
+        // 2. Akara quest-only speech (Den of Evil 64 / Den reward 76): outside click & Esc both close without menu.
+        for (opened, text, by_key) in [(9, 64u16, true), (10, 64, false), (11, 76, true), (12, 76, false)] {
+            let view = akara(opened);
+            let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+            let only = QuestLine { actor, opened: view.opened, offer: 1, text };
+            let mut p = NpcMenuPresenter::default();
+            p.follow(Some(&view));
+            assert_eq!(p.current_quest_for_test(&[(only, false)]), Some(only));
+            if by_key {
+                assert!(p.skip_quest_by_key(Some(&view)));
+            } else {
+                assert!(!p.advance_quest(Some(&view)));
+            }
+            p.follow(Some(&view));
+            assert!(!p.is_open() && !p.quest_shown(), "quest text {text} (by_key={by_key}) must close without menu");
+            assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+        }
+
+        // 3. Warriv (155: 0/1) & Kashya (150: 24/25) first-meeting intros:
+        //    Esc AND outside-subtitle click both reopen the NPC talk menu without sending 0x30.
+        for (i, &(class, npc, text, by_key)) in [
+            (155u16, 210u32, 0u16, true),   // Warriv default intro + Esc
+            (155, 210, 0, false),           // Warriv default intro + outside click
+            (155, 210, 1, true),            // Warriv Paladin intro + Esc
+            (155, 210, 1, false),           // Warriv Paladin intro + outside click
+            (150, 211, 24, true),           // Kashya default intro + Esc
+            (150, 211, 24, false),          // Kashya default intro + outside click
+            (150, 211, 25, true),           // Kashya Amazon intro + Esc
+            (150, 211, 25, false),          // Kashya Amazon intro + outside click
+        ].iter().enumerate() {
+            let view = talk_only(class, npc, 20 + i as u32);
+            let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+            let intro = QuestLine { actor, opened: view.opened, offer: 1, text };
+            let mut p = NpcMenuPresenter::default();
+            p.follow(Some(&view));
+            p.drawn = Some(Rect::new(560., 40., 800., 345.));
+            assert_eq!(p.current_quest_for_test(&[(intro, false)]), Some(intro));
+            if by_key {
+                assert!(p.skip_quest_by_key(Some(&view)), "Esc taken by intro speech");
+            } else {
+                assert!(!p.advance_quest(Some(&view)), "outside click puts away last intro line");
+            }
+            p.follow(Some(&view));
+            assert!(p.is_open() && !p.quest_shown(), "class {class} text {text} (by_key={by_key}) must reopen menu");
+            assert!(p.drawn.is_none(), "stale speech panel rect cleared before menu draws");
+            assert!(p.take_requests().is_empty() && p.take_cancels().is_empty(), "no 0x30 on intro menu reopen");
+            assert_eq!(p.current_quest_for_test(&[(QuestLine { offer: 2, ..intro }, true)]), None);
+            // A subsequent Esc with no speech shown cancels the reopened menu normally.
+            assert!(!p.skip_quest_by_key(Some(&view)));
+            p.cancel(Some(&view));
+            assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view.npc, opened: view.opened }]);
+        }
+
+        // 4. An NPC with no menu rows closes cleanly even after an intro line.
+        let bare = NpcMenuView { rows: Vec::new(), respec_at: None, ..talk_only(150, 211, 40) };
+        let actor = ActorKey { id: ServerUnitId(bare.npc), spawn: 1 };
+        let only = QuestLine { actor, opened: bare.opened, offer: 1, text: 24 };
         let mut p = NpcMenuPresenter::default();
         p.follow(Some(&bare));
-        let only = QuestLine { actor, opened: bare.opened, offer: 1, text: 64 };
         assert_eq!(p.current_quest_for_test(&[(only, false)]), Some(only));
         assert!(p.skip_quest_by_key(Some(&bare)));
         assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
         p.follow(Some(&bare));
         assert!(!p.is_open());
+    }
+
+    #[test]
+    fn intro_speech_classifier_distinguishes_town_intros_from_quests_and_gossip() {
+        // Act I-V town NPC first-meeting intros
+        for (class, text) in [
+            (155, 0), (155, 1),         // Warriv Act I
+            (148, 11), (148, 12),       // Akara
+            (150, 24), (150, 25),       // Kashya
+            (154, 36), (154, 37),       // Charsi
+            (147, 45), (147, 46),       // Gheed
+            (175, 215), (176, 221),     // Warriv Act II, Atma
+            (201, 253), (253, 465),     // Jerhyn, Hratli
+            (367, 664),                 // Tyrael Act IV
+            (513, 20037), (513, 20038), (513, 20039), // Malah dual class intros
+            (514, 20053), (514, 20054), (514, 20055), // Nihlathak dual class intros
+            (515, 20065), (515, 20066), (515, 20067), // Qual-Kehk dual class intros
+        ] {
+            assert!(is_npc_intro_speech(class, text), "expected intro for class {class} text {text}");
+        }
+        // Quest speeches, gossip lines, non-talk NPCs, and side/quest-only NPCs
+        for (class, text) in [
+            (148, 64), (148, 76),       // Akara Den of Evil init & reward
+            (148, 13),                  // Akara gossip
+            (155, 2),                   // Warriv gossip
+            (150, 26),                  // Kashya gossip
+            (150, 2400),                // arbitrary quest string id
+            (146, 54),                  // Tristram Cain (side NPC)
+            (257, 263),                 // Halbu (no Talk row)
+            (405, 664),                 // Jamella (no Talk row)
+            (527, 20014),               // iced Anya (side NPC)
+            (537, 20014),               // Ancient statue (side NPC)
+        ] {
+            assert!(!is_npc_intro_speech(class, text), "expected non-intro for class {class} text {text}");
+        }
     }
 
     #[test]
@@ -1864,7 +2000,7 @@ mod tests {
         drop(ui);
         assert!(!centres.is_empty(), "NPC menu rows must be drawn once the intro scroll finishes");
 
-        // 2. Manual click dismiss on a fresh open still closes the interaction (classic click rule).
+        // 2. Manual click dismiss on Akara quest speech closes the interaction without reopening the menu.
         let view2 = akara(21);
         let line2 = QuestLine { actor, opened: view2.opened, offer: 1, text: 64 };
         let offered2 = [(line2, false)];
@@ -1880,6 +2016,33 @@ mod tests {
         drop(ui);
         assert!(!p.is_open());
         assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view2.npc, opened: view2.opened }]);
+
+        // 2b. Click inside Kashya's intro speech (24) keeps the interaction open and draws her menu on the next frame.
+        let kashya = NpcMenuView {
+            class: 150,
+            rows: vec![NpcMenuRow { entry: MenuEntry::Talk, string_id: MenuEntry::Talk.string_id(), available: true }],
+            respec_at: None,
+            ..akara(23)
+        };
+        let kashya_line = QuestLine { actor, opened: kashya.opened, offer: 1, text: 24 };
+        let kashya_offered = [(kashya_line, false)];
+        p.follow(Some(&kashya));
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &kashya_offered, Some(&kashya)).is_some());
+        let kashya_rect = p.drawn.expect("drawn kashya speech panel rect");
+        drop(ui);
+        let kashya_click = Input { cursor: [kashya_rect.x + 100., kashya_rect.y + 100.], pressed: true, down: true, ..Default::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &kashya_click, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &kashya_offered, Some(&kashya)).is_some(), "click frame defers menu draw to next frame");
+        assert!(ui.consumed);
+        drop(ui);
+        assert!(p.is_open() && !p.quest_shown() && p.take_requests().is_empty());
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &kashya_offered, Some(&kashya)).is_none());
+        let _ = p.draw(&mut ui, Some(&kashya));
+        let centres = p.row_centres(&ui, Some(&kashya));
+        drop(ui);
+        assert!(!centres.is_empty(), "Kashya menu rows must draw after dismissing her intro speech");
 
         // 3. Talk submenu speech (Introduction / Gossip): natural scroll end sends NpcTalkDone once.
         let talk_view = NpcMenuView {
