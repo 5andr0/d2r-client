@@ -287,6 +287,8 @@ pub struct Snapshot {
     pub pets: Arc<Vec<crate::ui::pets::PetPortrait>>,
     /// The party's other players in the party frame (`crate::ui::allies`).
     pub allies: Arc<Vec<crate::ui::allies::AllyEntry>>,
+    /// The latest server heartbeat round-trip time in milliseconds (`None` before the first pong).
+    pub ping_ms: Option<u32>,
 }
 
 /// The local player's hireling, only server-confirmed facts; every None leaves its box empty (the shared
@@ -2110,6 +2112,7 @@ pub fn offline_snapshot() -> Snapshot {
         world_rooms: Vec::new(),
         pets: Arc::new(crate::ui::pets::offline_sample()), // D2R_CLIENT_OFFLINE_PETS=1
         allies: Arc::new(crate::ui::allies::offline_sample()), // D2R_CLIENT_OFFLINE_PETS=1
+        ping_ms: None,
     }
 }
 

@@ -67,6 +67,18 @@ impl Timing {
         s.sort_by(f32::total_cmp);
         s[((s.len() - 1) as f32 * p).round() as usize]
     }
+    /// Recent FPS from the median of the last 30 presented frame intervals (0 without samples).
+    pub fn recent_fps(&self) -> f32 {
+        let count = self.intervals.len().min(30);
+        if count == 0 {
+            return 0.;
+        }
+        let start = self.intervals.len() - count;
+        let mut s: Vec<f32> = self.intervals.iter().skip(start).copied().collect();
+        s.sort_by(f32::total_cmp);
+        let p50 = s[(s.len() - 1) / 2];
+        if p50 > 0. { 1000. / p50 } else { 0. }
+    }
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn intervals(&self) -> &VecDeque<f32> {
         &self.intervals

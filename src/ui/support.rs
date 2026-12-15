@@ -51,6 +51,7 @@ pub const OPTION_IDS: &[&str] = &[
     "gameplay.attack_miss_indicator", "gameplay.show_clock", "gameplay.large_font", "gameplay.quick_cast",
     "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.color_blind_mode",
     "gameplay.color_blind_strength", "gameplay.chat_font_size", "gameplay.item_label_display", "gameplay.show_item_level", "gameplay.unfiltered_item_label_display", "gameplay.auto_gold_pickup",
+    "gameplay.show_life_orb_text", "gameplay.show_mana_orb_text",
     // Viewer page
     "viewer.hud", "viewer.audio", "viewer.audio_3d", "viewer.audio_compressor", "viewer.audio_steam",
     "viewer.audio_steam_output", "viewer.music", "viewer.monsters", "viewer.monster_mode", "viewer.monster_density",
@@ -137,6 +138,7 @@ pub fn option(id: &str) -> Support {
         "gameplay.attack_miss_indicator" => NotYet("the miss check exists, its text is not drawn"),
         "gameplay.show_clock" if !super::switch_on(super::OPTIONS_ENV) => NotYet("switched off (D2R_CLIENT_OPTIONS=0)"),
         "gameplay.show_clock" => Applies,
+        "gameplay.show_life_orb_text" | "gameplay.show_mana_orb_text" => Applies,
         "gameplay.chat_font_size" => Applies,
         "gameplay.item_label_display" | "gameplay.show_item_level" | "gameplay.unfiltered_item_label_display" => Applies,
         "gameplay.auto_gold_pickup" if auto_gold_pickup_on() => Applies,

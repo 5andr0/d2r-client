@@ -1134,6 +1134,8 @@ struct UiState {
     auto_gold_epoch: Instant,
     /// Click Life/Mana globe toggle to pin/unpin permanent `Life: X / Y` & `Mana: X / Y` text.
     globe_values_pinned: bool,
+    /// `/fps` and `/framerate` top-left corner `FPS: <N>` / `Ping: <N>` overlay toggle.
+    fps_overlay: bool,
     /// Edge-trigger guard so `wire.session_end` disconnect cleanup runs once per disconnect.
     disconnect_cleaned: bool,
     /// Records the `ground_down_edge` of a `Shift+LMB` Stand-Still press so releasing `Shift`
@@ -2131,7 +2133,25 @@ impl UiState {
             }
             _ => {}
         }
-        if ev.globe_toggle {
+        if ev.life_globe_toggle || ev.mana_globe_toggle {
+            if let Ok(mut s) = self.overlay.options.store.write() {
+                use d2r_ui::options::store::gameplay::ids::{SHOW_LIFE_ORB_TEXT, SHOW_MANA_ORB_TEXT};
+                let mut life = s.get_bool(SHOW_LIFE_ORB_TEXT) || self.globe_values_pinned;
+                let mut mana = s.get_bool(SHOW_MANA_ORB_TEXT) || self.globe_values_pinned;
+                if ev.life_globe_toggle {
+                    life = !life;
+                }
+                if ev.mana_globe_toggle {
+                    mana = !mana;
+                }
+                s.set(SHOW_LIFE_ORB_TEXT, serde_json::Value::from(life));
+                s.set(SHOW_MANA_ORB_TEXT, serde_json::Value::from(mana));
+                if self.overlay.screen == Screen::Closed {
+                    let _ = s.save();
+                }
+            }
+            self.globe_values_pinned = false;
+        } else if ev.globe_toggle {
             self.globe_values_pinned = !self.globe_values_pinned;
         }
         if ev.stat_up && self.char_layout.is_some() {
@@ -3449,6 +3469,7 @@ impl App {
             auto_gold: Default::default(),
             auto_gold_epoch: Instant::now(),
             globe_values_pinned: false,
+            fps_overlay: false,
             disconnect_cleaned: false,
             shift_stand_left_edge: None,
             last_over_panel: false,
@@ -4706,7 +4727,13 @@ impl App {
         let belt_boxes = belt_state.boxes;
         let mut lower = model::lower_hud(&ui.snapshot, &ui.tables, &belt, &ui.belt_labels, open);
         lower.running = ui.moves.run_lock; // The Run button shows the Run Lock
+        let (show_life_orb_text, show_mana_orb_text) = ui.overlay.options.store.read().map_or((false, false), |s| {
+            use d2r_ui::options::store::gameplay::ids::{SHOW_LIFE_ORB_TEXT, SHOW_MANA_ORB_TEXT};
+            (s.get_bool(SHOW_LIFE_ORB_TEXT), s.get_bool(SHOW_MANA_ORB_TEXT))
+        });
         lower.always_show_values = ui.globe_values_pinned;
+        lower.always_show_life_value = show_life_orb_text;
+        lower.always_show_mana_value = show_mana_orb_text;
         lower.menu_keys = ui.menu_keys.each_ref().map(|k| k.each_ref().map(Option::as_deref)); // ui
         if quest_alert_ux_on() {
             let alert = ui.quest.alert_visible() && !ui.quest_log.is_open();
@@ -4745,6 +4772,9 @@ impl App {
             });
         }
         let clock_shown = speech_options_input.is_none() && crate::ui::live::clock_enabled(&ui.overlay);
+        let fps_overlay = speech_options_input.is_none() && ui.fps_overlay;
+        let fps_now = ui.ui.hud.timing.recent_fps();
+        let ping_ms = ui.snapshot.ping_ms;
         let automap_right_minimap = speech_options_input.is_none()
             && automap_info_on()
             && ui.ui.automap.is_corner_right(&ui.overlay.options.store);
@@ -5091,6 +5121,9 @@ impl App {
                 let parts = equipped_durability_parts(inv_view, tables, med, high);
                 let top_offset = d2r_ui::hud::durability_top_offset_with_minimap(top_right_lines, automap_right_minimap);
                 let _ = d2r_ui::hud::durability_warning(u, &parts, top_offset);
+            }
+            if fps_overlay {
+                d2r_ui::hud::fps_ping_overlay(u, fps_now, ping_ms);
             }
             // The title bar of this frame (bestiaryreuse `world_pointer::frame_target`) over the same drawn picks as
             // the press below: with the live pointer snapshot only the live hover, after the panels, the NPC menu, the
@@ -9143,8 +9176,8 @@ impl App {
                                 let _ = ui.chat_box.key(ChatKey::Text("/fps".into()), &roster);
                                 let out = ui.chat_box.key_with_reply(ChatKey::Enter, &roster, None);
                                 if let ChatOutcome::Client(crate::wire::chat_input::ClientCommand::ToggleFps) = out {
-                                    ui.ui.hud.toggle();
-                                    let msg = if ui.ui.hud.visible {
+                                    ui.fps_overlay = !ui.fps_overlay;
+                                    let msg = if ui.fps_overlay {
                                         "FPS display enabled."
                                     } else {
                                         "FPS display disabled."
@@ -9154,7 +9187,7 @@ impl App {
                                 }
                                 eprintln!(
                                     "hand: R57 ChatLeakTest mode=3 (/fps) hud_visible={} open={}",
-                                    ui.ui.hud.visible,
+                                    ui.fps_overlay,
                                     ui.chat_box.is_open()
                                 );
                             }
@@ -11500,8 +11533,8 @@ impl App {
                             use crate::wire::chat_input::ClientCommand;
                             match cmd {
                                 ClientCommand::ToggleFps => {
-                                    ui.ui.hud.toggle();
-                                    let msg = if ui.ui.hud.visible {
+                                    ui.fps_overlay = !ui.fps_overlay;
+                                    let msg = if ui.fps_overlay {
                                         "FPS display enabled."
                                     } else {
                                         "FPS display disabled."

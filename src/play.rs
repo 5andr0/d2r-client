@@ -10171,6 +10171,7 @@ impl PlayNetwork {
                 let player_states = crate::worn_colour::active_states(|s| world.resistance.player_state(s));
                 let fury_form = net.fury_observer.as_ref().and_then(|observer| observer.snapshot());
                 let stash_unequip_refusal = net.inventory.stash_unequip_refusal();
+                let ping_ms = net.movement.round_trip_ms();
                 let key = (
                     (resistance_totals, stat_totals.clone(), defense_total, vital_maxima, vital_max_stamina_q8, attack_ratings, attack_damages),
                     (hud.clone(), fury_form.as_ref().map(|form| form.ordinal), requirement_totals),
@@ -10185,7 +10186,7 @@ impl PlayNetwork {
                     (waypoint.as_ref().map(Arc::as_ptr), (pets.clone(), allies.clone())), // + summon portraits, party players
                     (vendor.as_ref().map(Arc::as_ptr), Arc::as_ptr(&town_npcs), npc_menu.as_ref().map(Arc::as_ptr),
                      Arc::as_ptr(&world_pointer), (world_key, net.pointer.object_input.clone()), (world_level, hero_level, hero_town, skill_delay_active), world_rooms.clone(), world_hero, movement_view),
-                    (Arc::as_ptr(&wire_view), Arc::as_ptr(&others_view)),
+                    (Arc::as_ptr(&wire_view), Arc::as_ptr(&others_view), ping_ms),
                 );
                 if published.as_ref() != Some(&key) {
                     let inventory = world.items.view();
@@ -10352,6 +10353,7 @@ impl PlayNetwork {
                         },
                         pets: Arc::new(pets),
                         allies: Arc::new(allies),
+                        ping_ms,
                     });
                     published = Some(key);
                 }

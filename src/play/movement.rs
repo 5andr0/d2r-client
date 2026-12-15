@@ -1733,6 +1733,11 @@ impl MovementLane {
         self.heartbeat.last_round_trip_ms.unwrap_or(0)
     }
 
+    /// The last measured heartbeat round trip in ms, or `None` before the first pong.
+    pub fn round_trip_ms(&self) -> Option<u32> {
+        self.heartbeat.last_round_trip_ms.map(|ms| ms.min(u32::MAX as u64) as u32)
+    }
+
     /// The range of a queued interaction is tested at the drawn hero ([`Self::request_unit_walk`];
     /// the classic client tests its own unit).
     pub fn unit_walk_drawn(&self) -> bool {
