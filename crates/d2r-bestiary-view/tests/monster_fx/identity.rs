@@ -104,3 +104,34 @@ fn pool() {
 fn attack2() {
     inspect(seam::MAGGOT_ATTACK2);
 }
+
+fn inspect_liquid_shader(path: &str, on: &[&str]) {
+    let bytes = read(path);
+    let resource = ShaderResource::parse(&bytes).unwrap();
+    let options: Vec<_> = resource
+        .symbols
+        .iter()
+        .map(|s| (s.name.as_str(), if on.contains(&s.name.as_str()) { "1" } else { "0" }))
+        .collect();
+    let key = resource.key(&options).unwrap();
+    let code = resource.dxbc(key).unwrap();
+    println!("FX_ID stage={path} on={on:?} key={key} bytes={} sha={}", code.len(), sha256(code));
+}
+
+#[test]
+#[ignore = "installed source comparison only"]
+fn vine() {
+    inspect("data/hd/vfx/particles/missiles/expansion_pod_death_1/vfx_vine_beast_death.particles");
+    for on in [&[][..], &["UV_DISTORTION", "ALPHA_REMAP"][..]] {
+        inspect_liquid_shader("data/hd/shaders/vs_popcorn_liquid_v.bin", on);
+        inspect_liquid_shader("data/hd/shaders/ps_popcorn_liquid_billboard_p.bin", on);
+    }
+}
+
+#[test]
+#[ignore = "installed source comparison only"]
+fn baal_mouthfluids() {
+    inspect("data/hd/vfx/particles/character/enemy/baalcrab/baal_mouthfluids.particles");
+    inspect_liquid_shader("data/hd/shaders/vs_popcorn_liquid_v.bin", &["LIQUID_COLOR_MAP"]);
+    inspect_liquid_shader("data/hd/shaders/ps_popcorn_liquid_billboard_p.bin", &["LIQUID_COLOR_MAP"]);
+}

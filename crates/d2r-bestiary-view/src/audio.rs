@@ -1092,23 +1092,25 @@ const TABLE_ADOPT_S: f64 = 0.08;
 /// Clip-time windows `(from, to, from inclusive)` passed since the last tick, for one sounding clip.
 /// `prev`: the clip's time at the last tick if it was sounding then; `elapsed`: sound time since the last tick (None:
 /// the first tick).
-/// - The same clip: the time passed, across the loop end for a looped clip.
-/// - A new clip that began within the elapsed time (a cast start, a restart at phase 0): from its time 0, inclusive
-///   (the old rule).
-/// - A new clip entered mid-phase: only the elapsed part. A run clock that kept running under a run + cast layer
-///   (runcast) resumes without a burst of every event from time 0 (AUTHORED rule, no game source: the run + cast
-///   blend is the viewer's own).
+/// - The same clip advancing (`now >= prev`): `(prev, now]` (empty when `now == prev`), or across the loop end for a
+///   looped clip when `now < prev`.
+/// - A non-looped clip restarting (`Some(prev)` with `now < prev`) or starting fresh (`None`): always `[0.0, now]`
+///   inclusive, even when high attack or cast speed advances `now` past `elapsed + ENTRY_SLACK_S` within one tick.
+/// - A looped clip entered mid-phase (`None` with `now > elapsed + ENTRY_SLACK_S`): only the elapsed part, so a run
+///   clock that kept running under a run + cast layer (runcast) resumes without a burst of every event from time 0
+///   (AUTHORED rule, no game source: the run + cast blend is the viewer's own).
 fn clip_windows(prev: Option<f32>, now: f32, dur: f32, looped: bool, elapsed: Option<f32>) -> Vec<(f32, f32, bool)> {
-    match prev {
-        Some(p) if now >= p => {
+    match (prev, looped) {
+        (Some(p), _) if now >= p => {
             if now > p {
                 vec![(p, now, false)]
             } else {
                 Vec::new()
             }
         }
-        Some(p) if looped => vec![(p, dur, false), (0.0, now, true)],
-        _ => match elapsed {
+        (Some(p), true) => vec![(p, dur, false), (0.0, now, true)],
+        (_, false) => vec![(0.0, now, true)],
+        (None, true) => match elapsed {
             Some(e) if now > e + ENTRY_SLACK_S => vec![((now - e).max(0.0), now, false)],
             _ => vec![(0.0, now, true)],
         },
@@ -10352,6 +10354,51 @@ sorceress {sorc:?}");
         let w = clip_windows(None, 0.40, 0.5666667, true, Some(0.016));
         assert_eq!(w.len(), 1);
         assert!((w[0].0 - 0.384).abs() < 1e-4 && w[0].1 == 0.40 && !w[0].2, "{w:?}");
+    }
+
+    /// High-IAS non-looped attack restarts and fresh attack clip entries must preserve `t = 0.0` onset events
+    /// even when clip playback speed advances `now` past `elapsed + ENTRY_SLACK_S` within one tick, while normal
+    /// playback still fires `t = 0.0` once and looped run-clip mid-phase resumes keep the `ENTRY_SLACK_S` guard.
+    #[test]
+    fn clip_windows_high_ias_restart_preserves_t0() {
+        let hits_t0 = |windows: &[(f32, f32, bool)]| {
+            let ts = 0.0f32;
+            windows.iter().any(|&(a, b, incl)| (ts > a || (incl && ts >= a)) && ts <= b)
+        };
+        // Consecutive high-IAS restart of the same non-looped attack clip (now = 0.08 > 0.016 + 0.04).
+        let restart = clip_windows(Some(0.45), 0.08, 0.6, false, Some(0.016));
+        assert_eq!(restart, vec![(0.0, 0.08, true)]);
+        assert!(hits_t0(&restart), "t = 0.0 weapon-swing event must trigger on high-IAS restart");
+
+        // Fresh high-IAS entry into an alternating non-looped attack clip (e.g. attack1 -> attack2).
+        let fresh = clip_windows(None, 0.08, 0.6, false, Some(0.016));
+        assert_eq!(fresh, vec![(0.0, 0.08, true)]);
+        assert!(hits_t0(&fresh), "t = 0.0 event must trigger on fresh high-IAS non-looped clip");
+
+        // Normal forward ticks and held frames must not re-trigger t = 0.0.
+        assert!(!hits_t0(&clip_windows(Some(0.0), 0.0, 0.6, false, Some(0.016))));
+        assert!(!hits_t0(&clip_windows(Some(0.0), 0.05, 0.6, false, Some(0.016))));
+        assert!(!hits_t0(&clip_windows(Some(0.08), 0.16, 0.6, false, Some(0.016))));
+
+        // Multi-swing rapid attack loop at 4x speed (60 Hz ticks, 0.6 s clip = 0.15 s per swing):
+        // every swing starts past elapsed + ENTRY_SLACK_S and must fire t = 0.0 exactly once.
+        let mut prev: Option<f32> = None;
+        let mut t0_triggers = 0usize;
+        let samples = [0.067, 0.133, 0.200, 0.267, 0.333, 0.400, 0.467, 0.533,
+                       0.067, 0.133, 0.200, 0.267, 0.333, 0.400, 0.467, 0.533,
+                       0.067, 0.133, 0.200, 0.267];
+        for now in samples {
+            let w = clip_windows(prev, now, 0.6, false, Some(1.0 / 60.0));
+            if hits_t0(&w) {
+                t0_triggers += 1;
+            }
+            prev = Some(now);
+        }
+        assert_eq!(t0_triggers, 3, "three consecutive high-IAS swings must trigger t = 0.0 exactly three times");
+
+        // Looped run clip resuming mid-phase still trims to the elapsed window without firing t = 0.0.
+        let resumed_run = clip_windows(None, 0.40, 0.5666667, true, Some(0.016));
+        assert!(!hits_t0(&resumed_run), "mid-phase looped run resume must not burst t = 0.0");
     }
 
     /// Check the installed tables for Diablo's skill and movement sounds.
