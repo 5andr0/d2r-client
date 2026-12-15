@@ -112,6 +112,8 @@ pub(crate) use d2r_client_core::play::impact_sounds;
 pub(crate) use d2r_client_core::play::monster_sounds;
 /// Andariel's death control (camera shake of `andycontrol0`) on her confirmed death mode.
 pub(crate) use d2r_client_core::play::andariel_death;
+/// Act boss and signature quest boss death controls (Blood Raven, Duriel, Mephisto, Baal, Shenk, Izual).
+pub(crate) use d2r_client_core::play::boss_deaths;
 pub(crate) use d2r_client_core::play::cast_missile_sounds;
 pub(crate) use d2r_client_core::play::remote_whirlwind; // Other players' Whirlwind audio lifecycle
 /// A far unit press walks / runs there first (0x02 / 0x04), then its owner interacts.
@@ -1356,6 +1358,7 @@ struct Network {
     sounds: ItemSounds,
     monster_sounds: monster_sounds::MonsterSounds,
     andariel_death: andariel_death::AndarielDeath,
+    boss_deaths: boss_deaths::BossDeaths,
     cast_missile_sounds: cast_missile_sounds::CastMissileSounds,
     remote_whirlwind: remote_whirlwind::RemoteWhirlwind,
     hero_combat: impact_sounds::HeroCombatSounds,
@@ -5615,6 +5618,11 @@ impl Network {
                 }
                 crate::wire::quest_events::QuestEvent::DiabloSpawn => {
                     self.sounds.play_resolved("object_diabloseal");
+                    #[cfg(feature = "world")]
+                    {
+                        d2r_render::camera::shake::viewer::world_shown();
+                        d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::DIABLO_APPEARS, 0);
+                    }
                 }
                 crate::wire::quest_events::QuestEvent::HoradricForge => {
                     #[cfg(feature = "world")]
@@ -8553,6 +8561,16 @@ impl Network {
                 d2r_render::andariel::death_shake([andariel_death::ANDARIEL]);
             }
         }
+        // Act boss and quest boss death controls (Blood Raven, Duriel, Mephisto, Baal, Shenk, Izual).
+        if matches!(event, WorldEvent::ActLoaded { .. }) {
+            self.boss_deaths.stop_all_loops(&mut self.sounds);
+        }
+        if boss_deaths::on()
+            && let Some((died_id, died_spawn, kind)) = self.boss_deaths.died(&self.world.monsters, event)
+        {
+            eprintln!("boss death {kind:?} unit {} spawn {died_spawn} at {now} ms", died_id.0);
+            self.boss_deaths.start(&self.world.monsters, died_id, kind, now);
+        }
         // A suicide minion's confirmed death starts its explosion (overlay 204 `suicide_death`;
         // with unique modifier 33 the 426 / 427 / 428 missiles at 0.44 s). D2R_SUICIDE_FX=0 off.
         if andariel_death::suicide_on()
@@ -9311,6 +9329,7 @@ impl Network {
         self.area_voice_tick(now);
         self.monster_sounds.tick(&mut self.sounds, self.world.position, now);
         self.andariel_death.tick(&mut self.sounds, self.world.position, now); // Andariel death control sounds
+        self.boss_deaths.tick(&mut self.sounds, self.world.position, now); // Boss death control sounds
         // Starting an NPC Talk speech cancels any still-playing greeting voice so they never overlap.
         if matches!(
             self.npc_menu.talk_open().map(|t| t.state),
@@ -9431,6 +9450,7 @@ impl PlayNetwork {
                 sounds: ItemSounds::open(),
                 monster_sounds: Default::default(),
                 andariel_death: Default::default(),
+                boss_deaths: Default::default(),
                 cast_missile_sounds: Default::default(),
                 remote_whirlwind: Default::default(),
                 hero_combat: Default::default(),
