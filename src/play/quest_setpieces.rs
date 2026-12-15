@@ -49,6 +49,9 @@ const SKILL_BAAL_MONSTER_SPAWN: u32 = 286;
 /// Horadric Staff orifice camera shake delay: client frame 150 at 25 Hz (6000 ms).
 #[cfg(feature = "world")]
 const HORADRIC_STAFF_SHAKE_DELAY_MS: u32 = 150 * 40;
+/// Cairn Stones lightning storm opening delay (`missiles.txt` 288 `Param1`/`CltParam1` = 40 frames at 25 Hz = 1600 ms):
+/// `cairn_success` rings over the glowing stones first; at 1600 ms the lightning storm begins and stone loops fade out.
+const CAIRN_STORM_OPEN_DELAY_MS: u64 = 40 * 40;
 
 struct ScheduledCue {
     at_ms: u64,
@@ -80,6 +83,8 @@ pub struct QuestSetpieces {
     tainted_sun_vis: bool,
     den_of_evil_vis: bool,
     diablo_appeared_vis: bool,
+    /// Scheduled timestamp (`now_ms + 1600`) to silence `cairn_stone_1..5` mode-2 loops when the lightning storm starts.
+    cairn_stones_silence_at_ms: Option<u64>,
 }
 
 impl QuestSetpieces {
@@ -98,6 +103,7 @@ impl QuestSetpieces {
         self.tainted_sun_vis = false;
         self.den_of_evil_vis = false;
         self.diablo_appeared_vis = false;
+        self.cairn_stones_silence_at_ms = None;
         #[cfg(feature = "world")]
         d2r_render::world_host::vis_event::clear_live();
     }
@@ -190,10 +196,12 @@ impl QuestSetpieces {
                 #[cfg(feature = "world")]
                 d2r_render::world_host::object_fx::trigger_cairn_stones_portal();
                 sounds.play_resolved("cairn_success");
+                self.cairn_stones_silence_at_ms = Some(now_ms + CAIRN_STORM_OPEN_DELAY_MS);
                 let pos = self.object_positions.get(&17).copied();
-                for i in 0..14u64 {
+                // Active storm window: `1600 ms .. 10400 ms` (`missiles.txt` 288 `Range = 300`, `Param1 = 40`).
+                for i in 0..16u64 {
                     self.cues.push(ScheduledCue {
-                        at_ms: now_ms + i * 550,
+                        at_ms: now_ms + CAIRN_STORM_OPEN_DELAY_MS + i * 550,
                         sound: "amazon_lightning_1",
                         pos,
                     });
@@ -342,6 +350,16 @@ impl QuestSetpieces {
         // Act IV DiabloAppeared crimson shift ends if the player leaves Chaos Sanctuary.
         if self.diablo_appeared_vis && level.is_some_and(|l| l != LEVEL_CHAOS_SANCTUARY) {
             self.set_diablo_appeared_vis(false);
+        }
+    }
+
+    /// Returns `true` once when the Cairn Stones opening delay expires and `cairn_stone_1..5` loops should fade out.
+    pub fn take_cairn_stones_silence(&mut self, now_ms: u64) -> bool {
+        if self.cairn_stones_silence_at_ms.is_some_and(|at| now_ms >= at) {
+            self.cairn_stones_silence_at_ms = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -563,5 +581,20 @@ mod tests {
         qs.on_world_event(&smash, &monsters, &mut sounds, 240);
         let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
         assert_eq!(stingers, vec!["compelling"]);
+    }
+
+    #[test]
+    fn cairn_stones_portal_delays_thunder_and_silences_stone_loops_at_storm_onset() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+
+        qs.on_quest_event(Some((1, QuestEvent::CairnStonesPortal)), &mut sounds, 5000);
+        assert_eq!(qs.cues.len(), 16);
+        assert_eq!(qs.cues[0].sound, "amazon_lightning_1");
+        assert_eq!(qs.cues[0].at_ms, 5000 + CAIRN_STORM_OPEN_DELAY_MS);
+        assert!(!qs.take_cairn_stones_silence(5000));
+        assert!(!qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS - 1));
+        assert!(qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS));
+        assert!(!qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS + 100));
     }
 }

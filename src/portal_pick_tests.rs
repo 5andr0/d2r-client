@@ -793,6 +793,65 @@ fn portal_wells_and_cairn_stones_admitted_with_names_and_modes() {
 }
 
 #[test]
+fn cairn_stone_loops_stop_when_silenced_or_red_portal_opens() {
+    let mut t = Tables::default();
+    let mut stone_audio: [Option<String>; 8] = Default::default();
+    stone_audio[2] = Some("cairn_stone_1".into());
+    t.objects.insert(
+        17,
+        ObjectDef {
+            record: 17,
+            kind: ObjectKind::CairnStone,
+            name_key: "Cairn Stone".into(),
+            path: Some("data/hd/objects/env_stone/stone_alpha.json".into()),
+            selectable: [true, false, false, false, false, false, false, false],
+            name_offset: -100,
+            collision_box: None,
+            operate_ms: None,
+            open_warp: false,
+            automap: 0,
+            mode_audio: stone_audio,
+        },
+    );
+    let mut portal_audio: [Option<String>; 8] = Default::default();
+    portal_audio[1] = Some("player_townportal_loop_hd".into());
+    portal_audio[2] = Some("player_townportal_loop_hd".into());
+    t.objects.insert(
+        60,
+        ObjectDef {
+            record: 60,
+            kind: ObjectKind::Portal,
+            name_key: "Portal".into(),
+            path: Some("data/hd/objects/vfx_only/portal_permanent.json".into()),
+            selectable: [false, false, true, false, false, false, false, false],
+            name_offset: -100,
+            collision_box: None,
+            operate_ms: None,
+            open_warp: false,
+            automap: 0,
+            mode_audio: portal_audio,
+        },
+    );
+
+    let mut b = PortalBinding::new(t);
+    b.on_event(&assign(201, 17, 700, 800, 2, 0), Some(4));
+    assert_eq!(b.loop_sound(201), Some("cairn_stone_1"));
+
+    // Storm onset silences stone glow loops cleanly.
+    b.set_cairn_stones_silenced(true);
+    assert_eq!(b.loop_sound(201), None);
+
+    // Act unload resets the silence flag; returning to an already-open Tristram Red Portal (record 60)
+    // automatically suppresses Cairn stone loops while keeping the Red Portal's own loop active.
+    b.on_event(&WorldEvent::UnloadComplete, None);
+    b.on_event(&assign(201, 17, 700, 800, 2, 0), Some(4));
+    assert_eq!(b.loop_sound(201), Some("cairn_stone_1"));
+    b.on_event(&assign(202, 60, 705, 805, 2, 38), Some(4));
+    assert_eq!(b.loop_sound(201), None);
+    assert_eq!(b.loop_sound(202), Some("player_townportal_loop_hd"));
+}
+
+#[test]
 fn portal_scripted_quest_objects_and_non_overlapping_wells() {
     let mut objects = String::from("Class\tName");
     for m in 0..8 {

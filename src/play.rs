@@ -5680,6 +5680,9 @@ impl Network {
         // S2C 0x89 scripted quest setpiece events, vis events, camera shakes, stingers, and audio.
         let now_ms = self.now_ms();
         self.quest_setpieces.on_quest_event(self.wire.quests.last_event, &mut self.sounds, now_ms);
+        if self.quest_setpieces.take_cairn_stones_silence(now_ms) {
+            self.pointer.portals_mut().set_cairn_stones_silenced(true);
+        }
         self.quest_setpieces.sync_vis_events(
             crate::casts::hero_level(&self.world),
             self.wire.quests.environment,

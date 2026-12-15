@@ -828,6 +828,9 @@ pub struct PortalBinding {
     door_fed: BTreeMap<u32, (ObjectKey, u8)>,
     /// the live door instance keys of `door_pick` (it spawns the doors), by GUID.
     door_keys: BTreeMap<u32, ObjectKey>,
+    /// True once the Cairn Stones lightning storm starts or the Tristram Red Portal (record 60) is open,
+    /// silencing `cairn_stone_1..5` mode-2 glow loops while keeping the visual glow active.
+    cairn_stones_silenced: bool,
 }
 
 /// one object's HD state loop (`ObjectDef::mode_audio`).
@@ -1033,6 +1036,7 @@ impl PortalBinding {
         self.rooms.clear();
         self.last_room = None;
         self.level = None;
+        self.cairn_stones_silenced = false;
     }
 
     /// The level a warp leads out of: its own room's level, else the player's level.
@@ -1048,6 +1052,31 @@ impl PortalBinding {
         self.update_loop(guid);
     }
 
+    /// Silence or re-enable `cairn_stone_1..5` mode-2 ambient glow loops across live Cairn Stones.
+    /// In retail D2R, the stone glow hums fade out when the lightning storm begins and remain silent
+    /// once the Tristram Red Portal opens while the stones stay visually lit in mode 2.
+    pub fn set_cairn_stones_silenced(&mut self, silenced: bool) {
+        if self.cairn_stones_silenced == silenced {
+            return;
+        }
+        self.cairn_stones_silenced = silenced;
+        let Some(tables) = self.tables.as_ref() else { return };
+        let guids: Vec<u32> = self
+            .objects
+            .iter()
+            .filter_map(|(&guid, o)| {
+                tables
+                    .objects
+                    .get(&o.record)
+                    .is_some_and(|d| d.kind == ObjectKind::CairnStone)
+                    .then_some(guid)
+            })
+            .collect();
+        for guid in guids {
+            self.update_loop(guid);
+        }
+    }
+
     /// the loop of `guid`'s shown mode ([`ObjectDef::mode_audio`]); a change stops the old voice (its
     /// row's `Fade Out`) and queues the new one. The same `audioId` in the next mode keeps playing (HYPOTHESIS: the
     /// state machine restarts nothing between states of one sound).
@@ -1056,7 +1085,13 @@ impl PortalBinding {
             .objects
             .get(&guid)
             .filter(|_| loop_enabled())
-            .and_then(|o| Some((self.tables.as_ref()?.objects.get(&o.record)?.mode_audio.get(usize::from(o.mode))?.clone()?, o.subtile)));
+            .and_then(|o| {
+                let def = self.tables.as_ref()?.objects.get(&o.record)?;
+                if self.cairn_stones_silenced && def.kind == ObjectKind::CairnStone {
+                    return None;
+                }
+                Some((def.mode_audio.get(usize::from(o.mode))?.clone()?, o.subtile))
+            });
         if self.loops.get(&guid).map(|l| &l.sound) == want.as_ref().map(|w| &w.0) {
             return;
         }
@@ -1261,7 +1296,11 @@ impl PortalBinding {
             eprintln!("shrine: 0x0E guid {guid} rec {} code {} mode {prev_mode} -> {mode}", o.record, o.interact_type);
         }
         feed_mode(&self.object_input, o.key, mode);
+        let silence_stones = record == 60 && mode != 0;
         self.update_loop(guid);
+        if silence_stones {
+            self.set_cairn_stones_silenced(true);
+        }
     }
 
     /// The client's own mode 1 -> 2 step at the end of a non-cycling operate animation ([`ObjectDef::operate_ms`]),
@@ -1434,6 +1473,9 @@ impl PortalBinding {
                 let level = room_of(&self.rooms, subtile).map(|r| u16::from(r.2)).or(self.level);
                 self.objects.insert(a.guid, LiveObject { key, record: a.class, subtile, mode: a.mode, interact_type: a.interact_type, opens_at, level });
                 self.update_loop(a.guid);
+                if a.class == 60 && a.mode != 0 {
+                    self.set_cairn_stones_silenced(true);
+                }
                 true
             }
             WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) if unit.unit_type == UNIT_OBJECT => {
