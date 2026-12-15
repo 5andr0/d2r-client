@@ -8456,6 +8456,8 @@ impl Network {
             self.cast_lock_until = 0;
             self.skill_delay_until = 0;
             self.server_skill_delay_seen = false;
+            #[cfg(feature = "world")]
+            d2r_render::map_environment::set_cloak_of_shadows(false);
         }
         self.sync_skill_delay_state();
         if matches!(event, WorldEvent::ActLoaded { .. }) {
@@ -10072,7 +10074,15 @@ impl PlayNetwork {
                         item_requirements,
                         // Identified town NPCs for the non-combat pointer path (`crate::npc_pick`); empty outside town.
                         town_npcs,
-                        wire: Some(wire_view),
+                        wire: {
+                            #[cfg(feature = "world")]
+                            {
+                                let cloak_active = player_states.contains(&153)
+                                    || wire_view.unit_states.iter().any(|(_, s)| s.contains(&153));
+                                d2r_render::map_environment::set_cloak_of_shadows(cloak_active);
+                            }
+                            Some(wire_view)
+                        },
                         pets: Arc::new(pets),
                         allies: Arc::new(allies),
                     });
@@ -10089,8 +10099,11 @@ impl PlayNetwork {
             Ok(())
             })();
             #[cfg(feature = "world")]
-            if let Some(feed) = &net.cast_feed {
-                feed.clear_druid();
+            {
+                d2r_render::map_environment::set_cloak_of_shadows(false);
+                if let Some(feed) = &net.cast_feed {
+                    feed.clear_druid();
+                }
             }
             // An open game's save after the leave (`crate::open_game`); a realm game returns at once
             if !native_realm {
