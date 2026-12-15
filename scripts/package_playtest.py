@@ -92,7 +92,7 @@ LICENCES = "licenses/"
 PLAY_CMD = "Play.cmd"
 PRESET_DIR = HERE.parent / "tools/package"
 LOCAL_REALM = "LocalRealm.ps1"
-PRESET_NAMES = ("Play-1.14d-MadWars.cmd", "Play-1.14d-Gateway.cmd", "Play-1.14d-TCPIP.cmd",
+PRESET_NAMES = ("Play-1.14d-MadWars-online.cmd", "Play-1.14d-Gateway.cmd", "Play-1.14d-TCPIP.cmd",
                 "Play-3.4-Gateway.cmd", "Play-3.4-TCPIP.cmd", LOCAL_REALM)
 
 

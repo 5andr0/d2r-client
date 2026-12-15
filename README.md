@@ -22,7 +22,7 @@ arguments to play or with `--check` to verify files offline. Keep the whole pack
 | --- | --- | --- |
 | `Play-1.14d-TCPIP.cmd` | Private game, Host Game or Join | `1.14d-saves` (v96), including seven level-99 expansion saves |
 | `Play-3.4-TCPIP.cmd` | Private game, Host Game or Join | Local v105 hero and shared stash in `d2r-saves` (build **95032**) |
-| `Play-1.14d-MadWars.cmd` | Third-party 1.14d realm, address looked up at launch | MadWars roster |
+| `Play-1.14d-MadWars-online.cmd` | Third-party 1.14d realm, address looked up at launch | MadWars roster |
 | `Play-1.14d-Gateway.cmd` | Private realm on this PC, requires classic 1.14d archives | Local 1.14d realm roster |
 | `Play-3.4-Gateway.cmd` | Private realm on this PC, requires matched client, launcher, gateway and server plus build **95032** | Local 3.4 realm roster |
 

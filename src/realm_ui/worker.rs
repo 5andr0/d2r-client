@@ -398,11 +398,23 @@ impl Worker {
     }
 
     pub fn spawn_with_email_policy(server: String, account: String, password: String, create_account: bool, classic: ClassicAuth, require_email: bool) -> Self {
+        Self::spawn_with_email(server, account, password, create_account, classic, require_email, None)
+    }
+
+    pub fn spawn_with_email(
+        server: String,
+        account: String,
+        password: String,
+        create_account: bool,
+        classic: ClassicAuth,
+        require_email: bool,
+        initial_email: Option<String>,
+    ) -> Self {
         let (commands, cmd_rx) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("realm worker".into())
-            .spawn(move || run(&server, account, password, create_account, classic, require_email, cmd_rx, reply_tx))
+            .spawn(move || run(&server, account, password, create_account, classic, require_email, initial_email, cmd_rx, reply_tx))
             .ok();
         Self { commands, replies, thread }
     }
@@ -754,10 +766,25 @@ impl Realm {
 
     #[cfg(test)]
     fn connect(server: &str, account: &str, password: String, create_account: bool, classic: ClassicAuth, rx: &Receiver<Cmd>, tx: &Sender<Reply>) -> RealmResult<Self> {
-        Self::connect_with_email_policy(server, account, password, create_account, classic, false, rx, tx)
+        Self::connect_with_email_policy(server, account, password, create_account, classic, false, None, rx, tx)
     }
 
-    fn connect_with_email_policy(server: &str, account: &str, password: String, create_account: bool, classic: ClassicAuth, require_email: bool, rx: &Receiver<Cmd>, tx: &Sender<Reply>) -> RealmResult<Self> { // Rx
+    fn connect_with_email_policy(
+        server: &str,
+        account: &str,
+        password: String,
+        create_account: bool,
+        classic: ClassicAuth,
+        require_email: bool,
+        initial_email: Option<&str>,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+    ) -> RealmResult<Self> { // Rx
+        if let Some(email) = initial_email {
+            if !d2r_ui::frontend::account::valid_email(email) {
+                return Err(RealmError::Protocol("e-mail address is invalid".into()));
+            }
+        }
         let mut config = Config::resolve(server)?;
         config.classic = classic;
         let _ = tx.send(Reply::Status(format!("Connecting to {server}")));
@@ -766,7 +793,7 @@ impl Realm {
         let signed_in = created.and_then(|()| bncs.logon(account, &password));
         drop(password);
         signed_in?;
-        super::account::email_request(&mut bncs, rx, tx, require_email)?; // The e-mail address request
+        super::account::email_request(&mut bncs, rx, tx, require_email, initial_email)?; // The e-mail address request
         // Request the news after logon.
         // SOURCE (public documentation, BNETDocs SID_NEWS_INFO): the entry with timestamp 0 is the message of the day.
         // HYPOTHESIS: D2R's character select shows it in the ribbon's MotD section. A refusal or no answer leaves it
@@ -1518,8 +1545,18 @@ fn ladder_rows(lists: &[d2_bnet::mcp_server::LadderData]) -> Vec<LadderRow> {
         .collect()
 }
 
-fn run(server: &str, account: String, password: String, create_account: bool, classic: ClassicAuth, require_email: bool, rx: Receiver<Cmd>, tx: Sender<Reply>) {
-    let mut realm = match Realm::connect_with_email_policy(server, &account, password, create_account, classic, require_email, &rx, &tx) {
+fn run(
+    server: &str,
+    account: String,
+    password: String,
+    create_account: bool,
+    classic: ClassicAuth,
+    require_email: bool,
+    initial_email: Option<String>,
+    rx: Receiver<Cmd>,
+    tx: Sender<Reply>,
+) {
+    let mut realm = match Realm::connect_with_email_policy(server, &account, password, create_account, classic, require_email, initial_email.as_deref(), &rx, &tx) {
         Ok(r) => r,
         Err(e) => {
             let _ = tx.send(closed(&e, &Default::default()));

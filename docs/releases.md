@@ -180,7 +180,7 @@ Preserve CRLF endings and the exact bytes from the selected client checkout.
 | `Play.cmd` | Defaults to 1.14d TCP/IP. Forwards explicit arguments to `d2r-realm.exe launch`. |
 | `Play-1.14d-TCPIP.cmd` | Calls `Play.cmd --tcpip` for local v96 saves. |
 | `Play-3.4-TCPIP.cmd` | Calls `Play.cmd --tcpip --d2r` for local v105 saves. |
-| `Play-1.14d-MadWars.cmd` | Resolves the third-party realm address at launch and opens in-window sign-in. |
+| `Play-1.14d-MadWars-online.cmd` | Resolves the third-party realm address at launch and opens in-window sign-in. |
 | `Play-1.14d-Gateway.cmd` | Runs `LocalRealm.ps1 -RealmProfile 1.14d` with classic archives. |
 | `Play-3.4-Gateway.cmd` | Runs `LocalRealm.ps1 -RealmProfile 3.4` with active build 95032. |
 | `LocalRealm.ps1` | Checks the package, manages loopback services and launches the selected private realm. |

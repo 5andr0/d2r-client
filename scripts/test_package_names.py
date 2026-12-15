@@ -97,18 +97,18 @@ check("checked window", b'set "D2R_CLIENT_CHECKED_WINDOW=1"\r\n' in play, True)
 check("neutral launcher", play.count(b'"%~dp0d2r-realm.exe" launch '), 2)
 presets = pp.realm_presets()
 check("preset allowlist", sorted(presets), [
-    "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars.cmd", "Play-1.14d-TCPIP.cmd",
+    "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars-online.cmd", "Play-1.14d-TCPIP.cmd",
     "Play-3.4-Gateway.cmd", "Play-3.4-TCPIP.cmd"])
 package_files = sorted(p.name for p in pp.PRESET_DIR.iterdir() if p.is_file())
 check("no Asgard launcher in tools/package", any("asgard" in name.lower() for name in package_files), False)
 check("tracked tools/package launchers", package_files, [
-    "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars.cmd", "Play-1.14d-TCPIP.cmd",
+    "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars-online.cmd", "Play-1.14d-TCPIP.cmd",
     "Play-3.4-Gateway.cmd", "Play-3.4-TCPIP.cmd", "Play-MadWars.cmd", "Play-TCPIP.cmd", "Play.cmd"])
 for profile in ("1.14d", "3.4"):
     wrapper = presets[f"Play-{profile}-Gateway.cmd"]
     check(f"{profile} private gateway", b'%~dp0LocalRealm.ps1" -RealmProfile ' + profile.encode() in wrapper, True)
     check(f"{profile} offline check", b" -Check" in wrapper, True)
-check("MadWars classic", b'call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window --require-email --registration-url https://madwars.ru/register' in presets["Play-1.14d-MadWars.cmd"], True)
+check("MadWars classic", b'call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window --require-email --registration-url https://madwars.ru/register' in presets["Play-1.14d-MadWars-online.cmd"], True)
 check("gateway digest", b"gateway_sha256" in presets["LocalRealm.ps1"], True)
 with tempfile.TemporaryDirectory() as d:
     comp = Path(d)

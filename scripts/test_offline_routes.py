@@ -22,7 +22,7 @@ GATEWAY = (
 class OfflineRoutes(unittest.TestCase):
     def test_check_bypasses_launch_and_lookup(self):
         for profile, mode in [
-            ("1.14d", "MadWars"),
+            ("1.14d", "MadWars-online"),
             ("1.14d", "Gateway"),
             ("3.4", "Gateway"),
             ("1.14d", "TCPIP"),

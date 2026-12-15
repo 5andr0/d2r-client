@@ -21,7 +21,7 @@ python -I -B "$PSScriptRoot/fetch_dxc.py" --out "$out/runtime"
 if ($LASTEXITCODE -ne 0) { throw 'DXC verification failed' }
 
 $launchers = @(
-    'Play.cmd', 'Play-1.14d-MadWars.cmd', 'Play-1.14d-Gateway.cmd', 'Play-1.14d-TCPIP.cmd',
+    'Play.cmd', 'Play-1.14d-MadWars-online.cmd', 'Play-1.14d-Gateway.cmd', 'Play-1.14d-TCPIP.cmd',
     'Play-3.4-Gateway.cmd', 'Play-3.4-TCPIP.cmd', 'LocalRealm.ps1'
 )
 foreach ($name in $launchers) {

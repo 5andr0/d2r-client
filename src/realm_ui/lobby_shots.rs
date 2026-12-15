@@ -377,6 +377,24 @@ fn login_states(s: &mut Shots) -> Result<(), String> {
     st.form.message = Some(Message::Info("Account created.".into()));
     let mut f = Frontend { login: Some(st), ..Frontend::default() };
     s.shoot(&mut f, "42-login-created", &[])?;
+    // Sign-in screen with external registration button enabled (all four buttons visible).
+    let policy = super::login::LoginPolicy {
+        require_email: true,
+        registration_url: Some("https://example.invalid/register".into()),
+    };
+    let mut st = super::login::LoginStage::new(&s.overlay.assets, "realm.test", ClassicAuth::default(), None, policy)?;
+    st.form.account.set_text("lobbytest");
+    st.form.set_password("secret12");
+    let mut f = Frontend { login: Some(st), ..Frontend::default() };
+    s.shoot(&mut f, "44-login-registration-url", &[])?;
+    // Create Account screen showing mandatory Email field and inline validation error when empty.
+    let mut st = stage(s)?;
+    st.form.account.set_text("newplayer");
+    st.form.set_password("secret12");
+    st.event(d2r_ui::frontend::login::LoginEvent::CreateAccount);
+    let _ = st.account.form.submit();
+    let mut f = Frontend { login: Some(st), ..Frontend::default() };
+    s.shoot(&mut f, "45-create-account-missing-email", &[])?;
     // character select from the list (three rows: expansion, hardcore, classic)
     let mut f = fixture();
     f.screen = Screen::Select;

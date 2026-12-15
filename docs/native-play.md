@@ -16,7 +16,7 @@ is current. Substitute your own installation paths and trusted host names.
 | --- | --- | --- |
 | `Play.cmd` or `Play-1.14d-TCPIP.cmd` | 1.14d Offline or TCP/IP | Local v96 files |
 | `Play-3.4-TCPIP.cmd` | 3.4 Offline or TCP/IP | Local v105 hero (edition 3) and shared stash, build **95032** |
-| `Play-1.14d-MadWars.cmd` | 1.14d online, looks up the MadWars address when starting | Third-party realm |
+| `Play-1.14d-MadWars-online.cmd` | 1.14d online, looks up the MadWars address when starting | Third-party realm |
 | `Play-1.14d-Gateway.cmd` | 1.14d private realm on this PC | 1.14d realm database |
 | `Play-3.4-Gateway.cmd` | 3.4 private realm on this PC | 3.4 realm database |
 

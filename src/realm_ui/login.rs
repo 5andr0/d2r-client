@@ -5,8 +5,10 @@
 //! - **Log In** starts the realm worker ([`Worker::spawn`], realm's session owner) with the typed account and
 //!   password. A refused or failed sign-in comes back as `Reply::Closed` before `Reply::Account`; the screen stays
 //!   with the reason. `Reply::Account` ends the screen, and character select follows from MCP_CHARLIST2 as before.
-//! - **Create New Account** runs the BNCS account creation alone on a short session of its own (connect, version
-//!   check, SID_CREATEACCOUNT2 or SID_AUTH_ACCOUNTCREATE, close) and shows the server's answer. It does not sign in.
+//! - **Create Account** opens `d2r_ui::frontend::account::Form::CreateAccount` requiring Account Name, Password,
+//!   and a validated Email Address before connecting. Once validated locally, a short BNCS session creates the
+//!   account (SID_CREATEACCOUNT2 or SID_AUTH_ACCOUNTCREATE), logs on, and immediately sends SID_SETEMAIL with the
+//!   validated non-empty e-mail address before closing. It does not stay signed in.
 //! - **Save password**: after a successful sign-in the account name is stored in plain text and, when checked, the
 //!   password encrypted with Windows DPAPI (`CryptProtectData`, current-user scope, UI forbidden) in the client's
 //!   settings folder ([`SAVE_FILE`] under `d2r_options::file::settings_dir`). Unchecked, a saved password is
@@ -72,8 +74,8 @@ pub struct LoginStage {
     signing_in: Option<String>,
     /// the worker a Log In started, for the host to take ([`take_worker`])
     worker: Option<Worker>,
-    /// a Create New Account under way: its answer
-    creating: Option<Receiver<Result<(), String>>>,
+    /// validated (account, email) from a Create Account pass, forwarded as fallback if logon asks for SID_SETEMAIL
+    pending_email: Option<(String, String)>,
     /// a background browser launch under way: its answer
     opening_browser: Option<Receiver<Result<(), String>>>,
     /// optional test hook overriding system browser launch
@@ -116,7 +118,7 @@ impl LoginStage {
             policy,
             signing_in: None,
             worker: None,
-            creating: None,
+            pending_email: None,
             opening_browser: None,
             #[cfg(test)]
             browser_opener: None,
@@ -142,33 +144,28 @@ impl LoginStage {
             LoginEvent::Quit => return true,
             LoginEvent::LogIn if self.form.can_submit() => {
                 let account = self.form.account.text().to_string();
+                let initial_email = self.pending_email.take().and_then(|(acc, email)| {
+                    acc.eq_ignore_ascii_case(&account).then_some(email)
+                });
                 self.form.busy = true;
                 self.form.message = Some(Message::Info("@strConnecting".into()));
-                let worker = Worker::spawn_with_email_policy(self.server.clone(), account.clone(), self.form.take_password(), false, self.classic.clone(), self.policy.require_email);
+                let worker = Worker::spawn_with_email(
+                    self.server.clone(),
+                    account.clone(),
+                    self.form.take_password(),
+                    false,
+                    self.classic.clone(),
+                    self.policy.require_email,
+                    initial_email,
+                );
                 self.account.commands = Some(worker.commands.clone()); // The e-mail address request's answer
                 self.account.registered = false;
                 self.account.cancelled_email = false;
                 self.worker = Some(worker);
                 self.signing_in = Some(account);
             }
-            LoginEvent::CreateAccount if self.form.can_submit() && self.form.account.text().chars().count() < 2 => {
-                self.form.message = Some(Message::Error("@stratleasttwochars".into())); // checked here; nothing is sent
-            }
-            LoginEvent::CreateAccount if self.form.can_submit() => {
-                let (server, account, password, classic) = (self.server.clone(), self.form.account.text().to_string(), self.form.take_password(), self.classic.clone());
-                let (tx, rx) = mpsc::channel();
-                self.form.busy = true;
-                self.form.message = Some(Message::Info("@strConnecting".into()));
-                let spawned = std::thread::Builder::new().name("lobby account create".into()).spawn(move || {
-                    let _ = tx.send(create_account(&server, &account, password, classic));
-                });
-                match spawned {
-                    Ok(_) => self.creating = Some(rx),
-                    Err(e) => {
-                        self.form.busy = false;
-                        self.form.message = Some(Message::Error(format!("The account creation could not start: {e}")));
-                    }
-                }
+            LoginEvent::CreateAccount if !self.busy() => {
+                self.account.open_create_account(self.form.account.text(), &self.form.take_password());
             }
             LoginEvent::AccountSettings => self.account.open_menu(self.form.account.text()),
             LoginEvent::RegisterInBrowser => {
@@ -203,7 +200,7 @@ impl LoginStage {
         false
     }
 
-    /// The account creation or browser launch answer, once ready.
+    /// The browser launch answer, once ready.
     pub(super) fn poll(&mut self) {
         if let Some(rx) = &self.opening_browser {
             match rx.try_recv() {
@@ -222,18 +219,6 @@ impl LoginStage {
                 }
             }
         }
-        let Some(rx) = &self.creating else { return };
-        let answer = match rx.try_recv() {
-            Ok(a) => a,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("The account creation ended without an answer.".into()),
-        };
-        self.creating = None;
-        self.form.busy = false;
-        self.form.message = Some(match answer {
-            Ok(()) => Message::Info("Account created.".into()),
-            Err(e) => Message::Error(e),
-        });
     }
 
     /// True while a request is under way.
@@ -268,7 +253,8 @@ impl LoginStage {
     }
 
     /// Finish an account request and report whether sign-in started this frame.
-    /// A successful password change starts sign-in with the new password.
+    /// A successful password change starts sign-in with the new password; a successful account creation
+    /// returns to the sign-in screen prefilled with the created credentials.
     pub(super) fn account_poll(&mut self) -> bool {
         match self.account.poll() {
             Then::Stay => false,
@@ -278,6 +264,14 @@ impl LoginStage {
                 drop(password);
                 self.event(LoginEvent::LogIn);
                 true
+            }
+            Then::Created { account, password, email } => {
+                self.form.account.set_text(&account);
+                self.form.set_password(&password);
+                drop(password);
+                self.form.message = Some(Message::Info("Account created.".into()));
+                self.pending_email = Some((account, email));
+                false
             }
         }
     }
@@ -380,14 +374,63 @@ pub(super) fn take_worker(front: &mut Frontend) -> Option<Worker> {
     front.login.as_mut().and_then(|s| s.worker.take())
 }
 
-/// The BNCS account creation alone (module note): Ok when the server created the account.
-fn create_account(server: &str, account: &str, password: String, classic: ClassicAuth) -> Result<(), String> {
+/// Local validation run before connecting to the BNCS gateway or sending SID_CREATEACCOUNT2.
+pub(super) fn validate_create_account(account: &str, password: &str, email: &str) -> Result<(), String> {
+    let n = account.chars().count();
+    if n < 2 {
+        return Err("@stratleasttwochars".into());
+    }
+    if n > 15 {
+        return Err("@strnomorethantwenty".into());
+    }
+    if password.is_empty() {
+        return Err("Please enter a password.".into());
+    }
+    if email.is_empty() {
+        return Err("An e-mail address is required to create an account.".into());
+    }
+    if !d2r_ui::frontend::account::valid_email(email) {
+        return Err("Please enter a valid e-mail address (for example, name@example.com).".into());
+    }
+    Ok(())
+}
+
+/// BNCS account creation followed by logon and SID_SETEMAIL with the validated non-empty e-mail address.
+/// Validates locally first so zero network traffic or SID_CREATEACCOUNT2 packets are ever sent without
+/// a valid e-mail address.
+pub(super) fn create_account(server: &str, account: &str, password: String, email: &str, classic: ClassicAuth) -> Result<(), String> {
+    validate_create_account(account, &password, email)?;
     let run = || -> Result<(), (RealmError, bool)> {
         let mut config = Config::resolve(server).map_err(|e| (e, false))?;
         config.classic = classic;
         let mut bncs = BncsSession::connect(config).map_err(|e| (e, false))?;
         let nls = bncs.logon_type() != 0; // 0 selects SID_CREATEACCOUNT2, otherwise SID_AUTH_ACCOUNTCREATE.
-        bncs.create_account(account, &password).map(|_| ()).map_err(|e| (e, nls))
+        bncs.create_account(account, &password).map(|_| ()).map_err(|e| (e, nls))?;
+        // 1.14d BNCS SID_SETEMAIL (0x59) binds an address to the logged-on account only, so log on
+        // immediately on the same session and send the validated non-empty e-mail without prompting again.
+        match bncs.logon(account, &password) {
+            Ok(()) => {
+                let mut asked = bncs.take_email_request();
+                if !asked {
+                    let _ = bncs.pump(std::time::Duration::from_millis(50));
+                    asked = bncs.take_email_request();
+                }
+                if let Err(e) = bncs.set_email(email) {
+                    if asked {
+                        return Err((e, nls));
+                    }
+                } else {
+                    // Let servers such as PvPGN persist SID_SETEMAIL before closing. Gateways that do not
+                    // implement SID_SETEMAIL (such as local d2-gateway) may close the socket on 0x59, which
+                    // is harmless because the account is already created.
+                    let _ = bncs.pump(std::time::Duration::from_millis(200));
+                }
+            }
+            Err(e) => {
+                eprintln!("realm account: post-create logon skipped SID_SETEMAIL on this session ({e})");
+            }
+        }
+        Ok(())
     };
     run().map_err(|(e, nls)| create_text(&e, nls))
 }
@@ -559,7 +602,7 @@ pub(super) fn bare_login_with_policy(server: &str, policy: LoginPolicy) -> Login
         policy,
         signing_in: None,
         worker: None,
-        creating: None,
+        pending_email: None,
         opening_browser: None,
         browser_opener: None,
         save_dir: None,
@@ -643,17 +686,23 @@ mod tests {
     fn state_flow_failure_stays_success_closes() {
         use super::super::{Frontend, Screen};
         let mut f = Frontend { login: Some(bare_login("realm.test")), ..Frontend::default() };
-        // nothing typed: Log In and Create New Account start nothing
+        // nothing typed: Log In starts nothing; Create Account opens the Create Account form
         let st = f.login.as_mut().unwrap();
-        assert!(!st.event(LoginEvent::LogIn) && !st.event(LoginEvent::CreateAccount));
-        assert!(st.worker.is_none() && st.creating.is_none() && !st.busy());
+        assert!(!st.event(LoginEvent::LogIn));
+        assert!(st.worker.is_none() && !st.busy());
+        assert!(!st.event(LoginEvent::CreateAccount));
+        assert!(st.account.open && st.account.form.form == d2r_ui::frontend::account::Form::CreateAccount);
+        assert!(!st.busy());
+        st.account.open = false;
         assert!(st.event(LoginEvent::Quit));
-        // a one-character name is refused on the screen; no session starts
+        // a one-character name or missing email in Create Account is refused locally; no session starts
         st.form.account.set_text("a");
         st.form.set_password("pw");
         assert!(!st.event(LoginEvent::CreateAccount));
-        assert!(st.creating.is_none() && !st.busy());
-        assert_eq!(st.form.message, Some(Message::Error("@stratleasttwochars".into())));
+        assert!(st.account.open && st.account.form.submit().is_none());
+        assert!(!st.busy());
+        assert_eq!(st.account.form.message, Some(Message::Error("@stratleasttwochars".into())));
+        st.account.open = false;
         st.form.account.set_text("");
         st.form.clear_password();
         // a sign-in under way (as Log In leaves it)
@@ -893,5 +942,300 @@ mod tests {
         let st = front.login.as_ref().expect("stays on sign-in screen");
         assert!(!st.busy());
         assert_eq!(st.form.message, Some(Message::Info("Email registration cancelled.".into())));
+    }
+
+    #[test]
+    fn create_account_rejects_missing_or_invalid_email_without_connecting() {
+        use d2r_ui::frontend::account::{AccountEvent, Form, Request};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_bg = Arc::clone(&stop);
+        let bg = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if listener.accept().is_ok() {
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let mut st = bare_login(&addr);
+        st.form.account.set_text("newplayer");
+        st.form.set_password("secret12");
+        assert!(!st.event(LoginEvent::CreateAccount));
+        assert!(st.account.open && st.account.form.form == Form::CreateAccount);
+        assert_eq!(st.account.form.text(0), "newplayer");
+        assert_eq!(st.account.form.text(1), "secret12");
+        assert_eq!(st.account.form.text(2), "");
+
+        // Submitting with empty or invalid emails through the form emits zero events and zero connections.
+        for bad_email in ["", "notanemail", "@example.com", "user@domain", "user @example.com", "user@example .com"] {
+            st.account.form.set_text(2, bad_email);
+            assert_eq!(st.account.form.submit(), None, "form must block {bad_email:?}");
+            assert!(matches!(st.account.form.message, Some(Message::Error(_))));
+            assert!(!st.busy());
+
+            // Defense in depth: even a programmatic AccountEvent::Submit or direct create_account call
+            // refuses invalid emails before connecting.
+            st.account.event(
+                AccountEvent::Submit(Request::CreateAccount {
+                    account: "newplayer".into(),
+                    password: "secret12".into(),
+                    email: bad_email.into(),
+                }),
+                &addr,
+                &ClassicAuth::default(),
+            );
+            assert!(!st.busy(), "must not spawn network worker for {bad_email:?}");
+            assert!(matches!(st.account.form.message, Some(Message::Error(_))));
+            assert!(create_account(&addr, "newplayer", "secret12".into(), bad_email, ClassicAuth::default()).is_err());
+        }
+
+        std::thread::sleep(Duration::from_millis(40));
+        stop.store(true, Ordering::Relaxed);
+        let _ = bg.join();
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "must open zero BNCS connections when email is missing or invalid");
+    }
+
+    /// Minimal mock BNCS server for verifying CreateAccount -> Logon -> SetEmail packet order
+    /// for both PvPGN-style (prompts SID_SETEMAIL) and d2-gateway-style (closes on unsupported 0x59).
+    fn run_mock_bncs_server(
+        prompt_email_on_logon: bool,
+        close_on_set_email: bool,
+    ) -> (
+        String,
+        std::thread::JoinHandle<(Vec<u8>, Vec<String>)>,
+    ) {
+        use d2_bnet::bncs_client::BncsClient;
+        use d2_bnet::bncs_server as bs;
+        use d2_bnet::frame::{bncs_frame, split_bncs, PROTOCOL_BNCS};
+        use d2_bnet::wire::CBytes;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bncs");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut proto = [0u8; 1];
+            stream.read_exact(&mut proto).expect("protocol byte");
+            assert_eq!(proto[0], PROTOCOL_BNCS);
+
+            let mut packets = Vec::new();
+            let mut emails = Vec::new();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let send = |stream: &mut std::net::TcpStream, msg: bs::BncsServer| {
+                let body = msg.encode_body().unwrap();
+                let frame = bncs_frame(msg.id(), &body).unwrap();
+                stream.write_all(&frame).unwrap();
+            };
+
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                    Err(_) => break,
+                }
+                while let Some(frame) = split_bncs(&buf).unwrap() {
+                    let id = frame.id;
+                    let body = frame.body.to_vec();
+                    let size = frame.size;
+                    buf.drain(..size);
+                    packets.push(id);
+                    match BncsClient::decode(id, &body).unwrap() {
+                        BncsClient::AuthInfo(_) => {
+                            send(
+                                &mut stream,
+                                bs::AuthInfo {
+                                    logon_type: 0,
+                                    server_token: 0x1234_5678,
+                                    mpq_filename: "ver-IX86-1.mpq".into(),
+                                    value_string: CBytes(d2_bnet::hash::base64_encode(&[1, 2, 3, 4])),
+                                    ..Default::default()
+                                }
+                                .into(),
+                            );
+                        }
+                        BncsClient::AuthCheck(_) => {
+                            send(&mut stream, bs::AuthCheck { result: 0, info: String::new() }.into());
+                        }
+                        BncsClient::CreateAccount2(_) => {
+                            send(&mut stream, bs::CreateAccount2 { status: 0, suggestion: None }.into());
+                        }
+                        BncsClient::LogonResponse2(_) => {
+                            if prompt_email_on_logon {
+                                send(&mut stream, bs::SetEmail {}.into());
+                            }
+                            send(&mut stream, bs::LogonResponse2 { status: 0, info: None }.into());
+                        }
+                        BncsClient::SetEmail(e) => {
+                            emails.push(e.email);
+                            if close_on_set_email {
+                                return (packets, emails);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (packets, emails)
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn create_account_sends_create_logon_and_non_empty_set_email_in_order() {
+        use d2r_ui::frontend::account::Form;
+        use std::time::{Duration, Instant};
+
+        // PvPGN-style gateway: prompts SID_SETEMAIL on logon.
+        let (addr, server) = run_mock_bncs_server(true, false);
+        let mut st = bare_login(&addr);
+        st.form.account.set_text("newhero");
+        st.form.set_password("secret12");
+        st.event(LoginEvent::CreateAccount);
+        assert!(st.account.open && st.account.form.form == Form::CreateAccount);
+        st.account.form.set_text(2, "hero@example.com");
+        let ev = st.account.form.submit().expect("valid create-account event");
+        st.account.event(ev, &addr, &ClassicAuth::default());
+        assert!(st.busy());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.busy() {
+            assert!(Instant::now() < deadline, "account creation timed out");
+            st.account_poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(!st.account.open, "create account form closes on success");
+        assert_eq!(st.form.account.text(), "newhero");
+        assert_eq!(st.form.message, Some(Message::Info("Account created.".into())));
+
+        let (packets, emails) = server.join().expect("mock server thread");
+        assert_eq!(
+            packets,
+            vec![0x50, 0x51, 0x3D, 0x3A, 0x59],
+            "exact BNCS sequence: AuthInfo, AuthCheck, CreateAccount2, LogonResponse2, SetEmail",
+        );
+        assert_eq!(emails, vec!["hero@example.com".to_string()], "SID_SETEMAIL must carry the validated non-empty email");
+
+        // Local d2-gateway-style gateway: never prompts 0x59 and closes connection immediately on 0x59.
+        let (addr2, server2) = run_mock_bncs_server(false, true);
+        create_account(&addr2, "localhero", "secret12".into(), "local@example.com", ClassicAuth::default())
+            .expect("d2-gateway-style close on unsupported SID_SETEMAIL must not fail account creation");
+        let (packets2, emails2) = server2.join().expect("mock gateway server thread");
+        assert_eq!(packets2, vec![0x50, 0x51, 0x3D, 0x3A, 0x59]);
+        assert_eq!(emails2, vec!["local@example.com".to_string()]);
+    }
+
+    #[test]
+    fn email_request_auto_registers_initial_email_and_keeps_bind_email_fallback_for_older_accounts() {
+        use super::super::account::{email_request, EmailReply};
+        use super::super::Cmd;
+
+        // With initial_email (from Create Account): sends SID_SETEMAIL automatically and never emits EmailReply::Asked.
+        let (addr, server) = run_mock_bncs_server(true, false);
+        let config = Config::resolve(&addr).unwrap();
+        let mut bncs = BncsSession::connect(config).unwrap();
+        bncs.logon("newhero", "secret12").unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (reply_tx, reply_rx) = mpsc::channel::<Reply>();
+        email_request(&mut bncs, &cmd_rx, &reply_tx, true, Some("hero@example.com")).expect("auto email registration");
+        assert!(reply_rx.try_recv().is_err(), "must not prompt BindEmail a second time");
+        drop(bncs);
+        let (packets, emails) = server.join().unwrap();
+        assert_eq!(packets, vec![0x50, 0x51, 0x3A, 0x59]);
+        assert_eq!(emails, vec!["hero@example.com".to_string()]);
+
+        // Without initial_email (older account without bound email): fallback BindEmail prompt still opens.
+        let (addr2, server2) = run_mock_bncs_server(true, false);
+        let config2 = Config::resolve(&addr2).unwrap();
+        let mut bncs2 = BncsSession::connect(config2).unwrap();
+        bncs2.logon("oldhero", "secret12").unwrap();
+        let (cmd_tx2, cmd_rx2) = mpsc::channel::<Cmd>();
+        let (reply_tx2, reply_rx2) = mpsc::channel::<Reply>();
+        cmd_tx2.send(Cmd::Email(Some("legacy@example.com".into()))).unwrap();
+        let res = email_request(&mut bncs2, &cmd_rx2, &reply_tx2, true, None);
+        assert!(matches!(res, Err(RealmError::Closed)), "REGISTER ends sign-in cleanly");
+        assert!(matches!(reply_rx2.try_recv(), Ok(Reply::Email(EmailReply::Asked))));
+        assert!(matches!(reply_rx2.try_recv(), Ok(Reply::Email(EmailReply::Registered))));
+        drop(bncs2);
+        let (packets2, emails2) = server2.join().unwrap();
+        assert_eq!(packets2, vec![0x50, 0x51, 0x3A, 0x59]);
+        assert_eq!(emails2, vec!["legacy@example.com".to_string()]);
+    }
+
+    #[test]
+    #[ignore = "requires D2R_GATEWAY_EXE pointing to a local d2-gateway.exe binary"]
+    fn create_account_and_logon_regression_against_local_d2_gateway() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        let exe = std::env::var("D2R_GATEWAY_EXE").expect("set D2R_GATEWAY_EXE");
+        let free_port = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (bncs_port, mcp_port, store_port) = (free_port(), free_port(), free_port());
+        let db_dir = temp("d2-gateway-create");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("realm.redb");
+
+        let mut child = Command::new(&exe)
+            .args([
+                "--database",
+                db_path.to_str().unwrap(),
+                "--bind",
+                &format!("127.0.0.1:{bncs_port}"),
+                "--mcp-bind",
+                &format!("127.0.0.1:{mcp_port}"),
+                "--store-bind",
+                &format!("127.0.0.1:{store_port}"),
+                "--exit-on-input-end",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn d2-gateway");
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read gateway ready line");
+        assert!(line.starts_with("gateway listening "), "unexpected gateway banner: {line:?}");
+
+        let server = format!("127.0.0.1:{bncs_port}");
+        // Empty email fails locally without creating an account.
+        assert!(create_account(&server, "gwtestuser", "secret12".into(), "", ClassicAuth::default()).is_err());
+
+        // Valid email creates the account cleanly even though d2-gateway does not implement SID_SETEMAIL.
+        create_account(&server, "gwtestuser", "secret12".into(), "gw@example.com", ClassicAuth::default())
+            .expect("create account against local d2-gateway");
+
+        // Duplicate account is now refused, proving SID_CREATEACCOUNT2 persisted in redb.
+        assert!(create_account(&server, "gwtestuser", "secret12".into(), "gw@example.com", ClassicAuth::default()).is_err());
+
+        // Immediate fresh logon succeeds cleanly (proving ticket lease was released).
+        let config = Config::resolve(&server).unwrap();
+        let mut bncs = BncsSession::connect(config).unwrap();
+        bncs.logon("gwtestuser", "secret12").expect("logon after create against local d2-gateway");
+        assert!(!bncs.take_email_request(), "local d2-gateway never prompts SID_SETEMAIL");
+        drop(bncs);
+
+        drop(child.stdin.take());
+        let status = child.wait().expect("wait gateway");
+        assert!(status.success(), "gateway exit status: {status}");
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 }

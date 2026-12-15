@@ -25,15 +25,26 @@ impl Check<'_> {
     pub(super) fn account(&mut self) -> Result<(), String> {
         let Some((account, password)) = self.front.login.as_mut().and_then(|s| s.script.take()) else { return Err("account check: no piped account".into()) };
         let new_password = format!("{}N", password.chars().take(18).collect::<String>());
-        // 1. the account
+        // 1. the account (via mandatory-email Create Account form)
+        let address = format!("{}@realm.invalid", account.to_lowercase());
+        let (server, classic) = (self.server(), self.classic());
         {
             let s = stage(&mut self.front)?;
             s.form.account.set_text(&account);
             s.form.set_password(&password);
             s.event(LoginEvent::CreateAccount);
+            if s.account.form.submit().is_some() {
+                return Err("account check: create account allowed empty email".into());
+            }
+            s.account.form.set_text(2, &address);
+            let ev = s.account.form.submit().ok_or_else(|| "account check: create account did not submit with valid email".to_string())?;
+            s.account.event(ev, &server, &classic);
         }
         self.settle_login("create")?;
-        let m = stage(&mut self.front)?.form.message.clone();
+        let m = {
+            let s = stage(&mut self.front)?;
+            if s.account.open { s.account.form.message.clone() } else { s.form.message.clone() }
+        };
         self.log.push(format!("verdict: create account: {m:?}"));
         if m != Some(Message::Info("Account created.".into())) {
             return Err(format!("account check: the account was not created: {m:?}"));
@@ -41,7 +52,6 @@ impl Check<'_> {
         // 2. the menu, Get New Password and Change Email
         stage(&mut self.front)?.event(LoginEvent::AccountSettings);
         self.shot("account-menu.png")?;
-        let address = format!("{}@realm.invalid", account.to_lowercase());
         self.account_form(Form::GetNewPassword, &account, &[&address])?;
         self.shot("account-get-new-password.png")?;
         self.account_submit("get new password")?;
@@ -135,14 +145,16 @@ impl Check<'_> {
         self.friend_auth.1.clone()
     }
 
-    /// The sign-in screen's own short session (Create New Account) until it answers.
+    /// The sign-in screen's own short session (Create Account) until it answers.
     fn settle_login(&mut self, what: &str) -> Result<(), String> {
         let end = Instant::now() + Duration::from_secs(30);
         while stage(&mut self.front)?.busy() {
             if Instant::now() > end {
                 return Err(format!("account check: {what}: no answer in 30 s"));
             }
-            stage(&mut self.front)?.poll();
+            let st = stage(&mut self.front)?;
+            st.poll();
+            st.account_poll();
             std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())

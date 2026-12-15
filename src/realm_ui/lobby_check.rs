@@ -54,19 +54,36 @@ impl Check<'_> {
         self.log.push(format!("login: typed {account} and a masked password of {} characters", password.chars().count()));
         self.shot("login-typed.png")?;
         let message = |c: &mut Self| c.front.login.as_ref().and_then(|s| s.form.message.clone());
-        // the account creation (its own short session)
+        // the account creation (mandatory email form, then its own short BNCS session)
+        let email = format!("{}@realm.invalid", account.to_lowercase());
         let mut answers = Vec::new();
         for attempt in ["create", "create again"] {
-            login_stage(&mut self.front)?.event(LoginEvent::CreateAccount);
+            {
+                let s = login_stage(&mut self.front)?;
+                s.event(LoginEvent::CreateAccount);
+                s.account.form.set_text(2, &email);
+                let ev = s.account.form.submit().ok_or_else(|| format!("login: {attempt}: create account form did not submit"))?;
+                let (server, classic) = (self.friend_auth.0.clone(), self.friend_auth.1.clone());
+                s.account.event(ev, &server, &classic);
+            }
             let end = Instant::now() + Duration::from_secs(30);
             while login_stage(&mut self.front)?.busy() {
                 if Instant::now() > end {
                     return Err(format!("login: {attempt}: no answer in 30 s"));
                 }
-                login_stage(&mut self.front)?.poll();
+                login_stage(&mut self.front)?.account_poll();
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let m = message(self);
+            let m = {
+                let s = login_stage(&mut self.front)?;
+                if s.account.open {
+                    let err = s.account.form.message.clone();
+                    s.account.open = false;
+                    err
+                } else {
+                    s.form.message.clone()
+                }
+            };
             self.log.push(format!("login: {attempt}: {m:?}"));
             self.shot(&format!("login-{}.png", attempt.replace(' ', "-")))?;
             answers.push(m);

@@ -44,10 +44,23 @@ fn email_on() -> bool {
 }
 
 /// The address request (module note). Ok(()): the sign-in goes on; Err: it ends
-/// (REGISTER, a closed window or a lost connection). When `require_email` is true, an empty
-/// email (`Cmd::Email(None)`) is refused and never sent.
-pub(super) fn email_request(bncs: &mut BncsSession, rx: &Receiver<Cmd>, tx: &Sender<Reply>, require_email: bool) -> RealmResult<()> {
-    if !bncs.take_email_request() || (!require_email && !email_on()) {
+/// (REGISTER, a closed window or a lost connection). When `initial_email` is a valid address
+/// collected before account creation, it is sent immediately without prompting a second time.
+/// When `require_email` is true, an empty email (`Cmd::Email(None)`) is refused and never sent.
+pub(super) fn email_request(
+    bncs: &mut BncsSession,
+    rx: &Receiver<Cmd>,
+    tx: &Sender<Reply>,
+    require_email: bool,
+    initial_email: Option<&str>,
+) -> RealmResult<()> {
+    if !bncs.take_email_request() || (!require_email && initial_email.is_none() && !email_on()) {
+        return Ok(());
+    }
+    if let Some(address) = initial_email.filter(|e| d2r_ui::frontend::account::valid_email(e)) {
+        eprintln!("realm account: registering validated e-mail address from account creation (SID_SETEMAIL)");
+        bncs.set_email(address)?;
+        let _ = bncs.pump(Duration::from_millis(200));
         return Ok(());
     }
     eprintln!("realm account: the server asked for an e-mail address (SID_SETEMAIL)");
@@ -98,7 +111,7 @@ fn request(server: &str, classic: ClassicAuth, r: &Request) -> Result<Option<&'s
                 let _ = bncs.pump(Duration::from_millis(200)); // as SID_RESETPASSWORD above
                 Ok(None)
             }
-            Request::Register(_) | Request::Skip => Ok(None),
+            Request::CreateAccount { .. } | Request::Register(_) | Request::Skip => Ok(None),
         }
     };
     run().map_err(|e| match e {
@@ -108,12 +121,30 @@ fn request(server: &str, classic: ClassicAuth, r: &Request) -> Result<Option<&'s
 }
 
 /// What a finished request asks the sign-in screen to do.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum Then {
     /// nothing more
     Stay,
     /// sign in with this account and the new password (after Change Password)
     SignIn(String, String),
+    /// account created with a validated e-mail address: return to sign-in with credentials prefilled
+    Created { account: String, password: String, email: String },
+}
+
+impl std::fmt::Debug for Then {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Then::Stay => write!(f, "Stay"),
+            Then::SignIn(account, _) => write!(f, "SignIn({account:?}, masked)"),
+            Then::Created { account, email, .. } => write!(f, "Created {{ account: {account:?}, password: masked, email: {email:?} }}"),
+        }
+    }
+}
+
+enum PendingAction {
+    None,
+    SignIn(String, String),
+    Created { account: String, password: String, email: String },
 }
 
 /// The sign-in screen's account part (one per [`super::login::LoginStage`]).
@@ -122,8 +153,8 @@ pub(super) struct AccountStage {
     pub(super) open: bool,
     /// enforce e-mail registration on `Form::BindEmail` (never send an empty `SID_SETEMAIL`)
     pub(super) require_email: bool,
-    /// a request under way: its answer, and the account and new password of a password change
-    pending: Option<(Receiver<Result<Option<&'static str>, String>>, Option<(String, String)>)>,
+    /// a request under way: its answer and follow-up action
+    pending: Option<(Receiver<Result<Option<&'static str>, String>>, PendingAction)>,
     /// the worker's command channel while a sign-in runs (the address request's answer)
     pub(super) commands: Option<Sender<Cmd>>,
     /// REGISTER went out: the sign-in's end shows no error
@@ -172,6 +203,13 @@ impl AccountStage {
         self.open = true;
     }
 
+    /// Create Account from the sign-in screen, carrying over any typed account name and password.
+    pub(super) fn open_create_account(&mut self, account: &str, password: &str) {
+        self.form.open_create_account(account, password);
+        self.form.busy = false;
+        self.open = true;
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.open && self.form.busy
     }
@@ -207,10 +245,37 @@ impl AccountStage {
                 self.form.busy = !skip;
                 self.open = !skip;
             }
+            AccountEvent::Submit(Request::CreateAccount { account, password, email }) => {
+                // Validate locally before spawning a worker thread or opening any BNCS socket.
+                if let Err(msg) = super::login::validate_create_account(&account, &password, &email) {
+                    self.form.busy = false;
+                    self.form.message = Some(Message::Error(msg));
+                    return;
+                }
+                let action = PendingAction::Created {
+                    account: account.clone(),
+                    password: password.clone(),
+                    email: email.clone(),
+                };
+                let (tx, rx) = mpsc::channel();
+                let (server, classic) = (server.to_string(), classic.clone());
+                self.form.busy = true;
+                self.form.message = Some(Message::Info("@strConnecting".into()));
+                let spawned = std::thread::Builder::new().name("lobby account create".into()).spawn(move || {
+                    let _ = tx.send(super::login::create_account(&server, &account, password, &email, classic).map(|()| None));
+                });
+                match spawned {
+                    Ok(_) => self.pending = Some((rx, action)),
+                    Err(e) => {
+                        self.form.busy = false;
+                        self.form.message = Some(Message::Error(format!("The account creation could not start: {e}")));
+                    }
+                }
+            }
             AccountEvent::Submit(r) => {
-                let sign_in = match &r {
-                    Request::ChangePassword { account, new_password, .. } => Some((account.clone(), new_password.clone())),
-                    _ => None,
+                let action = match &r {
+                    Request::ChangePassword { account, new_password, .. } => PendingAction::SignIn(account.clone(), new_password.clone()),
+                    _ => PendingAction::None,
                 };
                 let (tx, rx) = mpsc::channel();
                 let (server, classic) = (server.to_string(), classic.clone());
@@ -220,7 +285,7 @@ impl AccountStage {
                     let _ = tx.send(request(&server, classic, &r));
                 });
                 match spawned {
-                    Ok(_) => self.pending = Some((rx, sign_in)),
+                    Ok(_) => self.pending = Some((rx, action)),
                     Err(e) => {
                         self.form.busy = false;
                         self.form.message = Some(Message::Error(format!("The request could not start: {e}")));
@@ -238,19 +303,23 @@ impl AccountStage {
             Err(mpsc::TryRecvError::Empty) => return Then::Stay,
             Err(mpsc::TryRecvError::Disconnected) => Err("The request ended without an answer.".into()),
         };
-        let (_, sign_in) = self.pending.take().expect("pending is set");
+        let (_, action) = self.pending.take().expect("pending is set");
         self.form.message = None;
         match answer {
             Ok(text) => {
                 if self.form.answer(text) == Some(AccountEvent::Close) {
                     self.open = false;
                 }
-                match sign_in {
-                    Some((account, password)) => {
+                match action {
+                    PendingAction::SignIn(account, password) => {
                         self.open = false;
                         Then::SignIn(account, password)
                     }
-                    None => Then::Stay,
+                    PendingAction::Created { account, password, email } => {
+                        self.open = false;
+                        Then::Created { account, password, email }
+                    }
+                    PendingAction::None => Then::Stay,
                 }
             }
             Err(e) => {
@@ -298,7 +367,7 @@ mod tests {
         // a finished password change: the form closes and the sign-in starts with the new password
         let (tx, rx) = mpsc::channel();
         s.form.busy = true;
-        s.pending = Some((rx, Some(("acc".into(), "new1".into()))));
+        s.pending = Some((rx, PendingAction::SignIn("acc".into(), "new1".into())));
         assert_eq!(s.poll(), Then::Stay);
         tx.send(Ok(None)).unwrap();
         assert_eq!(s.poll(), Then::SignIn("acc".into(), "new1".into()));
@@ -307,14 +376,14 @@ mod tests {
         s.open_menu("acc");
         s.form.open(Form::GetNewPassword, "acc");
         let (tx, rx) = mpsc::channel();
-        s.pending = Some((rx, None));
+        s.pending = Some((rx, PendingAction::None));
         tx.send(Ok(Some("@strAccountRecoverDone"))).unwrap();
         assert_eq!(s.poll(), Then::Stay);
         assert!(s.open);
         assert_eq!(s.form.popup_prompt(), Some("@strAccountRecoverDone"));
         // a failure stays on the form with its text
         let (tx, rx) = mpsc::channel();
-        s.pending = Some((rx, None));
+        s.pending = Some((rx, PendingAction::None));
         tx.send(Err("@strcantconnectserver".into())).unwrap();
         s.poll();
         assert_eq!(s.form.message, Some(Message::Error("@strcantconnectserver".into())));
