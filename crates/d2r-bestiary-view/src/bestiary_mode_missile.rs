@@ -37,12 +37,15 @@
 //!   and 3 plus a mode-5 FastLit atlas on layer 6), admitted by both the prepared and direct
 //!   particle packs with original `plane_lit` vertex normals/tangents.
 //!
-//! Still withheld:
-//! - the potion slingers slinger5 and 6 (pantherpotorange / pantherpotgreen). The Diablo II Data
-//!   File Guide (Missiles.txt, pCltHitFunc 3 and 28) describes the oil and gas children. Exact
-//!   gas disc placement and the HD flight path remain unresolved. The hero's throw uses
-//!   different gas hit logic (2) and cannot establish the monster's trajectory.
-//! "Gorebelly" (blunderbore2) has no monstats missile. The monster-fx3 list meant the Afflicted family.
+//! - the potion slingers slinger5 and 6 (`pantherpotorange` / `pantherpotgreen`, rig `slinger5`):
+//!   both rows use `pCltDoFunc = 1` (straight basic flight; any client-side HD lob arc remains
+//!   UNRESOLVED) with `TrackReleasePoint` `0.1 s` from `L_weapon_attach`. `pantherpotorange` runs
+//!   client hit 3 (`CltHitSubMissile1 = explodingarrowexp`, children 2 and 3 empty).
+//!   `pantherpotgreen` runs client hit 28 (`cHitPar1 = 1`, `CltHitSubMissile1 = rancidgascloud`),
+//!   spawning the 8 compass clouds from classic `MISSMODE_CreatePantherPotGreenSubmissiles`
+//!   (D2MOO `MissMode.cpp`, `nVelocity = Param1 << 7` with `75 / 100` velocity scaling; D2R parity
+//!   HYPOTHESIS; secondary `poisonpuff` sub-spawns not hosted).
+//! "Gorebelly" (blunderbore2) has no monstats missile.
 
 use d2r_render::map_actor::ActorSet;
 use d2r_render::map_avatar::MONSTATS2_TXT;
@@ -91,7 +94,7 @@ const A1: (&str, UnitMode) = ("A1", UnitMode::Attack1);
 const A2: (&str, UnitMode) = ("A2", UnitMode::Attack2);
 
 /// (monstats ids, mode, rig, label).
-const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 14] = [
+const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 15] = [
     (&["cr_archer1", "cr_archer2", "cr_archer3", "cr_archer4", "cr_archer5"], A1, "cr_archer1", "Corrupt archer arrow"),
     (&["sk_archer1", "sk_archer2", "sk_archer3", "sk_archer4", "sk_archer5", "sk_archer6", "sk_archer8", "sk_archer10", "sk_archer11"],
         A1, "sk_archer1", "Skeleton archer arrow"),
@@ -108,6 +111,7 @@ const FAMILIES: [(&[&str], (&str, UnitMode), &str, &str); 14] = [
     (&["fetishblow1", "fetishblow2", "fetishblow3", "fetishblow4", "fetishblow5", "fetishblow6", "fetishblow7", "fetishblow8"],
         A1, "fetishblow1", "Fetish blow dart"),
     (&["slinger1", "slinger2", "slinger3", "slinger4", "slinger7", "slinger8", "slinger9"], A1, "slinger1", "Slinger javelin"),
+    (&["slinger5", "slinger6"], A1, "slinger5", "Slinger potion"),
     (&["quillrat1", "quillrat2", "quillrat3", "quillrat4", "quillrat5", "quillrat6", "quillrat7", "quillrat8"],
         A2, "quillrat1", "Quill rat spike"),
     (&["bighead1", "bighead2", "bighead3", "bighead4", "bighead5", "bighead6", "bighead7", "bighead8", "bighead9", "bighead10"],

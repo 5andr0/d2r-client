@@ -619,9 +619,25 @@ impl MissileImpact {
     }
 
     pub(super) fn tick(&mut self, plan: &MissilePlan, program: &Program, elapsed: f64, view: &M4) -> Result<(), String> {
+        self.tick_drifting(plan, program, elapsed, view, 0.0)
+    }
+
+    pub(super) fn tick_drifting(&mut self, plan: &MissilePlan, program: &Program, elapsed: f64, view: &M4, speed: f32) -> Result<(), String> {
+        let dir = self.dir;
         self.live.tick(program, elapsed, self.at, view, |inst, age| {
-            inst.set_owner_pose(plan.offset, heading_quat(self.dir));
-            if age >= f64::from(plan.range_s()) && !inst.is_stopped() { inst.stop_effect(); }
+            let range = f64::from(plan.range_s());
+            let travel = if speed > 0.0 { age.min(range) as f32 * speed } else { 0.0 };
+            let offset = [
+                plan.offset[0] + dir[0] * travel,
+                plan.offset[1],
+                plan.offset[2] + dir[2] * travel,
+            ];
+            inst.set_owner_pose(offset, heading_quat(dir));
+            if speed > 0.0 {
+                let velocity = if age < range { [dir[0] * speed, 0.0, dir[2] * speed] } else { [0.0; 3] };
+                inst.set_owner_velocity(velocity);
+            }
+            if age >= range && !inst.is_stopped() { inst.stop_effect(); }
         })
     }
 }

@@ -12,7 +12,13 @@
 //! driver caches) the first unit frame waited 17.4 s while it compiled them beside the speculative
 //! Ghostly preparation. That preparation now starts after the unit's first drawn frame.
 use super::Loaded;
-use d2r_render::{map_standard::StandardPipeline, precise_stage::PreciseOwner};
+use d2r_render::{
+    map_actor::upload_textures,
+    map_actor_shadow::CasterShared,
+    map_shadows::DepthPolicy,
+    map_standard::StandardPipeline,
+    precise_stage::PreciseOwner,
+};
 use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Instant};
 
 /// The current load's cancel flag; a new load or a release raises the previous one.
@@ -39,12 +45,14 @@ pub(super) struct LoadGpu {
     pub queue: wgpu::Queue,
     /// The view has no variant body pipeline yet (it is made once per open Bestiary).
     pub variant: bool,
+    /// Shadow depth policy when the view has no cached shared caster pipelines for it yet.
+    pub caster_policy: Option<DepthPolicy>,
     pub cancel: Arc<AtomicBool>,
 }
 
 /// The preview projections are reversed infinite perspectives (near plane 0.01): this one gives
 /// the pipelines their depth compare; the frame refuses assets made for another convention.
-const PREVIEW_PROJECTION: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0.01, 0.];
+pub(super) const PREVIEW_PROJECTION: [f32; 16] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0.01, 0.];
 
 /// Prepare on the load thread; a failed step only leaves its work to the frame as before.
 pub(super) fn prepare(l: &mut Loaded, gpu: &LoadGpu, root: &Path, label: &str) -> Result<(), String> {
@@ -64,6 +72,19 @@ pub(super) fn prepare(l: &mut Loaded, gpu: &LoadGpu, root: &Path, label: &str) -
     };
     let set = l.set.clone();
     let outcome = (|| -> Result<(), String> {
+        let mut uploaded = None;
+        step("actor textures", &mut || {
+            let textures = set.textures.snapshot().map_err(|e| format!("{e:?}"))?;
+            let mut views = upload_textures(&gpu.device, &gpu.queue, textures.as_slice())
+                .map_err(|e| format!("{e:?}"))?;
+            if let Some(appearance) = &l.appearance {
+                views.extend(upload_textures(&gpu.device, &gpu.queue, &appearance.masks)
+                    .map_err(|e| format!("{e:?}"))?);
+            }
+            uploaded = Some(views);
+            Ok(true)
+        })?;
+        l.uploaded_views = uploaded;
         if let Some(programs) = l.zombie.clone() {
             step("Zombie surfaces", &mut || programs.prewarm(&gpu.owner, &set).map(|_| true).map_err(|e| format!("{e:?}")))?;
         }
@@ -82,6 +103,15 @@ pub(super) fn prepare(l: &mut Loaded, gpu: &LoadGpu, root: &Path, label: &str) -
                 programs.pipelines = Some(super::ActorHairPipelines { device: gpu.device.clone(), formats, shared: Arc::new(shared) });
                 Ok(true)
             })?;
+        }
+        if let (Some(policy), Some(programs)) = (gpu.caster_policy, l.caster_programs.as_ref()) {
+            let mut compiled: Option<Arc<CasterShared>> = None;
+            step("shadow caster pipelines", &mut || {
+                compiled = Some(Arc::new(CasterShared::new(&gpu.owner, root, programs, policy)
+                    .map_err(|e| format!("{e:?}"))?));
+                Ok(true)
+            })?;
+            l.caster_shared = compiled.map(|shared| (policy, shared));
         }
         if gpu.variant && let Some(appearance) = l.appearance.as_ref() {
             let mut compiled: Option<StandardPipeline> = None;

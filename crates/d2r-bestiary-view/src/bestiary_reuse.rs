@@ -240,10 +240,31 @@ struct Child {
     hard_kill: bool,
 }
 
-/// One contact child at its world place.
+/// One contact child at its world place, with optional outward drift direction and speed (HD units/s).
 pub(super) struct Spawn {
     pub child: usize,
     pub at: [f32; 3],
+    pub dir: Option<[f32; 3]>,
+    pub speed: f32,
+}
+
+impl Spawn {
+    fn stationary(child: usize, at: [f32; 3]) -> Self {
+        Self { child, at, dir: None, speed: 0.0 }
+    }
+}
+
+/// Classic 8-direction compass offsets of `MISSMODE_CreatePantherPotGreenSubmissiles`
+/// (D2MOO `MissMode.cpp`, MIT).
+const PANTHER_POT_GREEN_OFFSETS: [[i32; 2]; 8] = [
+    [0, 2], [2, 2], [2, 0], [2, -2], [0, -2], [-2, -2], [-2, 0], [-2, 2],
+];
+
+/// World speed (HD units/s) of a sub-missile launched with classic `nVelocity = param1 << 7`
+/// (`dwFlags = 0x1F`, `75 * nVelocity / 100`, D2MOO `Missiles.cpp`).
+fn cloud_drift_speed(param1: i32) -> f32 {
+    let v = (i64::from(param1) << 7) * 75 / 100;
+    16.0 * v as f32 / 65536.0 * HD_UNITS_PER_CELL as f32 * TICKS_PER_SECOND as f32
 }
 
 pub(in crate::bestiary_view) struct ReuseCast {
@@ -260,6 +281,8 @@ pub(in crate::bestiary_view) struct ReuseCast {
     withheld: Vec<String>,
     /// RandStart of the empty second binding for client hit 32.
     disc_rand_start: Option<i32>,
+    /// Child `Param1` for client hit 28 gas cloud outward velocity (`Param1 << 7`).
+    cloud_param1: Option<i32>,
     flash: Option<StaffFlash>,
     overlay: Option<CastOverlay>,
     start_sound: Option<String>,
@@ -516,6 +539,7 @@ impl ReuseCast {
         let (mut children, mut withheld) = (Vec::new(), Vec::new());
         let mut hit_names = wall_hit_missiles(source);
         let mut disc_rand_start = None;
+        let mut cloud_param1 = None;
         if selector == "VampireMissile" && impact_on() {
             // The common wall helper does not enumerate client hit 32. Only the centre has a drawable binding.
             let [centre, disc] = row.clt_hit_sub_missiles.as_slice() else {
@@ -532,6 +556,32 @@ impl ReuseCast {
             hit_names.push(centre.clone());
             withheld.push(disc.clone());
             omissions.push(format!("{disc}: empty {selector} VFX binding"));
+        } else if row.clt_hit_func == 3 && impact_on() {
+            // Oil / exploding potion hit (pCltHitFunc 3): spawns CltHitSubMissile1 at contact.
+            if let Some(first) = row.clt_hit_sub_missiles.first() && !hit_names.contains(first) {
+                hit_names.push(first.clone());
+            }
+            for extra in row.clt_hit_sub_missiles.iter().skip(1) {
+                withheld.push(extra.clone());
+                omissions.push(format!("contact child {extra} WITHHELD (client hit 3 secondary debris selection UNRESOLVED)"));
+            }
+            omissions.push("potion flight uses classic pCltDoFunc=1 straight movement; any client-side HD lob arc is UNRESOLVED".into());
+        } else if row.clt_hit_func == 28 && impact_on() {
+            // Monster gas potion hit (pCltHitFunc 28, e.g. pantherpotgreen -> rancidgascloud):
+            // 8-direction ring from classic MISSMODE_CreatePantherPotGreenSubmissiles (D2MOO MissMode.cpp).
+            let first = row.clt_hit_sub_missiles.first()
+                .ok_or_else(|| format!("{missile}: client hit 28 has no CltHitSubMissile1"))?;
+            let child_row = find(&missile_rows, "Missile", first)
+                .ok_or_else(|| format!("{missile}: missing missiles.txt row for {first}"))?;
+            let param1 = int(child_row, "Param1").filter(|&n| n > 0)
+                .ok_or_else(|| format!("{missile}: {first} has no positive Param1 for client hit 28 velocity"))?;
+            cloud_param1 = Some(param1);
+            if !hit_names.contains(first) {
+                hit_names.push(first.clone());
+            }
+            omissions.push(format!("client hit 28 ring (step {}, {first} Param1={param1}) uses classic MISSMODE_CreatePantherPotGreenSubmissiles (D2MOO MissMode.cpp); D2R parity HYPOTHESIS; secondary pCltDoFunc=4 puffs not hosted",
+                row.clt_hit_par[0].max(1)));
+            omissions.push("potion flight uses classic pCltDoFunc=1 straight movement; any client-side HD lob arc is UNRESOLVED".into());
         }
         for name in hit_names.into_iter().filter(|_| impact_on()) {
             match child_plan(read, &map, &missile_rows, &name, key, selector)? {
@@ -701,7 +751,7 @@ impl ReuseCast {
             Flash::None if vfx > 0 => return Err(format!("{monster}: original {clip} has unhosted SpawnVFX events")),
             Flash::None => None,
         };
-        let cast = Self { slot, name, mode: action, row, target_hd, flight, flight_hard_kill, children, withheld, disc_rand_start, flash, overlay,
+        let cast = Self { slot, name, mode: action, row, target_hd, flight, flight_hard_kill, children, withheld, disc_rand_start, cloud_param1, flash, overlay,
             start_sound, launch_s, release, model, duration, omissions };
         if cast.children.len() as u64 > CYCLE_IDS - FIRST_CHILD_ID {
             return Err(format!("{missile}: too many contact child programs"));
@@ -755,10 +805,22 @@ impl ReuseCast {
                     let size = HD_UNITS_PER_CELL as f32;
                     for [dx, dz] in hit_disc(i64::from(hit.client_hit_par[0].max(0))) {
                         let centre = |axis: usize, d: i64| origin[axis] + ((contact[axis] + d) as f32 + 0.5) * size;
-                        spawns.push(Spawn { child, at: [centre(0, dx), path.impact[1], centre(1, dz)] });
+                        spawns.push(Spawn::stationary(child, [centre(0, dx), path.impact[1], centre(1, dz)]));
                     }
                 }
-                Some(14) => spawns.push(Spawn { child: self.child(&first.name)?, at: path.impact }),
+                Some(3) | Some(14) => spawns.push(Spawn::stationary(self.child(&first.name)?, path.impact)),
+                Some(28) => {
+                    let param1 = self.cloud_param1.ok_or("missing client hit 28 child Param1")?;
+                    let child = self.child(&first.name)?;
+                    let step = hit.client_hit_par[0].max(1) as usize;
+                    let speed = cloud_drift_speed(param1);
+                    for index in (0..PANTHER_POT_GREEN_OFFSETS.len()).step_by(step) {
+                        let [dx, dz] = PANTHER_POT_GREEN_OFFSETS[index];
+                        let len = (dx as f32).hypot(dz as f32);
+                        let dir = [dx as f32 / len, 0.0, dz as f32 / len];
+                        spawns.push(Spawn { child, at: path.impact, dir: Some(dir), speed });
+                    }
+                }
                 Some(32) => {
                     let rand_start = self.disc_rand_start.ok_or("missing empty client hit 32 disc binding")?;
                     let child = self.child(&first.name)?;
@@ -766,7 +828,7 @@ impl ReuseCast {
                     let contact = cell_of(path.contact.pos_q16);
                     let size = HD_UNITS_PER_CELL as f32;
                     let centre = |axis: usize, origin: f32| origin + (contact[axis] as f32 + 0.5) * size;
-                    spawns.push(Spawn { child, at: [centre(0, path.impact[0] - x), path.impact[1], centre(1, path.impact[2] - z)] });
+                    spawns.push(Spawn::stationary(child, [centre(0, path.impact[0] - x), path.impact[1], centre(1, path.impact[2] - z)]));
 
                     // A preview-local stream per cast. An empty binding consumes its rolls without drawing a default.
                     let mut seed = d2r_render::map_units::D2Seed::for_unit(self.row.id as u64, cycle);
@@ -780,7 +842,7 @@ impl ReuseCast {
             }
         }
         if let Some(explosion) = hit.explosion.as_ref().filter(|explosion| !self.withheld.contains(&explosion.name)) {
-            spawns.push(Spawn { child: self.child(&explosion.name)?, at: path.impact });
+            spawns.push(Spawn::stationary(self.child(&explosion.name)?, path.impact));
         }
         Ok(spawns)
     }
