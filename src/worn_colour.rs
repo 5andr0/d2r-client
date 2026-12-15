@@ -62,6 +62,15 @@ pub fn unit_states(unit_states: &[((u8, u32), Vec<u8>)], player: u32) -> Vec<u32
     unit_states.iter().find(|((t, u), _)| *t == 0 && *u == player).map(|(_, s)| s.iter().copied().map(u32::from).collect()).unwrap_or_default()
 }
 
+/// Returns true when any active state carries a whole-unit body color shift
+/// (`freeze`/`cold`/`holywindcold`/`blue`, `poison`, `red`, `shadowwarrior`/`fade`,
+/// or Warlock sigil states `192..=194`) so unequipped players keep their body tint.
+pub fn carries_body_state_tint(states: &[u32]) -> bool {
+    states
+        .iter()
+        .any(|s| matches!(*s, 1 | 2 | 11 | 44 | 90 | 91 | 119 | 159 | 192 | 193 | 194))
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "world")]
@@ -118,6 +127,123 @@ mod tests {
         assert_eq!(wc.get(&8).unwrap()[0].1.unit_states, vec![2]);
         assert_eq!(wc.get(&9).unwrap()[0].1.unit_states, vec![11]);
         assert!(!wc.contains_key(&10));
+    }
+
+    #[test]
+    fn naked_player_retains_all_body_tint_states_including_warlock_sigils_and_red() {
+        let items = super::LiveItems::new(None);
+        for state in [1u32, 2, 11, 44, 90, 91, 119, 159, 192, 193, 194] {
+            assert!(super::carries_body_state_tint(&[state]), "state {state} must carry body tint");
+            let wc = super::worn_colours(&items, &|_| None, &|_| vec![state], [42]);
+            let rows = wc.get(&42).unwrap_or_else(|| panic!("missing naked tint row for state {state}"));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, "");
+            assert_eq!(rows[0].1.unit_states, vec![state]);
+        }
+        for non_tint in [0u32, 16, 139, 140, 175, 176] {
+            assert!(!super::carries_body_state_tint(&[non_tint]), "state {non_tint} must not trigger body tint");
+            let wc = super::worn_colours(&items, &|_| None, &|_| vec![non_tint], [42]);
+            assert!(!wc.contains_key(&42));
+        }
+    }
+
+    #[test]
+    fn weapon_swap_ethereal_socketed_and_broken_items_update_worn_colours() {
+        use crate::live_items::tests::{F, ME, bits, code, equip, owned, stored};
+        use d2_items::items::{
+            BodyLoc, CompleteHeader, ItemAction, ItemFlags, ItemMode, ItemQuality, QualityData,
+            QualityRow,
+        };
+
+        let mut items = super::LiveItems::new(None);
+        items.set_player(ME);
+
+        // Equip an ethereal unique sword in RightArm (4), normal socketed shield in LeftArm (5),
+        // and a set wand in SwitchRightArm (11).
+        let mut eth_sword = bits(F | ItemFlags::ETHEREAL, ItemMode::Equip, equip(BodyLoc::RightArm), code(b"7cr "));
+        eth_sword.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 85,
+            quality: ItemQuality::Unique,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        eth_sword.quality_data = Some(QualityData::Unique(QualityRow::Row(261)));
+        items.apply(&owned(ItemAction::Equip, 10, (0, ME), eth_sword));
+
+        let mut shield = bits(F | ItemFlags::SOCKETED, ItemMode::Equip, equip(BodyLoc::LeftArm), code(b"uit "));
+        shield.complete = Some(CompleteHeader {
+            sockets_filled: 1,
+            item_level: 85,
+            quality: ItemQuality::Normal,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        items.apply(&owned(ItemAction::Equip, 11, (0, ME), shield));
+
+        // Socket a Perfect Ruby (`gpr`) into shield (id 11).
+        let gem = bits(F, ItemMode::Socketed, stored(0, 0, None), code(b"gpr "));
+        items.apply(&owned(ItemAction::ItemInSocket, 12, (4, 11), gem));
+
+        let mut swap_wand = bits(F, ItemMode::Equip, equip(BodyLoc::SwitchRightArm), code(b"9bw "));
+        swap_wand.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 70,
+            quality: ItemQuality::Set,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        swap_wand.quality_data = Some(QualityData::Set(QualityRow::Row(105)));
+        items.apply(&owned(ItemAction::Equip, 13, (0, ME), swap_wand));
+
+        let wc = super::worn_colours(&items, &|_| None, &|_| vec![16], [ME]);
+        let active = wc.get(&ME).expect("equipped items");
+        assert_eq!(active.len(), 2, "inactive switch slot 11 must be excluded");
+        assert_eq!(active[0].0, "rarm");
+        assert_eq!(active[0].1.code, "7cr");
+        assert!(active[0].1.ethereal);
+        assert_eq!(active[0].1.quality, Some(7));
+        assert_eq!(active[0].1.quality_row, Some(261));
+        assert_eq!(active[0].1.unit_states, vec![16]);
+        assert_eq!(active[1].0, "larm");
+        assert_eq!(active[1].1.code, "uit");
+        assert!(!active[1].1.ethereal);
+        assert_eq!(active[1].1.first_socket.as_deref(), Some("gpr"));
+
+        // Perform weapon swap (`W`): move `7cr` to SwitchRightArm (11), `uit` to SwitchLeftArm (12),
+        // and `9bw` into active RightArm (4).
+        let moved_sword = bits(F | ItemFlags::ETHEREAL, ItemMode::Equip, equip(BodyLoc::SwitchRightArm), code(b"7cr "));
+        items.apply(&owned(ItemAction::WeaponSwitch, 10, (0, ME), moved_sword));
+        let moved_shield = bits(F | ItemFlags::SOCKETED, ItemMode::Equip, equip(BodyLoc::SwitchLeftArm), code(b"uit "));
+        items.apply(&owned(ItemAction::WeaponSwitch, 11, (0, ME), moved_shield));
+        let mut active_wand = bits(F, ItemMode::Equip, equip(BodyLoc::RightArm), code(b"9bw "));
+        active_wand.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 70,
+            quality: ItemQuality::Set,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        active_wand.quality_data = Some(QualityData::Set(QualityRow::Row(105)));
+        items.apply(&owned(ItemAction::WeaponSwitch, 13, (0, ME), active_wand));
+
+        let swapped = super::worn_colours(&items, &|_| None, &|_| vec![], [ME]);
+        let after = swapped.get(&ME).expect("swapped active set");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, "rarm");
+        assert_eq!(after[0].1.code, "9bw");
+        assert!(!after[0].1.ethereal);
+        assert_eq!(after[0].1.quality, Some(5));
+        assert_eq!(after[0].1.quality_row, Some(105));
+
+        // Broken (`ItemFlags::BROKEN`) equipped armor is suppressed from 3D colour inputs.
+        let broken_helm = bits(F | ItemFlags::BROKEN, ItemMode::Equip, equip(BodyLoc::Head), code(b"cap "));
+        items.apply(&owned(ItemAction::Equip, 14, (0, ME), broken_helm));
+        let with_broken = super::worn_colours(&items, &|_| None, &|_| vec![], [ME]);
+        assert!(
+            !with_broken.get(&ME).unwrap().iter().any(|(loc, _)| loc == "head"),
+            "broken helm must not contribute 3D colour inputs"
+        );
     }
 }
 
@@ -192,8 +318,8 @@ pub fn worn_colours(
         worn.sort_by(|a, b| a.0.cmp(&b.0));
         if !worn.is_empty() {
             out.insert(id, worn.into_iter().map(|(_, l, c)| (l.to_string(), c)).collect());
-        } else if unit_states.iter().any(|s| matches!(*s, 1 | 2 | 11 | 44 | 90 | 119 | 159)) {
-            // Carry player chill/freeze/poison/fade states even when naked so body tint still applies.
+        } else if carries_body_state_tint(&unit_states) {
+            // Carry player state tints even when naked so full-body tint still applies.
             out.insert(id, vec![(String::new(), WornColour { unit_states, ..Default::default() })]);
         }
     }
