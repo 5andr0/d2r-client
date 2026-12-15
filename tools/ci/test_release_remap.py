@@ -103,22 +103,25 @@ class ReleaseRemapTests(unittest.TestCase):
                         expected_first = "xwin" if cross else "build"
                         self.assertEqual(
                             [r["args"][0] for r in rows],
-                            ["fetch", expected_first, expected_first, "fetch", expected_first, "fetch", expected_first],
+                            ["fetch", expected_first, expected_first, "run", "fetch", expected_first, "fetch", expected_first],
                         )
                         expected_fetch = (
                             ["fetch", "--locked", "--target", TRIPLE, "--target", "x86_64-unknown-linux-gnu"]
                             if cross
                             else ["fetch", "--locked", "--target", TRIPLE]
                         )
-                        for i in (0, 3, 5):
+                        for i in (0, 4, 6):
                             self.assertEqual(rows[i]["args"], expected_fetch)
                             self.assertEqual(rows[i]["encoded"], overrides.get("CARGO_ENCODED_RUSTFLAGS"))
+                        self.assertEqual(rows[3]["ws"], "d2r-client")
+                        self.assertEqual(rows[3]["args"][:6], ["run", "--frozen", "--release", "-p", "d2r-test-saves", "--out"])
+                        self.assertEqual(rows[3]["rev"], None)
                         prefix = ["xwin", "build", "--frozen", "--release", "--xwin-arch", "x86_64", "--target", TRIPLE] if cross else [
                             "build", "--frozen", "--release", "--target", TRIPLE
                         ]
-                        for i, name in [(1, "d2r-client"), (2, "d2r-realm"), (4, "dxbc-shader-translator"), (6, "d2-gateway")]:
+                        for i, name in [(1, "d2r-client"), (2, "d2r-realm"), (5, "dxbc-shader-translator"), (7, "d2-gateway")]:
                             row, args = rows[i], rows[i]["args"]
-                            self.assertEqual(row["ws"], {4: "dxbc-shader-translator", 6: "d2-gateway"}.get(i, "d2r-client"))
+                            self.assertEqual(row["ws"], {5: "dxbc-shader-translator", 7: "d2-gateway"}.get(i, "d2r-client"))
                             self.assertEqual(row["linker"], "custom linker")
                             self.assertEqual(row["rev"], "fixture" if i == 2 else None)
                             self.assertEqual(args[:len(prefix)], prefix)

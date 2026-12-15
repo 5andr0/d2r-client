@@ -2516,7 +2516,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
     #[test]
     fn iron_wolf_inferno_aligns_with_sc_action_frame_and_stream_duration() {
         let monstats = b"Id\tCode\tMonSound\tUMonSound\nact3hire\tIW\tact3hire\tact3hire\n";
-        let monsounds = b"Id\tHitSound\tDeathSound\nact3hire\tironwolf_hit_1\tironwolf_death_1\n";
+        let monsounds = b"Id\tHitSound\tHitDelay\tDeathSound\tDeaDelay\nact3hire\tironwolf_hit_1\t0\tironwolf_death_1\t0\n";
         let skills = b"skill\t*Id\tanim\tsrvdofunc\tsrvmissilea\nInferno\t41\tSQ\t19\tinfernoflame1\n";
         let missiles = b"Missile\t*ID\tTravelSound\ninfernoflame1\t60\tsorceress_inferno\n";
         let tables = MonsterSoundTables::parse(monstats, monsounds, None, Some(skills), Some(missiles)).unwrap();

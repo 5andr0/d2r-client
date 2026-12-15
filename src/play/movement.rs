@@ -3903,6 +3903,53 @@ fn no_path_recovery_targets(
             && let Some(act) = planner_act(planner, corner)
         {
             out.push(act);
+        } else {
+            // When the 200-node reverse search cannot clear a finite fence in open terrain,
+            // run a bounded wider reverse search from the open goal back to the hero and take
+            // the farthest corner cell with a clear ray to the goal (plus fallback waypoints
+            // along the same detour in case walk_step clips a diagonal corner).
+            let reverse = d2r_game::path::find_path_masked(&grid, gc, fc, PLAYER_SIZE, move_mask, 1536);
+            if reverse.reached {
+                let mut corner = None;
+                let mut after_corner = Vec::new();
+                let mut cur = gc;
+                let mut past_ray = false;
+                for &point in &reverse.points {
+                    while cur != point {
+                        cur = [cur[0] + (point[0] - cur[0]).signum(), cur[1] + (point[1] - cur[1]).signum()];
+                        if cur == fc {
+                            break;
+                        }
+                        if !past_ray {
+                            if d2r_game::path::ray_trace(&grid, cur, gc, PLAYER_SIZE, move_mask).0 {
+                                corner = Some(cur);
+                            } else {
+                                past_ray = true;
+                            }
+                        }
+                        if past_ray {
+                            let (cdx, cdy) = (i64::from(cur[0] - fc[0]), i64::from(cur[1] - fc[1]));
+                            if cdx * cdx + cdy * cdy <= r2 {
+                                after_corner.push(cur);
+                            }
+                        }
+                    }
+                    if cur == fc {
+                        break;
+                    }
+                }
+                if let Some(c) = corner {
+                    let (cdx, cdy) = (i64::from(c[0] - fc[0]), i64::from(c[1] - fc[1]));
+                    if cdx * cdx + cdy * cdy <= r2 && let Some(act) = planner_act(planner, c) {
+                        out.push(act);
+                    }
+                }
+                for c in after_corner {
+                    if let Some(act) = planner_act(planner, c) && !out.contains(&act) {
+                        out.push(act);
+                    }
+                }
+            }
         }
     } else if let Some(leg) = planner.far_detour_leg(from, goal) {
         out.push(leg);

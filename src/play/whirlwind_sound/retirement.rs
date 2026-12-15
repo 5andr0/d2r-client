@@ -143,6 +143,7 @@ fn retry_after_voice_cap_refusal_keeps_the_admitted_owner() {
     let (start, stop) = receipts(2);
     let mut sound = WhirlwindSound::default();
     let mut audio = Audio::new(1);
+    audio.mixer.steal = false;
     sound.observe(start, 0, &mut audio);
     sound.observe_state(true, 2_900, &mut audio);
     assert_eq!(sound.voice, None, "the first voice still occupies the slot during its fade");

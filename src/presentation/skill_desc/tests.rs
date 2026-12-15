@@ -418,15 +418,19 @@ fn installed_conditional_affixes_dm78_zero_fire_golem_and_consume_resolve() {
     let b20 = bind_at(20);
     assert!(b20.iter().any(|l| l.contains("Spectral Hit")), "rank 20 shows lvl 15 affix: {b20:?}");
 
-    // Necromancer Skeleton Mastery (69): Magi missile damage line is hidden at rank 1 and shown at rank 2.
+    // Necromancer Skeleton Mastery (69): Magi missile damage line (StrSkill43) is hidden at rank 1 and shown at rank 2,
+    // while Magi life (StrSkill96) is shown from rank 1.
     let sm_at = |lvl: u16| -> Vec<String> {
         let mut ranks = BTreeMap::new();
         ranks.insert(69, DescRank { hard: Some(lvl as u8), effective: Some(lvl) });
         let inputs = SkillDescInputs { ranks, mastery: [Some(0); 4], level: Some(50) };
         table.lines(&inputs, 69, TipKind::Bar).unwrap().into_iter().map(|l| l.text).collect()
     };
-    assert!(!sm_at(1).iter().any(|l| l.contains("Magi:")));
-    assert!(sm_at(2).iter().any(|l| l.contains("Magi:")));
+    let magi_missile = table.text("StrSkill43").expect("StrSkill43");
+    let sm1 = sm_at(1);
+    let sm2 = sm_at(2);
+    assert!(!sm1.iter().any(|l| l == magi_missile), "rank 1 must hide {magi_missile:?}: {sm1:?}");
+    assert!(sm2.iter().any(|l| l == magi_missile), "rank 2 must show {magi_missile:?}: {sm2:?}");
 
     // Necromancer Fire Golem (94): descfunc 41 renders Fire Damage range.
     let mut fg_ranks = BTreeMap::new();

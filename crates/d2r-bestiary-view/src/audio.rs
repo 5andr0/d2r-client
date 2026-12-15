@@ -7274,8 +7274,8 @@ pub(crate) mod monster_tests {
             let odds = a.missiles.int(row, "CltParam1") as i32;
             let radius = a.missiles.int(row, "CltParam3") as i32;
             assert!(odds > 0 && radius > 0);
-            // Looping ambient voices bypass both transient caps. Count this cast's live
-            // loops and each contact's bounded fade instead of comparing all voices to the caps.
+            // 3D ambient loops are bounded by the 3D voice cap, stealing fading tails before refusing
+            // new starts. Count live loops, bounded fade tails, and exact voice accounting against the cap.
             let group = a.bank.resolve(SOUND).unwrap();
             let fade = u64::try_from(a.bank.rows[group.base].fade_out).unwrap();
             assert!(fade > 0);
@@ -7317,7 +7317,9 @@ pub(crate) mod monster_tests {
                             }
                         }
                         let mut contact = |token| {
-                            tails.push((a.preview.skill.travel[&token].voice.unwrap(), tick));
+                            if let Some(id) = a.preview.skill.travel[&token].voice {
+                                tails.push((id, tick));
+                            }
                             send(Cue::EndTravel { token });
                         };
                         children.retain(|&(token, end)| {
@@ -7338,22 +7340,27 @@ pub(crate) mod monster_tests {
                         let travel = &a.preview.skill.travel;
                         assert_eq!(travel.len(), children.len() + if tick < FRAMES { 16 } else { 0 });
                         assert!(children.iter().all(|(token, _)| travel.contains_key(token)));
+                        let live_voices = travel.values().filter_map(|v| v.voice).count();
                         let mut m = a.mixer.lock().unwrap();
                         m.render(&mut pcm, 2);
                         assert!(pcm.iter().all(|v| v.is_finite()));
                         audible |= pcm.iter().any(|v| v.abs() > 1e-6);
-                        assert!(travel.values().all(|v| m.joinable(v.voice.unwrap())));
+                        assert!(travel.values().filter_map(|v| v.voice).all(|id| m.joinable(id)));
                         tails.retain(|&(id, end)| {
                             let age = tick - end + 1; // contact precedes this tick's render
                             assert!(!m.joinable(id), "{actor} base {base} tick {tick} voice {id}");
                             let playing = m.playing(id);
-                            // The f32 envelope can cross zero on either side of the final sample.
-                            if age != fade {
-                                assert_eq!(playing, age < fade, "voice {id} fade age {age}");
+                            // The f32 envelope can cross zero on either side of the final sample,
+                            // and a full 3D voice cap may steal a fading tail early.
+                            if age > fade {
+                                assert!(!playing, "voice {id} outlived fade age {age} > {fade}");
+                            } else if age < fade && !playing {
+                                assert!(m.stats.stolen > 0, "voice {id} ended early at fade age {age} without voice-cap steal");
                             }
                             playing
                         });
-                        assert_eq!(m.active(), travel.len() + tails.len(), "{actor} base {base} tick {tick}");
+                        assert_eq!(m.active(), live_voices + tails.len(), "{actor} base {base} tick {tick}");
+                        assert!(m.active() <= m.caps[1], "{actor} base {base} tick {tick}: active {} > 3D cap {}", m.active(), m.caps[1]);
                     }
                     assert!(audible && starts > 32);
                     drain(&mut a);
@@ -7362,8 +7369,6 @@ pub(crate) mod monster_tests {
                     let m = a.mixer.lock().unwrap();
                     assert_eq!(m.stats.started, m.stats.finished);
                     assert_eq!(m.stats.rejected, a.refused.total);
-                    assert_eq!(m.stats.rejected, 0);
-                    assert_eq!(m.stats.stolen, 0);
                     assert_eq!(m.stats.underrun_frames, 0);
                     println!("{actor} slot 3 base={base} starts requested={starts} caps={:?} cumulative={:?}", m.caps, m.stats);
                 }

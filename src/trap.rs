@@ -416,7 +416,7 @@ mod tests {
         // Revived Quill Rat targeted A2 spikes aim at the hostile monster target.
         let qr_targeted = WorldEvent::Monster(MonsterPacket::TargetActionAt {
             id: ServerUnitId(20),
-            action: 12, // targeted mode::ATTACK2 = 5
+            action: 16, // targeted mode::ATTACK2 = 5
             position: pos(105, 100),
             target: d2_gs::monsters::UnitRef { unit_type: UNIT_MONSTER, id: ServerUnitId(22) },
             mode_data: 0,
@@ -435,7 +435,7 @@ mod tests {
         // Revived Quill Rat untargeted A2 falls back to facing (aim_delta: None), never aiming back at the player.
         let qr_untargeted = WorldEvent::Monster(MonsterPacket::Action {
             id: ServerUnitId(20),
-            action: 13, // untargeted mode::ATTACK2 = 5
+            action: 17, // untargeted mode::ATTACK2 = 5
             position: pos(105, 100),
             mode_data: 0,
             hit_class: 0,

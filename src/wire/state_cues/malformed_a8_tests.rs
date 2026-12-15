@@ -106,10 +106,9 @@ fn wire_malformed_a8_rejects_all_unqualified_state_and_cues() {
 #[test]
 fn wire_malformed_a8_retains_exact_typed_recipients_refresh_reenable_and_stream_cursor() {
     let mut world = world();
-    // move own-aura cue (D2R_CLIENT_AURA_CUE_OWN): the hero's aura cue plays while Meditation (skill 120) is
-    // its selected aura, as for a Paladin that turns it on.
+    // Own-aura cue plays once per unbroken selection of the hero's aura (Meditation, skill 120),
+    // and replays cleanly after leaving and re-enabling the aura.
     world.hud.right_skill = Some(120);
-    let facts = Facts { world: &world, now_ms: 0 };
     let rows = rows();
     let mut cues = StateCues::default();
     let invalid = a8(HERO, MEDITATION, &[0; 9]);
@@ -120,11 +119,18 @@ fn wire_malformed_a8_retains_exact_typed_recipients_refresh_reenable_and_stream_
     assert!(decode_world_typed(&stream[..16]).unwrap().is_none());
     let mut offset = 0;
     for (step, want) in [invalid.as_slice(), &valid, &valid, &other, &off, &valid].iter().enumerate() {
+        if step == 4 {
+            world.hud.right_skill = None;
+        } else if step == 5 {
+            world.hud.right_skill = Some(120);
+        }
+        let facts = Facts { world: &world, now_ms: 0 };
         let (WorldEvent::UnitState(frame), len) = decode_world_typed(&stream[offset..]).unwrap().unwrap() else { panic!("expected a framed state") };
         assert_eq!((&frame[..], len), (*want, want.len()));
         assert_eq!(cues.on_frame(&frame, &facts, |id| id == OTHER, Some(&rows), true), !matches!(step, 0 | 2));
         offset += len;
     }
+    let facts = Facts { world: &world, now_ms: 0 };
     assert_eq!(offset, stream.len());
     assert_eq!(cues.unreadable, 1);
     assert_eq!(cues.units[&(0, HERO)].iter().copied().collect::<Vec<_>>(), [MEDITATION]);

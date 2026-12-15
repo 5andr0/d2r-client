@@ -93,7 +93,7 @@ fn portal_tables_read_warps_levels_objects_and_names() {
 #[test]
 fn portal_warps_track_pick_and_press_type_5() {
     let mut b = PortalBinding::new(tables());
-    b.on_event(&WorldEvent::UnloadComplete, Some(2));
+    b.on_event(&WorldEvent::ActLoaded { act: 0, area: 2, seed: 0 }, Some(2));
     assert!(b.on_frame(&warp_frame(0x44, 0, 5000, 5100)));
     assert!(b.on_frame(&warp_frame(0x45, 9, 5010, 5100)), "tracked, but NoInteract");
     let picks = b.pickables();
@@ -199,7 +199,7 @@ fn portal_town_portal_mode_1_plays_the_open_sound_once() {
 #[test]
 fn portal_click_areas_and_labels_anchor_on_the_unit() {
     let mut b = PortalBinding::new(tables());
-    b.on_event(&WorldEvent::UnloadComplete, Some(2));
+    b.on_event(&WorldEvent::ActLoaded { act: 0, area: 2, seed: 0 }, Some(2));
     b.on_frame(&warp_frame(0x44, 0, 5000, 5100));
     let f = b.frame();
     let key = f.regions[0].key;
@@ -502,7 +502,7 @@ fn portal_label_offset_and_lit_hover() {
     assert_eq!(t.warps[&6].lit_tiles, None);
     assert_eq!(WARP_LABEL_HD_OFFSET, [23.0, -10.5]);
     let mut b = PortalBinding::new(tables());
-    b.on_event(&WorldEvent::UnloadComplete, Some(2));
+    b.on_event(&WorldEvent::ActLoaded { act: 0, area: 2, seed: 0 }, Some(2));
     b.on_frame(&warp_frame(0x44, 0, 5000, 5100));
     b.label_offset = [0.0; 2];
     let classic = b.frame().regions[0].label.clone().unwrap().0;

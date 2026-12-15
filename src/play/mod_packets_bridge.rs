@@ -1453,7 +1453,7 @@ mod tests {
         );
 
         // Loopback Session check verifying exact C2S 0xE8 wire bytes written by Session::send_difficulty_scaling.
-        let profile = Profile::new(95032, ALL_CAPABILITIES & !d2_gs::d2r::CAP_MOD_PROTOCOL);
+        let profile = Profile::new(95032, ALL_CAPABILITIES);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {

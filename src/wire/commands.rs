@@ -627,22 +627,26 @@ mod tests {
         assert_eq!((placed.state, placed.item), (SlotState::Placed, Some(42)));
         assert_eq!(placed.cues.last().map(|c| c.1), Some(SlotCue::ItemIn { item: 42 }));
 
-        // A new cursor arrives after placement. Neither attempt may publish Waiting
-        // or Select, submit the replacement, or consume the interaction.
+        // A new cursor arrives after placement. Custody sync clears the stale placement on Accept;
+        // neither attempt may publish Waiting or Select, submit the replacement, or consume the interaction.
         world.items.remove(42);
         cursor(&mut world, 43, b"axe ", FLAGS, ItemQuality::Normal);
         assert!(world.items.get(42).is_none());
+        let mut expected_rev = revision + 1;
         for _ in 0..2 {
-            assert_eq!(
-                wire.command(&WireCommand::SlotAccept, &world),
-                Err(Refusal::BadArgument("the submitted item is not the cursor item"))
-            );
-            assert_eq!(wire.item_slot.view, placed);
-            assert_eq!(wire.revision(), revision);
+            assert_eq!(wire.command(&WireCommand::SlotAccept, &world), Err(Refusal::Local));
+            assert_eq!((wire.item_slot.view.state, wire.item_slot.view.item), (SlotState::Empty, None));
+            assert_eq!(wire.item_slot.view.cues, placed.cues);
+            assert_eq!(wire.revision(), expected_rev);
             assert_eq!(world.items.cursor().map(|item| item.id), Some(43));
             assert!(wire.take_outgoing().is_empty());
             assert_eq!(wire.item_slot.take_npc_close(), None);
+            expected_rev = wire.revision();
         }
+        assert_eq!(
+            wire.command(&WireCommand::ItemService { npc: 0x22, item: 42 }, &world),
+            Err(Refusal::BadArgument("the submitted item is not the cursor item"))
+        );
 
         assert_eq!(wire.command(&WireCommand::SlotCancel, &world), Err(Refusal::Local));
         assert_eq!(wire.item_slot.view.state, SlotState::Closed);
