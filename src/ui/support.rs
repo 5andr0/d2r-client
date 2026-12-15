@@ -42,8 +42,9 @@ pub const OPTION_IDS: &[&str] = &[
     // Video page
     "video.window_mode", "vram", "video.dlss_sr", "video.dlss_nr", "video.dlss5_stabilization", "video.vsync",
     "video.framerate_cap", "video.anti_aliasing", "video.ambient_occlusion", "video.perspective",
-    "video.character_detail", "video.environment_detail", "video.texture_quality", "video.transparency_quality",
-    "video.vfx_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd",
+    "video.character_detail", "video.environment_detail", "video.texture_quality", "video.texture_anisotropy",
+    "video.transparency_quality", "video.vfx_quality", "video.vfx_lighting_quality", "video.shadow_quality",
+    "video.sharpening", "video.gamma_hd",
     // Gameplay page
     "gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade",
     "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open", "gameplay.camera_shake",
@@ -68,14 +69,14 @@ pub const OPTION_IDS: &[&str] = &[
 /// host links (d2r-render, d2r-quality, d2r-assets): the same variables the viewer exports.
 pub const START_EXPORTS: &[&str] = &[
     "video.anti_aliasing", "video.ambient_occlusion", "video.perspective", "video.character_detail",
-    "video.environment_detail", "video.texture_quality", "video.transparency_quality", "video.vfx_quality",
-    "video.shadow_quality", "video.sharpening", "video.gamma_hd",
+    "video.environment_detail", "video.texture_quality", "video.texture_anisotropy", "video.transparency_quality",
+    "video.vfx_quality", "video.vfx_lighting_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd",
 ];
 
 /// The rows the world host applies while the client runs ([`super::live`]; d2r-render, feature `world`).
 pub const WORLD_LIVE: &[&str] = &[
-    "video.shadow_quality", "video.sharpening", "video.gamma_hd", "video.framerate_cap", "vram", "gameplay.color_blind_mode",
-    "gameplay.color_blind_strength", "gameplay.camera_shake",
+    "video.vfx_lighting_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd", "video.framerate_cap", "vram",
+    "gameplay.color_blind_mode", "gameplay.color_blind_strength", "gameplay.camera_shake",
 ];
 
 /// A live row (module [`super::live`]): applies, unless that module or the world host build is off.

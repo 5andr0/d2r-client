@@ -43,9 +43,9 @@ pub fn settings_folder() {
 
 /// The Video exports the client takes from the store (variable names; [`super::support::START_EXPORTS`]).
 pub const EXPORTED: &[&str] = &[
-    "D2R_ANTIALIASING", "D2R_AMBIENT_OCCLUSION", "D2R_PERSPECTIVE", "D2R_TEXTURE_QUALITY", "D2R_CHARACTER_DETAIL",
-    "D2R_ENVIRONMENT_DETAIL", "D2R_TRANSPARENCY_QUALITY", "D2R_VFX_QUALITY", "D2R_SHADOW_QUALITY", "D2R_SHARPENING",
-    "D2R_GAMMA_HD",
+    "D2R_ANTIALIASING", "D2R_AMBIENT_OCCLUSION", "D2R_PERSPECTIVE", "D2R_TEXTURE_QUALITY", "D2R_TEXTURE_ANISOTROPY",
+    "D2R_CHARACTER_DETAIL", "D2R_ENVIRONMENT_DETAIL", "D2R_TRANSPARENCY_QUALITY", "D2R_VFX_QUALITY",
+    "D2R_VFX_LIGHTING_QUALITY", "D2R_SHADOW_QUALITY", "D2R_SHARPENING", "D2R_GAMMA_HD",
 ];
 
 /// The exports of `s` the client sets, in the store's order (a variable the run already has is left out).

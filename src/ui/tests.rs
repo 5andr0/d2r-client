@@ -1785,6 +1785,78 @@ fn vram_value_and_skill_option_rows_are_listed_in_client() {
     assert!(names.contains(&"Row CenterWhenCleared"), "CenterWhenCleared missing: {names:?}");
 }
 
+#[test]
+fn anisotropic_filtering_and_vfx_lighting_rows_match_installed_layout_and_client_support() {
+    use d2r_ui::assets::{Assets, Files, GameReader};
+    use d2r_ui::options::{store::video::ids, SETTINGS};
+    use d2r_ui::overlay::{Overlay, Screen};
+
+    assert_eq!(support::option(ids::TEXTURE_ANISOTROPY), Support::NextStart);
+    assert_eq!(
+        support::option(ids::VFX_LIGHTING_QUALITY),
+        if cfg!(feature = "world") { Support::Applies } else { Support::NotYet("this build has no world host (feature world)") }
+    );
+
+    let doc = r#"{"format":"d2rvs-options","version":2,"options":{"video.texture_anisotropy":"4x","video.vfx_lighting_quality":"medium"}}"#;
+    let s = store_with(doc);
+    let exported = boot::exports_of(&s, |_| false);
+    assert!(exported.contains(&("D2R_TEXTURE_ANISOTROPY", "2".to_string())), "{exported:?}");
+    assert!(exported.contains(&("D2R_VFX_LIGHTING_QUALITY", "medium".to_string())), "{exported:?}");
+    let kept = boot::exports_of(&s, |k| k == "D2R_TEXTURE_ANISOTROPY");
+    assert!(kept.iter().all(|(k, _)| *k != "D2R_TEXTURE_ANISOTROPY"));
+
+    let reader = GameReader::new().expect("the installed game files");
+    let text = String::from_utf8_lossy(
+        &reader.read("data/global/ui/layouts/videooptionspanelhd.json").expect("installed video layout"),
+    )
+    .to_string();
+    let game = d2r_ui::jsonc::parse(&text).expect("installed video layout parses");
+    let own = d2r_ui::jsonc::parse(LAYOUTS[1]).expect("own video layout parses");
+    let norm_states = |v: &serde_json::Value| -> Vec<String> {
+        v["fields"]["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().trim_start_matches('@').to_string())
+            .collect()
+    };
+
+    for (widget, id) in [
+        ("TextureAnisotropy", ids::TEXTURE_ANISOTROPY),
+        ("VfxLightingQuality", ids::VFX_LIGHTING_QUALITY),
+    ] {
+        let g = d2r_ui::jsonc::find(&game, widget).expect("installed widget");
+        let o = d2r_ui::jsonc::find(&own, widget).expect("own widget");
+        assert_eq!(g["type"], "CarouselWidget");
+        assert_eq!(o["type"], g["type"]);
+        assert_eq!(o["fields"]["optionId"], id);
+        assert_eq!(norm_states(o), norm_states(g), "{widget} states must match installed layout");
+    }
+
+    let assets = Assets::load(Box::new(reader)).expect("installed UI assets");
+    let video = assets.layout(d2r_ui::options::VIDEO);
+    let aniso_text = d2r_ui::jsonc::find(&video, "TextureAnisotropyText").expect("anisotropy label");
+    assert_eq!(assets.text(aniso_text["fields"]["text"].as_str().unwrap()), "Anisotropic Filtering");
+    let vfx_light_text = d2r_ui::jsonc::find(&video, "VfxLightingQualityText").expect("vfx lighting label");
+    assert_eq!(assets.text(vfx_light_text["fields"]["text"].as_str().unwrap()), "VFX Lighting Quality");
+
+    let mut overlay = Overlay::from_assets(assets, None).expect("overlay");
+    menu::configure_realm(&mut overlay);
+    overlay.options.show_panel(SETTINGS);
+    overlay.open(Screen::Options);
+    overlay.options.tab = 1;
+    let input = d2r_ui::ui::Input { dt: 1. / 60., cursor: [-1., -1.], ..Default::default() };
+    overlay.frame(&input, 1920, 1080);
+    let aniso_row = overlay.options.listed.iter().find(|(n, _)| n == "Row TextureAnisotropy").expect("Row TextureAnisotropy listed");
+    assert_eq!(aniso_row.1.as_deref(), Some("applies at the next start of the client"));
+    let vfx_light_row = overlay.options.listed.iter().find(|(n, _)| n == "Row VfxLightingQuality").expect("Row VfxLightingQuality listed");
+    if cfg!(feature = "world") {
+        assert_eq!(vfx_light_row.1.as_deref(), None);
+    } else {
+        assert!(vfx_light_row.1.as_deref().is_some_and(|n| n.contains("no world host")));
+    }
+}
+
 mod hud_stamina;
 mod hud_ui;
 

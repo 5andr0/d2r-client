@@ -74,9 +74,9 @@ pub struct Live {
     vram_logged: Option<u32>,
 }
 
-/// Store rows ([`Live::store_rows`]): Shadow Quality, Sharpening, Brightness, Color Blind Mode, Color Blind
-/// Strength, Framerate Cap, Camera Shake.
-const ROWS: usize = 7;
+/// Store rows ([`Live::store_rows`]): Shadow Quality, VFX Lighting Quality, Sharpening, Brightness, Color Blind Mode,
+/// Color Blind Strength, Framerate Cap, Camera Shake.
+const ROWS: usize = 8;
 
 /// One store row: its store value, its owner's value, the owner's setter, and the store write for an owner change.
 #[cfg(feature = "world")]
@@ -91,7 +91,7 @@ struct Row {
 
 #[cfg(feature = "world")]
 fn rows() -> [Row; ROWS] {
-    use d2r_render::{camera::shake, display_calibration as cal, framecap, map_display, map_shadows};
+    use d2r_render::{camera::shake, display_calibration as cal, framecap, map_display, map_lights, map_shadows};
     use store::{gameplay, video};
     [
         Row {
@@ -109,6 +109,18 @@ fn rows() -> [Row; ROWS] {
                     eprintln!("d2r-client options: Shadow Quality {l} refused: {e}");
                 }
             },
+        },
+        Row {
+            label: "VFX Lighting Quality",
+            env: "D2R_VFX_LIGHTING_QUALITY",
+            read: |s| s.get(video::ids::VFX_LIGHTING_QUALITY).as_str().and_then(video::vfx_lighting_level).unwrap_or(3) as i64,
+            write: |s, l| {
+                if let Some(w) = video::vfx_lighting_word(l as u8) {
+                    s.set(video::ids::VFX_LIGHTING_QUALITY, w.into());
+                }
+            },
+            live: || map_lights::vfx_lighting_quality_level() as i64,
+            set: |l| map_lights::set_vfx_lighting_quality_level(l.clamp(0, 3) as u8),
         },
         Row {
             label: "Sharpening",
