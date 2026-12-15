@@ -971,7 +971,7 @@ mod tests {
     use std::collections::HashSet;
 
     use d2r_assets::monster_catalog::{self as cat, EntityFolder, MonsterCatalog, MonsterFiles};
-    use d2_gs::monsters::{decode, MonsterPacket, OP_ACTION, OP_ASSIGN, OP_REMOVE_UNIT, OP_STOP, OP_UNIT_LIFE, UNIT_MONSTER};
+    use d2_gs::monsters::{decode, Life128, MonsterPacket, OP_ACTION, OP_ASSIGN, OP_REMOVE_UNIT, OP_STOP, OP_UNIT_LIFE, UNIT_MONSTER};
 
     struct Fake(HashMap<&'static str, Vec<u8>>, HashSet<String>);
     impl MonsterFiles for Fake {
@@ -1566,9 +1566,9 @@ mod tests {
             let mut files = HashMap::new();
             files.insert(cat::MONSTATS, monstats.as_bytes().to_vec());
             files.insert(cat::MONSTATS2, monstats2.as_bytes().to_vec());
-            files.insert(cat::STRINGS, strings.to_vec());
+            files.insert(cat::STRING_FILES[0], strings.to_vec());
             files.insert(cat::HD_MONSTERS, hd.to_vec());
-            let entities = HashSet::from([EntityFolder::Enemy.path("act2hire")]);
+            let entities = HashSet::from([cat::entity_path(EntityFolder::Enemy, "act2hire")]);
             MonsterRegistry::new(Some(Arc::new(MonsterCatalog::load(&Fake(files, entities), "enUS"))))
         };
 

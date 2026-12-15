@@ -2061,7 +2061,7 @@ Pet	1		1
             kind: PointerHoldKind::RightGeneric { skill },
             edge: 1,
             weapon_set: WeaponSet::One,
-            owner: SkillOwner { player_id: 1, class: 4 },
+            owner: SkillOwner::for_test(1, 1),
             world: identity,
             level: Some(1),
             quick_vk: None,
@@ -2079,12 +2079,12 @@ Pet	1		1
             old_holds.push((skill, cast));
         }
 
-        // Direct DEAD -> DEATH -> DEAD re-death on the same spawn advances death_revision.
+        // Direct DEAD -> DEATH -> DEAD re-death on the same spawn advances death_revision (0x69 actions 8 and 9).
         step(&mut world, &mut pointer, WorldEvent::Monster(MonsterPacket::Action {
-            id: key.id, action: mode::DEATH, position: at, mode_data: 0, hit_class: 0,
+            id: key.id, action: 8, position: at, mode_data: 0, hit_class: 0,
         }));
         step(&mut world, &mut pointer, WorldEvent::Monster(MonsterPacket::Action {
-            id: key.id, action: mode::DEAD, position: at, mode_data: 0, hit_class: 0,
+            id: key.id, action: 9, position: at, mode_data: 0, hit_class: 0,
         }));
         let second = pointer.publish(&world, &town, 2);
         assert_ne!(first.corpse_revisions[&key], second.corpse_revisions[&key]);

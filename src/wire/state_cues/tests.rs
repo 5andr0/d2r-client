@@ -7,15 +7,18 @@ use super::*;
 use crate::wire::Wire;
 use crate::world::ClientWorld;
 
-/// AUTHORED rows: 0 none, 1 an aura-like state with both cues, 2 a `notondead` state with an onsound.
-fn rows() -> StateRows {
-    let row = |name: &str, on: Option<&str>, off: Option<&str>, not_on_dead| StateRow {
+fn row(name: &str, on: Option<&str>, off: Option<&str>, not_on_dead: bool) -> StateRow {
+    StateRow {
         name: name.into(),
         on: on.map(Into::into),
         off: off.map(Into::into),
         not_on_dead,
         ..Default::default()
-    };
+    }
+}
+
+/// AUTHORED rows: 0 none, 1 an aura-like state with both cues, 2 a `notondead` state with an onsound.
+fn rows() -> StateRows {
     StateRows(vec![row("none", None, None, false), row("aura", Some("aura_on"), Some("aura_off"), false), row("chill", Some("chill_on"), None, true)])
 }
 

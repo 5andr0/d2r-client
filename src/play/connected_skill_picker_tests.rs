@@ -823,6 +823,7 @@ fn starter_network(session: Session, world: ClientWorld) -> Box<Network> {
         sounds: ItemSounds::silent("starter picker"),
         monster_sounds: Default::default(),
         andariel_death: Default::default(),
+        boss_deaths: Default::default(),
         cast_missile_sounds: Default::default(),
         remote_whirlwind: Default::default(),
         hero_combat: Default::default(),

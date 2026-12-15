@@ -172,7 +172,7 @@ mod tests {
             class: MonsterClassId(class),
             position: akara_pos,
             life: Life128(128),
-            raw_tail: Vec::new(),
+            bits: Vec::new(),
         })));
         world
     }
@@ -249,7 +249,7 @@ mod tests {
             class: MonsterClassId(AKARA_CLASS),
             position: akara_pos,
             life: Life128(128),
-            raw_tail: Vec::new(),
+            bits: Vec::new(),
         })));
         sounds.follow_npc_service(&world);
         assert_eq!(sounds.npc_service.active_actor(), None);

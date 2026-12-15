@@ -310,7 +310,7 @@ mod tests {
                 position: d2_gs::d2gs::Position { x: 5001, y: 5001 },
             },
         );
-        reqs.observe(player, &pets, &WorldEvent::Motion(d2_gs::movement::ServerMotion::Pong));
+        reqs.observe(player, &pets, &WorldEvent::Motion(d2_gs::movement::ServerMotion::Pong { module: 0 }));
         assert_eq!(reqs.ticket(owner, player, &pets, quote), None, "still waits for 0x7A removal");
         feed(&mut reqs, &mut pets, player, removed);
         assert!(
