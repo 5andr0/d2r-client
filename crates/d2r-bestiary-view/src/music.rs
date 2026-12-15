@@ -249,6 +249,7 @@ impl Audio {
         // including while music is disabled. They belong to the departing game.
         if matches!(self.host_area, Some(None)) {
             let _ = music::take_stinger_requests();
+            self.music.stingers.clear();
         }
         if !on {
             return;
@@ -342,6 +343,9 @@ impl Audio {
             if change.start.is_some() {
                 // A fetch for an older song is dropped (its thread ends on its own).
                 self.music.fetch = None;
+                if self.music.dir.stinger_active().is_none() {
+                    self.music.sting = None;
+                }
             }
             for (song, voice) in change.stop {
                 if let Ok(mut m) = self.mixer.lock() {
@@ -466,6 +470,10 @@ impl Audio {
             }
         };
         let Fetch { song, track: t, asked, offset, fade_in, .. } = if stinger { self.music.sting.take() } else { self.music.fetch.take() }.expect("fetch present");
+        if stinger && self.music.dir.stinger_active().is_none() {
+            // The stinger window already ended while its file was loading; never play it over returning music.
+            return;
+        }
         let row = &t.row;
         let [hd, _] = row.paths();
         let open = |offset: u64| match &file {

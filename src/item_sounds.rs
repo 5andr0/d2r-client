@@ -225,7 +225,7 @@ const VOICE_LINES: [(u16, &str); 14] = [
 ];
 
 /// Voice row by class (charstats order) and event. The Assassin uses `assassin_cant_carry`.
-/// The mapping to installed `warlock_<line>` rows for class 7 is tentative.
+/// Warlock (`class == 7`) maps to the installed `warlock_<line>` rows in `sounds.txt`.
 pub fn voice_row(class: u8, event: u16) -> Option<String> {
     let line = VOICE_LINES.iter().find(|(e, _)| *e == event)?.1;
     let prefix = ["amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin", "warlock"].get(usize::from(class))?;
@@ -667,6 +667,7 @@ impl ItemSounds {
         self.last_npc_heal = None;
         self.last_wp_travel = None;
         self.npc_talk_stop_any();
+        self.quest_voice_reset();
         self.stop_npc_service();
         if let Some(m) = self.mixer.as_ref()
             && let Ok(mut g) = m.lock()

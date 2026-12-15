@@ -236,6 +236,7 @@ impl ItemSounds {
         if self.talk.said != Some(line) {
             let mode = mode();
             self.talk_stop_voice();
+            self.quest_voice_stop();
             self.talk.said = Some(line);
             self.talk.mode = mode;
             self.talk.ended = false;

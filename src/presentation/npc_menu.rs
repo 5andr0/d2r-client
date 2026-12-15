@@ -34,10 +34,9 @@
 //! - Quest speech (type-0 lines before the menu, [`NpcMenuPresenter::draw_quest`]): clicking (inside or outside the
 //!   subtitle panel, [`NpcMenuPresenter::advance_quest`]) or pressing Esc / Clear Screen
 //!   ([`NpcMenuPresenter::skip_quest_by_key`]) puts the shown line away and advances to any remaining line. After the
-//!   last line, an NPC's first-meeting introduction speech (e.g. Warriv, Kashya) keeps the interaction open so the
-//!   NPC menu shows next, whereas a quest assignment/update/reward speech (e.g. Akara's Den of Evil) closes the
-//!   interaction (`0x30`) without showing the NPC menu. Natural scroll end
-//!   ([`NpcMenuPresenter::complete_quest_scroll`]) brings the menu back after the last line for NPCs with menu rows.
+//!   last line, dismissing NPC intro or quest speech keeps the interaction open so the NPC menu shows next whenever
+//!   the NPC has menu rows (cancelling via `0x30` only when the NPC has no menu rows). Natural scroll end
+//!   ([`NpcMenuPresenter::complete_quest_scroll`]) also brings the menu back after the last line for NPCs with menu rows.
 //! - Layout (`d2r_ui::npc_dialog_panel`)
 //!   - The menu and the Talk rows use the installed `npcdialogpanelhd.json` `NpcDialogPanel` (SOURCE): tooltip
 //!     nine-tile border on black 0.70, padding 32 / 24, rows white (`$FontColorWhite`) at `$StyleNPCDialogueSize`,
@@ -1936,7 +1935,7 @@ mod tests {
         drop(ui);
         assert!(!centres.is_empty(), "NPC menu rows must be drawn once the intro scroll finishes");
 
-        // 2. Manual click dismiss on Akara quest speech closes the interaction without reopening the menu.
+        // 2. Manual click dismiss on Akara quest speech keeps the interaction open and reopens her menu next frame.
         let view2 = akara(21);
         let line2 = QuestLine { actor, opened: view2.opened, offer: 1, text: 64 };
         let offered2 = [(line2, false)];
@@ -1947,11 +1946,17 @@ mod tests {
         drop(ui);
         let click_input = Input { cursor: [panel_rect.x + 100., panel_rect.y + 100.], pressed: true, down: true, ..Default::default() };
         let mut ui = Ui::new(&assets, &mut fonts, &click_input, &mut state, 1920, 1080);
-        assert!(p.draw_quest(&mut ui, &offered2, Some(&view2)).is_none());
+        assert!(p.draw_quest(&mut ui, &offered2, Some(&view2)).is_some());
         assert!(ui.consumed);
         drop(ui);
-        assert!(!p.is_open());
-        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: view2.npc, opened: view2.opened }]);
+        assert!(p.is_open() && !p.quest_shown());
+        assert!(p.take_requests().is_empty());
+        let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+        assert!(p.draw_quest(&mut ui, &offered2, Some(&view2)).is_none());
+        let _ = p.draw(&mut ui, Some(&view2));
+        let centres = p.row_centres(&ui, Some(&view2));
+        drop(ui);
+        assert!(!centres.is_empty(), "Akara menu rows must draw after dismissing her quest speech");
 
         // 2b. Click inside Kashya's intro speech (24) keeps the interaction open and draws her menu on the next frame.
         let kashya = NpcMenuView {
@@ -2013,5 +2018,44 @@ mod tests {
             [Action::NpcTalkDone { npc: talk_view.npc, opened: talk_view.opened, talk_changes: 2 }],
             "natural scroll end of a Talk speech must return to the Talk submenu via NpcTalkDone"
         );
+    }
+
+    #[test]
+    fn dismissing_intro_or_quest_speech_always_reopens_npc_menu() {
+        use crate::monster_view::ActorKey;
+        let view = akara(31);
+        let actor = ActorKey { id: ServerUnitId(view.npc), spawn: 1 };
+        let line = |offer, text| QuestLine { actor, opened: view.opened, offer, text };
+
+        // Click dismissal (`advance_quest`) on multi-line quest speech advances, then reopens NPC menu.
+        let mut p = NpcMenuPresenter::default();
+        p.follow(Some(&view));
+        assert_eq!(p.current_quest_for_test(&[(line(1, 64), false), (line(1, 12), false)]), Some(line(1, 64)));
+        assert!(p.advance_quest(Some(&view)), "first line advances to second");
+        assert!(p.is_open() && p.take_requests().is_empty());
+        assert_eq!(p.current_quest_for_test(&[(line(2, 64), false), (line(2, 12), false)]), Some(line(2, 12)));
+        assert!(!p.advance_quest(Some(&view)), "last line finishes speech");
+        assert!(p.is_open() && !p.quest_shown(), "menu stays open after click dismissal");
+        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty());
+
+        // Esc / Clear Screen (`skip_quest_by_key`) also reopens the NPC menu for NPCs with rows.
+        let view_esc = akara(32);
+        let esc_line = QuestLine { actor, opened: view_esc.opened, offer: 1, text: 64 };
+        let mut p = NpcMenuPresenter::default();
+        p.follow(Some(&view_esc));
+        assert_eq!(p.current_quest_for_test(&[(esc_line, false)]), Some(esc_line));
+        assert!(p.skip_quest_by_key(Some(&view_esc)));
+        assert!(p.is_open() && !p.quest_shown(), "menu stays open after Esc dismissal");
+        assert!(p.take_requests().is_empty() && p.take_cancels().is_empty());
+
+        // An NPC with zero menu rows closes cleanly via NpcMenuCancel on dismissal.
+        let bare = NpcMenuView { rows: Vec::new(), respec_at: None, ..akara(33) };
+        let bare_line = QuestLine { actor, opened: bare.opened, offer: 1, text: 64 };
+        let mut p = NpcMenuPresenter::default();
+        p.follow(Some(&bare));
+        assert_eq!(p.current_quest_for_test(&[(bare_line, false)]), Some(bare_line));
+        assert!(!p.advance_quest(Some(&bare)));
+        assert!(!p.is_open());
+        assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
     }
 }

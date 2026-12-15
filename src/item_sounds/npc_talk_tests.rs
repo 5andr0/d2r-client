@@ -411,3 +411,78 @@ fn item_sounds_npc_talk_confirmed_menu_replacement_retires_the_previous_voice() 
         assert!(sounds.talk.voice.is_none());
     }
 }
+
+#[test]
+fn overlapping_npc_talk_and_quest_voice_replace_each_other_and_world_reset_stops_both() {
+    let (texts, bank) = authored();
+    let mixer: Shared = std::sync::Arc::new(std::sync::Mutex::new(Mixer::new(48_000, [16, 16])));
+    let mut s = sounds(bank, &mixer);
+    let mut menu = NpcMenuSession::new();
+    menu.enable_talk(true);
+    open_menu(&mut menu, AKARA, 148);
+
+    // 1. Start an NPC Talk line.
+    let key = say(&mut menu, AKARA, TalkRow::Introduction);
+    assert_eq!(s.npc_talk_with(&menu, || Some(&texts), NpcSpeech::AudioAndText), None);
+    let talk_voice = s.talk.voice.expect("talk voice started").1;
+    assert!(mixer.lock().unwrap().playing(talk_voice));
+
+    // 2. Starting a Quest Speech / Quest Log replay stops the active NPC Talk voice cleanly.
+    let stem = key.to_ascii_lowercase();
+    super::quest_voice::request(super::quest_voice::QuestVoice::Start { key: "quest_intro".into(), stem: stem.clone() });
+    s.quest_voice();
+    assert!(!mixer.lock().unwrap().playing(talk_voice), "quest voice must stop earlier NPC Talk voice");
+    assert!(super::quest_voice::playing(&s, "quest_intro"));
+
+    // 3. Starting a new NPC Talk line stops the active Quest Voice cleanly.
+    assert!(menu.speech_done(AKARA));
+    say(&mut menu, AKARA, TalkRow::Gossip);
+    assert_eq!(s.npc_talk_with(&menu, || Some(&texts), NpcSpeech::AudioAndText), None);
+    assert!(!super::quest_voice::playing(&s, "quest_intro"), "new NPC Talk line must stop active quest voice");
+    let gossip_voice = s.talk.voice.expect("gossip voice started").1;
+    assert!(mixer.lock().unwrap().playing(gossip_voice));
+
+    // 4. Starting Quest Voice again and resetting the world (act load / leave game) stops all speech cleanly.
+    super::quest_voice::request(super::quest_voice::QuestVoice::Start { key: "quest_act_change".into(), stem });
+    s.quest_voice();
+    assert!(super::quest_voice::playing(&s, "quest_act_change"));
+    s.world_reset();
+    assert!(!super::quest_voice::playing(&s, "quest_act_change"), "world_reset must stop active quest voice");
+    assert!(!mixer.lock().unwrap().playing(gossip_voice));
+}
+
+#[test]
+fn warlock_hero_voice_lines_and_area_commands_resolve_cleanly() {
+    use d2r_audio::music::HERO_VOICE_BASE;
+
+    let expected = [
+        (19u16, "warlock_impossible_1"),
+        (20, "warlock_cantuseyet"),
+        (21, "warlock_needmana_1"),
+        (22, "warlock_needkey_1"),
+        (23, "warlock_cantcarry_1"),
+        (24, "warlock_not_in_town_1"),
+        (25, "warlock_chat_a_1"),
+        (26, "warlock_chat_b_1"),
+        (27, "warlock_chat_c_1"),
+        (28, "warlock_chat_d_1"),
+        (29, "warlock_chat_e_1"),
+        (30, "warlock_chat_f_1"),
+        (31, "warlock_chat_g_1"),
+        (32, "warlock_chat_h_1"),
+    ];
+    for (event, want) in expected {
+        assert_eq!(voice_row(7, event).as_deref(), Some(want), "event {event}");
+        assert_eq!(unit_event_sound(event, Some(7)), Some(UnitEventSound::Voice(want.to_owned())));
+    }
+    assert_eq!(HERO_VOICE_BASE[7], ("warlock", 4775));
+    // Verify Warlock area-entry commands stay within the 51-row class block (0..=50).
+    for group in crate::area_voice::AREA_GROUPS {
+        let off = u32::from(group.command.saturating_sub(crate::area_voice::FIRST_COMMAND));
+        assert!(off <= 50, "area command {:#x} offset {off} out of class block", group.command);
+    }
+    assert_eq!(crate::hero_speech::subtitle_key(r"common\warlock\war_cantcarry.flac"), Some("war_cantcarry"));
+    assert_eq!(crate::hero_speech::subtitle_key(r"common\warlock\war_overburdened.flac"), Some("war_overburdened"));
+    assert_eq!(crate::hero_speech::subtitle_key(r"common\warlock\war_notenoughmana.flac"), Some("war_notenoughmana"));
+    assert_eq!(crate::hero_speech::subtitle_key(r"common\warlock\war_impossible.flac"), Some("war_impossible"));
+}

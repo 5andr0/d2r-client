@@ -85,14 +85,43 @@ pub fn apply(sound: i32, music: i32, store: &store::Shared) {
     let v = Wanted::of(sound, music, &st);
     drop(st);
     let mut s = seam();
-    if s.wanted == Some(v) && s.applied == Some(v) {
+    let bg_muted = d2r_audio::music::mute_in_background() && !d2r_audio::music::window_focused();
+    let effective_mute = !v.sound_on || bg_muted;
+    if s.wanted == Some(v) && s.applied == Some(v) && d2r_audio::music::sound_muted() == !v.sound_on {
+        if let Some(mixer) = s.mixer.as_ref().and_then(Weak::upgrade) {
+            let mut m = mixer.lock().unwrap_or_else(|e| e.into_inner());
+            if m.mute != effective_mute {
+                m.mute = effective_mute;
+            }
+        }
         return;
     }
     if s.wanted.is_none_or(|w| (w.sound, w.music) != (v.sound, v.music)) {
         feed_music(v.sound, v.music);
     }
+    d2r_audio::music::set_sound_muted(!v.sound_on);
     s.wanted = Some(v);
     write(&mut s);
+}
+
+/// Update window focus for `mute_in_background` and immediately sync the active mixer's mute flag.
+pub fn set_window_focused(focused: bool) {
+    d2r_audio::music::set_window_focused(focused);
+    sync_mute();
+}
+
+/// Toggle `mute_in_background` live and immediately sync the active mixer's mute flag.
+pub fn set_mute_in_background(mute: bool) {
+    d2r_audio::music::set_mute_in_background(mute);
+    sync_mute();
+}
+
+fn sync_mute() {
+    let s = seam();
+    let Some(mixer) = s.mixer.as_ref().and_then(Weak::upgrade) else { return };
+    let sound_on = s.wanted.map_or(true, |v| v.sound_on);
+    let mute = !sound_on || (d2r_audio::music::mute_in_background() && !d2r_audio::music::window_focused());
+    mixer.lock().unwrap_or_else(|e| e.into_inner()).mute = mute;
 }
 
 /// The Sound and Music sliders for cinema's movie sound and jukebox (`music` seam).
@@ -142,8 +171,9 @@ fn write(s: &mut Seam) {
             );
         }
     }
-    if before.is_none_or(|b| b.sound_on != v.sound_on) {
-        m.mute = !v.sound_on;
+    let effective_mute = !v.sound_on || (d2r_audio::music::mute_in_background() && !d2r_audio::music::window_focused());
+    if before.is_none_or(|b| b.sound_on != v.sound_on) || m.mute != effective_mute {
+        m.mute = effective_mute;
         if before.is_some() || !v.sound_on {
             eprintln!("d2r-client options: Sound On {} (client mixer)", if v.sound_on { "on" } else { "off: muted" });
         }
@@ -161,4 +191,54 @@ fn write(s: &mut Seam) {
 #[cfg(test)]
 pub fn applied() -> Option<Wanted> {
     seam().applied
+}
+
+#[cfg(test)]
+mod background_mute_tests {
+    use super::*;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn sound_mute_and_mute_in_background_sync_live_mixer_and_cinema_seam() {
+        let saved = (
+            d2r_audio::music::sound_muted(),
+            d2r_audio::music::mute_in_background(),
+            d2r_audio::music::window_focused(),
+        );
+        let mixer: Shared = Arc::new(Mutex::new(Mixer::new(48_000, [8, 8])));
+        let shared = Arc::new(RwLock::new(store::Store::memory()));
+        adopt_mixer(&mixer);
+        set_mute_in_background(false);
+        set_window_focused(true);
+        apply(80, 60, &shared);
+
+        assert!(!mixer.lock().unwrap().mute);
+        assert!(!d2r_audio::music::effectively_muted());
+        assert_eq!((d2r_audio::music::sound_volume(), d2r_audio::music::music_volume()), (80, 60));
+
+        // Unfocused with mute_in_background enabled immediately mutes client mixer and cinema seam.
+        set_mute_in_background(true);
+        set_window_focused(false);
+        assert!(mixer.lock().unwrap().mute);
+        assert!(d2r_audio::music::effectively_muted());
+
+        // Regaining focus restores audio immediately.
+        set_window_focused(true);
+        assert!(!mixer.lock().unwrap().mute);
+        assert!(!d2r_audio::music::effectively_muted());
+
+        // Turning Sound On off mutes both client mixer and cinema seam even while focused.
+        shared.write().unwrap().set(store::viewer::ids::AUDIO, false.into());
+        apply(80, 60, &shared);
+        assert!(mixer.lock().unwrap().mute);
+        assert!(d2r_audio::music::sound_muted());
+        assert!(d2r_audio::music::effectively_muted());
+
+        // Restore process-global audio flags for sibling tests.
+        shared.write().unwrap().set(store::viewer::ids::AUDIO, true.into());
+        apply(100, 100, &shared);
+        d2r_audio::music::set_sound_muted(saved.0);
+        set_mute_in_background(saved.1);
+        set_window_focused(saved.2);
+    }
 }

@@ -43,8 +43,18 @@ impl ItemSounds {
         let Some(cmd) = take() else { return };
         self.quest_voice_stop();
         if let QuestVoice::Start { key, stem } = cmd {
+            if !super::npc_talk::npc_speech_audio() {
+                return;
+            }
+            self.npc_talk_stop_any();
             self.quest_voice_start(&key, &stem);
         }
+    }
+
+    /// Stop any playing quest dialogue voice and discard pending requests (act load / leave game).
+    pub(crate) fn quest_voice_reset(&mut self) {
+        let _ = take();
+        self.quest_voice_stop();
     }
 
     fn quest_voice_start(&mut self, key: &str, stem: &str) {
@@ -74,7 +84,7 @@ impl ItemSounds {
         }
     }
 
-    fn quest_voice_stop(&mut self) {
+    pub(crate) fn quest_voice_stop(&mut self) {
         let Some((key, voice)) = VOICE.lock().ok().and_then(|mut g| g.take()) else { return };
         let Some(mixer) = self.mixer.clone() else { return };
         let Ok(mut m) = mixer.lock() else { return };

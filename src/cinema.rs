@@ -200,6 +200,13 @@ impl ApplicationHandler for App {
                     g.surface.configure(&g.device, &g.config);
                 }
             }
+            WindowEvent::Focused(focused) => {
+                d2r_audio::music::set_window_focused(focused);
+                if !focused {
+                    self.keys = Keys::default();
+                    self.input.down = false;
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => self.input.cursor = [position.x as f32, position.y as f32],
             WindowEvent::CursorLeft { .. } => self.input.cursor = [-1., -1.],
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
