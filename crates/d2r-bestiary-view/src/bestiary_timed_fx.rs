@@ -314,8 +314,10 @@ pub(super) enum Load {
 }
 
 impl Load {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(root: &Path, actor: Arc<ActorSet>, id: String, mode: String, mut events: Vec<Placement>,
-        detonation_cold: Option<bool>, liquid_program: Arc<super::fx::ProgramCache>) -> Self
+        detonation_cold: Option<bool>, liquid_program: Arc<super::fx::ProgramCache>,
+        device: wgpu::Device, queue: wgpu::Queue) -> Self
     {
         if events.is_empty() && detonation_cold.is_none() { return Self::Unavailable; }
         let root = root.to_owned();
@@ -333,7 +335,12 @@ impl Load {
                     }
                 }
             }
-            let prepared = PreparedEffects::timed(&root, &actor, &id, &mode, &events, &liquid_program);
+            let mut prepared = PreparedEffects::timed(&root, &actor, &id, &mode, &events, &liquid_program);
+            if !prepared.is_empty()
+                && let Ok(depth) = d2r_render::map_terrain::depth_convention(&super::select_prep::PREVIEW_PROJECTION)
+            {
+                let _ = prepared.prepare_gpu(&device, &queue, &root, depth.compare());
+            }
             let _ = send.send(prepared);
         });
         if spawned.is_ok() { Self::Pending(receive) } else { Self::Unavailable }

@@ -184,7 +184,7 @@ impl Flight {
     }
 }
 
-struct Child { plan: usize, id: u64, impact: Impact }
+struct Child { plan: usize, id: u64, impact: Impact, speed: f32 }
 
 pub(in crate::bestiary_view) struct ReusePreview {
     playback: Playback,
@@ -348,7 +348,7 @@ impl Playback {
                     let sequence = cycle * CYCLE_IDS + index as u64;
                     let live = child_live(&cast.children[spawn.child].plan, &res.children[spawn.child], born, sequence)?;
                     self.children.push(Child { plan: spawn.child, id: cycle * CYCLE_IDS + FIRST_CHILD_ID + index as u64,
-                        impact: Impact { live, at: spawn.at, dir, cycle } });
+                        impact: Impact { live, at: spawn.at, dir: spawn.dir.unwrap_or(dir), cycle }, speed: spawn.speed });
                 }
                 println!("906 bestiary {name} contact serial={serial} cycle={cycle} tick={} reason={:?} at={at:?} children={}",
                     flight.path.0.contact.tick, flight.path.0.contact.end, spawns.len());
@@ -357,7 +357,7 @@ impl Playback {
         self.flights.retain(|flight| !(flight.retired(elapsed) || (cast.flight_hard_kill && flight.contacted)));
         for child in &mut self.children {
             let (plan, program) = (&cast.children[child.plan].plan, &res.children[child.plan]);
-            child.impact.tick(plan, program, elapsed, camera)?;
+            child.impact.tick_drifting(plan, program, elapsed, camera, child.speed)?;
             let destroyed = cast.children[child.plan].hard_kill && elapsed >= child.impact.live.born + f64::from(plan.range_s());
             if !destroyed && let Some(count) = child.impact.live.draw(program, child.id, child.impact.at, &mut self.stream, &mut draws)? {
                 println!("906 bestiary {name} child draw serial={serial} cycle={} missile={} records={count} at={:?}",

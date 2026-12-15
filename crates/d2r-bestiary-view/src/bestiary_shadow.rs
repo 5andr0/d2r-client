@@ -1,6 +1,6 @@
 //! The preview's key-light slice. Reuses the scene's original skinned and rigid caster programs.
 use d2r_render::map_actor::{ActorSet, ModelInstances, actor_source_bank};
-use d2r_render::map_actor_shadow::{CasterPrograms, PlayerCaster, material_double_sided};
+use d2r_render::map_actor_shadow::{CasterPrograms, CasterShared, PlayerCaster, material_double_sided, secondary_shadow};
 use d2r_render::map_shadows as sh;
 use d2r_render::precise_stage::PreciseOwner;
 use d2r_render::weaponcast::item_shadow_masks;
@@ -54,8 +54,15 @@ fn rigid_item(device: &wgpu::Device, pipe: &sh::CasterPipeline) -> (wgpu::Buffer
 }
 
 impl KeyCaster {
-    pub fn new((owner, pipe, policy): CasterInputs<'_>, root: &Path, set: &ActorSet, programs: Option<&CasterPrograms>, views: &[(String, wgpu::TextureView)], depth: Option<&wgpu::TextureView>) -> Result<Self, String> {
-        let actor = programs.map(|p| PlayerCaster::bind(owner, root, p, &set.casters, &[], views, policy).map_err(|e| e.to_string())).transpose()?;
+    pub fn new(casting: CasterInputs<'_>, root: &Path, set: &ActorSet, programs: Option<&CasterPrograms>, views: &[(String, wgpu::TextureView)], depth: Option<&wgpu::TextureView>) -> Result<Self, String> {
+        Self::new_shared(casting, root, set, programs, None, views, depth)
+    }
+
+    pub fn new_shared((owner, pipe, policy): CasterInputs<'_>, root: &Path, set: &ActorSet, programs: Option<&CasterPrograms>, shared: Option<&CasterShared>, views: &[(String, wgpu::TextureView)], depth: Option<&wgpu::TextureView>) -> Result<Self, String> {
+        let actor = programs.map(|p| match shared {
+            Some(shared) => PlayerCaster::bind_shared(owner, root, p, shared, &set.casters, &[], views, secondary_shadow::enabled()),
+            None => PlayerCaster::bind(owner, root, p, &set.casters, &[], views, policy),
+        }.map_err(|e| e.to_string())).transpose()?;
         let device = owner.device();
         let depth = depth.cloned().unwrap_or_else(|| make_depth(device, sh::DIRECTIONAL_RESOLUTION).create_view(&Default::default()));
         let items = (0..2).map(|_| rigid_item(device, pipe)).collect();

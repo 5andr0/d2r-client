@@ -534,8 +534,12 @@ struct Loaded {
     zombie: Option<d2r_render::map_zombie_surface::Programs>,
     /// The off-thread Ghostly and Zombie surface preparation of this unit.
     ghost_prep: ghostly_prep::GhostPrep,
-    /// The variant body pipeline compiled on the load thread (taken by the first Champion bind).
+    /// The variant body pipeline compiled on the load thread (taken by the first draw).
     variant_pipeline: Option<StandardPipeline>,
+    /// Actor and variant mask textures uploaded on the load thread (taken by the first GPU bind).
+    uploaded_views: Option<Vec<(String, wgpu::TextureView)>>,
+    /// Shared shadow caster pipelines compiled on the load thread (promoted to the view cache).
+    caster_shared: Option<(sh::DepthPolicy, Arc<d2r_render::map_actor_shadow::CasterShared>)>,
     /// The unit has drawn a frame (the speculative Ghostly preparation waits for it, so
     /// it never compiles beside the first frame's own work).
     first_drawn: bool,
@@ -1353,6 +1357,8 @@ pub struct BestiaryView {
     retained_load_error: Option<String>,
     gpu: Option<UnitGpu>,
     boss_pipeline: Option<StandardPipeline>,
+    /// Shared shadow caster pipelines reused across selections for the matching depth policy.
+    caster_shared: Option<(sh::DepthPolicy, Arc<d2r_render::map_actor_shadow::CasterShared>)>,
     /// Cancels a superseded load's remaining preparation.
     load_ticket: select_prep::LoadTicket,
     liquid_program: Arc<fx::ProgramCache>,
@@ -1530,6 +1536,7 @@ impl BestiaryView {
         }
         self.release_unit();
         self.boss_pipeline = None;
+        self.caster_shared = None;
         self.liquid_program = Default::default();
         self.liquid_receiver = Default::default();
         self.scene_started = None;
@@ -2329,8 +2336,9 @@ impl BestiaryView {
             let fit_default_helm = self.fit_default_helm;
             let limits = device.limits();
             // The unit's GPU preparation also runs here, off the frame thread
+            let caster_policy = self.caster_shared.as_ref().is_none_or(|(policy, _)| *policy != casting.2).then_some(casting.2);
             let gpu = select_prep::LoadGpu { owner: casting.0.clone(), device: device.clone(), queue: queue.clone(),
-                variant: self.boss_pipeline.is_none(), cancel: self.load_ticket.next() };
+                variant: self.boss_pipeline.is_none(), caster_policy, cancel: self.load_ticket.next() };
             let spawned = std::thread::Builder::new().name("bestiary load".into()).spawn(move || {
                 let label = k.0.label().to_owned();
                 // The part choices come from the unit definition alone: a selection that fails to
@@ -2561,7 +2569,7 @@ impl BestiaryView {
                         });
                     }
                     let cold = detonate.then(|| d2r_bestiary::page::suicide_detonation_cold(view.trace_id()));
-                    timed_fx::Load::start(&self.root, l.set.clone(), view.trace_id().into(), context.clone(), events, cold, self.liquid_program.clone())
+                    timed_fx::Load::start(&self.root, l.set.clone(), view.trace_id().into(), context.clone(), events, cold, self.liquid_program.clone(), device.clone(), queue.clone())
                 });
                 load.poll();
                 match load {
@@ -3467,21 +3475,46 @@ impl BestiaryView {
             ghostly_prep::Ghost::Ready(..) => true,
             _ => false,
         };
+        if self.boss_pipeline.is_none() && let Some(compiled) = l.variant_pipeline.take() {
+            self.boss_pipeline = Some(d2r_render::map_cold::variant_body_shared(compiled, pipeline));
+        }
+        if let Some((policy, shared)) = l.caster_shared.take()
+            && self.caster_shared.as_ref().is_none_or(|(cached, _)| *cached != policy)
+        {
+            self.caster_shared = Some((policy, shared));
+        }
         if self.gpu.as_ref().is_none_or(|g| g.donor != key || g.emissive_on != emissive_on || g.uses_variant != appearance.is_some()) {
             let t_bind = Instant::now();
             let (donor, images) = match cinema {
                 Some(scene) => scene.donor().actor_donor(),
                 None => donor_inputs(&key, windows, terrain),
             }.map_err(e)?;
-            let views = match self.gpu.take() {
-                Some(g) => g.views,
+            let previous = self.gpu.take();
+            let variant_only = previous.as_ref().is_some_and(|g| g.donor == key && g.emissive_on == emissive_on);
+            let scene_shadows = cinema.and_then(|scene| scene.actor_shadow_bindings());
+            let (views, light, spot_lights, prev_zombie, prev_zombie_parked, prev_caster, prev_hair, prev_effects, prev_timed) = match previous {
+                Some(g) if variant_only => (
+                    g.views, g.light, g.spot_lights,
+                    g.zombie, g.zombie_parked, g.caster, g.hair, g.effects, g.timed_effects,
+                ),
+                Some(g) => (
+                    g.views, light::PointGrid::new(device), scene_shadows.map(|_| light::PointGrid::new(device)),
+                    None, None, None, None, None, None,
+                ),
                 None => {
-                    let textures = l.set.textures.snapshot().map_err(e)?;
-                    let mut views = upload_textures(device, queue, textures.as_slice()).map_err(|x| format!("textures: {x:?}"))?;
-                    if let Some(appearance) = &l.appearance {
-                        views.extend(upload_textures(device, queue, &appearance.masks).map_err(e)?);
-                    }
-                    views
+                    let views = match l.uploaded_views.take() {
+                        Some(views) => views,
+                        None => {
+                            let textures = l.set.textures.snapshot().map_err(e)?;
+                            let mut views = upload_textures(device, queue, textures.as_slice()).map_err(|x| format!("textures: {x:?}"))?;
+                            if let Some(appearance) = &l.appearance {
+                                views.extend(upload_textures(device, queue, &appearance.masks).map_err(e)?);
+                            }
+                            views
+                        }
+                    };
+                    (views, light::PointGrid::new(device), scene_shadows.map(|_| light::PointGrid::new(device)),
+                        None, None, None, None, None, None)
                 }
             };
             let sb = actor_source_bank(&donor, &world).map_err(e)?;
@@ -3493,9 +3526,6 @@ impl BestiaryView {
                     group.block[3] = 0;
                 }
             }
-            let light = light::PointGrid::new(device);
-            let scene_shadows = cinema.and_then(|scene| scene.actor_shadow_bindings());
-            let spot_lights = scene_shadows.map(|_| light::PointGrid::new(device));
             let shadow_grid = spot_lights.as_ref().map_or(&light.buffers, |grid| &grid.buffers);
             let shadow_pipeline = scene_shadows.map_or(pipeline, |(pipe, _)| pipe);
             let shadows = scene_shadows.map(|(_, resources)| resources);
@@ -3525,14 +3555,23 @@ impl BestiaryView {
                     Some(d2r_render::map_ghostly::Gpu::bind(casting.0, plan, prepared, &actor, emissive_on, &views, &light.buffers, &first, &images, [w,h]).map_err(e)?),
                 _ => None,
             };
-            let zombie = l.zombie.as_ref().filter(|_| ghost.is_none()).map(|programs| d2r_render::map_zombie_surface::Gpu::bind(casting.0, &self.root, programs, &l.set, &views, shadow_grid, &first, &images, shadows)).transpose().map_err(e)?;
+            let existing_zombie = prev_zombie.or(prev_zombie_parked);
+            let (zombie, zombie_parked) = if ghost.is_some() {
+                (None, existing_zombie)
+            } else {
+                let zombie = match existing_zombie {
+                    Some(zombie) => Some(zombie),
+                    None => l.zombie.as_ref().map(|programs| d2r_render::map_zombie_surface::Gpu::bind(casting.0, &self.root, programs, &l.set, &views, shadow_grid, &first, &images, shadows)).transpose().map_err(e)?,
+                };
+                (zombie, None)
+            };
             println!("906 bestiary ghostfreeze unit surfaces bound {} ghostly={} in {:.1} ms (bind total {:.1} ms)", view.subject.label(), ghost.is_some(),
                 t_surface.elapsed().as_secs_f64() * 1e3, t_bind.elapsed().as_secs_f64() * 1e3);
             self.gpu = Some(UnitGpu {
-                ghostly: ghost.is_some(), ghost, zombie, ghost_parked: None, zombie_parked: None, bind_bank: first.clone(), donor_images: images.to_vec(), ghost_request: None,
+                ghostly: ghost.is_some(), ghost, zombie, ghost_parked: None, zombie_parked, bind_bank: first.clone(), donor_images: images.to_vec(), ghost_request: None,
                 views, actor, unmasked_actor, light, spot_lights, donor: key, skinned: Some((clip.to_string(), t.to_bits())), emissive_on,
                 uses_variant: appearance.is_some(),
-                caster: None, hair: None, hair_drawn: false, effects: None, layered_transmission: None, timed_effects: None,
+                caster: prev_caster, hair: prev_hair, hair_drawn: false, effects: prev_effects, layered_transmission: None, timed_effects: prev_timed,
                 #[cfg(feature = "dlss-nr")]
                 nr_velocity: None,
             });
@@ -4072,7 +4111,8 @@ impl BestiaryView {
                 .map(|(item, world)| item.zip(world).map(|(w, world)| (&w.models, &w.caster_rules, world)));
             if l.caster_programs.is_some() || item_casters.clone().any(|item| item.is_some()) || receiver.is_some() {
                 let depth = stone_light.as_ref().and_then(|_| self.stone.gpu.as_ref()).map(|gpu| gpu.shadow_depth());
-                let caster = g.caster.get_or_insert_with(|| KeyCaster::new(casting, &self.root, &l.set, l.caster_programs.as_ref(), &g.views, depth));
+                let shared_caster = self.caster_shared.as_ref().filter(|(policy, _)| *policy == casting.2).map(|(_, shared)| shared.as_ref());
+                let caster = g.caster.get_or_insert_with(|| KeyCaster::new_shared(casting, &self.root, &l.set, l.caster_programs.as_ref(), shared_caster, &g.views, depth));
                 shadow_result = Some(match caster {
                     Ok(c) => hide_casters(c, l.resident.as_ref()).draw_layers(casting, queue, &mut enc, &clip, &pose.skin, &source_fb, item_casters.flatten(), depth, false, actor_layers)
                         .map(|(body, items)| {
@@ -5756,7 +5796,7 @@ fn load_parts_with_helm(root: &Path, hd_dir: &str, row: Option<&str>, weapon: Op
     let animation_path = compound.map(|(state, _)| state).or_else(|| archive.map(|(p, _)| p));
     let rest_pose = animation_path.is_none();
     let fallen_decals = timeline.as_ref().ok().map(|timeline| fx::fallen_decals::FallenDecals::load(&set, timeline, &read)).unwrap_or_default();
-    let mut loaded = Loaded { zombie: None, ghost_prep: Default::default(), variant_pipeline: None, first_drawn: false, inferno: None, appearance: None, set: Arc::new(set), scale, world0,
+    let mut loaded = Loaded { zombie: None, ghost_prep: Default::default(), variant_pipeline: None, uploaded_views: None, caster_shared: None, first_drawn: false, inferno: None, appearance: None, set: Arc::new(set), scale, world0,
         clouds: HashMap::new(), stance: [0.; 3], caster_programs, hair_programs, effects,
         timeline, timed_effects: BTreeMap::new(), fallen_decals, layer_visibility, attach_layers, reported_models: Default::default(),
         rest_pose, entity_path, animation_path, clip_aliases, clip_failures, selected_weapon, mounted_weapon, source_weapons, weapon: weapon_out, shield, extras,
@@ -5829,6 +5869,8 @@ fn load_inferno(root: &Path, limits: &wgpu::Limits) -> Result<Loaded, String> {
         zombie: None,
         ghost_prep: Default::default(),
         variant_pipeline: None,
+        uploaded_views: None,
+        caster_shared: None,
         first_drawn: false,
         appearance: None,
         inferno: Some(Arc::new(InfernoSource { cast, resources })), set, scale, world0, clouds, stance,
