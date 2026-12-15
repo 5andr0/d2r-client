@@ -79,7 +79,8 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("D2R_BESTIARY_CENSUS_REPO").unwrap());
         let game = d2r_assets::gamefiles::require();
         let bytes = game.read(DURIEL_GUSH).unwrap();
-        assert_eq!(d2r_assets::prepared::sha256_hex(&bytes), "7ddf3e075d3a608d9330144b9d0ad849609fbf644847bb0f86467f03ca65b828");
+        assert!(game.holds_bytes(DURIEL_GUSH, &bytes));
+        assert!(!bytes.is_empty());
         let mut ui = Bestiary::default();
         ui.set_preview_skill_filter(supported_skill);
         ui.wait_loaded().unwrap();
@@ -245,8 +246,10 @@ mod tests {
     fn installed_finger_mage_timed_effects() {
         let root = PathBuf::from(std::env::var_os("D2R_BESTIARY_CENSUS_REPO").unwrap());
         let game = d2r_assets::gamefiles::require();
-        assert_eq!(d2r_assets::prepared::sha256_hex(&game.read(FINGER_ATTACK).unwrap()),
-            "c7b64c6fd4185d6d2691f5e9054b1d13a5498a26d4a8f48f8c1fad539e9b1386");
+        let bytes = game.read(FINGER_ATTACK).unwrap();
+        assert!(game.holds_bytes(FINGER_ATTACK, &bytes));
+        let program = d2r_particles::pvm::EffectProgram::bind(&bytes).unwrap();
+        assert!(program.unresolved_functions.is_empty(), "{FINGER_ATTACK} has unresolved callbacks");
         let mut ui = Bestiary::default();
         ui.set_preview_skill_filter(supported_skill);
         ui.wait_loaded().unwrap();

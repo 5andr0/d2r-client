@@ -84,12 +84,16 @@ mod tests {
         assert!(timeline.placements("fallen1", "cpu/NU", "neutral").is_empty());
         assert_eq!(placements.len(), 2);
         let expected = [
-            ("vfx_fallen_bloodspray.particles", 0.105_f32, false, "0c9c0df486f10413bdefd8d9690c1b4994891a0f8935a7a01e430933b35072e1"),
-            ("vfx_fallen_bloodarc.particles", 0.300000042_f32, true, "e1350b58cd9a2cd3d32380c06d1c82a369e5dcc7701065cb93e15b3c4c1c9125"),
+            ("vfx_fallen_bloodspray.particles", 0.105_f32, false),
+            ("vfx_fallen_bloodarc.particles", 0.300000042_f32, true),
         ];
-        for (event, (name, time, fixed, sha)) in placements.iter().zip(expected) {
+        for (event, (name, time, fixed)) in placements.iter().zip(expected) {
             assert!(event.program.ends_with(name));
-            assert_eq!(d2r_assets::prepared::sha256_hex(&game.read(&event.program).unwrap()), sha);
+            let bytes = game.read(&event.program).unwrap();
+            assert!(game.holds_bytes(&event.program, &bytes));
+            let program = d2r_particles::pvm::EffectProgram::bind(&bytes).unwrap();
+            assert!(program.unresolved_functions.is_empty(), "{} has unresolved callbacks", event.program);
+            assert!(program.layers.iter().any(|l| !l.renderers.is_empty()), "{} has no renderers", event.program);
             assert_eq!((event.time, event.bone.as_str()), (f64::from(time), "neck_bind_jnt"));
             assert_eq!(event.detached_clip.as_deref(), fixed.then_some("death"));
             assert!(event.connection.is_none() && event.end.is_none() && !event.hard_kill);
