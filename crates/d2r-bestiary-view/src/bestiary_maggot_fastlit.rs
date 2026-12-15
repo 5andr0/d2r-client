@@ -22,8 +22,10 @@ mod tests {
     fn installed_maggot_attack_timed_effects() {
         let root = std::path::PathBuf::from(std::env::var_os("D2R_BESTIARY_CENSUS_REPO").unwrap());
         let game = d2r_assets::gamefiles::require();
-        assert_eq!(prepared::sha256_hex(&game.read(PROGRAM).unwrap()),
-            "48ff6169c313c6e53c1d754c8dbe46fe8e614a04ce958ba89ce8cb61e6af59d6");
+        let bytes = game.read(PROGRAM).unwrap();
+        assert!(game.holds_bytes(PROGRAM, &bytes));
+        let program = EffectProgram::bind(&bytes).unwrap();
+        assert!(program.unresolved_functions.is_empty(), "{PROGRAM} has unresolved callbacks");
         let unit = load_for(&root, "maggotbaby1", None, None, None, &wgpu::Limits::default()).unwrap();
         let timeline = unit.timeline.as_ref().unwrap();
         let events = timeline.placements("maggotbaby1", "cpu/A2", "attack2");

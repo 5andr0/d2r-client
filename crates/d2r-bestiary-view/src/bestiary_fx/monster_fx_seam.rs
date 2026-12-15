@@ -20,6 +20,19 @@ pub const DURIEL_GUSH_PROGRAM: &str = DURIEL_GUSH;
 pub const MAGGOT_ATTACK2: &str = maggot_fastlit::PROGRAM;
 pub const MAGGOT_DECAL_OMISSION: &str = maggot_fastlit::DECAL_OMISSION;
 
+/// Parse an installed `.particles` program and confirm it has at least one renderer and no unresolved callbacks.
+pub fn validate_program(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let program = d2r_particles::pvm::EffectProgram::bind(bytes)
+        .map_err(|e| format!("failed to bind {path}: {e}"))?;
+    if !program.unresolved_functions.is_empty() {
+        return Err(format!("unresolved callbacks in {path}: {:?}", program.unresolved_functions));
+    }
+    if !program.layers.iter().any(|l| !l.renderers.is_empty()) {
+        return Err(format!("no renderers in {path}"));
+    }
+    Ok(())
+}
+
 /// One timed SpawnVFX placement as the view schedules it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {

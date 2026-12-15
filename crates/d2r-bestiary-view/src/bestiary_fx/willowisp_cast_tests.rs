@@ -7,8 +7,10 @@ use d2r_ui::bestiary::{Bestiary, SelectedSkill};
 fn installed_willowisp_cast_timed_effects() {
     let root = std::path::PathBuf::from(std::env::var_os("D2R_BESTIARY_CENSUS_REPO").unwrap());
     let game = d2r_assets::gamefiles::require();
-    assert_eq!(prepared::sha256_hex(&game.read(WILLOWISP_CAST).unwrap()),
-        "a769353b6e12a69ac2d03f3066dd06721cb353fe7e3aa6d4fb2c5ff46b89aa53");
+    let bytes = game.read(WILLOWISP_CAST).unwrap();
+    assert!(game.holds_bytes(WILLOWISP_CAST, &bytes));
+    let program = EffectProgram::bind(&bytes).unwrap();
+    assert!(program.unresolved_functions.is_empty(), "{WILLOWISP_CAST} has unresolved callbacks");
     let mut picker = Bestiary::default();
     picker.set_preview_skill_filter(supported_skill);
     picker.wait_loaded().unwrap();

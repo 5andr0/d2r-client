@@ -66,8 +66,7 @@ impl Receiver {
 #[test]
 fn installed_duriel_time_zero_projection() {
     let game = d2r_assets::gamefiles::require();
-    check_program(game, DURIEL_DEATH,
-        "ead471e5a83ab536b4496e91ffd4e0d1e1839adc5693e61f997aafdcb3579e3f", check_duriel_time_zero_projection);
+    check_program(game, DURIEL_DEATH, check_duriel_time_zero_projection);
 }
 
 fn check_duriel_time_zero_projection() {

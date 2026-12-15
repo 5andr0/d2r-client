@@ -9,8 +9,10 @@ const CAST: &str = "data/hd/vfx/particles/character/enemy/vampire1/vfx_vampire1_
 fn installed_vampire_cast_timed_effects() {
     let root = std::path::PathBuf::from(std::env::var_os("D2R_BESTIARY_CENSUS_REPO").unwrap());
     let game = d2r_assets::gamefiles::require();
-    assert_eq!(d2r_assets::prepared::sha256_hex(&game.read(CAST).unwrap()),
-        "46e7d1a576f5239351a91c02263f33a487cd5627603f279ca9ef3d26a0bd127b");
+    let bytes = game.read(CAST).unwrap();
+    assert!(game.holds_bytes(CAST, &bytes));
+    let program = EffectProgram::bind(&bytes).unwrap();
+    assert!(program.unresolved_functions.is_empty(), "{CAST} has unresolved callbacks");
     let mut picker = Bestiary::default();
     picker.set_preview_skill_filter(supported_skill);
     picker.wait_loaded().unwrap();

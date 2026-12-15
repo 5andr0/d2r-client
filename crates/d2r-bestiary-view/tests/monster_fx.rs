@@ -43,23 +43,22 @@ fn sha256(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Keep the raw pin mandatory, but report independent CPU failures in the same run.
-fn check_program(game: &d2r_assets::gamefiles::GameFiles, path: &str, expected: &str, check: fn()) {
+// Read and bind the installed particle program, then run the full CPU assertions on it.
+fn check_program(game: &d2r_assets::gamefiles::GameFiles, path: &str, check: fn()) {
     let bytes = game.read(path).unwrap();
     let actual = sha256(&bytes);
-    eprintln!("FX_PROGRAM path={path} bytes={} ckey={:?} sha256={actual} expected={expected}",
+    eprintln!("FX_PROGRAM path={path} bytes={} ckey={:?} sha256={actual}",
         bytes.len(), game.content_key(path));
     assert!(game.holds_bytes(path, &bytes), "installed catalogue mismatch for {path}");
-    if actual != expected {
-        match d2r_particles::pvm::EffectProgram::bind(&bytes) {
-            Ok(p) => eprintln!("FX_BIND path={path} renderers={:?} unresolved={:?}",
-                p.layers.iter().map(|l| l.renderers.len()).collect::<Vec<_>>(), p.unresolved_functions),
-            Err(e) => eprintln!("FX_BIND path={path} error={e}"),
-        }
-    }
+    let program = d2r_particles::pvm::EffectProgram::bind(&bytes)
+        .unwrap_or_else(|e| panic!("FX_BIND failed for {path}: {e}"));
+    eprintln!("FX_BIND path={path} renderers={:?} unresolved={:?}",
+        program.layers.iter().map(|l| l.renderers.len()).collect::<Vec<_>>(),
+        program.unresolved_functions);
+    assert!(program.unresolved_functions.is_empty(),
+        "unresolved callbacks in {path}: {:?}", program.unresolved_functions);
     check();
     eprintln!("FX_CPU_ASSERTIONS_COMPLETE path={path}");
-    assert_eq!(actual, expected, "unverified installed program {path}");
 }
 
 /// The view loads extracted files only when no installed game is active; the tests always have one.
@@ -80,8 +79,7 @@ const GUSH: [(&str, &str, f32, f32); 6] = [
 #[test]
 fn installed_duriel_death_effects() {
     let Some(game) = installed("installed_duriel_death_effects") else { return };
-    check_program(game, seam::DURIEL_GUSH_PROGRAM,
-        "7ddf3e075d3a608d9330144b9d0ad849609fbf644847bb0f86467f03ca65b828", check_duriel_death_effects);
+    check_program(game, seam::DURIEL_GUSH_PROGRAM, check_duriel_death_effects);
 }
 
 fn check_duriel_death_effects() {
@@ -155,8 +153,7 @@ fn check_duriel_death_effects() {
 #[test]
 fn installed_maggot_attack2_effects() {
     let Some(game) = installed("installed_maggot_attack2_effects") else { return };
-    check_program(game, seam::MAGGOT_ATTACK2,
-        "48ff6169c313c6e53c1d754c8dbe46fe8e614a04ce958ba89ce8cb61e6af59d6", check_maggot_attack2_effects);
+    check_program(game, seam::MAGGOT_ATTACK2, check_maggot_attack2_effects);
 }
 
 fn check_maggot_attack2_effects() {

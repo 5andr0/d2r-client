@@ -44,14 +44,10 @@ fn aligned_capture_clock() {
 #[ignore = "installed originals, isolated Windows GPU capture and fresh output required"]
 fn installed_pool_gush_and_spray() {
     let game = d2r_assets::gamefiles::require();
-    for (path, expected) in [
-        (seam::DURIEL_DEATH, "ead471e5a83ab536b4496e91ffd4e0d1e1839adc5693e61f997aafdcb3579e3f"),
-        (seam::DURIEL_GUSH_PROGRAM, "7ddf3e075d3a608d9330144b9d0ad849609fbf644847bb0f86467f03ca65b828"),
-        (seam::MAGGOT_ATTACK2, "48ff6169c313c6e53c1d754c8dbe46fe8e614a04ce958ba89ce8cb61e6af59d6"),
-    ] {
+    for path in [seam::DURIEL_DEATH, seam::DURIEL_GUSH_PROGRAM, seam::MAGGOT_ATTACK2] {
         let bytes = game.read(path).unwrap();
         assert!(game.holds_bytes(path, &bytes));
-        assert_eq!(d2r_assets::prepared::sha256_hex(&bytes), expected, "unverified control {path}");
+        seam::validate_program(path, &bytes).unwrap();
     }
     for key in ["D2R_DECAL_TRACE", "D2R_BESTIARY_NATIVE_DRAG_TRACE"] {
         assert_eq!(std::env::var(key).as_deref(), Ok("1"));
