@@ -8,6 +8,9 @@ use super::LocalCharacter;
 type Equipment = ([u8; 11], [u8; 11]);
 
 pub(super) fn look(save: &LocalCharacter) -> Look {
+    if crate::ruleset::d2r() {
+        return native_look(save);
+    }
     recovered_look(save, preview(save))
 }
 
@@ -183,7 +186,8 @@ fn returned_look_for(save: &LocalCharacter, sink: &super::SaveSink, listed: Opti
     let confirm = |bytes: &[u8]| sink.confirmed_worn(&save.path, &save.row.name, save.row.class, bytes);
     match listed {
         Some(head) => listed_return_image(save, file, meta.len(), head, confirm),
-        None => returned_image(save, file, meta.len(), crate::ruleset::d2r(), confirm),
+        None if crate::ruleset::d2r() => native_look_from_reader(save, file, meta.len()),
+        None => returned_image(save, file, meta.len(), false, confirm),
     }
 }
 
@@ -267,6 +271,49 @@ fn preview(save: &LocalCharacter) -> Option<Equipment> {
     let file = open_file(&save.path).ok()?;
     let size = file.metadata().ok()?.len();
     read_preview(save, file, size, native)
+}
+
+fn native_look(save: &LocalCharacter) -> Look {
+    if save.path.as_os_str().is_empty() || !plain_save(&save.path) {
+        return listed_look(save, None);
+    }
+    let Ok(file) = open_file(&save.path) else {
+        return listed_look(save, None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return listed_look(save, None);
+    };
+    native_look_from_reader(save, file, meta.len())
+}
+
+// Native v105 saves created locally or checkpointed by the game server update the
+// item section without rewriting header.component. Read the bounded save image once,
+// validate its 403-byte header, and derive active equipment from the parsed item list
+// when installed tables are available, falling back to the validated header otherwise.
+fn native_look_from_reader(save: &LocalCharacter, input: impl Read, size: u64) -> Look {
+    if size <= 833 || size >= u64::from(d2_gs::open_game::D2R_UPLOAD_LIMIT) {
+        return listed_look(save, None);
+    }
+    #[cfg(not(feature = "world"))]
+    {
+        return recovered_look(save, read_preview(save, input, size, true));
+    }
+    #[cfg(feature = "world")]
+    {
+        let mut bytes = Vec::with_capacity(size as usize);
+        if input.take(size + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 != size {
+            return listed_look(save, None);
+        }
+        let Some(header_eq) = read_preview(save, bytes.as_slice(), size, true) else {
+            return listed_look(save, None);
+        };
+        if let Some((equipment, worn)) = installed::native_worn_equipment(save.row.class, &bytes, header_eq) {
+            let mut row = listed_look(save, Some(equipment));
+            row.worn = worn;
+            return row;
+        }
+        recovered_look(save, Some(header_eq))
+    }
 }
 
 // The listed copy or one of its parents may have become a link since
@@ -446,16 +493,9 @@ mod installed {
 
         // GameFiles has one active install per process. Cache successful loads
         // only, so a failed read can recover when the roster is refreshed.
-        static ITEMS: OnceLock<Items> = OnceLock::new();
         let game = d2r_assets::gamefiles::active().ok_or("no installed game files")?;
         let mut source = ExtractedFolder::new(game.mirror()).map_err(|e| e.to_string())?;
-        let items = match ITEMS.get() {
-            Some(items) => items,
-            None => {
-                let items = Items::load(&mut source)?;
-                ITEMS.get_or_init(|| items)
-            }
-        };
+        let items = loaded_items().ok_or("failed to load installed item tables")?;
         let decoded = decode(items, class, gfx)?;
         // A real weapon can still request an animation family this class
         // lacks. Check the stage's CPU resolver only for held items.
@@ -463,6 +503,109 @@ mod installed {
             resolve_heroes(&mut source, &[spec_from_appearance(class, &decoded)])?;
         }
         Ok(())
+    }
+
+    pub(super) fn native_save_tables() -> Option<&'static d2_tables::TxtSaveTables> {
+        use d2_tables::{TxtSaveTables, table::Table};
+        use d2r_assets::item_catalog::{ARMOR, ITEMSTATCOST, ITEMTYPES, MISC, WEAPONS};
+
+        static TABLES: OnceLock<TxtSaveTables> = OnceLock::new();
+        if let Some(tables) = TABLES.get() {
+            return Some(tables);
+        }
+        let files = d2r_assets::gamefiles::active()?;
+        let read = |path: &str| {
+            let bytes = files.read(path).ok()?;
+            Some(Table::parse(path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
+        };
+        let bases = [read(WEAPONS)?, read(ARMOR)?, read(MISC)?];
+        let tables = TxtSaveTables::from_d2r(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref()).ok()?;
+        Some(TABLES.get_or_init(|| tables))
+    }
+
+    fn loaded_items() -> Option<&'static Items> {
+        static ITEMS: OnceLock<Items> = OnceLock::new();
+        if let Some(items) = ITEMS.get() {
+            return Some(items);
+        }
+        let game = d2r_assets::gamefiles::active()?;
+        let mut source = ExtractedFolder::new(game.mirror()).ok()?;
+        let items = Items::load(&mut source).ok()?;
+        Some(ITEMS.get_or_init(|| items))
+    }
+
+    pub(super) fn native_worn_equipment(
+        class: u8,
+        bytes: &[u8],
+        header: super::Equipment,
+    ) -> Option<(super::Equipment, Vec<(String, String)>)> {
+        use d2_items::d2r_item_codec::item_from_d2r;
+        use d2_items::item_codec::MODE_EQUIP;
+        use d2_items::items::ItemFlags;
+        use d2_save::d2r::D2rSave;
+
+        let tables = native_save_tables()?;
+        let items = loaded_items()?;
+        let parsed = D2rSave::parse_native(bytes, tables).ok()?;
+        let (rarm_loc, larm_loc) = if parsed.head.header.weapon_switch & 1 != 0 {
+            (11u32, 12u32)
+        } else {
+            (4u32, 5u32)
+        };
+        let slots: [(u32, &str); 4] = [
+            (1, "head"),
+            (3, "tors"),
+            (rarm_loc, "rarm"),
+            (larm_loc, "larm"),
+        ];
+        let blocked = ItemFlags::DELETED
+            | ItemFlags::BROKEN
+            | ItemFlags::NO_EQUIP
+            | ItemFlags::SWITCH_OUT
+            | ItemFlags::COMPACT_SAVE
+            | ItemFlags::EAR;
+        let mut worn_slots: [Option<(String, String)>; 4] = [const { None }; 4];
+        for record in &parsed.items.player.items {
+            let Ok((item, _)) = item_from_d2r(&record.item, tables) else {
+                continue;
+            };
+            if item.mode != MODE_EQUIP
+                || item.page != 0
+                || item.ground.is_some()
+                || item.flags & blocked != 0
+            {
+                continue;
+            }
+            let Some(index) = slots.iter().position(|&(body, _)| item.body_loc == body) else {
+                continue;
+            };
+            if let Some(ext) = item.ext.as_ref() {
+                if ext.quantity == Some(0)
+                    || matches!((ext.max_dur, ext.cur_dur), (Some(1..), Some(0)))
+                {
+                    continue;
+                }
+            }
+            let code = item.code_str();
+            if items.row(&code).is_err() {
+                continue;
+            }
+            worn_slots[index].get_or_insert_with(|| (code, slots[index].1.to_owned()));
+        }
+        let worn: Vec<(String, String)> = worn_slots.into_iter().flatten().collect();
+        let derived_gfx = items.worn_components(&worn).ok()?;
+        let (header_gfx, header_colors) = header;
+        let mut colors = header_colors;
+        for i in 0..11 {
+            if derived_gfx[i] == 0xff || derived_gfx[i] != header_gfx[i] {
+                colors[i] = 0xff;
+            }
+        }
+        if let Err(error) = validate(class, &derived_gfx) {
+            eprintln!("offline roster: class {class} native worn preview ignored: {error}");
+            return None;
+        }
+        Some(((derived_gfx, colors), worn))
     }
 
     #[test]
@@ -1230,6 +1373,149 @@ mod tests {
             assert_eq!(look.colors, h[0x98..0xa3]);
         });
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    #[test]
+    #[ignore = "requires installed item tables and character-select models (D2R_GAME_FILES)"]
+    fn installed_native_warlock_extracts_equipped_weapon_and_unarmed_state_from_items() {
+        use d2_items::d2r_item_codec::{D2rItemData, d2r_from_item};
+        use d2_items::item_codec::{Extended, F_IDENTIFIED, F_JUSTSAVED, Item, MODE_EQUIP, NormalData, Quality};
+        use d2_save::d2r::{D2rSave, game_version};
+        use d2_save::layout::d2r_head::{HeaderLadder, LadderV104, QuestRecord, SkillKey, SkillSelection, WaypointRecord};
+        use d2_save::layout::d2r_item_lists::{DemonSection, Record};
+        use d2r_assets::source::ExtractedFolder;
+        use d2r_render::frontend_hero::gfx::{Items, RIGHT_HAND};
+
+        let root = d2r_assets::gamefiles::require().mirror();
+        let items = Items::load(&mut ExtractedFolder::new(root).unwrap()).unwrap();
+        let tables = super::installed::native_save_tables().expect("installed native save tables");
+
+        let make_save = |name: &str, weapon_switch: u32, header_rh: u8, equipped: Option<([u8; 4], u32)>| -> (LocalCharacter, Vec<u8>) {
+            let created = 0x6700_3001;
+            let mut save = D2rSave::default();
+            let h = &mut save.head.header;
+            h.version = crate::ruleset::D2R_SAVE_VERSION;
+            h.weapon_switch = weapon_switch;
+            h.class = 7;
+            h.stats = 16;
+            h.skills = 30;
+            h.level = 1;
+            h.create_time = created;
+            h.last_time = created;
+            h.skill_keys = vec![SkillKey { skill: u16::MAX, key: 0 }; 16];
+            h.selected_skills = vec![SkillSelection::default(); 4];
+            h.component = vec![0xff; 16];
+            h.component[RIGHT_HAND] = header_rh;
+            h.comp_color = vec![0xff; 16];
+            h.town = vec![0x80, 0, 0];
+            h.ladder = HeaderLadder::LadderV104(LadderV104 {
+                save_times: vec![0; 6],
+                experiences: vec![0; 6],
+                game_version: game_version::WARLOCK,
+                ..Default::default()
+            });
+            h.preview_name = vec![0; 96];
+            h.preview_name[..name.len()].copy_from_slice(name.as_bytes());
+            h.preview_items.resize(4, Default::default());
+            save.head.quests.version = 6;
+            save.head.quests.size = 298;
+            save.head.quests.records = vec![QuestRecord { words: vec![0; 48] }; 3];
+            save.head.waypoints.unk_02 = 1;
+            save.head.waypoints.size = 80;
+            save.head.waypoints.records = vec![
+                WaypointRecord {
+                    history: vec![0x102, 0x0001, 0, 0, 0, 0, 0, 0],
+                    ..Default::default()
+                };
+                3
+            ];
+            save.head.intro.size = 52;
+            save.head.intro.quest_intro = vec![vec![0; 8]; 3];
+            save.head.intro.npc_intro = vec![vec![0; 8]; 3];
+            save.stats.stats = vec![
+                d2_save::layout::char_stats::CharStat { id: 12, param: Some(0), value: Some(1) },
+                d2_save::layout::char_stats::CharStat { id: 511, ..Default::default() },
+            ];
+            save.skills.ranks = vec![0; 30];
+            save.items.tail.get_or_insert_default().demon = Some(DemonSection {
+                section_version: 1,
+                ..Default::default()
+            });
+            if let Some((code, body_loc)) = equipped {
+                let model = Item {
+                    flags: F_IDENTIFIED | F_JUSTSAVED,
+                    format: 101,
+                    mode: MODE_EQUIP,
+                    ground: None,
+                    body_loc,
+                    x: body_loc,
+                    y: 0,
+                    page: 0,
+                    code,
+                    ear: None,
+                    gold: None,
+                    quest_diff: None,
+                    name: None,
+                    realm: None,
+                    socketed: Vec::new(),
+                    ext: Some(Extended {
+                        n_socketed: 0,
+                        seed: 0x1122_3344,
+                        ilvl: 1,
+                        quality: Quality::Normal(NormalData::default()),
+                        gfx: None,
+                        auto_affix: None,
+                        runeword: None,
+                        defense: None,
+                        max_dur: Some(24),
+                        cur_dur: Some(24),
+                        gold: None,
+                        quantity: None,
+                        sockets: None,
+                        set_mask: None,
+                        lists: vec![Vec::new()],
+                    }),
+                };
+                let d2r_item = d2r_from_item(&model, &D2rItemData::default(), 0, crate::ruleset::D2R_SAVE_VERSION, tables).unwrap();
+                save.items.player.items.push(Record { item: d2r_item, socketed: Vec::new() });
+            }
+            save.items.player.count = save.items.player.items.len() as u16;
+            let bytes = save.encode_native(tables).unwrap();
+            let local = LocalCharacter {
+                row: d2r_ui::frontend::CharacterRow {
+                    name: name.into(),
+                    class: 7,
+                    level: 1,
+                    expansion: true,
+                    ..Default::default()
+                },
+                path: PathBuf::new(),
+                progression: 0,
+                native_edition: Some(game_version::WARLOCK),
+                native_birth: Some(created),
+                baal: [false; 3],
+            };
+            (local, bytes)
+        };
+
+        // Equipped falchion in JM with blank 0xff header.component -> extracted into RIGHT_HAND.
+        let (armed, armed_bytes) = make_save("ArmedWl", 0, 0xff, Some((*b"flc ", 4)));
+        let armed_look = super::native_look_from_reader(&armed, armed_bytes.as_slice(), armed_bytes.len() as u64);
+        assert_eq!(armed_look.appearance[RIGHT_HAND], items.component_index("flc").unwrap());
+        assert_eq!(armed_look.worn, vec![("flc".to_owned(), "rarm".to_owned())]);
+
+        // Equipped dagger on active swap set II (body_loc = 11, weapon_switch = 1).
+        let (swap, swap_bytes) = make_save("SwapWl", 1, 0xff, Some((*b"dgr ", 11)));
+        let swap_look = super::native_look_from_reader(&swap, swap_bytes.as_slice(), swap_bytes.len() as u64);
+        assert_eq!(swap_look.appearance[RIGHT_HAND], items.component_index("dgr").unwrap());
+        assert_eq!(swap_look.worn, vec![("dgr".to_owned(), "rarm".to_owned())]);
+
+        // Unarmed save with stale header.component[RIGHT_HAND] -> cleared to unarmed 0xff.
+        let (unarmed, unarmed_bytes) = make_save("BareWl", 0, items.component_index("flc").unwrap(), None);
+        let unarmed_look = super::native_look_from_reader(&unarmed, unarmed_bytes.as_slice(), unarmed_bytes.len() as u64);
+        assert_eq!(unarmed_look.appearance[RIGHT_HAND], 0xff);
+        assert!(unarmed_look.worn.is_empty());
     }
 }
 
