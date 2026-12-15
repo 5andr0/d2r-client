@@ -166,7 +166,7 @@ pub fn draw_into(
     if !marks_on
         && !labels
             .iter()
-            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_)))
+            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_) | LabelText::Custom { .. }))
     {
         return 0;
     }
@@ -182,6 +182,7 @@ pub fn draw_into(
         LabelText::Party(_) => 2u8,
         LabelText::Hostile(_) => 3u8,
         LabelText::Corpse(_) => 4u8,
+        LabelText::Custom { .. } => 5u8,
     };
     let mut order: Vec<usize> = (0..labels.len()).collect();
     order.sort_by(|&a, &b| {
@@ -201,6 +202,7 @@ pub fn draw_into(
             LabelText::Party(name) => (name.as_str(), look.party_color),
             LabelText::Hostile(name) => (name.as_str(), look.hostile_color),
             LabelText::Corpse(name) => (name.as_str(), look.corpse_color),
+            LabelText::Custom { text, rgba } => (text.as_str(), *rgba),
             _ => continue,
         };
         if text.trim().is_empty() || !label.scale.is_finite() || label.scale <= 0.0 {
@@ -228,7 +230,7 @@ pub fn prepend(labels: &[Label], clip: Option<[f32; 4]>, overlay: &mut Overlay, 
     if !crate::automap_marks::on()
         && !labels
             .iter()
-            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_)))
+            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_) | LabelText::Custom { .. }))
     {
         return 0;
     }

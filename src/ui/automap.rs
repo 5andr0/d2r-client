@@ -95,11 +95,16 @@ pub struct Rows {
     pub fade: String,
     pub center: bool,
     pub auto_open: bool,
+    pub show_party: bool,
+    pub show_names: bool,
 }
 
 impl Rows {
     pub fn of(s: &d2r_ui::options::store::Store) -> Self {
-        use d2r_ui::options::store::gameplay::ids::{AUTOMAP_AUTO_OPEN, AUTOMAP_CENTER_WHEN_CLEARED, AUTOMAP_FADE, AUTOMAP_OPACITY, AUTOMAP_SIZE};
+        use d2r_ui::options::store::gameplay::ids::{
+            AUTOMAP_AUTO_OPEN, AUTOMAP_CENTER_WHEN_CLEARED, AUTOMAP_FADE, AUTOMAP_OPACITY,
+            AUTOMAP_SHOW_NAMES, AUTOMAP_SHOW_PARTY, AUTOMAP_SIZE,
+        };
         use d2r_ui::options::store::gameplay::AUTOMAP_OPACITY_DEFAULT;
         Self {
             size: s.get(AUTOMAP_SIZE).as_str().unwrap_or("center").to_string(),
@@ -107,6 +112,8 @@ impl Rows {
             fade: s.get(AUTOMAP_FADE).as_str().unwrap_or("no").to_string(),
             center: s.get_bool(AUTOMAP_CENTER_WHEN_CLEARED),
             auto_open: s.get(AUTOMAP_AUTO_OPEN).as_str() == Some("open"),
+            show_party: s.get_bool(AUTOMAP_SHOW_PARTY),
+            show_names: s.get_bool(AUTOMAP_SHOW_NAMES),
         }
     }
 }
@@ -147,6 +154,9 @@ pub struct Automap {
     /// An explicit retail Show Party Members setting, read once when first needed.
     #[cfg(feature = "world")]
     party_show: Option<bool>,
+    /// Tier 2 Wasm automap overlay & host-query bridge.
+    #[cfg(feature = "world")]
+    wasm_bridge: super::automap_wasm_bridge::AutomapWasmBridge,
     /// a key before the map exists
     pending: Vec<MapKey>,
     /// This frame's mark labels (output pixel of the unit point, layout scale), drawn by
@@ -167,7 +177,8 @@ pub struct Label {
 }
 
 /// The label text: a monster name (`$FontColorGold`), stash string (`$FontColorWhite`),
-/// allied party member (`$FontColorGreen`), hostile player (`$FontColorRed`), or own corpse (`$FontColorRed`).
+/// allied party member (`$FontColorGreen`), hostile player (`$FontColorRed`), own corpse
+/// (`$FontColorRed`), or a custom Tier 2 Wasm overlay label with explicit RGBA color.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LabelText {
     Npc(String),
@@ -175,6 +186,7 @@ pub enum LabelText {
     Party(String),
     Hostile(String),
     Corpse(String),
+    Custom { text: String, rgba: [f32; 4] },
 }
 
 /// `units.sprite` frame of the NPC cross (`crate::automap_marks` module note: the classic palette order).
@@ -229,6 +241,7 @@ impl Automap {
             self.kept.clear();
             self.built_for = None;
             self.pan_placement = None;
+            self.wasm_bridge.reset();
         }
         self.pending.clear();
         self.labels.clear();
@@ -392,7 +405,11 @@ impl Automap {
             let bound = snapshot.party_automap.as_ref().and_then(|view| {
                 party::bind_view(view, snapshot.world_identity?, snapshot.world_level?, snapshot.party.as_deref()?, generated::plan_levels())
             });
-            let show_party = self.show_party();
+            let store_show_party = store
+                .read()
+                .ok()
+                .map(|s| s.get_bool(d2r_ui::options::store::gameplay::ids::AUTOMAP_SHOW_PARTY));
+            let show_party = store_show_party.unwrap_or_else(|| self.show_party());
             let frame = bound.as_ref().map(|(scope, points)| party::Frame {
                 scope: *scope,
                 show: show_party,
@@ -457,7 +474,18 @@ impl Automap {
                     self.built_for = Some(key);
                 }
             }
-            let show_party = party_frame.map_or_else(|| self.show_party(), |f| f.show);
+            let (store_show_party, show_names) = store
+                .read()
+                .ok()
+                .map(|s| {
+                    use d2r_ui::options::store::gameplay::ids::{AUTOMAP_SHOW_NAMES, AUTOMAP_SHOW_PARTY};
+                    (Some(s.get_bool(AUTOMAP_SHOW_PARTY)), s.get_bool(AUTOMAP_SHOW_NAMES))
+                })
+                .unwrap_or((None, true));
+            let show_party = party_frame
+                .map(|f| f.show)
+                .or(store_show_party)
+                .unwrap_or_else(|| self.show_party());
             let Some(l) = self.live.as_mut() else { return };
             if SCRIPT_TOGGLE.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 l.map.key(am::VK_M, false);
@@ -466,18 +494,52 @@ impl Automap {
             let focus = snapshot.movement.and_then(|m| m.focus(now)).or_else(|| snapshot.world_pointer.as_ref().and_then(|p| p.player).map(|p| [f32::from(p.x), f32::from(p.y)]));
             let origin_tiles = l.origin_tiles;
             let project = |p| plan_ground_hd(crate::world_feed::ground_hd(p), origin_tiles);
-            if let Some([x, z]) = focus.map(project) {
+            let hero_plan_hd = focus.map(project);
+            if let Some([x, z]) = hero_plan_hd {
                 l.map.update(device, queue, [x, 0., z]);
                 if x.is_finite() && z.is_finite() && l.map.revealed_rooms() != 0 {
                     self.pan_placement = pan_placement(snapshot);
                 }
             }
+            let mut remapped_fade: Option<&'static str> = None;
             if let Ok(s) = store.read() {
-                sync(l, Rows::of(&s));
+                let rows = Rows::of(&s);
+                let prev_fade = rows.fade.clone();
+                sync(l, rows);
+                // Reconcile options immediately so any minimap Center remap is written back to store.
+                l.map.sync_options();
+                let resolved_word = fade_word(l.map.fade);
+                if resolved_word != prev_fade {
+                    remapped_fade = Some(resolved_word);
+                    if let Some(seen) = l.seen.as_mut() {
+                        seen.fade = resolved_word.to_owned();
+                    }
+                }
+            }
+            if let Some(word) = remapped_fade {
+                if let Ok(mut s) = store.write() {
+                    s.set(d2r_ui::options::store::gameplay::ids::AUTOMAP_FADE, word.into());
+                }
             }
             for k in std::mem::take(&mut self.pending) {
                 l.map.key(am::VK_M, k == MapKey::Layout);
             }
+            // Evaluate generic Tier 2 Wasm automap overlay hook (zero-cost fast path when unmodded).
+            let current_level_u32 = l
+                .map
+                .current_level()
+                .and_then(|id| u32::try_from(id).ok())
+                .or_else(|| snapshot.hero_level.map(u32::from))
+                .or_else(|| snapshot.world_level.map(u32::from));
+            let act_u8 = snapshot.world_identity.map_or(0, |w| w.act);
+            let wasm_cmds = if let Some(hero_hd) = hero_plan_hd {
+                self.wasm_bridge
+                    .evaluate_frame(l.map.grid(), current_level_u32, act_u8, hero_hd, origin_tiles)
+                    .clone()
+            } else {
+                super::automap_overlay_draw::AutomapOverlayCommands::default()
+            };
+            l.map.full_reveal = wasm_cmds.reveal_map;
             if fast && !l.map.visible {
                 return;
             }
@@ -535,7 +597,9 @@ impl Automap {
                 let text = match &m.kind {
                     crate::automap_marks::Kind::Npc(name) => {
                         icons.push(am::PartyIcon { plan_hd, frame: NPC_FRAME });
-                        name.as_deref().filter(|s| !s.trim().is_empty()).map(|s| LabelText::Npc(s.to_owned()))
+                        show_names
+                            .then(|| name.as_deref().filter(|s| !s.trim().is_empty()).map(|s| LabelText::Npc(s.to_owned())))
+                            .flatten()
                     }
                     crate::automap_marks::Kind::Merc => {
                         icons.push(am::PartyIcon { plan_hd, frame: MERC_FRAME });
@@ -570,21 +634,23 @@ impl Automap {
                 self.clip = Some(clip);
                 self.labels.push(Label { text: LabelText::Stash, at, scale });
             }
-            // Party member and hostile player labels follow the same automaphd.json unit-label pipeline and clip rect.
-            for (plan_hd, name, kind) in live_player_labels {
-                if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
-                    self.clip = Some(clip);
-                    let text = match kind {
-                        party::PlayerLabelKind::Party => LabelText::Party(name),
-                        party::PlayerLabelKind::Hostile => LabelText::Hostile(name),
-                    };
-                    self.labels.push(Label { text, at, scale });
+            // Party member and hostile player labels follow the Show Names toggle and automaphd.json clip rect.
+            if show_names {
+                for (plan_hd, name, kind) in live_player_labels {
+                    if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
+                        self.clip = Some(clip);
+                        let text = match kind {
+                            party::PlayerLabelKind::Party => LabelText::Party(name),
+                            party::PlayerLabelKind::Hostile => LabelText::Hostile(name),
+                        };
+                        self.labels.push(Label { text, at, scale });
+                    }
                 }
-            }
-            for (plan_hd, name) in party_labels {
-                if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
-                    self.clip = Some(clip);
-                    self.labels.push(Label { text: LabelText::Party(name), at, scale });
+                for (plan_hd, name) in party_labels {
+                    if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
+                        self.clip = Some(clip);
+                        self.labels.push(Label { text: LabelText::Party(name), at, scale });
+                    }
                 }
             }
             // Own corpse player-name labels follow the same automaphd.json unit-label pipeline and clip rect.
@@ -594,8 +660,35 @@ impl Automap {
                     self.labels.push(Label { text: LabelText::Corpse(name), at, scale });
                 }
             }
+            let overlay_geom = if !wasm_cmds.is_empty() {
+                l.map
+                    .overlay_transform(size[0], size[1])
+                    .map(|xf| {
+                        self.clip = Some(xf.clip);
+                        super::automap_overlay_draw::build_overlay_geometry(&wasm_cmds, &xf)
+                    })
+                    .unwrap_or_default()
+            } else {
+                super::automap_overlay_draw::BuiltOverlayGeometry::default()
+            };
+            for lbl in overlay_geom.labels {
+                self.labels.push(Label {
+                    text: LabelText::Custom { text: lbl.text, rgba: lbl.rgba },
+                    at: lbl.at,
+                    scale: lbl.scale,
+                });
+            }
             marks_log(snapshot, &icons, &objects, &self.labels, now, &l.map);
-            l.map.encode_with_party_and_objects(queue, encoder, target, size[0], size[1], &icons, &objects);
+            l.map.encode_with_party_objects_and_overlays(
+                queue,
+                encoder,
+                target,
+                size[0],
+                size[1],
+                &icons,
+                &objects,
+                &overlay_geom.vertices,
+            );
         }
     }
 }
@@ -633,6 +726,17 @@ fn plan_ground_hd(act_hd: [f32; 2], origin_tiles: [i32; 2]) -> [f32; 2] {
     use d2r_map::generation::automap::HD_PER_TILE;
     let [x, z] = origin_tiles.map(|tile| tile as f32 * HD_PER_TILE);
     [act_hd[0] - x, act_hd[1] - z]
+}
+
+#[cfg(feature = "world")]
+fn fade_word(fade: d2r_map::generation::automap::Fade) -> &'static str {
+    use d2r_map::generation::automap::Fade;
+    match fade {
+        Fade::No => "no",
+        Fade::Center => "center",
+        Fade::Everything => "everything",
+        Fade::Auto => "auto",
+    }
 }
 
 /// The rows into the map (module note): the first frame applies the stored rows and seeds the map's start state,
@@ -724,5 +828,106 @@ mod automap_tests {
         let snap = crate::presentation::Snapshot::default();
         assert!(!map.pan(0x24, &snap));
         assert!(!map.pan(0x25, &snap));
+    }
+
+    #[test]
+    fn automap_all_modes_opacity_fade_party_and_names_persist_and_clip() {
+        use d2r_ui::options::store::gameplay::ids::{
+            AUTOMAP_CENTER_WHEN_CLEARED, AUTOMAP_FADE, AUTOMAP_OPACITY, AUTOMAP_SHOW_NAMES,
+            AUTOMAP_SHOW_PARTY, AUTOMAP_SIZE,
+        };
+
+        let mut s = Store::load(Box::new(MemBackend::default()), |_| None);
+        let init = Rows::of(&s);
+        assert_eq!(init.size, "center");
+        assert_eq!(init.fade, "no");
+        assert_eq!(init.opacity, 50);
+        assert!(init.center && init.show_party && init.show_names);
+
+        // Verify all 3 modes (Full Screen, Mini Map Left, Mini Map Right) persist across save/reload.
+        for mode in ["left", "right", "center"] {
+            assert!(s.set(AUTOMAP_SIZE, serde_json::json!(mode)));
+            s.save().unwrap();
+            s.reload().unwrap();
+            assert_eq!(Rows::of(&s).size, mode);
+        }
+
+        // Verify all fade modes (No, Center, Everything / Yes, Auto) and opacity levels (0%, 50%, 100%).
+        for word in ["center", "everything", "auto", "no"] {
+            assert!(s.set(AUTOMAP_FADE, serde_json::json!(word)));
+            assert_eq!(Rows::of(&s).fade, word);
+        }
+        for pct in [0i64, 50, 100] {
+            assert!(s.set(AUTOMAP_OPACITY, serde_json::json!(pct)));
+            assert_eq!(Rows::of(&s).opacity, pct);
+        }
+
+        #[cfg(feature = "world")]
+        {
+            use d2r_map::generation::automap::{Fade, FadeOpacity, Options, Settings};
+            let o = FadeOpacity::default();
+            for (word, expected_fade) in [
+                ("no", Fade::No),
+                ("center", Fade::Center),
+                ("everything", Fade::Everything),
+                ("yes", Fade::Everything),
+                ("auto", Fade::Auto),
+            ] {
+                assert_eq!(Fade::parse(word), Some(expected_fade));
+            }
+            for (pct, want_alpha) in [(0i32, 0.0f32), (50, 0.5), (100, 1.0)] {
+                let opts_full = Options::new(
+                    Settings { fade: Fade::Everything, custom_opacity: pct, center_when_cleared: true },
+                    false,
+                    true,
+                );
+                let opts_mini = Options::new(
+                    Settings { fade: Fade::Everything, custom_opacity: pct, center_when_cleared: true },
+                    true,
+                    true,
+                );
+                assert!((opts_full.alpha(0).0 - want_alpha).abs() < 1e-6);
+                assert!((opts_mini.alpha(0).0 - want_alpha).abs() < 1e-6);
+            }
+            // Center radial fade rings near player on Full Screen; No mode uniform everywhere.
+            let center_opts = Options::new(
+                Settings { fade: Fade::Center, custom_opacity: 50, center_when_cleared: true },
+                false,
+                true,
+            );
+            assert_eq!(center_opts.alpha(0), (o.max, true));
+            assert!(center_opts.cell_alpha(0, 100.0) < center_opts.cell_alpha(0, 20_000.0));
+            let no_opts = Options::new(Settings { fade: Fade::No, custom_opacity: 50, center_when_cleared: true }, false, true);
+            assert_eq!(no_opts.cell_alpha(0, 100.0), no_opts.cell_alpha(0, 20_000.0));
+        }
+
+        // Show Party, Show Names, Center When Cleared persist cleanly.
+        assert!(s.set(AUTOMAP_SHOW_PARTY, serde_json::json!(false)));
+        assert!(s.set(AUTOMAP_SHOW_NAMES, serde_json::json!(false)));
+        assert!(s.set(AUTOMAP_CENTER_WHEN_CLEARED, serde_json::json!(false)));
+        s.save().unwrap();
+        s.reload().unwrap();
+        let after = Rows::of(&s);
+        assert!(!after.show_party && !after.show_names && !after.center);
+
+        // Verify exact clip rects at 1920x1080 for Full Screen, Mini Map Left, and Mini Map Right.
+        #[cfg(feature = "world")]
+        {
+            let (full, s_full) = am::Automap::clip_rect(am::Layout::Center, 1920.0, 1080.0);
+            assert_eq!(full, [0.0, 0.0, 1920.0, 1080.0]);
+            assert!((s_full - 0.5).abs() < 1e-6);
+
+            let (left, s_left) = am::Automap::clip_rect(am::Layout::Left, 1920.0, 1080.0);
+            assert_eq!(left[0], 0.0);
+            assert!((left[1] - 48.0).abs() < 1e-4, "Mini Map Left clears top-left /fps row: {left:?}");
+            assert!((left[2] - 640.0).abs() < 1e-4 && (left[3] - 360.0).abs() < 1e-4);
+            assert!((s_left - 0.25).abs() < 1e-6);
+
+            let (right, s_right) = am::Automap::clip_rect(am::Layout::Right, 1920.0, 1080.0);
+            assert!((right[0] - 1280.0).abs() < 1e-4);
+            assert!((right[1] - 39.0).abs() < 1e-4, "Mini Map Right clears top-right info row: {right:?}");
+            assert!((right[2] - 640.0).abs() < 1e-4 && (right[3] - 360.0).abs() < 1e-4);
+            assert!((s_right - 0.25).abs() < 1e-6);
+        }
     }
 }

@@ -47,7 +47,8 @@ pub const OPTION_IDS: &[&str] = &[
     "video.sharpening", "video.gamma_hd",
     // Gameplay page
     "gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade",
-    "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open", "gameplay.camera_shake",
+    "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open",
+    "gameplay.automap_show_party", "gameplay.automap_show_names", "gameplay.camera_shake",
     "gameplay.attack_miss_indicator", "gameplay.show_clock", "gameplay.large_font", "gameplay.quick_cast",
     "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.difficulty_scaling_auto", "gameplay.color_blind_mode",
     "gameplay.color_blind_strength", "gameplay.chat_font_size", "gameplay.item_label_display", "gameplay.show_item_level", "gameplay.unfiltered_item_label_display", "gameplay.auto_gold_pickup",
@@ -135,7 +136,8 @@ pub fn option(id: &str) -> Support {
         "video.dlss_nr" => NotYet("the client world host runs no DLSS NR pass"),
         "video.dlss5_stabilization" => NotYet("needs DLSS NR in the client"),
         "gameplay.automap_size" | "gameplay.automap_opacity" | "gameplay.automap_fade"
-        | "gameplay.automap_center_when_cleared" | "gameplay.automap_auto_open" => automap_row(),
+        | "gameplay.automap_center_when_cleared" | "gameplay.automap_auto_open"
+        | "gameplay.automap_show_party" | "gameplay.automap_show_names" => automap_row(),
         "gameplay.attack_miss_indicator" => NotYet("the miss check exists, its text is not drawn"),
         "gameplay.show_clock" if !super::switch_on(super::OPTIONS_ENV) => NotYet("switched off (D2R_CLIENT_OPTIONS=0)"),
         "gameplay.show_clock" => Applies,

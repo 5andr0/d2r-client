@@ -166,12 +166,14 @@ struct Ready {
     slots: HashMap<u16, [f32; 4]>,
     atlas: [f32; 2],
     /// Written instances (cells and town pictures), the cell instances among them, the reveal generation, and a
-    /// hash of active static-cell replacements (`replace_static`).
+    /// hash of active static-cell replacements (`replace_static`) + full-reveal state.
     written: std::cell::Cell<(u32, u32, u64, u64)>,
     /// The town pictures (drawn after the cells, module note).
     towns: Vec<Inst>,
     party_slots: u32,
     object_slots: u32,
+    /// Vector overlay renderer for custom Wasm automap primitives (crosses, arrows, polylines, markers).
+    overlay_renderer: super::super::automap_overlay_draw::AutomapOverlayRenderer,
 }
 
 /// One town picture's pixels (module note).
@@ -258,6 +260,8 @@ pub struct Automap {
     pub center_when_cleared: bool,
     /// Show Terror Zones (profile setting, default on, with the viewer override).
     pub show_terror_zones: bool,
+    /// Non-destructive full-level reveal override (driven by Tier 2 Wasm automap host API).
+    pub full_reveal: bool,
     /// The installed Terror Zone data (loaded with the map; None until the build is joined).
     terror: Option<Result<Terror, String>>,
     /// The client's run-time option state (fade values, shift, size mode, visibility).
@@ -520,6 +524,7 @@ impl Automap {
             fade,
             center_when_cleared,
             show_terror_zones,
+            full_reveal: false,
             terror: None,
             options,
             seeded: false,
@@ -549,6 +554,7 @@ impl Automap {
             fade: new.fade,
             center_when_cleared: new.center_when_cleared,
             show_terror_zones: true,
+            full_reveal: false,
             terror: None,
             options: Options::new(new, layout != Layout::Center, true),
             seeded: true,
@@ -803,7 +809,8 @@ impl Ready {
         let object_slots = if party_slots != 0 { OBJECT_SLOTS } else { 0 };
         let instances = device.create_buffer(&wgpu::BufferDescriptor { label: Some("1173 automap cells"), size: stride * (map.cells.len() as u64 + towns.len() as u64 + 1 + u64::from(party_slots) + u64::from(object_slots)), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let reveal = Reveal::with_rule(&map, RevealRule::from_env());
-        Ok(Self { map, reveal, pipeline, uniform, bind, instances, slots, atlas: [size[0] as f32, size[1] as f32], written: std::cell::Cell::new((0, 0, u64::MAX, 0)), towns, party_slots, object_slots })
+        let overlay_renderer = super::super::automap_overlay_draw::AutomapOverlayRenderer::new(device, format);
+        Ok(Self { map, reveal, pipeline, uniform, bind, instances, slots, atlas: [size[0] as f32, size[1] as f32], written: std::cell::Cell::new((0, 0, u64::MAX, 0)), towns, party_slots, object_slots, overlay_renderer })
     }
 }
 
@@ -952,13 +959,49 @@ impl Automap {
         })
     }
 
-    fn clip(&self, w: f32, h: f32) -> ([f32; 4], f32) {
+    /// Pure-CPU layout clip rect `[x, y, w, h]` and scale for `layout` at output `w x h`.
+    pub fn clip_rect(layout: Layout, w: f32, h: f32) -> ([f32; 4], f32) {
         let ui = h / 2160.;
-        match self.layout {
+        match layout {
             Layout::Center => ([0., 0., w, h], ui),
             Layout::Left => ([0., 96. * ui, w / 3., h / 3.], ui * 0.5),
             Layout::Right => ([w * 2. / 3., 78. * ui, w / 3., h / 3.], ui * 0.5),
         }
+    }
+
+    fn clip(&self, w: f32, h: f32) -> ([f32; 4], f32) {
+        Self::clip_rect(self.layout, w, h)
+    }
+
+    /// Active immutable `AutomapGrid` once the background build has completed.
+    pub fn grid(&self) -> Option<&AutomapGrid> {
+        self.ready.as_ref().map(|r| &r.map)
+    }
+
+    /// Returns the screen-space projection parameters for custom vector overlays on this frame.
+    pub fn overlay_transform(&self, w: u32, h: u32) -> Option<super::super::automap_overlay_draw::AutomapTransform> {
+        let (alpha, rings) = self.alpha();
+        if self.ready.is_none()
+            || !self.visible
+            || (alpha <= 0. && !rings)
+            || w == 0
+            || h == 0
+            || !self.player.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let (clip, scale) = self.clip(w as f32, h as f32);
+        let s = self.options.shift();
+        let shift_px = [s.x as f32 * 4. * scale, s.y as f32 * 4. * scale];
+        Some(super::super::automap_overlay_draw::AutomapTransform {
+            clip,
+            target: [w as f32, h as f32],
+            focus: self.player,
+            scale,
+            shift_px,
+            minimap: self.layout != Layout::Center,
+            opacity: alpha,
+        })
     }
 
     /// Spatial sanity check after the caller has confirmed the point's level.
@@ -1043,13 +1086,35 @@ impl Automap {
     /// drawn after town pictures and before unit crosses, plus static-cell suppression for changed shrines/wells.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with_party_and_objects(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, w: u32, h: u32, party: &[PartyIcon], objects: &[ObjectIcon]) {
+        self.encode_with_party_objects_and_overlays(queue, encoder, target, w, h, party, objects, &[]);
+    }
+
+    /// Automap pass with live server objects AND custom Tier 2 Wasm vector overlay vertices rendered
+    /// inside the same scissor-clipped render pass across Full Screen, Mini Map Left, and Mini Map Right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_party_objects_and_overlays(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        party: &[PartyIcon],
+        objects: &[ObjectIcon],
+        overlay_verts: &[super::super::automap_overlay_draw::OverlayVertex],
+    ) {
         let Some(r) = self.ready.as_ref() else { return };
         let (alpha, rings) = self.alpha();
         if !self.visible || (alpha <= 0. && !rings) || w == 0 || h == 0 || !self.player.iter().all(|v| v.is_finite()) {
             return;
         }
         let stride = std::mem::size_of::<Inst>() as u64;
+        let cur_lvl = self.current_level();
         let mut repl_hash = 0xcbf2_9ce4_8422_2325u64;
+        repl_hash = (repl_hash ^ u64::from(self.full_reveal)).wrapping_mul(0x100_0000_01b3);
+        if self.full_reveal {
+            repl_hash = (repl_hash ^ (cur_lvl.unwrap_or(-1) as u64)).wrapping_mul(0x100_0000_01b3);
+        }
         for o in objects {
             if let Some(old) = o.replace_static {
                 for v in [u64::from(old), (o.plan_hd[0].round() as i32) as u64, (o.plan_hd[1].round() as i32) as u64] {
@@ -1059,9 +1124,11 @@ impl Automap {
         }
         let (mut n, mut cells, generation, written_repl) = r.written.get();
         if generation != r.reveal.generation || written_repl != repl_hash {
+            let full_level = if self.full_reveal { cur_lvl } else { None };
+            let full_all = self.full_reveal && cur_lvl.is_none();
             let mut inst: Vec<Inst> = r
                 .reveal
-                .drawn_cells(&r.map) // Classic layer order (floors, walls, objects), d2r-map note
+                .drawn_cells_with_full_reveal(&r.map, full_level, full_all) // Classic layer order (floors, walls, objects), d2r-map note
                 .into_iter()
                 .filter(|(_, cel)| *cel != UNCHOSEN)
                 .filter(|(t, cel)| {
@@ -1140,6 +1207,9 @@ impl Automap {
         pass.set_bind_group(0, &r.bind, &[]);
         pass.set_vertex_buffer(0, r.instances.slice(..));
         pass.draw(0..6, 0..n + 1);
+        if !overlay_verts.is_empty() {
+            r.overlay_renderer.draw_into_pass(queue, &mut pass, overlay_verts);
+        }
     }
 
     /// Headless: the same pass over a copy of a dumped RGBA8 frame (`Rgba8Unorm` pipeline).

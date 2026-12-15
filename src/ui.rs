@@ -17,6 +17,10 @@
 pub mod audio;
 pub mod automap;
 pub mod automap_labels; // NPC names and stash label over the automap
+#[cfg(feature = "world")]
+pub mod automap_overlay_draw;
+#[cfg(feature = "world")]
+pub mod automap_wasm_bridge;
 pub mod belt_tip;
 pub mod boot;
 pub mod char_bindings; // OP5.character-bindings persisted hotkeys & hands

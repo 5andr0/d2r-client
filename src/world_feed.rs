@@ -283,7 +283,10 @@ impl WorldFeed {
     /// Leaving the game.
     pub fn clear(&mut self) {
         #[cfg(feature = "world")]
-        monster_admission::reset();
+        {
+            monster_admission::reset();
+            crate::ui::automap_wasm_bridge::clear_live_monsters();
+        }
         *self = Self { queue: vec![UnitCommand::Reset(None)], ..Self::default() };
     }
 
@@ -406,6 +409,8 @@ impl WorldFeed {
                 }
             }
         }
+        #[cfg(feature = "world")]
+        crate::ui::automap_wasm_bridge::publish_live_monsters(&self.actors, now_ms);
     }
 
     /// The queued commands, oldest first; the queue is empty afterwards.

@@ -1435,7 +1435,7 @@ fn automap_keys_and_rows_follow_the_bindings_and_the_store() {
     assert_eq!((next_size("center"), next_size("left"), next_size("right")), ("left", "right", "center"));
     let shared: store::Shared = std::sync::Arc::new(std::sync::RwLock::new(store_with(r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.automap_auto_open":"open","gameplay.automap_opacity":85}}"#)));
     let rows = Rows::of(&shared.read().unwrap());
-    assert_eq!(rows, Rows { size: "center".into(), opacity: 85, fade: "no".into(), center: true, auto_open: true });
+    assert_eq!(rows, Rows { size: "center".into(), opacity: 85, fade: "no".into(), center: true, auto_open: true, show_party: true, show_names: true });
     let mut map = automap::Automap::default();
     assert_eq!(map.key(Some(MapKey::Layout), &shared), automap::available());
     if automap::available() {
@@ -1446,7 +1446,7 @@ fn automap_keys_and_rows_follow_the_bindings_and_the_store() {
     for id in ["automap", "automap_layout"] {
         assert_eq!(support::command(id), want, "{id}");
     }
-    for id in ["gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade", "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open"] {
+    for id in ["gameplay.automap_size", "gameplay.automap_opacity", "gameplay.automap_fade", "gameplay.automap_center_when_cleared", "gameplay.automap_auto_open", "gameplay.automap_show_party", "gameplay.automap_show_names"] {
         assert_eq!(support::option(id), want, "{id}");
     }
 }
