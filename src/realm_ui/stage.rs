@@ -812,6 +812,7 @@ impl StageState {
         }
         self.receipt = None;
         self.first = None;
+        self.lobby_note = None;
         self.slot = Slot::Idle;
         Ok(())
     }
@@ -885,6 +886,8 @@ impl StageState {
         if !matches!(self.slot, Slot::Detached) { return Err(StageRetireError::NotStarted); }
         self.check_detached_plan()?;
         if self.receipt.is_some() { return Err(StageRetireError::Unverified("previous Stage receipt not delivered".into())); }
+        self.first = None;
+        self.lobby_note = None;
         self.slot = Slot::Idle;
         Ok(())
     }
@@ -914,6 +917,8 @@ impl StageState {
     /// Terminal disposal may block. It never certifies a same-process reentry.
     pub fn close(&mut self) {
         self.receipt = None;
+        self.first = None;
+        self.lobby_note = None;
         if let Err(e) = Self::retire_slot(std::mem::replace(&mut self.slot, Slot::Detached)) {
             eprintln!("d2r-client realm: stage retirement: {e}");
             self.slot = Slot::Unverified(e);
@@ -1069,6 +1074,24 @@ mod retire_tests {
         assert_eq!(retire_prior(Some(device.clone()), Some(CLIP.into()), true), (Err(device), None));
         assert_eq!(retire_prior(None, Some(CLIP.into()), false).0, Err("Stage was never adopted".to_string()));
         assert_eq!(retire_prior(None, None, false).0, Err("Stage was never adopted".to_string()));
+    }
+
+    #[test]
+    fn rearm_and_close_clear_stale_stage_hints_and_lobby_notes() {
+        let mut stage = StageState::new();
+        stage.first_shown(ConfirmedAct::from_world_index(2));
+        stage.lobby_note = Some(LobbyNote { open: true, drawn: 2, ..Default::default() });
+        stage.slot = Slot::Detached;
+        stage.rearm_after_joined_game().expect("rearm from clean Detached");
+        assert!(matches!(stage.slot, Slot::Idle));
+        assert_eq!(stage.first, None);
+        assert_eq!(stage.lobby_note, None);
+
+        stage.first_shown(ConfirmedAct::from_world_index(4));
+        stage.lobby_note = Some(LobbyNote { open: true, drawn: 1, ..Default::default() });
+        stage.close();
+        assert_eq!(stage.first, None);
+        assert_eq!(stage.lobby_note, None);
     }
 }
 
