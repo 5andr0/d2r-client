@@ -627,6 +627,8 @@ pub struct StashView {
     pub opened: u32,
     /// Clean local close deferrals for recovering the published open.
     pub close_deferrals: u32,
+    /// True while a personal stash gold deposit or withdraw is awaiting confirmed server updates for both balances.
+    pub gold_transfer_pending: bool,
 }
 
 /// ui: the Horadric Cube page as the game state owner publishes it (`crate::cube_view`: the local player's own
@@ -1919,6 +1921,7 @@ pub fn offline_snapshot() -> Snapshot {
             max_deposit: max_deposit(Some(gold), Some(gold_bank), Some(level)),
             opened: 1,
             close_deferrals: 0,
+            gold_transfer_pending: false,
         })
     });
     // ui: AUTHORED offline cube (D2R_CLIENT_OFFLINE_CUBE=1): two items on the installed 3 x 4 grid, opened once,
