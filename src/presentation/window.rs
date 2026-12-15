@@ -2499,11 +2499,15 @@ impl UiState {
     }
 
     /// A belt key press as a belt intent: the bottom-row use of that column (Shift: the hireling) or the show-belt
-    /// toggle; no use while the inventory carries an item locally (HOST GUARD).
+    /// toggle; no use while any panel carries an item locally (HOST GUARD).
     fn belt_key(&self, key: BeltKey) -> Option<BeltIntent> {
         let inv = InventoryParts::new(self.snapshot.inventory.as_deref());
         let belt = BeltParts::new(self.snapshot.belt.as_deref(), &self.tables);
-        let input = PointerInput { shift: self.shift, carried: self.panel.selected_item(&inv.inventory()).is_some(), ..Default::default() };
+        let carried = self.panel.selected_item(&inv.inventory()).is_some()
+            || self.stash.has_selection()
+            || self.page_carry.is_some()
+            || self.cube.carrying(self.snapshot.cube.as_deref());
+        let input = PointerInput { shift: self.shift, carried, ..Default::default() };
         belt_input::key_intent(&self.belt_panel, &belt.state(), key, input)
     }
 }
@@ -5048,11 +5052,11 @@ impl App {
             covered.extend(cube.bounds(u));
             covered.extend(vendor.bounds(u));
             covered.extend(vendor.notice_bounds());
-            covered.extend(cube.bounds(u));
             let over_widget = over_picker || npc_menu.covers(u.input.cursor);
             let covered_belt: Vec<_> = covered.iter().copied().chain(party_frame).collect();
+            let belt_occluded = belt_in.blocked || over_widget || covered_belt.iter().any(|r| r.contains(u.input.cursor));
             let mut belt_panel = belt_pointer.track_hover(u, pinned_belt, &belt_state, &covered_belt, belt_in.blocked || over_widget);
-            let belt_event = belt_panel.draw(u, &belt_state);
+            let belt_event = u.with_pointer_blocked(belt_occluded, |u| belt_panel.draw(u, &belt_state));
             // presentation-client: this frame's UI over the world (`occlusion` note): the panels and the party frame
             // drawn this frame, the skill choice's hovered tile and the NPC menu box, the HUD art, and the modals.
             let occlusion = occlusion::Occlusion {
@@ -6029,9 +6033,10 @@ impl App {
                 bank_action = super::panels::bank_item_size(&click.code).and_then(|size| t.withdraw(&ui.snapshot, click, size));
             }
         }
+        let press_ctrl = item_ctrl || pointer.is_some_and(|p| p.bank_ctrl);
         let ctrl_quick_action = (!extended && ctrl_quick_move_on()
             && input.pressed
-            && item_ctrl
+            && press_ctrl
             && identify_target.is_none()
             && !gold_was_open
             && !notice_modal
@@ -6039,7 +6044,7 @@ impl App {
             && !ui.vendor.is_open()
             && (!ui.trade.ui_flag || trade_open_editable)
             && held.is_none()
-            && ui.panel.selected_item(&inventory).is_none()
+            && !bag_carrying_before_draw
             && !stash_carrying
             && !cube_carrying
             && inv_event.is_none()
@@ -6069,8 +6074,8 @@ impl App {
         // Potion/scroll in Inventory Bag -> first matching or empty Belt slot.
         let shift_belt_action = (!extended && shift_belt_on()
             && input.pressed
-            && ui.shift
-            && !item_ctrl
+            && press_shift
+            && !press_ctrl
             && ctrl_quick_action.is_none()
             && identify_target.is_none()
             && !gold_was_open
@@ -6080,7 +6085,7 @@ impl App {
             && !ui.trade.ui_flag
             && ui.snapshot.bag_belt_cursor_empty
             && held.is_none()
-            && ui.panel.selected_item(&inventory).is_none()
+            && !bag_carrying_before_draw
             && !stash_carrying
             && !cube_carrying
             && inv_event.is_none())
@@ -6094,6 +6099,31 @@ impl App {
                 )
             })
             .flatten();
+        // When Shift+Left Click targets a belt-eligible bag potion/scroll that cannot fit (full belt
+        // or mismatched columns), swallow the press so release neither lifts it onto the cursor nor
+        // leaks a doomed 0x63 StoredToBelt that would lock belt actions until silent timeout.
+        let shift_belt_refused = !extended
+            && shift_belt_on()
+            && shift_belt_action.is_none()
+            && input.pressed
+            && press_shift
+            && !press_ctrl
+            && ctrl_quick_action.is_none()
+            && identify_target.is_none()
+            && !gold_was_open
+            && !notice_modal
+            && !ui.npc_menu.is_open()
+            && !ui.vendor.is_open()
+            && !ui.trade.ui_flag
+            && held.is_none()
+            && !bag_carrying_before_draw
+            && !stash_carrying
+            && !cube_carrying
+            && inv_event.is_none()
+            && is_bag_belt_item(
+                ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten(),
+                ui.snapshot.inventory.as_deref(),
+            );
         #[cfg(test)]
         {
             ui.quick.drawn = cards_drawn;
@@ -6120,14 +6150,14 @@ impl App {
         // item-tooltips: Shift + Left Click equips a bag or stash item and unequips a worn one (the hint block's
         // "Shift + Left Click to Equip / Unequip"), from existing 1.14d item requests (`item_hints` note).
         let mut stash_equip_pressed = false;
-        // Shift may already have been released by the time the stash press is drawn.
+        // Shift may already have been released by the time the queued press is drawn.
         let stash_target = ui.stash.is_open().then(|| ui.stash.hovered_item()).flatten();
-        let equip_shift = if stash_target.is_some() { press_shift } else { ui.shift };
         let shift_equip_plan = (!extended && input.pressed
-            && equip_shift
-            && !item_ctrl
+            && press_shift
+            && !press_ctrl
             && ctrl_quick_action.is_none()
             && shift_belt_action.is_none()
+            && !shift_belt_refused
             && identify_target.is_none()
             && !gold_was_open
             && !notice_modal
@@ -6135,7 +6165,7 @@ impl App {
             && !ui.vendor.is_open()
             && !ui.trade.ui_flag
             && held.is_none()
-            && ui.panel.selected_item(&inventory).is_none()
+            && !bag_carrying_before_draw
             && !stash_carrying
             && !cube_carrying
             && inv_event.is_none()
@@ -6168,24 +6198,49 @@ impl App {
                 plan
             })
             .flatten();
-        // When Ctrl+Left Click over Inventory fails because Cube is open and full (or clicked
-        // the Horadric Cube itself), swallow the click cleanly instead of lifting/dropping the item.
-        let ctrl_cube_refused = crate::play::cube_belt_polish_on()
+        // When Ctrl+Left Click over an open container (Stash, Horadric Cube, or editable Trade) fails
+        // because the destination is full (or clicked the Horadric Cube itself), swallow the click
+        // cleanly instead of lifting the item onto the cursor.
+        let ctrl_container_refused = !extended
+            && ctrl_quick_move_on()
             && ctrl_quick_action.is_none()
             && input.pressed
-            && item_ctrl
-            && ui.cube.is_open()
-            && !ui.stash.is_open()
-            && !trade_open_editable
-            && ui.panel.is_open()
-            && ui.panel.hovered_item().is_some();
-        if bank_shortcut || ctrl_quick_action.is_some() || shift_belt_action.is_some() || ctrl_cube_refused || shift_equip_plan.is_some() || stash_equip_pressed {
+            && press_ctrl
+            && identify_target.is_none()
+            && !gold_was_open
+            && !notice_modal
+            && !ui.npc_menu.is_open()
+            && !ui.vendor.is_open()
+            && held.is_none()
+            && !bag_carrying_before_draw
+            && !stash_carrying
+            && !cube_carrying
+            && inv_event.is_none()
+            && stash_event.is_none()
+            && cube_event.is_none()
+            && ((ui.panel.is_open()
+                && ui.panel.hovered_item().is_some()
+                && (ui.stash.is_open()
+                    || (crate::play::cube_belt_polish_on() && ui.cube.is_open())
+                    || trade_open_editable))
+                || (ui.stash.is_open() && ui.stash.hovered_item().is_some())
+                || (ui.cube.is_open() && ui.cube.hovered_item().is_some()));
+        if bank_shortcut
+            || ctrl_quick_action.is_some()
+            || shift_belt_action.is_some()
+            || shift_belt_refused
+            || ctrl_container_refused
+            || shift_equip_plan.is_some()
+            || stash_equip_pressed
+        {
             if bank_shortcut {
                 ui.stash.set_page(None, false);
             }
             ui.panel.forget_press();
             ui.panel.clear_local_selection();
+            let _ = ui.panel.take_to_belt();
             ui.stash_press = None;
+            ui.stash.clear_local_selection();
             ui.stash.block_input(true);
             ui.stash.block_input(false);
             ui.cube.block_input(true);
@@ -12308,6 +12363,16 @@ fn belt_potion_category(label: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns true when `inv_hovered` names a belt-eligible potion or scroll sitting in the Inventory bag.
+fn is_bag_belt_item(inv_hovered: Option<u32>, inv: Option<&super::InventoryView>) -> bool {
+    let (Some(id), Some(inv)) = (inv_hovered, inv) else { return false };
+    inv.items.iter().any(|item| {
+        item.id == id
+            && matches!(item.location, d2r_ui::inventory::Location::Bag { .. })
+            && belt_potion_category(&item.label).is_some()
+    })
+}
+
 /// Resolves `Shift+Left-Click` on a belt-eligible Inventory bag item to `Action::MoveBagToBelt`,
 /// preferring a column whose bottom slot holds the same category with an empty upper row, else the first empty column.
 fn shift_belt_move(
@@ -12725,6 +12790,13 @@ fn shift_belt_quick_move_stacks_matching_column_then_empty() {
         shift_belt_move(Some(11), Some(&inv), Some(&belt), Some(16), Some(&[birth])),
         None
     );
+    assert!(is_bag_belt_item(Some(10), Some(&inv)));
+    assert!(!is_bag_belt_item(Some(11), Some(&inv)));
+    let equipped_pot = InventoryView {
+        size: [10, 4],
+        items: vec![ItemView { location: Location::Equipment(8), ..mk_item(12, "Full Rejuvenation Potion") }],
+    };
+    assert!(!is_bag_belt_item(Some(12), Some(&equipped_pot)));
 }
 
 #[cfg(test)]

@@ -1859,7 +1859,7 @@ impl Network {
     /// lands; the server's OnGround refresh is no fresh-drop action, so the drop is replayed here (clip, flippy and
     /// landing sound). The server's event 23 that follows is spoken as the full-bag line (`UnitSound`).
     fn full_bag_refused(&mut self, command: d2_gs::item_commands::ItemCommand, failure: crate::inventory_actions::Failure) {
-        let d2_gs::item_commands::ItemCommand::PickUpFromGround { item, .. } = command else { return };
+        let d2_gs::item_commands::ItemCommand::PickUpFromGround { item, to_cursor: false } = command else { return };
         if failure != crate::inventory_actions::Failure::CantDoThat || !crate::ground_pick::full_bag_server_on() {
             self.full_bag_refusal.ended();
             return;
