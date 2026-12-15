@@ -342,6 +342,7 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     let mut manager = ModManager::new(Arc::clone(&hooks));
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
     manager.set_logger(Arc::new(ClientModLogger));
+    manager.set_net_sender(crate::play::mod_net::global_sender());
 
     let (discovered_count, enabled, load_errors) =
         discover_and_enable_resilient(&mut manager, &mods_dir, &persisted)?;
@@ -779,6 +780,19 @@ impl Drop for WorldLifecycleTracker {
             self.on_world_leave();
         }
     }
+}
+
+/// Returns the currently enabled client mods formatted for the D2R `0xEA` mod handshake.
+pub fn installed_mod_entries() -> Vec<d2_gs::d2r::ClientModEntry> {
+    with_manager(|manager| crate::wire::mod_protocol::installed_client_mods(manager))
+        .unwrap_or_default()
+}
+
+/// Installs `sender` on the active client [`ModManager`], if initialized.
+pub fn install_net_sender(sender: Arc<dyn d2_mod::ModNetSender>) {
+    let _ = with_manager(|manager| {
+        manager.set_net_sender(sender);
+    });
 }
 
 #[cfg(test)]

@@ -107,6 +107,9 @@ pub(super) fn logon_refusal(tcpip: bool, error: &std::io::Error, expansion: bool
     if tcpip {
         return None;
     }
+    if crate::wire::mod_protocol::is_mod_reject_error(error) {
+        return Some(error.to_string());
+    }
     let code = crate::open_game::refusal_code(error)?;
     Some(super::refusals::system_error(code, expansion, &error.to_string()))
 }

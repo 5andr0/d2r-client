@@ -89,6 +89,23 @@ fn realm_logon_refusals_are_shown_but_tcpip_and_transport_failures_keep_their_ro
     for e in [Error::new(ErrorKind::ConnectionRefused, "connection refused"), Error::new(ErrorKind::TimedOut, "with code 15")] {
         assert_eq!(crate::realm_ui::embedded::logon_refusal(false, &e, true), None);
     }
+    // Mod-handshake rejections on Realm surface their structured mod list instead of a generic disconnect.
+    let mod_reject = d2_gs::d2r::ModReject::rejected(
+        "Required server mods missing or outdated: custom-loot (>= 1.2.0, missing)",
+        vec![d2_gs::d2r::ModRejectIssue {
+            reason: d2_gs::d2r::ModRejectReason::Missing,
+            mod_id: "custom-loot".into(),
+            min_version: "1.2.0".into(),
+            client_version: String::new(),
+        }],
+    );
+    let mod_err = crate::wire::mod_protocol::mod_negotiation_error_to_io(
+        d2_gs::d2r::ModNegotiationError::Rejected(mod_reject),
+    );
+    let realm_mod_notice = crate::realm_ui::embedded::logon_refusal(false, &mod_err, true)
+        .expect("realm mod rejection notice");
+    assert!(realm_mod_notice.contains("custom-loot: requires >= 1.2.0 (not installed)"));
+    assert_eq!(crate::realm_ui::embedded::logon_refusal(true, &mod_err, true), None);
 }
 
 #[cfg(all(windows, feature = "world"))]

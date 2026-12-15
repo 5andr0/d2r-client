@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use d2_gs::d2gs::{Position, WorldEvent};
 use d2_gs::d2r::{
-    ALL_CAPABILITIES, CAP_DIFFICULTY_SCALING, CAP_HIRELING_SPEEDS, CAP_MONSTER_STATUS,
-    CAP_TERROR_ZONES, CAP_WARLOCK, DIFFICULTY_SCALING, Event, HIRELING_SPEEDS, MONSTER_STATUS,
+    ALL_CAPABILITIES, CAP_DIFFICULTY_SCALING, CAP_HIRELING_SPEEDS, CAP_MOD_PROTOCOL, CAP_MONSTER_STATUS,
+    CAP_TERROR_ZONES, CAP_WARLOCK, DIFFICULTY_SCALING, Event, HIRELING_SPEEDS, MOD_MESSAGE, MONSTER_STATUS,
     REQUIRED_CAPABILITIES, STASH_CAPABILITIES, TerrorZone, WarlockState,
 };
 use d2_gs::hirelings::PetPacket;
@@ -30,6 +30,7 @@ pub(super) fn event_capability(op: u8) -> Option<u32> {
         MONSTER_STATUS => Some(CAP_MONSTER_STATUS),
         HIRELING_SPEEDS => Some(CAP_HIRELING_SPEEDS),
         DIFFICULTY_SCALING => Some(CAP_DIFFICULTY_SCALING),
+        MOD_MESSAGE => Some(CAP_MOD_PROTOCOL),
         _ => None,
     }
 }
@@ -218,6 +219,11 @@ impl Wire {
         self.warlock.live.take()
     }
 
+    /// Play consumes decoded S2C `0xEC` mod-channel payloads in arrival order after each step.
+    pub fn take_mod_messages(&mut self) -> Vec<(u16, Vec<u8>)> {
+        self.live_mod_messages.drain(..).collect()
+    }
+
     pub(super) fn reset_monster_status(&mut self, unloaded: bool) -> (bool, bool) {
         // ClientWorld keeps the previous registry until the next act arrives.
         self.monster_status_unloaded = unloaded;
@@ -259,6 +265,9 @@ impl Wire {
         if caps & CAP_WARLOCK == 0 {
             changed |= self.clear_warlock_events() || !self.native.warlock_state.is_empty();
             self.native.warlock_state.clear();
+        }
+        if caps & CAP_MOD_PROTOCOL == 0 {
+            self.live_mod_messages.clear();
         }
         if changed {
             self.bump();
@@ -425,6 +434,13 @@ impl Wire {
                         }
                         self.native.warlock_successes.push_back(success);
                         true
+                    }
+                    Ok(Event::ModMessage {
+                        channel_id,
+                        payload,
+                    }) if *op == MOD_MESSAGE => {
+                        self.live_mod_messages.push_back((channel_id, payload));
+                        false
                     }
                     _ => {
                         self.refused += 1;
@@ -1285,7 +1301,9 @@ mod tests {
 
     #[test]
     fn hireling_speeds_requires_capability_and_valid_complete_frame() {
-        assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS, ALL_CAPABILITIES, STASH_CAPABILITIES), (0xe7, 128, 0x9f, 0xdf));
+        assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS), (0xe7, 128));
+        assert_ne!(ALL_CAPABILITIES & CAP_HIRELING_SPEEDS, 0);
+        assert_eq!(STASH_CAPABILITIES, ALL_CAPABILITIES | d2_gs::d2r::CAP_SHARED_STASH);
         let mut monsters = MonsterRegistry::new(None);
         monsters.apply(&assigned_monster(7));
         let raw = hireling_speeds_frame(7, 142, 127);
@@ -1733,5 +1751,66 @@ mod tests {
         // Dropping capabilities clears the state.
         wire.retain_native(0, |_| {});
         assert_eq!(wire.publish_current().native.difficulty_scaling, None);
+    }
+
+    #[test]
+    fn mod_message_requires_capability_and_clears_on_termination() {
+        let raw = Event::ModMessage {
+            channel_id: 7,
+            payload: b"ping".to_vec(),
+        }
+        .encode()
+        .unwrap();
+        let monsters = MonsterRegistry::new(None);
+
+        // Unnegotiated or invalid capability masks reject 0xEC cleanly.
+        for caps in [
+            0,
+            CAP_MOD_PROTOCOL,
+            ALL_CAPABILITIES & !CAP_MOD_PROTOCOL,
+            ALL_CAPABILITIES | 0x8000_0000,
+        ] {
+            let mut wire = Wire::new();
+            wire.observe_native(
+                &WorldEvent::Other(MOD_MESSAGE),
+                &raw,
+                checked_caps(caps),
+                &monsters,
+                |_| panic!("unexpected zone update"),
+            );
+            assert!(wire.take_mod_messages().is_empty());
+            assert_eq!(wire.refused, 1);
+        }
+
+        // Valid negotiated capability decodes and queues 0xEC for the session loop.
+        let mut wire = Wire::new();
+        let caps = checked_caps(REQUIRED_CAPABILITIES | CAP_MOD_PROTOCOL);
+        wire.observe_native(
+            &WorldEvent::Other(MOD_MESSAGE),
+            &raw,
+            caps,
+            &monsters,
+            |_| panic!("unexpected zone update"),
+        );
+        assert_eq!(wire.refused, 0);
+        assert_eq!(wire.take_mod_messages(), vec![(7, b"ping".to_vec())]);
+        assert!(wire.take_mod_messages().is_empty());
+
+        // Session termination discards any unconsumed queued mod messages.
+        wire.observe_native(
+            &WorldEvent::Other(MOD_MESSAGE),
+            &raw,
+            caps,
+            &monsters,
+            |_| panic!("unexpected zone update"),
+        );
+        wire.observe_native(
+            &WorldEvent::Motion(ServerMotion::Terminated),
+            &[],
+            caps,
+            &monsters,
+            |_| panic!("unexpected zone update"),
+        );
+        assert!(wire.take_mod_messages().is_empty());
     }
 }

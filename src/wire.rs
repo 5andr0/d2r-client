@@ -19,6 +19,7 @@ pub mod hire_list;
 mod hire_offer_scope;
 pub mod item_use;
 pub mod item_slot;
+pub mod mod_protocol;
 pub mod native;
 pub mod npc_services;
 pub mod party_answer; // c2s.5d.pending-refusal: the 0x5D answer windows
@@ -121,6 +122,7 @@ pub struct Wire {
     native_terminated: bool,
     monster_status_unloaded: bool,
     warlock: native::WarlockFeed,
+    live_mod_messages: std::collections::VecDeque<(u16, Vec<u8>)>,
     #[cfg(feature = "world")]
     quickness_peer: Option<quickness_peer::Probe>,
     pub log: chat_view::MessageLog,

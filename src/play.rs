@@ -123,6 +123,7 @@ pub(crate) mod approach;
 /// npc-first-click: the queued 0x13 of a far town NPC press waits for the server's hero (P0 1212).
 mod npc_approach;
 pub(crate) use d2r_client_core::play::approach_core;
+pub(crate) use d2r_client_core::play::mod_net;
 use crate::movement_gate::MovementGate as _; // crates/client-split: gate-roof 1210 probes (bin side)
 mod bash_approach;
 mod area_voice;
@@ -9736,6 +9737,10 @@ impl PlayNetwork {
                                     );
                                 }
                             }
+                            // Deliver decoded S2C 0xEC ModMessage frames into the active ModManager.
+                            for (channel_id, payload) in net.wire.take_mod_messages() {
+                                mod_net::dispatch_s2c_message(channel_id, &payload);
+                            }
                             // Recorder script only: preserve short-lived seats and point updates within this batch.
                             if let Some(m) = net.movement_script.as_mut() {
                                 m.observe_imp(now_ms, net.movement.life, &net.world.monsters);
@@ -9947,6 +9952,25 @@ impl PlayNetwork {
                     std::time::Instant::now(),
                 );
                 net.tick();
+                // Drain queued outbound C2S 0xEC ModMessage frames from the active ModNetSender.
+                if net
+                    .session
+                    .d2r_profile()
+                    .is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL))
+                {
+                    for msg in mod_net::drain_outbound_messages() {
+                        match net.session.send_mod_message(msg.channel_id, &msg.payload) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                                eprintln!(
+                                    "d2r-client mod-net: rejected invalid C2S 0xEC on channel {}: {err}",
+                                    msg.channel_id
+                                );
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
                 #[cfg(feature = "world")]
                 net.publish_chain_targets(); // Connected Chain Lightning targets
                 net.pointer.advance(); // Operated objects reach mode 2 (town portals)

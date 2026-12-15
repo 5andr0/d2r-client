@@ -88,7 +88,8 @@ impl Observer {
 
 #[test]
 fn native_e7_hireling_speeds_split_coalesced_and_removal() {
-    assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS, ALL_CAPABILITIES), (0xe7, 128, 0x9f));
+    assert_eq!((HIRELING_SPEEDS, CAP_HIRELING_SPEEDS), (0xe7, 128));
+    assert_ne!(ALL_CAPABILITIES & CAP_HIRELING_SPEEDS, 0);
     let first_ev = Event::HirelingSpeeds { unit_id: ID, attack_speed: 142, cast_speed: 0 };
     let second_ev = Event::HirelingSpeeds { unit_id: ID, attack_speed: 117, cast_speed: 150 };
     let first_bytes = first_ev.encode().unwrap();
@@ -117,7 +118,8 @@ fn native_e7_hireling_speeds_split_coalesced_and_removal() {
 
 #[test]
 fn native_e3_controls_split_and_coalesced_removal() {
-    assert_eq!((MONSTER_STATUS, CAP_MONSTER_STATUS, ALL_CAPABILITIES), (0xe3, 16, 0x9f));
+    assert_eq!((MONSTER_STATUS, CAP_MONSTER_STATUS), (0xe3, 16));
+    assert_ne!(ALL_CAPABILITIES & CAP_MONSTER_STATUS, 0);
     let event = Event::MonsterStatus { unit_id: ID, level: 91, immunities: 0x3f };
     assert_eq!(event.encode().unwrap(), FULL);
     let mut observer = Observer::new("Ash", 93847);

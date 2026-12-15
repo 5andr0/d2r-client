@@ -346,8 +346,11 @@ fn prepare_logon<'a>(
 fn open_logon_failed(route: &LogonRoute<'_>, sink: &crate::open_game::SaveSink, error: &io::Error) -> Cleanup {
     crate::open_game::refused(sink, error);
     if matches!(route, LogonRoute::NativeOpen(_))
-        && let Some((Some(_), detail)) = sink.report().join_failed
-        && detail.starts_with("D2GS refused the join with code ")
+        && (crate::wire::mod_protocol::is_mod_reject_error(error)
+            || matches!(
+                sink.report().join_failed,
+                Some((Some(_), ref detail)) if detail.starts_with("D2GS refused the join with code ")
+            ))
     {
         Cleanup::Complete
     } else {
@@ -472,6 +475,12 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
         Err(error) => return Failed { phase: Logon, error },
     };
     report.cleanup = Cleanup::Unverified(NetworkUnverified::Leave);
+    // Scope the mod-channel bridge to this live native session so disconnect clears stale IDs.
+    // Once d2-proto exposes Session::mod_manifest(), pass its negotiated ModManifest here.
+    let _mod_net = session
+        .d2r_profile()
+        .is_some_and(|p| p.supports(d2_gs::d2r::CAP_MOD_PROTOCOL))
+        .then(|| super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new()));
     // Scope the inbox to the negotiated socket, including preparation failures and leave drains.
     let _shared = shared.map(|_| super::shared_session::install(open.as_ref().map(|game| game.sink.clone())));
     // Keep the accepted ticket's own sink. Realm logons have no save stream.
@@ -574,6 +583,23 @@ mod tests {
             assert!(report.ended && report.written == 0 && report.errors.is_empty());
             assert_eq!(report.join_failed, Some((Some(code), detail)));
         }
+
+        // A structured 0xEB mod-handshake rejection before logon is also a clean pre-logon refusal.
+        let sink = crate::open_game::SaveSink::new(Default::default());
+        let reject = d2_gs::d2r::ModReject::rejected(
+            "Required server mods missing or outdated: custom-loot (>= 1.2.0, missing)",
+            vec![d2_gs::d2r::ModRejectIssue {
+                reason: d2_gs::d2r::ModRejectReason::Missing,
+                mod_id: "custom-loot".into(),
+                min_version: "1.2.0".into(),
+                client_version: String::new(),
+            }],
+        );
+        let error = crate::wire::mod_protocol::mod_negotiation_error_to_io(
+            d2_gs::d2r::ModNegotiationError::Rejected(reject),
+        );
+        assert!(matches!(open_logon_failed(&LogonRoute::NativeOpen(b"save"), &sink, &error), Cleanup::Complete));
+        assert!(sink.report().ended);
     }
 
     #[test]

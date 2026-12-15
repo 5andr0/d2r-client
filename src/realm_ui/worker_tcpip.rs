@@ -444,15 +444,29 @@ impl<L: server::Launch> Tcpip<L> {
         let address = std::net::SocketAddr::V4(resolved);
         let d2r = crate::ruleset::d2r();
         // This is a separate socket. Only the subsequent game logon can publish capabilities.
-        let probe = if d2r {
-            d2_gs::d2gs::probe_open_d2r(address, PROBE_TIMEOUT, crate::ruleset::game_profile())
-        } else {
-            d2_gs::d2gs::probe_open(address, PROBE_TIMEOUT)
-        };
-        if let Err(e) = probe {
+        if d2r {
+            let installed_mods = crate::mods::installed_mod_entries();
+            match crate::wire::mod_protocol::probe_open_d2r_with_mods(
+                address,
+                PROBE_TIMEOUT,
+                crate::ruleset::game_profile(),
+                &installed_mods,
+            ) {
+                Ok(_) => {}
+                Err(d2_gs::d2r::ModNegotiationError::Rejected(reject)) => {
+                    let notice = crate::wire::mod_protocol::format_mod_reject(&reject);
+                    eprintln!("tcpip-ui: mod handshake rejected by {resolved}: {notice}");
+                    return failure(notice);
+                }
+                Err(d2_gs::d2r::ModNegotiationError::Io(e)) => {
+                    eprintln!("tcpip-ui: probe of {resolved} failed: {e}");
+                    return failure(connection_notice(true, &e.to_string()));
+                }
+            }
+        } else if let Err(e) = d2_gs::d2gs::probe_open(address, PROBE_TIMEOUT) {
             eprintln!("tcpip-ui: probe of {resolved} failed: {e}");
-            let detail = if d2r { e.to_string() } else { format!("No game server answered at {resolved}: {e}") };
-            return failure(connection_notice(d2r, &detail));
+            let detail = format!("No game server answered at {resolved}: {e}");
+            return failure(connection_notice(false, &detail));
         }
         let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
         self.hand_over(game, &c, save, resolved, None)
