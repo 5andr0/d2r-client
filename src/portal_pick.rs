@@ -1027,6 +1027,7 @@ impl PortalBinding {
         self.portals.clear();
         self.rooms.clear();
         self.last_room = None;
+        self.level = None;
     }
 
     /// The level a warp leads out of: its own room's level, else the player's level.
@@ -1370,12 +1371,21 @@ impl PortalBinding {
     /// Call after `ClientWorld::apply(event)` (world_pointer HOOK). `level`: `ClientWorld::current_level`.
     pub fn on_event(&mut self, event: &WorldEvent, level: Option<u16>) -> bool {
         let Some(tables) = self.tables.clone() else { return false };
-        self.level = level.or(self.level);
         match event {
-            WorldEvent::UnloadComplete | WorldEvent::ActLoaded { .. } => {
+            WorldEvent::UnloadComplete => {
                 self.drop_all();
-                true
+                return true;
             }
+            WorldEvent::ActLoaded { area, .. } => {
+                self.drop_all();
+                self.level = level.or_else(|| (*area != 0).then_some(*area));
+                return true;
+            }
+            _ => {
+                self.level = level.or(self.level);
+            }
+        }
+        match event {
             WorldEvent::Room(room) => {
                 let key = (room.tile_x, room.tile_y, room.level);
                 if room.added {

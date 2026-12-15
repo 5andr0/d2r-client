@@ -59,6 +59,10 @@ pub struct Look {
     pub npc_color: [f32; 4],
     /// Stash label colour (`$FontColorWhite`, classic colour 0).
     pub stash_color: [f32; 4],
+    /// Allied party member label colour (`$FontColorGreen`, matching `units.sprite` frame 1).
+    pub party_color: [f32; 4],
+    /// Hostile player label colour (`$FontColorRed`, matching `units.sprite` frame 5).
+    pub hostile_color: [f32; 4],
     /// Own corpse label colour (`$FontColorRed`).
     pub corpse_color: [f32; 4],
 }
@@ -91,8 +95,10 @@ impl Look {
         let bg_opacity = jsonc::num(fields.get("unitLabelBackgroundOpacity")).unwrap_or(0.5).clamp(0.0, 1.0);
         let npc_color = style::color(assets, "FontColorGold");
         let stash_color = style::color(assets, "FontColorWhite");
+        let party_color = style::color(assets, "FontColorGreen");
+        let hostile_color = style::color(assets, "FontColorRed");
         let corpse_color = style::color(assets, "FontColorRed");
-        Self { point_size, offset, bg_opacity, npc_color, stash_color, corpse_color }
+        Self { point_size, offset, bg_opacity, npc_color, stash_color, party_color, hostile_color, corpse_color }
     }
 }
 
@@ -157,19 +163,25 @@ pub fn draw_into(
         return 0;
     }
     let marks_on = crate::automap_marks::on();
-    if !marks_on && !labels.iter().any(|l| matches!(l.text, LabelText::Corpse(_))) {
+    if !marks_on
+        && !labels
+            .iter()
+            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_)))
+    {
         return 0;
     }
     let start = dst.quads.len();
     if let Some([x, y, w, h]) = clip {
         dst.push_clip(Rect::new(x, y, w, h));
     }
-    // Deterministic draw order (NPCs, then Stash, then own Corpse on top; sorted by screen y then x)
+    // Deterministic draw order (NPCs, Stash, Party, Hostile, then own Corpse on top; sorted by screen y then x)
     // so overlapping labels never flicker across frames.
     let layer = |text: &LabelText| match text {
         LabelText::Npc(_) => 0u8,
         LabelText::Stash => 1u8,
-        LabelText::Corpse(_) => 2u8,
+        LabelText::Party(_) => 2u8,
+        LabelText::Hostile(_) => 3u8,
+        LabelText::Corpse(_) => 4u8,
     };
     let mut order: Vec<usize> = (0..labels.len()).collect();
     order.sort_by(|&a, &b| {
@@ -186,6 +198,8 @@ pub fn draw_into(
                 let Some(s) = stash_text else { continue };
                 (s, look.stash_color)
             }
+            LabelText::Party(name) => (name.as_str(), look.party_color),
+            LabelText::Hostile(name) => (name.as_str(), look.hostile_color),
             LabelText::Corpse(name) => (name.as_str(), look.corpse_color),
             _ => continue,
         };
@@ -211,7 +225,11 @@ pub fn prepend(labels: &[Label], clip: Option<[f32; 4]>, overlay: &mut Overlay, 
     if labels.is_empty() {
         return 0;
     }
-    if !crate::automap_marks::on() && !labels.iter().any(|l| matches!(l.text, LabelText::Corpse(_))) {
+    if !crate::automap_marks::on()
+        && !labels
+            .iter()
+            .any(|l| matches!(l.text, LabelText::Party(_) | LabelText::Hostile(_) | LabelText::Corpse(_)))
+    {
         return 0;
     }
     let look = Look::from_assets(&overlay.assets);
@@ -252,9 +270,12 @@ mod tests {
         assert!(look.point_size >= 22.0 && look.point_size <= 50.0, "Chat Font Size point_size={}", look.point_size);
         let gold = style::color(&assets, "FontColorGold");
         let white = style::color(&assets, "FontColorWhite");
+        let green = style::color(&assets, "FontColorGreen");
         let red = style::color(&assets, "FontColorRed");
         assert_eq!(look.npc_color, gold);
         assert_eq!(look.stash_color, white);
+        assert_eq!(look.party_color, green);
+        assert_eq!(look.hostile_color, red);
         assert_eq!(look.corpse_color, red);
 
         let stash = stash_string();
@@ -274,6 +295,8 @@ mod tests {
         let labels = [
             Label { text: LabelText::Npc("Charsi".into()), at: [600.0, 300.0], scale: 0.5 },
             Label { text: LabelText::Stash, at: [700.0, 400.0], scale: 0.5 },
+            Label { text: LabelText::Party("Ally".into()), at: [750.0, 450.0], scale: 0.5 },
+            Label { text: LabelText::Hostile("Foe".into()), at: [780.0, 470.0], scale: 0.5 },
             Label { text: LabelText::Corpse("Hero".into()), at: [800.0, 500.0], scale: 0.5 },
         ];
         let added = draw_into(&labels, Some([0.0, 0.0, 1920.0, 1080.0]), &look, stash, &mut fonts, &mut list);
@@ -284,6 +307,20 @@ mod tests {
         assert!(matches!(list.quads[0].tex, Tex::White) && list.quads[0].tint == [0.0, 0.0, 0.0, look.bg_opacity]);
         assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == gold), "NPC label uses FontColorGold");
         assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == white), "Stash label uses FontColorWhite");
-        assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == red), "Corpse label uses FontColorRed");
+        assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == green), "Party label uses FontColorGreen");
+        assert!(list.quads.iter().any(|q| matches!(q.tex, Tex::Glyphs) && q.tint == red), "Corpse/Hostile label uses FontColorRed");
+
+        // Corner minimap clipping: labels inside the upper-right minimap clip strictly to its rect.
+        let corner = [1280.0f32, 39.0, 640.0, 360.0];
+        let mut corner_list = DrawList::new();
+        let corner_labels = [
+            Label { text: LabelText::Party("EdgeAlly".into()), at: [1285.0, 80.0], scale: 0.25 },
+        ];
+        let corner_added = draw_into(&corner_labels, Some(corner), &look, stash, &mut fonts, &mut corner_list);
+        assert!(corner_added > 0);
+        for q in &corner_list.quads {
+            assert!(q.dst[0] >= corner[0] - 1e-4 && q.dst[0] + q.dst[2] <= corner[0] + corner[2] + 1e-4, "x clipped: {:?}", q.dst);
+            assert!(q.dst[1] >= corner[1] - 1e-4 && q.dst[1] + q.dst[3] <= corner[1] + corner[3] + 1e-4, "y clipped: {:?}", q.dst);
+        }
     }
 }

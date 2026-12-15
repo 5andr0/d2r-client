@@ -1765,6 +1765,8 @@ impl Network {
 
     fn waypoint_done(done: Option<TravelCompletion>) {
         if let Some(done) = done.filter(|d| d.outcome != TravelOutcome::Arrived) {
+            #[cfg(feature = "world")]
+            crate::loadscreen::act_travel_cancel();
             eprintln!("waypoints: travel to level {} ended without arriving ({:?})", done.level, done.outcome);
         }
     }
@@ -2524,7 +2526,7 @@ impl Network {
             // A travel to another act shows the loading screen from this write.
             #[cfg(feature = "world")]
             if let d2_gs::waypoints::WaypointCommand::Travel { level, .. } = choice.command() {
-                crate::loadscreen::act_travel_sent(self.world.current_level(), level);
+                crate::loadscreen::act_travel_sent(crate::casts::waypoint_level(&self.world), level);
             }
         } else {
             self.waypoint_guard.defer_close(&mut self.world.waypoints, choice);
@@ -3237,7 +3239,7 @@ impl Network {
             Action::WaypointTravel { object, level, .. } => match self.waypoint_levels.as_ref() {
                 None => eprintln!("waypoints: {action:?} not sent: no destination table"),
                 Some(table) => match self.waypoint_guard.prepare_travel(
-                    &self.world.waypoints, table, object, level, self.world.current_level(),
+                    &self.world.waypoints, table, object, level, crate::casts::waypoint_level(&self.world),
                 ) {
                     Ok(choice) => self.send_waypoint_choice(choice)?,
                     Err(why) => eprintln!("waypoints: {action:?} not sent: {why:?}"),
@@ -8996,7 +8998,7 @@ impl Network {
         if waypoint_opened {
             Self::waypoint_done(self.waypoint_guard.on_menu());
         }
-        let current_level = self.world.current_level();
+        let current_level = crate::casts::waypoint_level(&self.world);
         self.world.waypoints.observe_level(current_level);
         // The hero's room level confirms the arrival (`casts::arrival_level`).
         Self::waypoint_done(self.waypoint_guard.on_level(crate::casts::arrival_level(&self.world)));

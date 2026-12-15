@@ -166,11 +166,14 @@ pub struct Label {
     pub scale: f32,
 }
 
-/// The label text: a monster name (`$FontColorGold`) or the stash string (`$FontColorWhite`).
+/// The label text: a monster name (`$FontColorGold`), stash string (`$FontColorWhite`),
+/// allied party member (`$FontColorGreen`), hostile player (`$FontColorRed`), or own corpse (`$FontColorRed`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LabelText {
     Npc(String),
     Stash,
+    Party(String),
+    Hostile(String),
     Corpse(String),
 }
 
@@ -217,6 +220,30 @@ struct Live {
 }
 
 impl Automap {
+    /// Discard cached per-game maps and reveal state on disconnect or rejoin so a fresh session
+    /// never inherits revealed rooms or pan offsets from a prior game.
+    pub fn reset_session(&mut self) {
+        #[cfg(feature = "world")]
+        {
+            self.live = None;
+            self.kept.clear();
+            self.built_for = None;
+            self.pan_placement = None;
+        }
+        self.pending.clear();
+        self.labels.clear();
+        self.clip = None;
+    }
+
+    #[cfg(feature = "world")]
+    fn show_party(&mut self) -> bool {
+        *self.party_show.get_or_insert_with(|| {
+            d2r_ui::bindings::game_keys::default_saved_games_dir()
+                .and_then(|dir| std::fs::read(dir.join("Settings.json")).ok())
+                .map_or_else(party::automap_others_on, |data| party::show_from_profile(&data))
+        })
+    }
+
     /// When `crate::ui::Window::on_device` replaces the window's device, the live map and all kept
     /// maps release their GPU objects via `Automap::release_gpu`. Each map retains its layout and the
     /// area the hero revealed. Its next update recreates the GPU objects on the new device.
@@ -365,13 +392,10 @@ impl Automap {
             let bound = snapshot.party_automap.as_ref().and_then(|view| {
                 party::bind_view(view, snapshot.world_identity?, snapshot.world_level?, snapshot.party.as_deref()?, generated::plan_levels())
             });
+            let show_party = self.show_party();
             let frame = bound.as_ref().map(|(scope, points)| party::Frame {
                 scope: *scope,
-                show: *self.party_show.get_or_insert_with(|| {
-                    d2r_ui::bindings::game_keys::default_saved_games_dir()
-                        .and_then(|dir| std::fs::read(dir.join("Settings.json")).ok())
-                        .map_or_else(party::automap_others_on, |data| party::show_from_profile(&data))
-                }),
+                show: show_party,
                 points,
                 primary_players: &[],
             });
@@ -433,6 +457,7 @@ impl Automap {
                     self.built_for = Some(key);
                 }
             }
+            let show_party = party_frame.map_or_else(|| self.show_party(), |f| f.show);
             let Some(l) = self.live.as_mut() else { return };
             if SCRIPT_TOGGLE.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 l.map.key(am::VK_M, false);
@@ -456,11 +481,18 @@ impl Automap {
             if fast && !l.map.visible {
                 return;
             }
-            let (live_icons, live_primary, corpse_labels) = match (snapshot.others.as_deref(), snapshot.movement.and_then(|m| m.session_start)) {
+            let (live_icons, live_primary, live_player_labels, corpse_labels) = match (snapshot.others.as_deref(), snapshot.movement.and_then(|m| m.session_start)) {
                 (Some(others), Some(start)) => {
                     let now_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.;
                     let local_id = snapshot.world_hero.map(|h| h.player);
-                    let (icons, primary) = party::live_other_icons(others, now_ms, local_id, snapshot.party.as_deref(), project);
+                    let (icons, primary) = party::live_other_icons_with_show(others, now_ms, local_id, snapshot.party.as_deref(), show_party, project);
+                    let player_labels = party::other_player_plan_labels(
+                        others,
+                        now_ms,
+                        snapshot.party.as_deref(),
+                        show_party,
+                        project,
+                    );
                     let labels = party::own_corpse_plan_labels(
                         others,
                         now_ms,
@@ -469,23 +501,29 @@ impl Automap {
                         &snapshot.hud.character_name,
                         project,
                     );
-                    (icons, primary, labels)
+                    (icons, primary, player_labels, labels)
                 }
-                _ => (Vec::new(), Vec::new(), Vec::new()),
+                _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             };
-            let mut icons = match (party_frame, snapshot.world_identity, snapshot.world_level, snapshot.party.as_deref()) {
+            let (mut icons, party_labels) = match (party_frame, snapshot.world_identity, snapshot.world_level, snapshot.party.as_deref()) {
                 (Some(frame), Some(world), Some(level), Some(roster)) => {
                     let active = party::Scope { world, plan: levels, level, local_player: roster.local, roster_revision: roster.revision };
                     if live_primary.is_empty() {
-                        party::project(active, frame, roster, project, |level, hd| l.map.contains_party_point(level, hd))
+                        (
+                            party::project(active, frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
+                            party::project_labels(active, frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
+                        )
                     } else {
                         let mut merged: Vec<u32> = frame.primary_players.to_vec();
                         merged.extend_from_slice(&live_primary);
                         let dedup_frame = party::Frame { primary_players: &merged, ..*frame };
-                        party::project(active, &dedup_frame, roster, project, |level, hd| l.map.contains_party_point(level, hd))
+                        (
+                            party::project(active, &dedup_frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
+                            party::project_labels(active, &dedup_frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
+                        )
                     }
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             };
             icons.extend(live_icons);
             // minimap-npc-markers + Batch 18: NPC crosses (frame 6), merc cross (frame 3), Stash label,
@@ -531,6 +569,23 @@ impl Automap {
             {
                 self.clip = Some(clip);
                 self.labels.push(Label { text: LabelText::Stash, at, scale });
+            }
+            // Party member and hostile player labels follow the same automaphd.json unit-label pipeline and clip rect.
+            for (plan_hd, name, kind) in live_player_labels {
+                if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
+                    self.clip = Some(clip);
+                    let text = match kind {
+                        party::PlayerLabelKind::Party => LabelText::Party(name),
+                        party::PlayerLabelKind::Hostile => LabelText::Hostile(name),
+                    };
+                    self.labels.push(Label { text, at, scale });
+                }
+            }
+            for (plan_hd, name) in party_labels {
+                if let Some((at, scale, clip)) = l.map.screen_point(plan_hd, size[0], size[1]) {
+                    self.clip = Some(clip);
+                    self.labels.push(Label { text: LabelText::Party(name), at, scale });
+                }
             }
             // Own corpse player-name labels follow the same automaphd.json unit-label pipeline and clip rect.
             for (plan_hd, name) in corpse_labels {

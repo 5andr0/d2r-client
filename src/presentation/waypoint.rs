@@ -204,11 +204,20 @@ impl WaypointPresenter {
     /// Frame start: follow the snapshot. True when the list opened this frame; the caller then closes the other left
     /// panels.
     pub fn follow(&mut self, view: Option<&WaypointView>) -> bool {
+        self.follow_in_act(view, None)
+    }
+
+    /// [`Self::follow`] with the current act (`0..5`, from `WorldIdentity::act`) used as the
+    /// initial tab when a fresh menu opens while room evidence is temporarily ambiguous.
+    pub fn follow_in_act(&mut self, view: Option<&WaypointView>, fallback_act: Option<usize>) -> bool {
         let same_open = view.zip(self.dismissed).is_some_and(|(shown, dismissed)| {
             (shown.object, shown.opened) == (dismissed.object, dismissed.opened)
         });
         if !same_open {
             self.dismissed = None;
+        }
+        if view.is_none() {
+            self.request = None;
         }
         let view = view.filter(|_| !same_open && self.layout.is_some() && self.names.is_some());
         let (Some(v), Some(d)) = (view, self.destinations.as_ref()) else {
@@ -226,9 +235,30 @@ impl WaypointPresenter {
             self.press.reset();
         }
         if reopening {
-            self.panel.open_at(d, &WaypointsView { states: &self.states, terror: &self.terror });
+            let panel_view = WaypointsView { states: &self.states, terror: &self.terror };
+            if panel_view.current().is_none()
+                && let Some(act) = fallback_act
+            {
+                self.panel.set_tab(act);
+            }
+            self.panel.open_at(d, &panel_view);
         }
         reopening
+    }
+
+    /// Clear all per-game waypoint panel state on disconnect or character change so stale
+    /// dismissed opens and queued requests never leak into a new game.
+    pub fn reset(&mut self) {
+        self.shown = None;
+        self.dismissed = None;
+        self.states.clear();
+        self.terror.clear();
+        self.request = None;
+        self.active_pointer = None;
+        self.modal_blocked = false;
+        self.press.reset();
+        self.panel.set_open(false);
+        self.panel.set_tab(0);
     }
 
     /// Restore the same menu after a locally deferred close once no other panel would be displaced.
@@ -580,6 +610,20 @@ mod tests {
         p.shown = None;
         p.dismiss();
         assert_eq!(p.take_request(), None, "no published menu: nothing to name");
+    }
+
+    #[test]
+    fn reset_clears_dismissed_open_and_stale_request_for_rejoin() {
+        let (mut p, view) = shown();
+        p.dismiss();
+        assert_eq!(p.dismissed, Some(view));
+        assert!(p.request.is_some());
+        p.reset();
+        assert_eq!(p.dismissed, None);
+        assert_eq!(p.shown, None);
+        assert_eq!(p.take_request(), None);
+        assert!(!p.is_open());
+        assert_eq!(p.tab(), 0);
     }
 
     #[test]

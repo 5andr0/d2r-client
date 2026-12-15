@@ -2185,6 +2185,9 @@ impl UiState {
         {
             self.terror_light = Default::default();
             self.terror_shake = Default::default();
+            crate::loadscreen::act_travel_cancel();
+            crate::portal_pick::clear_warp_hover();
+            d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
         self.belt_pointer = BeltPointer::default();
@@ -2214,6 +2217,11 @@ impl UiState {
         self.chat_window.close_trade_children();
         self.chat_window.reset_scroll();
         self.close_panels();
+        self.waypoint.reset();
+        self.ui.automap.reset_session();
+        self.door_hover = Default::default();
+        self.press_unit = None;
+        self.press_unit_since = None;
         self.panel.clear_local_selection();
         self.overlay.bestiary.clear_search_focus();
         self.bestiary_pointer = Default::default();
@@ -2253,6 +2261,14 @@ impl UiState {
             for capture in self.mouse_presses.iter_mut().filter_map(|p| p.waypoint_witness.as_mut()) {
                 capture.stale = true;
             }
+        }
+        if self.snapshot.world_identity != snapshot.world_identity {
+            self.door_hover = Default::default();
+            self.press_unit = None;
+            self.press_unit_since = None;
+            crate::portal_pick::clear_warp_hover();
+            #[cfg(feature = "world")]
+            d2r_render::corpse::set_external_hover(None);
         }
         // A confirmed menu or modal can change twice between draws.
         if self.snapshot.waypoint != snapshot.waypoint || (self.waypoint.is_open() && (self.waypoint_modal()
@@ -2383,6 +2399,7 @@ impl UiState {
                     self.stash.tabs.select(d2r_ui::stash_tabs::PERSONAL);
                     self.message_log.set_expanded(false);
                     self.close_panels();
+                    self.waypoint.reset();
                 }
             }
             PanelContextChange::Stash => self.close_stash_gold(),
@@ -4371,7 +4388,10 @@ impl App {
         if ui.snapshot.waypoint.is_some() {
             ui.waypoint.set_terror_game(terror_game.as_deref());
         }
-        if ui.waypoint.follow(ui.snapshot.waypoint.as_deref()) {
+        if ui.waypoint.follow_in_act(
+            ui.snapshot.waypoint.as_deref(),
+            ui.snapshot.world_identity.map(|w| usize::from(w.act)),
+        ) {
             ui.waypoint_opened();
         }
         // ui: a confirmed server cube open (0x77 21) shows the Horadric Cube and takes the left place.
@@ -5117,12 +5137,13 @@ impl App {
             }
             // A queued press uses its captured pixel. Hover belongs to the currently visible cursor.
             let title_cursor = pick_cursor.filter(|_| !pointer_moved_after_press);
-            // The hovered object (a door sends 0x3D through play, `crate::door_pick`).
-            door_hover.observe(picks.as_deref().zip(title_cursor).and_then(|(p, c)| crate::world_pointer::hover(p, c, &occlusion.covered)), Instant::now());
             // Specialized object titles have precedence. Ordinary titles require a live cursor winner.
             let live_object_hover = picks.as_deref().zip(title_cursor).and_then(|(p, c)| {
                 crate::world_pointer::object_hover_with_snapshot(world_pointer.as_deref(), p, c, &occlusion.covered)
             });
+            // The hovered object (a door sends 0x3D through play, `crate::door_pick`), using the
+            // corpse/allied-pet-filtered winner so overlapping corpses never mask hovered objects.
+            door_hover.observe(live_object_hover.map(crate::stash_pick::WorldPick::Object), Instant::now());
             let object_extent = [w as f32, h as f32];
             // (Round 69, ZIP 47d) projects the portal or waypoint hover label with the same panel shift
             // and zoom adjustment as the world, picks and object labels. This keeps it over the portal while a

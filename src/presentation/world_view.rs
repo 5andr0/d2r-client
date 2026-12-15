@@ -52,7 +52,7 @@ use super::WorldPicks;
 use crate::monster_view::{ActorKey, GameplayView, ViewPan};
 use crate::stash_pick::{drawn_from_supplier, HostObjectCommand};
 use crate::world_feed::{DrawnBounds, UnitCommand};
-use crate::world_pointer::{world_picks, DrawnWorld, PointerSnapshot};
+use crate::world_pointer::{world_picks_with_roots, DrawnWorld, PointerSnapshot};
 
 /// Window pixels -> rendered-frame pixels for a frame of `frame` pixels stretched over a client area of `client`
 /// pixels (module note). The identity when the sizes agree; a zero client area (minimized) leaves the cursor as it is.
@@ -212,7 +212,7 @@ pub fn frame_picks_from(input: &crate::world_pointer::ObjectInput, pointer: Opti
             }
         }
     }
-    let picks = world_picks(pointer, &view, DrawnWorld { units: &units, objects: &objects }).map(Arc::new);
+    let picks = world_picks_with_roots(pointer, &view, DrawnWorld { units: &units, objects: &objects }, &bounds.object_roots).map(Arc::new);
     stash_pick_log(pointer, &objects, &view, picks.as_deref());
     picks
 }

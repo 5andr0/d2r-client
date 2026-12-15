@@ -1293,15 +1293,25 @@ pub struct ClassicSelect {
 }
 
 impl ClassicSelect {
+    /// The box in output pixels around an explicit screen root pixel (such as the world host's
+    /// projected 3D object root from the same rendered frame), classic pixels times `scale`.
+    pub fn screen_rect_at(&self, root: [f32; 2], scale: f32) -> Option<Rect> {
+        let b = self.select;
+        let r = Rect::new(
+            root[0] + b.left as f32 * scale,
+            root[1] + b.top as f32 * scale,
+            (b.right - b.left + 1) as f32 * scale,
+            (b.bottom - b.top + 1) as f32 * scale,
+        );
+        ([r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) && r.w > 0. && r.h > 0.).then_some(r)
+    }
+
     /// The box in output pixels around the subtile's screen point (`GameplayView::project` at the focus plane, the
     /// classic flat projection; with the unit ground ray the drawn object keeps that screen point), classic pixels
     /// times `GameplayView::scale`.
     pub fn screen_rect(&self, view: &GameplayView) -> Option<Rect> {
         let p = view.project(self.subtile, 0.)?;
-        let s = view.scale();
-        let b = self.select;
-        let r = Rect::new(p[0] + b.left as f32 * s, p[1] + b.top as f32 * s, (b.right - b.left + 1) as f32 * s, (b.bottom - b.top + 1) as f32 * s);
-        ([r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()) && r.w > 0. && r.h > 0.).then_some(r)
+        self.screen_rect_at(p, view.scale())
     }
 }
 
@@ -1329,9 +1339,33 @@ pub fn object_candidates_with_fallback<'a>(
     classic: &'a [ClassicSelect],
     allow_classic_fallback: bool,
 ) -> impl Iterator<Item = PickCandidate<ObjectKey>> + 'a {
+    object_candidates_with_roots(objects, drawn, &[], view, classic, allow_classic_fallback)
+}
+
+/// [`object_candidates_with_fallback`] using the world host's projected 3D object roots
+/// (`FrameBounds::object_roots`) when uniquely present so classic selection boxes stay locked onto
+/// the rendered waypoint geometry even on sloped or elevated surfaces.
+pub fn object_candidates_with_roots<'a>(
+    objects: &'a [PickableObject],
+    drawn: &'a ObjectDrawnBounds,
+    roots: &'a [(u64, [f32; 2])],
+    view: &'a GameplayView,
+    classic: &'a [ClassicSelect],
+    allow_classic_fallback: bool,
+) -> impl Iterator<Item = PickCandidate<ObjectKey>> + 'a {
+    let scale = view.scale();
     objects.iter().filter_map(move |o| {
         let drawn_rect = drawn.get(&o.key).and_then(|b| b.screen_rect(view));
-        let classic_rect = classic.iter().find(|c| c.key == o.key).and_then(|c| c.screen_rect(view));
+        let rendered_root = o.key.supplier_key().and_then(|supplier| {
+            let mut matching = roots.iter().filter(|(k, _)| *k == supplier);
+            let (_, root) = matching.next()?;
+            (matching.next().is_none() && root.iter().all(|v| v.is_finite())).then_some(*root)
+        });
+        let classic_rect = classic.iter().find(|c| c.key == o.key).and_then(|c| {
+            rendered_root
+                .and_then(|root| c.screen_rect_at(root, scale))
+                .or_else(|| c.screen_rect(view))
+        });
         let rect = match (drawn_rect, classic_rect) {
             (Some(r), Some(c)) => {
                 let (x0, y0) = (r.x.min(c.x), r.y.min(c.y));
@@ -2430,6 +2464,15 @@ Waypoint	waypoint	w1	1	0	1	0	0	0	0	0	2	2	-40	23	{mode2}	11	256	0	0
         assert_eq!(pick(&none, true, sprite), Some(WorldPick::Object(key)));
         assert_eq!(pick(&none, true, platform), None);
         assert_eq!(pick(&none, false, sprite), None, "join fallback off: not drawn, not pickable");
+
+        // When the renderer supplies a projected 3D root shifted by elevation, the classic box
+        // locks onto that rendered root rather than drifting to flat y=0.
+        let elevated_root = [foot[0], foot[1] - 40.];
+        let roots = [(key.supplier_key().unwrap(), elevated_root)];
+        let elevated_drawn = ObjectDrawnBounds::from([(key, DrawnObject::Screen(Rect::new(elevated_root[0] - 8., elevated_root[1] - 8., 16., 16.)))]);
+        let elevated_objs: Vec<_> = object_candidates_with_roots(&objects, &elevated_drawn, &roots, &view, &classic, true).collect();
+        let top_of_elevated = [elevated_root[0], elevated_root[1] - 70. * s];
+        assert_eq!(pick_world(Vec::<PickCandidate<ActorKey>>::new(), elevated_objs, top_of_elevated), Some(WorldPick::Object(key)));
     }
 
     /// `object_waypoint_open` fires when blue flames ignite (mode 2),

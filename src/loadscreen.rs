@@ -117,6 +117,10 @@ pub fn act_travel_answered() {
         eprintln!("d2r-client acttravel: the server's act load came {:.0} ms after the travel was sent", at.elapsed().as_secs_f64() * 1e3);
     }
 }
+/// Cancel any pending cross-act waypoint travel screen (travel timed out, menu reopened, or disconnect).
+pub fn act_travel_cancel() {
+    *ACT_TRAVEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 /// Whether a travel to another act waits for the server's act load (`world_drawn`: the old act is still drawn).
 fn act_travel_pending(world_drawn: bool) -> bool {
     let mut sent = ACT_TRAVEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,6 +408,10 @@ mod tests {
         assert_eq!(super::act_travel(None, 40), None, "no confirmed level: no screen before the server answers");
         assert_eq!(super::act_travel(Some(0), 40), None, "no level id");
         assert_eq!(super::act_travel(Some(1), 2000), None, "past the level table");
+        super::act_travel_sent(Some(1), 40);
+        assert!(super::covering());
+        super::act_travel_cancel();
+        assert!(!super::act_travel_pending(true));
     }
     use super::*;
 

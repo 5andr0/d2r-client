@@ -869,11 +869,23 @@ pub struct DrawnWorld<'a> {
 /// Only drawn units are candidates; a drawn unit the snapshot does not offer (no selection row, dying, not the
 /// eligible stash) is left out.
 pub fn world_picks(snapshot: &PointerSnapshot, view: &GameplayView, drawn: DrawnWorld<'_>) -> Option<WorldPicks> {
+    world_picks_with_roots(snapshot, view, drawn, &[])
+}
+
+/// [`world_picks`] with the world host's projected 3D object roots (`FrameBounds::object_roots`) so
+/// waypoint classic selection boxes anchor directly to the rendered mesh root on uneven terrain.
+pub fn world_picks_with_roots(
+    snapshot: &PointerSnapshot,
+    view: &GameplayView,
+    drawn: DrawnWorld<'_>,
+    object_roots: &[(u64, [f32; 2])],
+) -> Option<WorldPicks> {
     view.origin()?;
     let monsters = snapshot.units.iter().filter_map(|u| Some(PickCandidate { key: u.key, rect: *drawn.units.get(&u.key)?, depth: u.depth, selectable: u.hoverable })).collect();
-    let objects = crate::stash_pick::object_candidates_with_fallback(
+    let objects = crate::stash_pick::object_candidates_with_roots(
         &snapshot.objects,
         drawn.objects,
+        object_roots,
         view,
         &snapshot.classic_select,
         crate::stash_pick::waypoint_join_on(),

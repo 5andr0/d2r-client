@@ -100,11 +100,25 @@ pub(super) fn bind_view<'a>(
 
 /// Automap icons for live in-view other players and the local player's own corpse from
 /// `OthersView`. Returns `(icons, primary_player_ids)` so out-of-view `party_automap` does not draw a duplicate cross.
+#[cfg(test)]
 pub(super) fn live_other_icons(
     others: &OthersView,
     now_ms: f64,
     local_player: Option<u32>,
     roster: Option<&PartyView>,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+) -> (Vec<PartyIcon>, Vec<u32>) {
+    live_other_icons_with_show(others, now_ms, local_player, roster, true, project_to_plan)
+}
+
+/// [`live_other_icons`] respecting the `Show Party Members` (`AutoMap Party`) setting for allied
+/// party crosses while keeping hostile and own-corpse crosses visible.
+pub(super) fn live_other_icons_with_show(
+    others: &OthersView,
+    now_ms: f64,
+    local_player: Option<u32>,
+    roster: Option<&PartyView>,
+    show_party: bool,
     project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
 ) -> (Vec<PartyIcon>, Vec<u32>) {
     if !automap_others_on() {
@@ -132,6 +146,10 @@ pub(super) fn live_other_icons(
             if hostile {
                 FRAME_HOSTILE
             } else if allied {
+                if !show_party {
+                    primary.push(unit.id);
+                    continue;
+                }
                 FRAME_PARTY
             } else {
                 FRAME_NEUTRAL
@@ -155,6 +173,92 @@ pub(super) fn live_other_icons(
         }
     }
     (icons, primary)
+}
+
+/// Player label kind for in-view and party automap markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlayerLabelKind {
+    Party,
+    Hostile,
+}
+
+/// Return `(plan_hd, name, kind)` for in-view living party members (when `show_party`) and
+/// hostile players so the automap displays their name above their cross.
+pub(super) fn other_player_plan_labels(
+    others: &OthersView,
+    now_ms: f64,
+    roster: Option<&PartyView>,
+    show_party: bool,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+) -> Vec<([f32; 2], String, PlayerLabelKind)> {
+    if !automap_others_on() {
+        return Vec::new();
+    }
+    let local_party = roster.and_then(|r| r.local_party);
+    let mut out = Vec::new();
+    for (unit, _) in &others.units {
+        if unit.corpse_of.is_some() || unit.life == OtherLife::Dead {
+            continue;
+        }
+        let member = roster.and_then(|r| r.members.iter().find(|m| m.player == unit.id));
+        let hostile = member.is_some_and(|m| m.hostile() == Some(true) || m.hostile_to_you() == Some(true));
+        let allied = !hostile && local_party.is_some() && member.is_some_and(|m| m.party == local_party);
+        let kind = if hostile {
+            PlayerLabelKind::Hostile
+        } else if allied && show_party {
+            PlayerLabelKind::Party
+        } else {
+            continue;
+        };
+        let plan_hd = project_to_plan(unit.at(now_ms));
+        if !plan_hd.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let raw_name = String::from_utf8_lossy(unit.name.split(|&b| b == 0).next().unwrap_or_default());
+        let name = if !raw_name.trim().is_empty() {
+            raw_name.trim().to_owned()
+        } else if let Some(m) = member.filter(|m| !m.name.trim().is_empty()) {
+            m.name.trim().to_owned()
+        } else {
+            continue;
+        };
+        out.push((plan_hd, name, kind));
+    }
+    out
+}
+
+/// Out-of-view confirmed party member `(plan_hd, name)` labels from `0x90` party automap points.
+pub(super) fn project_labels(
+    active: Scope<'_>,
+    frame: &Frame<'_>,
+    roster: &PartyView,
+    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
+    room_contains: impl Fn(u16, [f32; 2]) -> bool,
+) -> Vec<([f32; 2], String)> {
+    if !frame.show
+        || !active.matches(frame.scope)
+        || roster.local != active.local_player
+        || roster.revision != active.roster_revision
+    {
+        return Vec::new();
+    }
+    let Some(party) = roster.local_party else { return Vec::new() };
+    frame.points.iter().filter_map(|(&player, point)| {
+        let _frame_index = point.hd_frame.filter(|&index| index < PARTY_FRAME_COUNT)?;
+        if point.level != active.level
+            || player == active.local_player
+            || frame.primary_players.contains(&player)
+        {
+            return None;
+        }
+        let member = roster.members.iter().find(|m| m.player == player && m.party == Some(party))?;
+        let name = member.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let plan_hd = project_to_plan(point.act_subtiles.map(|n| n as f32));
+        room_contains(point.level, plan_hd).then(|| (plan_hd, name.to_owned()))
+    }).collect()
 }
 
 /// Return `(plan_hd, player_name)` for EACH own corpse in view
@@ -317,5 +421,21 @@ mod tests {
         assert!(show_from_profile(br#"{}"#), "absent AutoMap Party defaults to on");
         assert!(!show_from_profile(br#"{"AutoMap Party": 0}"#), "explicit 0 hides party");
         assert!(show_from_profile(br#"{"AutoMap Party": 1}"#));
+
+        // Disabling Show Party Members hides allied party crosses and party labels while keeping
+        // hostile and own-corpse markers visible.
+        let (hidden_icons, hidden_primary) = live_other_icons_with_show(&view, 20., Some(1), Some(&roster), false, |p| p);
+        assert!(hidden_icons.iter().all(|i| i.frame != FRAME_PARTY));
+        assert!(hidden_icons.iter().any(|i| i.frame == FRAME_HOSTILE));
+        assert!(hidden_icons.iter().any(|i| i.frame == FRAME_CORPSE));
+        assert!(hidden_primary.contains(&2), "suppressed ally stays in primary set so 0x90 does not duplicate it");
+
+        let player_labels = other_player_plan_labels(&view, 20., Some(&roster), true, |p| p);
+        assert_eq!(player_labels, vec![
+            ([110., 100.], "Ally".to_owned(), PlayerLabelKind::Party),
+            ([120., 100.], "Foe".to_owned(), PlayerLabelKind::Hostile),
+        ]);
+        let hidden_labels = other_player_plan_labels(&view, 20., Some(&roster), false, |p| p);
+        assert_eq!(hidden_labels, vec![([120., 100.], "Foe".to_owned(), PlayerLabelKind::Hostile)]);
     }
 }
