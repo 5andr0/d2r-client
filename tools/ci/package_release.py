@@ -137,6 +137,20 @@ def release(root: Path, env: dict) -> str:
     require(all_licences.keys() == package.inventory.CLIENT_FILES | package.inventory.SERVER_FILES,
             "Incomplete licence inventory")
 
+    saves_dir = base / "saves"
+    try:
+        save_files = package.save_entries(saves_dir)
+        save_hashes = package.roster.verified_hashes(saves_dir, save_files)
+    except (OSError, ValueError, SystemExit):
+        raise Refused("Invalid or unreviewed release roster") from None
+    require(all(hashes[f"saves/{name}"] == digest for name, digest in save_hashes.items()),
+            "Release roster changed during staging")
+    for name, data in save_files.items():
+        try:
+            package.privacy.check_binary(name, data)
+        except package.privacy.PrivacyError as exc:
+            raise Refused(str(exc)) from None
+
     server_lines = server.manifest_lines(server_record)
     gateway_line = f"source d2-gateway {gateway_rev}"
     manifest_bytes = "".join(
@@ -155,7 +169,7 @@ def release(root: Path, env: dict) -> str:
         "launcher_revision": rev[:9],
         "launcher_sha256": package.sha(realm_bytes),
         "play_cmd_sha256": package.sha(play_bytes),
-        "save_sha256": {},
+        "save_sha256": save_hashes,
         "checked_window": True,
         "built_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "translator_sha256": package.sha(translator_bytes),
@@ -185,11 +199,12 @@ def release(root: Path, env: dict) -> str:
         package.PLAY_CMD: play_bytes,
         **gateway_files,
         **presets,
+        **dict(sorted(save_files.items())),
         **dxc_files,
         **dict(sorted(all_licences.items())),
     }
     expected_entries = (
-        package.REPLACED | {package.PLAY_CMD, *package.PRESET_NAMES}
+        package.REPLACED | {package.PLAY_CMD, *package.PRESET_NAMES, *package.roster.archive_hashes()}
         | dxc_pins.keys() | package.inventory.CLIENT_FILES | package.inventory.SERVER_FILES
     )
     require(entries.keys() == expected_entries
@@ -219,6 +234,10 @@ def release(root: Path, env: dict) -> str:
                     and not any(info.extra or info.comment for info in z.infolist()),
                     "Unexpected ZIP structure")
             require(z.testzip() is None, "ZIP CRC failure")
+            try:
+                package.roster.verify_archive(z)
+            except ValueError:
+                raise Refused("Unreviewed packaged roster") from None
             for member, data in entries.items():
                 with z.open(member) as stream:
                     require(hashlib.file_digest(stream, "sha256").hexdigest() == package.sha(data),

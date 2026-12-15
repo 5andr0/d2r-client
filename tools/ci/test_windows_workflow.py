@@ -128,6 +128,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("PSModulePath", build)
         self.assertEqual(build.count('windows-pins.ps1" Verify'), 2)
         self.assertIn('python -I -B "$PSScriptRoot/fetch_dxc.py" --out "$out/runtime"', build)
+        self.assertIn('cargo run --frozen --release -p d2r-test-saves -- --out "$out/saves"', build)
         self.assertIn('& "$PSScriptRoot/windows-stage.ps1"', build)
         self.assertIn('& python -I -B -X utf8 "$PSScriptRoot/package_release.py"', build)
         self.assertIn("if ($LASTEXITCODE -ne 0) { throw", build)
@@ -301,7 +302,13 @@ class ReleasePackageTests(unittest.TestCase):
             build = json.loads(z.read("BUILD.json"))
             self.assertEqual(build["zip_number"], version)
             self.assertEqual(build["release_gate"], {"status": "local"})
-            self.assertEqual(build["save_sha256"], {})
+            self.assertEqual(build["save_sha256"], self.case.save_pins)
+            self.assertEqual(
+                {member: hashlib.sha256(z.read(member)).hexdigest()
+                 for member in z.namelist() if member.lower().endswith(".d2s")},
+                self.case.save_pins,
+            )
+            self.assertEqual(len(build["save_sha256"]), 15)
             self.assertEqual(build["client_tree"], self.case.sources["d2r-client"])
             self.assertEqual(build["gateway_rev"], fixtures.GATEWAY_REV)
             self.assertEqual(build["gateway_sha256"], self.env["GATEWAY_SHA256"])

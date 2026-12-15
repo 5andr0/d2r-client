@@ -135,6 +135,7 @@ def component_hashes(base: Path, *, downloaded: bool) -> dict:
     expected.update(f"runtime/{name}" for name in (*dxc, *LAUNCHERS, *GATEWAY_FILES))
     expected.update(f"licence-stage/{name}" for name in (licences.STAGE_JSON, *CLIENT_FILES))
     expected.update(f"d2-server-stage/{name}" for name in SERVER_MEMBERS)
+    expected.update(f"saves/{name}" for name in package.roster.archive_hashes())
     if downloaded:
         expected.add("build.json")
     found = inventory(base, expected, downloaded=downloaded)
@@ -174,6 +175,14 @@ def verify_stages(root: Path, sources: dict, server_rev: str, hashes: dict) -> t
     licences.verify_dxc({name: (runtime / name).read_bytes() for name in licences.dxc_pins()})
     for name in LAUNCHERS:
         require((runtime / name).read_bytes() == package.launcher_bytes(name), "Wrong launcher input")
+    saves_dir = base / "saves"
+    try:
+        save_files = package.save_entries(saves_dir)
+        save_hashes = package.roster.verified_hashes(saves_dir, save_files)
+    except (OSError, ValueError, SystemExit):
+        raise Refused("Invalid or unreviewed release roster") from None
+    require(all(hashes[f"saves/{name}"] == digest for name, digest in save_hashes.items()),
+            "Release roster changed during staging")
     return client, verified
 
 

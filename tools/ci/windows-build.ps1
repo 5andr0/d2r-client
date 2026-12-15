@@ -115,6 +115,7 @@ foreach ($ws in $workspaces) {
                 cargo @build -p d2r-realm --bin d2r-realm
                 Remove-Item Env:D2R_REALM_REVISION
                 Copy-Item -LiteralPath "target/$triple/release/d2r-client.exe", "target/$triple/release/d2r-realm.exe" -Destination $bin
+                cargo run --frozen --release -p d2r-test-saves -- --out "$out/saves"
             }
             'd2-gateway' {
                 cargo @build -p d2-gateway --bin d2-gateway
