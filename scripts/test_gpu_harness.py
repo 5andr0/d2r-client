@@ -459,6 +459,45 @@ class HarnessModuleTests(unittest.TestCase):
         self.assertEqual(res["charge_overlays_started"], ["progressive_other_1"])
         self.assertEqual(res["finisher_casts"], 1)
 
+        all_steps = mosaic_assassin.build_all_stacks_mosaic_steps(record=True)
+        for skill_id in (254, 255, 259, 265, 269, 270, 274, 275, 280):
+            self.assertIn(f"skill:0.25:{skill_id}", all_steps)
+        self.assertIn("rec:0.4", all_steps)
+        all_log = "\n".join(
+            [
+                "move script: mosaic.arrive: level 3 ready (in_town Some(false))",
+                "clientwire: held overlay progressive_damage_3 (row 232) on Local { id: 1 }: started",
+                "clientwire: held overlay progressive_steal_3 (row 235) on Local { id: 1 }: started",
+                "clientwire: held overlay progressive_fire_3 (row 241) on Local { id: 1 }: started",
+                "clientwire: held overlay progressive_lightning_3 (row 251) on Local { id: 1 }: started",
+                "clientwire: held overlay progressive_cold_3 (row 246) on Local { id: 1 }: started",
+                "clientwire: held overlay progressive_other_3 (row 238) on Local { id: 1 }: started",
+                "melee: press 1000 ms Right skill 255 unit 10",
+                "melee: press 2000 ms Right skill 270 unit 10",
+                "world player cast (equip) skill 275: dragon flight ht2_dragonflight_start -> ht2_dragonflight_kick (ht2 family, 0.933 s)",
+                *[f"[d2gs-header] opcode=0xa3 outcome=decoded len=24" for _ in range(12)],
+                "d2r-client world: Assassin Martial Arts release skill 254 charge 3 at [10.0, 20.0]: 2/2 units",
+                "d2r-client world: Assassin Martial Arts release skill 259 charge 3 at [10.0, 20.0]: 6/6 units",
+                "d2r-client world: Assassin Martial Arts release skill 265 charge 3 at [10.0, 20.0]: 1/1 units",
+                "d2r-client world: Assassin Martial Arts release skill 269 charge 3 at [10.0, 20.0]: 24/24 units",
+                "d2r-client world: Assassin Martial Arts release skill 274 charge 3 at [10.0, 20.0]: 6/6 units",
+                "d2r-client world: Assassin Martial Arts release skill 280 charge 1 at [10.0, 20.0]: 8/8 units",
+                "d2r-client world: Assassin Martial Arts release skill 280 charge 2 at [10.0, 20.0]: 8/8 units",
+                "d2r-client world: Assassin Martial Arts release skill 280 charge 3 at [10.0, 20.0]: 16/16 units",
+                *[f"sound trace: started cue_{i} voice {i}" for i in range(25)],
+            ]
+        )
+        all_dbg = [{"event": "debug", "ok": True, "level": 3}] + [
+            {"event": "debug", "ok": True, "class": 9, "guid": 100 + i} for i in range(6)
+        ]
+        all_res = mosaic_assassin.analyze_mosaic_log(all_log, all_dbg, all_stacks=True)
+        self.assertTrue(all_res["passed"], all_res)
+        self.assertEqual(all_res["finisher_skills_seen"], [255, 270, 275])
+        self.assertEqual(all_res["dragon_flight_sequences"], 1)
+        self.assertEqual(all_res["ma_units_started"], all_res["ma_units_expected"])
+        self.assertEqual(all_res["ma_release_errors"], 0)
+        self.assertEqual(all_res["withheld_kick_effects"], 0)
+
     def test_colossal_summit_script_and_log_analysis(self):
         steps = colossal_summit.build_summit_steps()
         self.assertIn("AwaitLevel 137", steps)

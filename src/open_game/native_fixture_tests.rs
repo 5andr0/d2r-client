@@ -230,10 +230,10 @@ fn build_mosaic_assassin(tables: &TxtSaveTables) -> Vec<u8> {
             250,
             0,
             0,
+            3500 << 8,
+            3500 << 8,
             1500 << 8,
             1500 << 8,
-            800 << 8,
-            800 << 8,
             400 << 8,
             400 << 8,
             90,
@@ -245,12 +245,14 @@ fn build_mosaic_assassin(tables: &TxtSaveTables) -> Vec<u8> {
     let mut ranks = vec![0u8; 30];
     ranks[1] = 20;  // Claw Mastery (252)
     ranks[3] = 20;  // Tiger Strike (254)
-    ranks[4] = 12;  // Dragon Talon (255, three kicks)
+    ranks[4] = 18;  // Dragon Talon (255, four kicks with dual Mosaic +4 MA)
     ranks[8] = 20;  // Fists of Fire (259)
     ranks[14] = 5;  // Cobra Strike (265)
     ranks[16] = 20; // Fade (267)
     ranks[18] = 20; // Claws of Thunder (269)
+    ranks[19] = 10; // Dragon Tail (270)
     ranks[23] = 20; // Blades of Ice (274)
+    ranks[24] = 5;  // Dragon Flight (275)
     ranks[29] = 20; // Phoenix Strike (280)
     save.skills.ranks = ranks;
 
