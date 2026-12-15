@@ -232,9 +232,28 @@ impl ActorInput {
     pub fn descriptor(&self) -> Option<&str> {
         self.instance.descriptor()
     }
-    /// Rank from the `0xAC` flags; `None` while the unique section is undecoded.
+    /// The HUD subtitle line under the health bar (`MonsterUnit::subtitle`).
+    pub fn subtitle(&self) -> Option<&str> {
+        self.instance.subtitle(&self.class)
+    }
+    /// Rank from the `0xAC` flags (promoting plain Act Bosses / Ubers / Clones to gold);
+    /// `None` while the unique section is undecoded.
     pub fn rank(&self) -> Option<MonsterRank> {
-        self.instance.rank()
+        self.instance.rank_for(&self.class)
+    }
+    /// Elemental status tint of the monster health bar fill (Poison takes priority over Cold/Freeze).
+    pub fn health_tint(&self) -> d2r_ui::monster_target::HealthTint {
+        use d2r_ui::monster_target::HealthTint;
+        if self.corpse() {
+            return HealthTint::Normal;
+        }
+        if self.state_flags.is_some_and(|f| f & 0x04 != 0) || self.color_shift == Some(104) {
+            HealthTint::Poisoned
+        } else if self.frozen || self.state_flags.is_some_and(|f| f & 0x03 != 0) || self.color_shift == Some(108) {
+            HealthTint::Chilled
+        } else {
+            HealthTint::Normal
+        }
     }
 
     /// The drawn point at `now_ms` (lane clock): the held root during Jab, along the path, else
@@ -273,7 +292,7 @@ impl ActorInput {
             mode_started_ms,
             hireling_action_revision,
             action: u.action,
-            life: u.life.fraction().clamp(0., 1.),
+            life: d2r_ui::monster_target::wire_life_fraction(u.life.0, u.alive()),
             hit_class: u.hit_class,
             hit_refresh: u.hit_refresh,
             instance: u.instance.clone(),
@@ -929,7 +948,7 @@ pub fn target_view(actors: &ActorSync, hovered: Option<ActorKey>) -> Option<Targ
     }
     let name = a.title().known()?.to_owned();
     let rank = target_rank(a.rank()?);
-    let descriptor = a.descriptor().map(str::to_owned);
+    let descriptor = a.subtitle().map(str::to_owned);
     let umods = a.instance.umods();
     // Only classic titles carry table estimates. Native resistance changes are observer-specific.
     let immunity_masks = if a.corpse() || crate::ruleset::d2r() {
@@ -975,6 +994,22 @@ pub fn native_hover_target(
     Some((key, crate::world_pointer::hover_title(pointer, Some(winner))?))
 }
 
+/// Remap `0xE3 MonsterStatus` wire immunity bits (`0..=5`: physical, magic, fire, lightning, cold, poison)
+/// into the HUD immunity bitmask order (`0..=5`: fire, cold, lightning, poison, physical, magic).
+/// Rejects reserved high bits (`0xC0`).
+pub fn decode_wire_immunities(wire_bits: u8) -> Option<u8> {
+    if wire_bits & !0x3f != 0 {
+        return None;
+    }
+    let mut mask = 0u8;
+    for (hud, bit) in [2, 4, 3, 5, 0, 1].into_iter().enumerate() {
+        if wire_bits & (1 << bit) != 0 {
+            mask |= 1 << hud;
+        }
+    }
+    Some(mask)
+}
+
 /// A complete observer update is authoritative even for level zero or an empty mask.
 /// Return (level, HUD mask) only for the current spawn. No difficulty, charm or zone adjustment.
 pub fn native_hover_status(key: ActorKey, wire: &crate::wire::WireView, caps: u32) -> Option<(u8, u8)> {
@@ -985,17 +1020,10 @@ pub fn native_hover_status(key: ActorKey, wire: &crate::wire::WireView, caps: u3
         return None;
     }
     let status = wire.native.monster_status.get(&key.id.0)?;
-    if status.spawn != key.spawn || status.immunities & !0x3f != 0 {
+    if status.spawn != key.spawn {
         return None;
     }
-    // Wire order is physical, magic, fire, lightning, cold, poison.
-    // The existing HUD labels are fire, cold, lightning, poison, physical, magic.
-    let mut mask = 0u8;
-    for (hud, bit) in [2, 4, 3, 5, 0, 1].into_iter().enumerate() {
-        if status.immunities & (1 << bit) != 0 {
-            mask |= 1 << hud;
-        }
-    }
+    let mask = decode_wire_immunities(status.immunities)?;
     Some((status.level, mask))
 }
 
@@ -1216,6 +1244,89 @@ mod tests {
         assert_eq!(native_hover_status(actor, &wire, caps), None);
         wire.native.monster_status.clear();
         assert_eq!(native_hover_status(actor, &wire, caps), None);
+    }
+
+    #[test]
+    fn plain_demon_undead_boss_gold_rank_health_tint_and_one_hp_clamping() {
+        use d2r_ui::monster_target::HealthTint;
+
+        const RICH_MONSTATS: &str = "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tdemon\tlUndead\thUndead\tprimeevil\n\
+            fallen1\t19\tfallen1\tFallen\tfallen1\tFA\t1\t1\t\t\t\n\
+            skeleton1\t20\tskeleton1\tSkeleton\tskeleton1\tSK\t1\t\t1\t\t\n\
+            andariel\t156\tandariel\tAndariel\tandariel\tAN\t1\t1\t\t\t1\n\
+            baalclone\t570\tbaalclone\tBaal\tbaalclone\t5B\t1\t1\t\t\t1\n\
+            quillrat1\t21\tquillrat1\tQuillRat\tquillrat1\tSI\t1\t\t\t\t\n";
+        let strings = br#"[{"Key":"Fallen","enUS":"Fallen"},{"Key":"Skeleton","enUS":"Skeleton"},
+            {"Key":"Andariel","enUS":"Andariel"},{"Key":"Baal","enUS":"Baal"},{"Key":"QuillRat","enUS":"Quill Rat"},
+            {"id":10077,"Key":"UndeadDescriptX","enUS":"Undead"},{"id":10078,"Key":"DemonID","enUS":"Demon"}]"#;
+        let hd = br#"{"fallen1":"fallen1","skeleton1":"skeleton1","andariel":"andariel","baalclone":"baalclone","quillrat1":"quillrat1"}"#;
+        let mut files = HashMap::new();
+        files.insert(cat::MONSTATS, RICH_MONSTATS.as_bytes().to_vec());
+        files.insert(cat::HD_MONSTERS, hd.to_vec());
+        files.insert(cat::STRING_FILES[0], strings.to_vec());
+        let exists = ["fallen1", "skeleton1", "andariel", "baalclone", "quillrat1"]
+            .map(|t| cat::entity_path(EntityFolder::Enemy, t))
+            .into_iter()
+            .collect();
+        let mut r = MonsterRegistry::new(Some(Arc::new(MonsterCatalog::load(&Fake(files, exists), cat::DEFAULT_LANGUAGE))));
+
+        // Plain Demon, Plain Undead, Plain Beast, Plain Act Bosses (Andariel & Baal Clone), plus 1-HP living unit (Life128(0)).
+        feed(&mut r, &assign(101, 19, 5000, 5100, 0, mode::NEUTRAL));
+        feed(&mut r, &assign(102, 20, 5001, 5100, 1, mode::NEUTRAL));
+        feed(&mut r, &assign(103, 21, 5002, 5100, 128, mode::NEUTRAL));
+        feed(&mut r, &assign(104, 156, 5003, 5100, 64, mode::NEUTRAL));
+        feed(&mut r, &assign(105, 570, 5004, 5100, 128, mode::NEUTRAL));
+        feed(&mut r, &assign(106, 19, 5005, 5100, 0, mode::DEAD));
+
+        let mut s = ActorSync::new();
+        s.sync(&r, 0);
+
+        // Plain Demon at Life128(0) while alive never drops to 0.0 empty bar, and shows Demon subtitle.
+        let fallen = target_view(&s, Some(key(ServerUnitId(101), 1))).unwrap();
+        assert_eq!((fallen.name.as_str(), fallen.rank, fallen.descriptor.as_deref()), ("Fallen", TargetRank::Normal, Some("Demon")));
+        assert_eq!(fallen.life, 1.0 / 128.0);
+
+        // Plain Undead shows Undead subtitle.
+        let skel = target_view(&s, Some(key(ServerUnitId(102), 1))).unwrap();
+        assert_eq!((skel.name.as_str(), skel.rank, skel.descriptor.as_deref()), ("Skeleton", TargetRank::Normal, Some("Undead")));
+        assert_eq!(skel.life, 1.0 / 128.0);
+
+        // Plain Beast has no Demon/Undead subtitle.
+        let rat = target_view(&s, Some(key(ServerUnitId(103), 1))).unwrap();
+        assert_eq!((rat.name.as_str(), rat.rank, rat.descriptor.as_deref()), ("Quill Rat", TargetRank::Normal, None));
+
+        // Act Bosses / Clones take gold rank (SuperUnique) and Demon subtitle even on plain 0xAC.
+        let andy = target_view(&s, Some(key(ServerUnitId(104), 1))).unwrap();
+        assert_eq!((andy.name.as_str(), andy.rank, andy.descriptor.as_deref(), andy.life), ("Andariel", TargetRank::SuperUnique, Some("Demon"), 0.5));
+        let baal = target_view(&s, Some(key(ServerUnitId(105), 1))).unwrap();
+        assert_eq!((baal.name.as_str(), baal.rank, baal.descriptor.as_deref()), ("Baal", TargetRank::SuperUnique, Some("Demon")));
+
+        // Corpse keeps 0.0 empty bar.
+        let dead = target_view(&s, Some(key(ServerUnitId(106), 1))).unwrap();
+        assert!(dead.corpse && dead.life == 0.0);
+
+        // Health bar fill tint responds to Poison (priority) and Cold/Freeze state flags, clearing on corpse.
+        let mut actor = s.get(key(ServerUnitId(101), 1)).unwrap().clone();
+        assert_eq!(actor.health_tint(), HealthTint::Normal);
+        actor.state_flags = Some(0x02); // cold
+        assert_eq!(actor.health_tint(), HealthTint::Chilled);
+        actor.state_flags = Some(0x06); // cold + poison -> poison wins
+        assert_eq!(actor.health_tint(), HealthTint::Poisoned);
+        actor.state_flags = None;
+        actor.color_shift = Some(108);
+        assert_eq!(actor.health_tint(), HealthTint::Chilled);
+        actor.mode = mode::DEAD;
+        assert_eq!(actor.health_tint(), HealthTint::Normal, "corpse clears elemental fill tint");
+
+        // Wire immunity decoder maps all 6 bits cleanly and rejects reserved high bits.
+        assert_eq!(decode_wire_immunities(0), Some(0));
+        assert_eq!(decode_wire_immunities(0b00_0100), Some(0b00_0001)); // wire fire -> HUD fire
+        assert_eq!(decode_wire_immunities(0b01_0000), Some(0b00_0010)); // wire cold -> HUD cold
+        assert_eq!(decode_wire_immunities(0b00_1000), Some(0b00_0100)); // wire light -> HUD light
+        assert_eq!(decode_wire_immunities(0b10_0000), Some(0b00_1000)); // wire poison -> HUD poison
+        assert_eq!(decode_wire_immunities(0b00_0001), Some(0b01_0000)); // wire phys -> HUD phys
+        assert_eq!(decode_wire_immunities(0b00_0010), Some(0b10_0000)); // wire magic -> HUD magic
+        assert_eq!(decode_wire_immunities(0b01_00_0000), None);
     }
 
     #[test]

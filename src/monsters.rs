@@ -109,6 +109,10 @@ pub struct MonsterClassView {
     pub pet_presence: bool,
     /// Installed monstats2 `SpawnUniqueMod == "hidedead"`.
     pub hidedead: bool,
+    /// Localized classification subtitle (`Demon` / `Undead`), when the class is a demon or undead.
+    pub type_word: Option<String>,
+    /// True for Act Bosses, Prime Evils, Ubers, Diablo/Baal Clones, and Colossal Ancients.
+    pub is_boss: bool,
     /// Installed `monstats.txt` base resistances per difficulty (`[Normal, Nightmare, Hell]`)
     /// in `[Fire, Cold, Lightning, Poison, Physical, Magic]` order.
     pub resists: [[i16; 6]; 3],
@@ -144,6 +148,8 @@ impl MonsterClassView {
                 base_class: None,
                 pet_pattern: false,
                 hidedead: false,
+                type_word: None,
+                is_boss: false,
                 resists: [[0; 6]; 3],
             };
         };
@@ -169,6 +175,8 @@ impl MonsterClassView {
                     base_class: None,
                     pet_pattern: false,
                     hidedead: false,
+                    type_word: None,
+                    is_boss: false,
                     resists: [[0; 6]; 3],
                 };
             }
@@ -203,6 +211,8 @@ impl MonsterClassView {
             base_class: catalog.by_id(&entry.base_id).and_then(|base| u16::try_from(base.class.0).ok()),
             pet_pattern: entry.pet_pattern,
             hidedead: entry.hidedead,
+            type_word: catalog.titles().type_descriptor(key).ok().flatten().map(str::to_owned),
+            is_boss: entry.prime_evil || catalog.titles().is_boss(key),
             resists: entry.resists,
         }
     }
@@ -578,9 +588,10 @@ impl MonsterUnit {
     pub fn label(&self) -> &str {
         &self.class.label
     }
-    /// Rank from the `0xAC` flags; `None` while the unique section is undecoded.
+    /// Rank from the `0xAC` flags (promoting plain Act Boss / Uber / Clone classes to gold);
+    /// `None` while the unique section is undecoded.
     pub fn rank(&self) -> Option<MonsterRank> {
-        self.instance.rank()
+        self.instance.rank_for(&self.class)
     }
     /// The unique section as sent, when the unit has one.
     pub fn unique_info(&self) -> Option<&UniqueInfo> {
@@ -596,6 +607,11 @@ impl MonsterUnit {
     /// The descriptor line under the title (module notes); `None` when there is none or it is unresolved.
     pub fn descriptor(&self) -> Option<&str> {
         self.instance.descriptor()
+    }
+    /// The HUD subtitle line under the health bar: unique/minion descriptor when present,
+    /// else the localized `Demon` / `Undead` classification for plain monsters and bosses.
+    pub fn subtitle(&self) -> Option<&str> {
+        self.instance.subtitle(&self.class)
     }
     pub fn entity_path(&self) -> Option<&str> {
         self.class.entity_path.as_deref()
@@ -614,6 +630,24 @@ impl MonsterInstance {
         match self {
             Self::Plain => Some(MonsterRank::Normal),
             Self::Special { rank, .. } => Some(*rank),
+            Self::Undecoded(_) => None,
+        }
+    }
+
+    /// Rank resolved with class boss metadata so plain Act Bosses / Ubers / Clones always take gold rank.
+    pub fn rank_for(&self, class: &MonsterClassView) -> Option<MonsterRank> {
+        match self {
+            Self::Plain if class.is_boss => Some(MonsterRank::SuperUnique),
+            _ => self.rank(),
+        }
+    }
+
+    /// HUD subtitle line: unique/minion descriptor when available, else the class's `Demon`/`Undead`
+    /// classification (never emitted while `Undecoded`).
+    pub fn subtitle<'a>(&'a self, class: &'a MonsterClassView) -> Option<&'a str> {
+        match self {
+            Self::Special { text, .. } => text.descriptor.as_deref().or(class.type_word.as_deref()),
+            Self::Plain => class.type_word.as_deref(),
             Self::Undecoded(_) => None,
         }
     }

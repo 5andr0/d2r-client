@@ -215,3 +215,58 @@ fn death_removes_the_live_pick_before_a_corpse_title_can_be_built() {
     assert_eq!(target.name, "Fallen");
     assert_eq!(target.additional, None);
 }
+
+#[test]
+fn sunder_charm_clears_immunity_live_and_overlay_occlusion_clears_hover_target() {
+    let mut observer = assigned();
+    let mut actors = ActorSync::new();
+    let key = actor(&observer);
+    // Initial Hell Terrorized Fallen: level 96, Fire (bit 2 = 0x04) + Cold (bit 4 = 0x10) immune.
+    status(&mut observer, 96, 0x14);
+    let (_, living) = pick(&observer, &mut actors, key).unwrap();
+    check_live(
+        &living,
+        key,
+        &observer.wire.publish_current(),
+        Some((96, 0b00_0011)),
+        Some("\u{ff}c1strScaryMonDesc1  \u{ff}c3strScaryMonDesc2"),
+    );
+
+    // Observer equips a Cold Sunder Charm: server sends updated 0xE3 with Cold bit (0x10) cleared.
+    status(&mut observer, 96, 0x04);
+    check_live(
+        &living,
+        key,
+        &observer.wire.publish_current(),
+        Some((96, 0b00_0001)),
+        Some("\u{ff}c1strScaryMonDesc1"),
+    );
+    assert_eq!(d2r_ui::monster_target::sundered_immunities_mask(0b00_0011, 0b00_0001), 0b00_0010);
+
+    // Second sunder / Conviction breaks remaining Fire immunity -> empty mask, level stays 96.
+    status(&mut observer, 96, 0x00);
+    check_live(&living, key, &observer.wire.publish_current(), Some((96, 0)), None);
+
+    // Moving pointer away or covering cursor with a full-screen overlay cleanly clears hover target.
+    actors.sync(&observer.world.monsters, 0);
+    let pointer = PointerSnapshot::build(
+        observer.world.position,
+        &actors,
+        &selection_table(MONSTATS, MONSTATS2),
+        &TownNpcList::default(),
+        &StashBinding::new(None),
+        WorldFacts::of(&observer.world),
+        0,
+    );
+    let picks = WorldPicks {
+        monsters: vec![PickCandidate { key, rect: Rect::new(0., 0., 20., 20.), depth: 1., selectable: true }],
+        objects: vec![],
+    };
+    assert!(native_hover_target(&pointer, Some(&picks), Some([10., 10.]), &[], true).is_some());
+    assert!(native_hover_target(&pointer, Some(&picks), Some([99., 99.]), &[], true).is_none(), "hovering away clears");
+    let full_overlay = [Rect::new(0., 0., 1920., 1080.)];
+    assert!(
+        native_hover_target(&pointer, Some(&picks), Some([10., 10.]), &full_overlay, true).is_none(),
+        "full-screen overlay clears hover target"
+    );
+}
