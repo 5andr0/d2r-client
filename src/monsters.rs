@@ -1174,7 +1174,7 @@ impl MonsterRegistry {
         if unit.alive() {
             unit.corpse_presentation = CorpsePresentation::default();
         } else {
-            if was_alive {
+            if was_alive || (previous_mode == mode::DEAD && unit.mode == mode::DEATH) {
                 unit.death_revision = self.revision;
                 // melee test log (`D2R_DEATH_LOG=1`): the confirmed server death, to time the death clip against it.
                 if std::env::var("D2R_DEATH_LOG").is_ok_and(|v| v.trim() == "1") {

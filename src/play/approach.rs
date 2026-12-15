@@ -211,8 +211,8 @@ enum ActorIdentity {
     /// Its Action already carries the NPC spawn key.
     TownNpc,
     Player { generation: u32, corpse_of: Option<u32> },
-    /// A monster corpse of one spawn and death.
-    Corpse { spawn: u32, death: Option<u64> },
+    /// A monster corpse of one spawn and confirmed death revision.
+    Corpse { spawn: u32, death: u64 },
 }
 
 impl ActorIdentity {
@@ -752,9 +752,15 @@ impl Network {
             return None;
         };
         let (key, death) = press.corpse_target()?;
-        let u = self.world.monsters.get(key.id).filter(|u| key.id.0 == unit_id && u.spawn == key.spawn)?;
+        let u = self.world.monsters.get(key.id).filter(|u| {
+            key.id.0 == unit_id
+                && u.spawn == key.spawn
+                && u.mode == d2_gs::monsters::mode::DEAD
+                && u.corpse_presentation.allows_selection()
+        })?;
+        let death = death.filter(|&rev| u.death_revision() == Some(rev))?;
         let size = u.class.size_x.unwrap_or(PLAYER_SIZE);
-        Some((Unit::Corpse { id: unit_id, size }, coords(u.position), Some(ActorIdentity::Corpse { spawn: key.spawn, death })))
+        Some((Unit::Corpse { id: unit_id, size }, coords(u.position), Some(ActorIdentity::Corpse { spawn: u.spawn, death })))
     }
 
     /// Some when this module took the action (the arms do not run).

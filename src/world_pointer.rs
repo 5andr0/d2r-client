@@ -2024,6 +2024,63 @@ Pet	1		1
         }
     }
 
+    #[test]
+    fn held_repeat_corpse_action_rejects_stale_death_and_empty_ground() {
+        use crate::casts::{CastAim, CastPress, PointerCast, PointerDispatch, PointerHoldGesture, PointerHoldKind};
+        use crate::presentation::WeaponSet;
+        use crate::world::SkillOwner;
+
+        let mut world = ClientWorld::new("Barb");
+        world.monsters = registry();
+        let selection = d2r_ui::monster_target::selection_table(MONSTATS, MONSTATS2);
+        let mut pointer = PointerProducer::new(selection, StashBinding::new(None), None);
+        let town = Arc::new(TownNpcList::default());
+        let key = key(28, 1);
+        let at = Position { x: 5006, y: 5104 };
+        step(&mut world, &mut pointer, WorldEvent::ActLoaded { act: 0, area: 1, seed: 1 });
+        step(&mut world, &mut pointer, monster(&assign(key.id.0, 19, at.x, at.y, 0, mode::DEAD)));
+        let first = pointer.publish(&world, &town, 1);
+        let identity = pointer.identity().unwrap();
+        let right = CastPress { right: true, free: true, ..Default::default() };
+        let gesture = |skill| PointerHoldGesture {
+            kind: PointerHoldKind::RightGeneric { skill },
+            edge: 1,
+            weapon_set: WeaponSet::One,
+            owner: SkillOwner { player_id: 1, class: 4 },
+            world: identity,
+            level: Some(1),
+            quick_vk: None,
+        };
+        let accepted = PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: key.id.0 });
+
+        let mut old_holds = Vec::new();
+        for skill in [131u16, 142, 150] {
+            let mut cast = PointerCast::press(right, Some(key), Some(at), Some(skill), Some(identity), None).unwrap();
+            cast.capture_corpse_revision(Some(&first));
+            assert_eq!(cast.route_hold_repeat_for_world(gesture(skill), &pointer, &world, true), accepted);
+            // Moving cursor off a corpse onto empty ground must not cast a corpse skill.
+            let ground_only = PointerCast::press(right, None, Some(at), Some(skill), Some(identity), None).unwrap();
+            assert_eq!(ground_only.route_hold_repeat_for_world(gesture(skill), &pointer, &world, true), PointerDispatch::Ignore);
+            old_holds.push((skill, cast));
+        }
+
+        // Direct DEAD -> DEATH -> DEAD re-death on the same spawn advances death_revision.
+        step(&mut world, &mut pointer, WorldEvent::Monster(MonsterPacket::Action {
+            id: key.id, action: mode::DEATH, position: at, mode_data: 0, hit_class: 0,
+        }));
+        step(&mut world, &mut pointer, WorldEvent::Monster(MonsterPacket::Action {
+            id: key.id, action: mode::DEAD, position: at, mode_data: 0, hit_class: 0,
+        }));
+        let second = pointer.publish(&world, &town, 2);
+        assert_ne!(first.corpse_revisions[&key], second.corpse_revisions[&key]);
+        for (skill, old) in old_holds {
+            assert_eq!(old.route_hold_repeat_for_world(gesture(skill), &pointer, &world, true), PointerDispatch::Ignore);
+            let mut fresh = PointerCast::press(right, Some(key), Some(at), Some(skill), Some(identity), None).unwrap();
+            fresh.capture_corpse_revision(Some(&second));
+            assert_eq!(fresh.route_hold_repeat_for_world(gesture(skill), &pointer, &world, true), accepted);
+        }
+    }
+
     fn monster(bytes: &[u8]) -> WorldEvent {
         let (packet, len): (MonsterPacket, usize) = decode(bytes).unwrap().unwrap();
         assert_eq!(len, bytes.len());

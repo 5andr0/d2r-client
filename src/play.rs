@@ -544,13 +544,28 @@ pub(crate) fn new_char_fix_on() -> bool {
 }
 
 fn has_throwable_equipped(world: &ClientWorld) -> bool {
+    use crate::live_items::InstanceTail;
+    use d2_items::items::ItemFlags;
     use d2r_assets::item_catalog::ItemTable;
     let Some(player) = world.player_id else { return false };
     // The catalog joins weapons.txt type to itemtypes.txt Throwable. Only slots 4/5 are active,
-    // even after a switch (the outgoing weapons move to 11/12).
+    // even after a switch (the outgoing weapons move to 11/12), and throwing stacks require qty > 0.
     movement::others::worn_items(&world.items, player).any(|(slot, item)| {
-        matches!(slot, 4 | 5)
-            && world.items.entry(item).is_some_and(|row| row.table == ItemTable::Weapons && row.services.throwable == Some(true))
+        if !matches!(slot, 4 | 5) || item.flags.is_some_and(|f| f.0 & ItemFlags::BROKEN != 0) {
+            return false;
+        }
+        let InstanceTail::Decoded { tail, .. } = &item.tail else {
+            return false;
+        };
+        if tail.durability.value().is_some_and(|d| d.current == Some(0))
+            || !tail.quantity.value().is_some_and(|q| q > 0)
+        {
+            return false;
+        }
+        world.items.entry(item).is_some_and(|row| {
+            row.table == ItemTable::Weapons
+                && (row.services.throwable == Some(true) || row.is_type("thro"))
+        })
     })
 }
 
@@ -4232,8 +4247,10 @@ impl Network {
     /// After a state message of the local player. The server's Whirlwind state turned on after a
     /// written Whirlwind whose travel was not drawn: the server ran that cast, so its travel is drawn from now.
     fn whirlwind_state(&mut self) {
-        let on = self.world.resistance.player_state(174) == Some(true)
-            && self.movement.life == movement::LifeState::Alive;
+        let channel_blocked = self.movement.life != movement::LifeState::Alive
+            || self.world.resistance.player_state(21) == Some(true)
+            || crate::casts::hero_in_town(&self.world);
+        let on = self.world.resistance.player_state(174) == Some(true) && !channel_blocked;
         let now = self.now_ms();
         self.whirlwind.observe_spin_state(on, now, &mut self.sounds);
         if let Some(target) = self.movement.whirlwind_state(on) {
@@ -4468,7 +4485,7 @@ impl Network {
                 return;
             }
             if let Some(press) = pick {
-                let live = |key| self.pointer.cast_position(&self.world, key, false).is_some();
+                let corpse = crate::casts::targets_corpse(crate::casts::active_skill_costs(), Some(kind.skill()));
                 let aim = if kind.skill() == crate::casts::TELEKINESIS
                     && crate::casts::telekinesis_object_on()
                     && let Some(object) = press.object_target
@@ -4476,7 +4493,7 @@ impl Network {
                 {
                     PointerDispatch::Cast(crate::casts::CastAim::Unit { unit_type: crate::casts::UNIT_OBJECT, unit_id: object.guid })
                 } else {
-                    press.route_hold_repeat(hold.gesture, live)
+                    press.route_hold_repeat_for_world(hold.gesture, &self.pointer, &self.world, corpse)
                 };
                 if let PointerDispatch::Cast(aim) = aim {
                     let rate = self.world.resistance.faster_cast_rate(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
@@ -5225,10 +5242,20 @@ impl Network {
         let spinning = |g: u32| states.get(&(0, g)).is_some_and(|s| s.contains(&remote_whirlwind::WHIRLWIND_STATE));
         let spinners: Vec<u32> = states
             .iter()
-            .filter(|((kind, g), s)| *kind == 0 && Some(*g) != own && units.contains_key(g) && s.contains(&remote_whirlwind::WHIRLWIND_STATE))
+            .filter(|((kind, g), s)| {
+                *kind == 0
+                    && Some(*g) != own
+                    && units.get(g).is_some_and(|u| u.life == movement::others::OtherLife::Alive)
+                    && s.contains(&remote_whirlwind::WHIRLWIND_STATE)
+            })
             .map(|((_, g), _)| *g)
             .collect();
-        let at = |g: u32| units.get(&g).filter(|_| Some(g) != own).map(|u| u.at(now as f64));
+        let at = |g: u32| {
+            units
+                .get(&g)
+                .filter(|u| Some(g) != own && u.life == movement::others::OtherLife::Alive)
+                .map(|u| u.at(now as f64))
+        };
         self.remote_whirlwind.sync(&mut self.sounds, &row, at, spinning, spinners, listener, now);
     }
 
@@ -8277,6 +8304,13 @@ impl Network {
         };
         let spin_scope = self.bind_whirlwind_event(event);
         let spin_point = self.whirlwind_point(spin_scope, event);
+        if let WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillStop(stop)) = event
+            && stop.unit_type == 0
+            && Some(stop.unit_id) != self.world.player_id
+            && u32::from(stop.skill) == remote_whirlwind::WHIRLWIND_SKILL
+        {
+            self.remote_whirlwind.on_stop(&mut self.sounds, stop.unit_id);
+        }
         let life_before = self.movement.life;
         self.movement.observe_with_spin(event, self.world.position, self.world.player_id, now, spin_point);
         trace_combat_input(event, self.world.player_id, now);

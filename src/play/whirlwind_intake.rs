@@ -84,6 +84,10 @@ impl Intake {
     pub(super) fn observe_spin_state(&mut self, spinning: bool, now_ms: u64, sounds: &mut ItemSounds) {
         self.sound.observe_state(spinning, now_ms, sounds);
     }
+
+    pub(super) fn observe_confirmed_stop(&mut self, sounds: &mut ItemSounds) {
+        self.sound.observe_confirmed_stop(sounds);
+    }
 }
 
 impl Drop for Network {
@@ -197,7 +201,19 @@ impl Network {
     }
 
     pub(super) fn whirlwind_point(&mut self, scope: Option<OwnerScope>, event: &WorldEvent) -> Option<Position> {
-        let scope = scope?;
+        let local_confirmed_stop = match event {
+            WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillStop(stop)) => {
+                (stop.unit_type, Some(stop.unit_id), stop.skill) == (0, self.world.player_id, 151)
+            }
+            WorldEvent::Vitals { life: 0, .. } => true,
+            _ => false,
+        };
+        let Some(scope) = scope else {
+            if local_confirmed_stop {
+                self.whirlwind.observe_confirmed_stop(&mut self.sounds);
+            }
+            return None;
+        };
         let now_ms = self.now_ms();
         self.whirlwind.ordinal += 1;
         let previous = self.whirlwind.owner.current_write();
@@ -206,6 +222,10 @@ impl Network {
             |stat| self.world.resistance.send_width(stat),
         );
         self.whirlwind.deliver(previous, receipt, now_ms, &mut self.sounds, self.cast_feed.as_ref());
+        if local_confirmed_stop && receipt.is_none() {
+            // Unowned / state-only spins have no active owner attempt, so retire their voice directly.
+            self.whirlwind.observe_confirmed_stop(&mut self.sounds);
+        }
         match receipt?.fact {
             Fact::ConfirmedPoint { point, changed: true } => Some(point),
             _ => None,

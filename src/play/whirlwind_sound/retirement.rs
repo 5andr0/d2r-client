@@ -153,3 +153,28 @@ fn retry_after_voice_cap_refusal_keeps_the_admitted_owner() {
     sound.observe(stop, 3_151, &mut audio);
     assert!(!audio.mixer.joinable(retry));
 }
+
+#[test]
+fn state_only_spin_stops_on_confirmed_stop_and_latches_until_state_off() {
+    let mut sound = WhirlwindSound::default();
+    let mut audio = Audio::new(4);
+    sound.observe_state(true, 100, &mut audio);
+    let voice = sound.voice.unwrap().0;
+    assert!(audio.mixer.joinable(voice));
+
+    sound.observe_confirmed_stop(&mut audio);
+    assert!(!audio.mixer.joinable(voice));
+    assert!(audio.mixer.playing(voice));
+    assert_eq!(sound.voice, None);
+
+    // State 174 lingering briefly before 0xA9 must not restart the stopped voice.
+    sound.observe_state(true, 101, &mut audio);
+    assert_eq!(sound.voice.is_none(), whirlwind_end_latch());
+    audio.mixer.pull(250 * 8).unwrap();
+    assert!(!audio.mixer.playing(voice));
+
+    // Once state 174 turns off, a subsequent spin can start cleanly.
+    sound.observe_state(false, 360, &mut audio);
+    sound.observe_state(true, 361, &mut audio);
+    assert!(audio.mixer.joinable(sound.voice.unwrap().0));
+}

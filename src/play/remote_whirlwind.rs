@@ -65,6 +65,9 @@ struct Spin {
     started_ms: u64,
     /// Confirmed state 174 was seen on the unit since this spin's voice started.
     state_seen: bool,
+    /// Confirmed server stop (`0xA5 QueueSkillStop` for skill 151) ended this spin while state 174
+    /// may still linger briefly before `0xA9`. Suppresses a stray restart until state 174 clears.
+    ended_by_stop: bool,
 }
 
 /// The remote spins with their voices, keyed by player GUID.
@@ -86,10 +89,25 @@ impl RemoteWhirlwind {
 
     /// A remote 0x4C / 0x4D Whirlwind cast of `guid` drawn at `emitter`.
     pub fn on_cast(&mut self, host: &mut impl VoiceHost, row: &str, guid: u32, emitter: [f32; 2], listener: [f32; 2], now_ms: u64) {
-        let state_seen = self.spins.get(&guid).is_some_and(|s| s.state_seen);
+        let state_seen = self.spins.get(&guid).is_some_and(|s| s.state_seen && !s.ended_by_stop);
         self.stop(host, guid);
         let voice = host.start(row, emitter, listener);
-        self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen });
+        self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen, ended_by_stop: false });
+    }
+
+    /// A confirmed server stop (`0xA5 QueueSkillStop` for skill 151) of remote player `guid`:
+    /// retire its active voice immediately and latch against a stray restart while state 174 clears.
+    pub fn on_stop(&mut self, host: &mut impl VoiceHost, guid: u32) {
+        if let Some(spin) = self.spins.get_mut(&guid) {
+            if let Some(v) = spin.voice.take() {
+                host.stop(v.0);
+            }
+            if spin.state_seen {
+                spin.ended_by_stop = true;
+            } else {
+                self.spins.remove(&guid);
+            }
+        }
     }
 
     /// Once per network pass. `at(guid)`: the other player's drawn point while it is in the other-player list;
@@ -110,7 +128,7 @@ impl RemoteWhirlwind {
                 && let Some(p) = at(guid)
             {
                 let voice = host.start(row, p, listener);
-                self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen: true });
+                self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen: true, ended_by_stop: false });
             }
         }
         let guids: Vec<u32> = self.spins.keys().copied().collect();
@@ -122,6 +140,12 @@ impl RemoteWhirlwind {
             let spin_now = spinning(guid);
             let Some(spin) = self.spins.get_mut(&guid) else { continue };
             spin.state_seen |= spin_now;
+            if spin.ended_by_stop {
+                if !spin_now {
+                    self.spins.remove(&guid);
+                }
+                continue;
+            }
             if spin.state_seen && !spin_now {
                 self.stop(host, guid);
                 continue;
@@ -258,5 +282,28 @@ mod tests {
         t.sync(&mut h, ROW, at, |_| false, [], L, CLIP_MS + 10);
         assert!(t.tracked().is_empty());
         assert!(h.stopped.is_empty(), "no restart and no stop without a confirmed spin state");
+    }
+
+    #[test]
+    fn remote_whirlwind_stops_on_queue_skill_stop_without_stray_restart() {
+        let mut h = Fake::default();
+        let mut t = RemoteWhirlwind::default();
+        let at = |g: u32| (g == 7).then_some([12.0, 10.0]);
+        t.on_cast(&mut h, ROW, 7, [12.0, 10.0], [10.0, 10.0], 0);
+        t.sync(&mut h, ROW, at, |_| true, [7], L, 50);
+        assert_eq!(t.voice(7), Some(1));
+        // Confirmed 0xA5 stop arrives before 0xA9 clears state 174.
+        t.on_stop(&mut h, 7);
+        assert_eq!(h.stopped, vec![1]);
+        assert_eq!(t.voice(7), None);
+        // Lingering state 174 must not start a fresh voice.
+        t.sync(&mut h, ROW, at, |_| true, [7], L, 51);
+        assert_eq!(t.voice(7), None);
+        assert_eq!(h.started.len(), 1);
+        // Once state 174 clears, a subsequent spin starts cleanly.
+        t.sync(&mut h, ROW, at, |_| false, [], L, 52);
+        assert!(t.tracked().is_empty());
+        t.sync(&mut h, ROW, at, |_| true, [7], L, 100);
+        assert_eq!(t.voice(7), Some(2));
     }
 }

@@ -599,7 +599,7 @@ fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItem
             return other.is_some_and(|(o, oq)| o.is_type("xboq") && oq != Some(0));
         }
         if req.requires_throw_qty() && entry.is_type("thro") {
-            return qty != Some(0);
+            return qty.is_some_and(|q| q > 0);
         }
         true
     };
@@ -1161,6 +1161,32 @@ impl PointerCast {
             return PointerDispatch::Ignore;
         }
         self.route(Some(gesture.kind.skill()), Some(gesture.world), eligible)
+    }
+
+    pub fn route_hold_repeat_for_world(
+        self,
+        gesture: PointerHoldGesture,
+        pointer: &crate::world_pointer::PointerProducer,
+        world: &crate::world::ClientWorld,
+        corpse: bool,
+    ) -> PointerDispatch {
+        if corpse && self.world.is_none() {
+            return PointerDispatch::Ignore;
+        }
+        let eligible = |key: crate::monster_view::ActorKey| {
+            if corpse
+                && (self.death_revision.is_none()
+                    || world.monsters.get(key.id).and_then(|unit| unit.death_revision()) != self.death_revision)
+            {
+                return false;
+            }
+            pointer.cast_position(world, key, corpse).is_some()
+        };
+        let dispatch = self.route_hold_repeat(gesture, eligible);
+        if corpse && corpse_needs_target() && matches!(dispatch, PointerDispatch::Cast(CastAim::Point { .. })) {
+            return PointerDispatch::Ignore;
+        }
+        dispatch
     }
 
     pub fn route(
@@ -2738,10 +2764,10 @@ mod tests {
                 self.0.iter().any(|(p, _)| p.eq_ignore_ascii_case(rel))
             }
         }
-        let weapons = b"name\tcode\ttype\tstackable\nShort Bow\tsbw\tbow\t0\nLight Crossbow\tlxb\txbow\t0\nJavelin\tjav\tjave\t1\nSpear\tspr\tspea\t0\nShort Sword\tssd\tswor\t0\nDagger\tdgr\tknif\t0\nKatar\tktr\th2h\t0\nThrowing Knife\ttkf\ttknf\t1\n";
+        let weapons = b"name\tcode\ttype\tstackable\nShort Bow\tsbw\tbow\t0\nLight Crossbow\tlxb\txbow\t0\nJavelin\tjav\tjave\t1\nSpear\tspr\tspea\t0\nShort Sword\tssd\tswor\t0\nDagger\tdgr\tknif\t0\nKatar\tktr\th2h\t0\nThrowing Knife\ttkf\ttknf\t1\nThrowing Axe\ttax\ttaxe\t1\nRancid Gas Potion\tgps\ttpot\t1\n";
         let armor = b"name\tcode\ttype\tstackable\nBuckler\tbuc\tshld\t0\n";
         let misc = b"name\tcode\ttype\tstackable\nArrows\taqv\tbowq\t1\nBolts\tcqv\txboq\t1\n";
-        let itemtypes = b"ItemType\tCode\tEquiv1\tEquiv2\tThrowable\nWeapon\tweap\t\t\t0\nMelee\tmele\tweap\t\t0\nMissile\tmiss\tweap\t\t0\nCombo\tcomb\tmele\tthro\t1\nThrown\tthro\tweap\t\t1\nBow\tbow\tmiss\t\t0\nCrossbow\txbow\tmiss\t\t0\nJavelin\tjave\tcomb\t\t1\nSpear\tspea\tmele\t\t0\nSword\tswor\tmele\t\t0\nKnife\tknif\tmele\t\t0\nThrowKnife\ttknf\tthro\tknif\t1\nClaw\th2h\tmele\t\t0\nShield\tshld\tarmo\t\t0\nArrowQuiver\tbowq\t\t\t0\nBoltQuiver\txboq\t\t\t0\n";
+        let itemtypes = b"ItemType\tCode\tEquiv1\tEquiv2\tThrowable\nWeapon\tweap\t\t\t0\nMelee\tmele\tweap\t\t0\nMissile\tmiss\tweap\t\t0\nCombo\tcomb\tmele\tthro\t1\nThrown\tthro\tweap\t\t1\nBow\tbow\tmiss\t\t0\nCrossbow\txbow\tmiss\t\t0\nJavelin\tjave\tcomb\t\t1\nSpear\tspea\tmele\t\t0\nSword\tswor\tmele\t\t0\nKnife\tknif\tmele\t\t0\nThrowKnife\ttknf\tthro\tknif\t1\nThrowAxe\ttaxe\tcomb\t\t1\nMissilePotion\ttpot\tthro\t\t1\nClaw\th2h\tmele\t\t0\nShield\tshld\tarmo\t\t0\nArrowQuiver\tbowq\t\t\t0\nBoltQuiver\txboq\t\t\t0\n";
         let files = MemFiles(&[
             ("data/global/excel/weapons.txt", weapons),
             ("data/global/excel/armor.txt", armor),
@@ -2848,7 +2874,26 @@ mod tests {
         let unarmed = make_items(&[]);
         let avail = weapon_skills(Some(&costs), &unarmed, false);
         assert!(!avail.blocks(0), "unarmed Attack is allowed");
+        assert!(avail.blocks(2), "unarmed blocks Throw");
         assert!(avail.blocks(97));
+
+        // 8. Throw (2) & Double Throw (140) across throwing axes, potions, off-hand, empty and unknown quantity.
+        for code in ["jav", "tkf", "tax", "gps"] {
+            let right_ok = make_items(&[(1, 4, code, Some(3))]);
+            assert!(!weapon_skills(Some(&costs), &right_ok, false).blocks(2), "{code} qty 3 right arm allows Throw");
+            assert!(weapon_skills(Some(&costs), &right_ok, false).blocks(140), "single {code} blocks Double Throw");
+            let left_ok = make_items(&[(1, 5, code, Some(2))]);
+            assert!(!weapon_skills(Some(&costs), &left_ok, false).blocks(2), "{code} qty 2 left arm allows Throw");
+            let empty = make_items(&[(1, 4, code, Some(0))]);
+            assert!(weapon_skills(Some(&costs), &empty, false).blocks(2), "{code} qty 0 blocks Throw");
+            let unknown_qty = make_items(&[(1, 4, code, None)]);
+            assert!(weapon_skills(Some(&costs), &unknown_qty, false).blocks(2), "{code} missing qty blocks Throw");
+        }
+        let one_empty_double = make_items(&[(1, 4, "tax", Some(4)), (2, 5, "tax", Some(0))]);
+        assert!(!weapon_skills(Some(&costs), &one_empty_double, false).blocks(2), "one positive stack still allows Throw");
+        assert!(weapon_skills(Some(&costs), &one_empty_double, false).blocks(140), "empty off-hand blocks Double Throw");
+        let sword_only = make_items(&[(1, 4, "ssd", None)]);
+        assert!(weapon_skills(Some(&costs), &sword_only, false).blocks(2), "non-throwing melee sword blocks Throw");
 
         check_frenzy_147_hands(costs, catalog);
     }
