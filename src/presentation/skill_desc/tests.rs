@@ -221,7 +221,7 @@ fn every_installed_description_line_resolves_or_is_listed() {
         level: Some(30),
     };
     let eval = Eval { t: &table, inputs: &inputs, depth: 0 };
-    let (mut shown, mut dropped) = (0, Vec::new());
+    let (mut shown, mut hidden, mut dropped) = (0, 0, Vec::new());
     for (i, skill) in table.skills.iter().enumerate() {
         let Some(d) = skill.desc else { continue };
         let desc = &table.descs[d];
@@ -229,21 +229,23 @@ fn every_installed_description_line_resolves_or_is_listed() {
             if line.func == 56 {
                 continue;
             }
-            match table.line(&eval, i, 10, line, Tint::Default) {
-                Some(_) => shown += 1,
-                None => dropped.push((skill.id, line.func)),
+            match table.line_outcome(&eval, i, 10, line, Tint::Default) {
+                LineOutcome::Shown(_) => shown += 1,
+                LineOutcome::Hidden => hidden += 1,
+                LineOutcome::Unresolved => dropped.push((skill.id, line.func)),
             }
         }
     }
-    let unexpected: Vec<_> = dropped.iter().filter(|(_, f)| [18, 36, 40, 74, 75, 76, 77, 79].contains(f)).collect();
+    let unexpected: Vec<_> = dropped.iter().filter(|(_, f)| [18, 36, 40, 41, 74, 75, 76, 77, 78, 79].contains(f)).collect();
     let mut by_func = std::collections::BTreeMap::new();
     for (_, f) in &dropped {
         *by_func.entry(*f).or_insert(0) += 1;
     }
-    eprintln!("coverage: {shown} shown, {} dropped by function {by_func:?}, unexpected {unexpected:?}", dropped.len());
+    eprintln!("coverage: {shown} shown, {hidden} hidden, {} dropped by function {by_func:?}, unexpected {unexpected:?}", dropped.len());
     // Supported functions may still drop a line on an UNRESOLVED input: the fractional literal `-6.25`
     // (Inferno Sentry) and the two unbalanced formulas on Summon Defiler.
     assert!(shown >= 1497, "{shown}");
+    assert!(hidden >= 2, "threshold-gated lines hidden at rank 10: {hidden}");
     assert!(unexpected.len() <= 3, "{} of {shown} supported lines unresolved: {unexpected:?}", unexpected.len());
 }
 
@@ -389,4 +391,54 @@ fn lycanthropy_and_shapeshift_tooltips_resolve_duration_and_life_bonuses() {
     let bear5 = table.lines(&r5_item, 228, TipKind::Tree).unwrap();
     assert!(texts(&bear5).contains(&"Duration: 160 seconds"), "{:?}", texts(&bear5));
     assert!(texts(&bear5).contains(&"Max Life: +115%"), "{:?}", texts(&bear5));
+}
+
+#[test]
+fn installed_conditional_affixes_dm78_zero_fire_golem_and_consume_resolve() {
+    let (_, table) = installed();
+
+    // dm78 returns 0 at rank 0 (consistent with all other dmXY codes), avoiding stale p(6) on unlearned Blood Oath.
+    let zero_inputs = SkillDescInputs { ranks: BTreeMap::new(), mastery: [Some(0); 4], level: Some(30) };
+    assert_eq!(table.eval_text(&zero_inputs, 378, 0, "dm78").unwrap(), 0);
+    assert!(table.eval_text(&zero_inputs, 378, 1, "dm78").unwrap() > 0);
+
+    // Warlock Bind Demon (382) threshold-gated affixes (lvl/5, lvl/10, lvl/15, lvl/20) appear only once unlocked.
+    let bind_at = |lvl: u16| -> Vec<String> {
+        let mut ranks = BTreeMap::new();
+        ranks.insert(382, DescRank { hard: Some(lvl.min(20) as u8), effective: Some(lvl) });
+        let inputs = SkillDescInputs { ranks, mastery: [Some(0); 4], level: Some(50) };
+        table.lines(&inputs, 382, TipKind::Tree).unwrap().into_iter().map(|l| l.text).collect()
+    };
+    let b1 = bind_at(1);
+    assert!(!b1.iter().any(|l| l.contains("Extra Strong") || l.contains("Extra Fast")), "rank 1 must hide lvl 5+ affixes: {b1:?}");
+    let b10 = bind_at(10);
+    assert!(b10.iter().any(|l| l.contains("Extra Strong")), "rank 10 shows lvl 5 affix: {b10:?}");
+    assert!(b10.iter().any(|l| l.contains("Extra Fast")), "rank 10 shows lvl 10 affix: {b10:?}");
+    assert!(!b10.iter().any(|l| l.contains("Spectral Hit")), "rank 10 hides lvl 15 affix: {b10:?}");
+    let b20 = bind_at(20);
+    assert!(b20.iter().any(|l| l.contains("Spectral Hit")), "rank 20 shows lvl 15 affix: {b20:?}");
+
+    // Necromancer Skeleton Mastery (69): Magi missile damage line is hidden at rank 1 and shown at rank 2.
+    let sm_at = |lvl: u16| -> Vec<String> {
+        let mut ranks = BTreeMap::new();
+        ranks.insert(69, DescRank { hard: Some(lvl as u8), effective: Some(lvl) });
+        let inputs = SkillDescInputs { ranks, mastery: [Some(0); 4], level: Some(50) };
+        table.lines(&inputs, 69, TipKind::Bar).unwrap().into_iter().map(|l| l.text).collect()
+    };
+    assert!(!sm_at(1).iter().any(|l| l.contains("Magi:")));
+    assert!(sm_at(2).iter().any(|l| l.contains("Magi:")));
+
+    // Necromancer Fire Golem (94): descfunc 41 renders Fire Damage range.
+    let mut fg_ranks = BTreeMap::new();
+    fg_ranks.insert(94, DescRank { hard: Some(10), effective: Some(10) });
+    let fg_inputs = SkillDescInputs { ranks: fg_ranks, mastery: [Some(0); 4], level: Some(50) };
+    let fg = table.lines(&fg_inputs, 94, TipKind::Bar).unwrap();
+    assert!(texts(&fg).iter().any(|l| l.starts_with("Fire Damage:")), "{:?}", texts(&fg));
+
+    // Warlock Consume (381): descfunc 78 renders the unconsumed demon hint line.
+    let mut consume_ranks = BTreeMap::new();
+    consume_ranks.insert(381, DescRank { hard: Some(10), effective: Some(10) });
+    let consume_inputs = SkillDescInputs { ranks: consume_ranks, mastery: [Some(0); 4], level: Some(50) };
+    let consume = table.lines(&consume_inputs, 381, TipKind::Tree).unwrap();
+    assert!(texts(&consume).iter().any(|l| l.contains("Summon or Bind a demon")), "{:?}", texts(&consume));
 }

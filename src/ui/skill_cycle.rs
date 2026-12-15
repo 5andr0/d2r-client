@@ -58,7 +58,11 @@ pub fn pick(hotkeys: &[Option<SkillHotkey>; 16], usable: impl Fn(&SkillHotkey) -
     let dir = steps.signum();
     let mut left = steps.abs();
     let mut found = None;
-    let mut cur = from.map_or(-1, i32::from) + dir;
+    let mut cur = match from {
+        Some(f) => i32::from(f) + dir,
+        None if dir > 0 => 0,
+        None => SLOTS - 1,
+    };
     for _ in 0..SLOTS {
         cur = cur.rem_euclid(SLOTS);
         if hotkeys[cur as usize].is_some_and(|h| h.side == SkillSide::Right && usable(&h)) {
@@ -99,5 +103,26 @@ impl Cycle {
         self.last = Some(slot);
         let h = view.hotkeys[usize::from(slot)]?;
         Some(Action::SelectSkill { side: SkillSide::Right, skill: h.skill, source: h.source, weapon_set, owner: snapshot.hud.skill_owner })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn right(skill: u16) -> Option<SkillHotkey> {
+        Some(SkillHotkey { side: SkillSide::Right, skill, source: None })
+    }
+
+    #[test]
+    fn pick_without_origin_starts_at_slot_0_forward_and_slot_15_backward() {
+        let mut hotkeys = [None; 16];
+        hotkeys[0] = right(36);
+        hotkeys[14] = right(45);
+        hotkeys[15] = right(54);
+        assert_eq!(pick(&hotkeys, |_| true, None, 1), Some(0));
+        assert_eq!(pick(&hotkeys, |_| true, None, -1), Some(15));
+        assert_eq!(pick(&hotkeys, |_| true, Some(15), -1), Some(14));
+        assert_eq!(pick(&hotkeys, |_| true, Some(15), 1), Some(0));
     }
 }

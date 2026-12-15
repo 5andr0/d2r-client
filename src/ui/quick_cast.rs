@@ -65,6 +65,8 @@ struct Hold {
 #[derive(Debug, Default)]
 pub struct QuickCast {
     hold: Option<Hold>,
+    /// Deferred restore for the opposite hand when switching quick-cast hands mid-hold.
+    pending_restore: Option<Select>,
 }
 
 /// A hand select the window turns into [`Action::SelectSkill`].
@@ -106,7 +108,23 @@ impl QuickCast {
         }
         let restore = match self.hold {
             Some(h) if h.side == want.side => h.restore,
-            _ => hand_now,
+            Some(h) => {
+                let prev_pending = self.pending_restore.take();
+                if let Some(skill) = h.restore.0 {
+                    self.pending_restore = Some(Select { side: h.side, skill, source: h.restore.1 });
+                }
+                match prev_pending {
+                    Some(p) if p.side == want.side => (Some(p.skill), p.source),
+                    _ => hand_now,
+                }
+            }
+            None => match self.pending_restore.take() {
+                Some(p) if p.side == want.side => (Some(p.skill), p.source),
+                other => {
+                    self.pending_restore = other;
+                    hand_now
+                }
+            },
         };
         self.hold = Some(Hold { vk, side: want.side, skill: want.skill, source: want.source, restore, cast: false, down: true, since: now });
         (hand_now != (Some(want.skill), want.source)).then_some(want)
@@ -167,14 +185,21 @@ impl QuickCast {
 
     /// Whether a quick cast is under way (tests, trace).
     pub fn active(&self) -> bool {
-        self.hold.is_some()
+        self.hold.is_some() || self.pending_restore.is_some()
     }
 
     /// This frame's part (module rules 2-4). `hand` = the confirmed skill of a hand; `gate` = the cast path may take
     /// input now.
     pub fn frame(&mut self, hand: impl Fn(SkillSide) -> HandSkill, gate: bool, now: Instant) -> Frame {
         let mut out = Frame::default();
-        let Some(h) = self.hold.as_mut() else { return out };
+        let Some(h) = self.hold.as_mut() else {
+            if let Some(p) = self.pending_restore.take()
+                && hand(p.side) != (Some(p.skill), p.source)
+            {
+                out.restore = Some(p);
+            }
+            return out;
+        };
         let confirmed = hand(h.side) == (Some(h.skill), h.source);
         let just_cast = gate && !h.cast && confirmed;
         if just_cast {
@@ -190,11 +215,20 @@ impl QuickCast {
                     SkillSide::Right => out.held_right = true,
                 }
             }
+            if let Some(p) = self.pending_restore.take()
+                && hand(p.side) != (Some(p.skill), p.source)
+            {
+                out.restore = Some(p);
+            }
             return out;
         }
         let h = self.hold.take().expect("hold");
         if let (Some(skill), true) = (h.restore.0, hand(h.side) != h.restore) {
             out.restore = Some(Select { side: h.side, skill, source: h.restore.1 });
+        } else if let Some(p) = self.pending_restore.take()
+            && hand(p.side) != (Some(p.skill), p.source)
+        {
+            out.restore = Some(p);
         }
         out
     }
@@ -258,6 +292,37 @@ mod tests {
         q.key(0x46, false);
         let end = q.frame(confirmed, true, t0 + Duration::from_millis(500));
         assert_eq!(end.restore, Some(Select { side: SkillSide::Right, skill: 54, source: None }));
+        assert!(!q.active());
+    }
+
+    #[test]
+    fn quick_cast_cross_hand_switch_restores_both_hands() {
+        let mut q = QuickCast::default();
+        let t0 = Instant::now();
+        let right_nova = Select { side: SkillSide::Right, skill: 48, source: None };
+        let left_blast = Select { side: SkillSide::Left, skill: 45, source: None };
+        // Start Right quick-cast over Teleport (54).
+        assert_eq!(q.press(0x46, right_nova, (Some(54), None), t0), Some(right_nova));
+        let f1 = q.frame(|s| match s { SkillSide::Right => (Some(48), None), SkillSide::Left => (Some(0), None) }, true, t0);
+        assert_eq!(f1, Frame { press: Some(SkillSide::Right), held_left: false, held_right: true, restore: None });
+        // Switch mid-hold to Left quick-cast over Attack (0): Right's Teleport restore must NOT be dropped.
+        assert_eq!(q.press(0x47, left_blast, (Some(0), None), t0 + Duration::from_millis(20)), Some(left_blast));
+        let f2 = q.frame(
+            |s| match s { SkillSide::Right => (Some(48), None), SkillSide::Left => (Some(45), None) },
+            true,
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(f2.press, Some(SkillSide::Left));
+        assert!(f2.held_left);
+        assert_eq!(f2.restore, Some(Select { side: SkillSide::Right, skill: 54, source: None }));
+        // Releasing Left restores Attack (0) cleanly.
+        q.key(0x47, false);
+        let f3 = q.frame(
+            |s| match s { SkillSide::Right => (Some(54), None), SkillSide::Left => (Some(45), None) },
+            true,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(f3.restore, Some(Select { side: SkillSide::Left, skill: 0, source: None }));
         assert!(!q.active());
     }
 }

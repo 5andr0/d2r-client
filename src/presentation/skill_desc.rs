@@ -543,54 +543,85 @@ impl SkillDescTable {
         out
     }
 
-    /// One skilldesc line, or None when its function or an input is UNRESOLVED.
+    /// One skilldesc line, or None when suppressed by a zero threshold or UNRESOLVED.
     fn line(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, tint: Tint) -> Option<TipLine> {
+        match self.line_outcome(eval, skill, level, line, tint) {
+            LineOutcome::Shown(tip) => Some(tip),
+            LineOutcome::Hidden | LineOutcome::Unresolved => None,
+        }
+    }
+
+    fn line_outcome(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, tint: Tint) -> LineOutcome {
         // An empty cell is 0; a formula that does not evaluate is None.
         let value = |e: &Option<Expr>| -> Option<i64> { e.as_ref().map_or(Some(0), |e| eval.expr(e, skill, level).ok()) };
         let required = |e: &Option<Expr>| -> Option<i64> { eval.expr(e.as_ref()?, skill, level).ok() };
         let text = |key: &str| self.text(key).filter(|s| !s.is_empty());
-        let (text, tint) = match line.func {
-            18 => (text(&line.texta)?.to_owned(), tint),
-            36 => {
-                let a = required(&line.calca)?;
-                let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
-                let v = ratio(a, b);
-                let key = if v == 1.0 || line.textb.is_empty() { &line.texta } else { &line.textb };
-                (fill(text(key)?, &[Arg::Num(v)]), tint)
-            }
-            40 => {
-                let colour = value(&line.calca).unwrap_or(0);
-                let tint = u32::try_from(colour).ok().and_then(|c| char::from_digit(c, 10)).and_then(code_tint).unwrap_or(Tint::Default);
-                (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb).unwrap_or(""))]), tint)
-            }
-            74 => (fill(text(&line.texta)?, &[Arg::Num(required(&line.calca)? as f64)]), tint),
-            75 if self.skills[skill].id == FIRE_WALL && line.texta == FIRE_WALL_DPS && line.calcb.is_none() => return None,
-            // An empty calcb is 0 (Engorge / Levitate: one `%d` in the template; HYPOTHESIS, an absent formula = 0).
-            75 => (fill(text(&line.texta)?, &[Arg::Num(required(&line.calca)? as f64), Arg::Num(value(&line.calcb)? as f64)]), tint),
-            76 => {
-                let amount = match line.decimal_a.as_deref() {
-                    Some(literal) => Arg::Decimal(literal),
-                    None => Arg::Num(required(&line.calca)? as f64),
-                };
-                (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), amount]), tint)
-            }
-            77 => (
-                fill(text(&line.texta)?, &[
-                    Arg::Text(text(&line.textb)?),
-                    Arg::Num(required(&line.calca)? as f64),
-                    Arg::Num(required(&line.calcb)? as f64),
-                ]),
-                tint,
-            ),
-            79 => {
-                let a = required(&line.calca)?;
-                let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
-                (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), Arg::Num(ratio(a, b))]), tint)
-            }
-            _ => return None,
-        };
-        Some(TipLine { text, tint })
+        let resolved = (|| -> Option<LineOutcome> {
+            let (text, tint) = match line.func {
+                18 => (text(&line.texta)?.to_owned(), tint),
+                36 => {
+                    let a = required(&line.calca)?;
+                    let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
+                    let v = ratio(a, b);
+                    let key = if v == 1.0 || line.textb.is_empty() { &line.texta } else { &line.textb };
+                    (fill(text(key)?, &[Arg::Num(v)]), tint)
+                }
+                40 => {
+                    let colour = value(&line.calca).unwrap_or(0);
+                    let tint = u32::try_from(colour).ok().and_then(|c| char::from_digit(c, 10)).and_then(code_tint).unwrap_or(Tint::Default);
+                    (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb).unwrap_or(""))]), tint)
+                }
+                41 => (
+                    fill(text(&line.texta)?, &[Arg::Num(required(&line.calca)? as f64), Arg::Num(value(&line.calcb)? as f64)]),
+                    tint,
+                ),
+                74 => {
+                    let tmpl = text(&line.texta)?;
+                    let a = required(&line.calca)?;
+                    // Threshold-gated lines without a format specifier (e.g. Bind Demon affixes, Skeleton Mastery Magi)
+                    // are hidden while their condition evaluates to zero.
+                    if a == 0 && !tmpl.contains('%') {
+                        return Some(LineOutcome::Hidden);
+                    }
+                    (fill(tmpl, &[Arg::Num(a as f64)]), tint)
+                }
+                75 if self.skills[skill].id == FIRE_WALL && line.texta == FIRE_WALL_DPS && line.calcb.is_none() => return None,
+                // An empty calcb is 0 (Engorge / Levitate: one `%d` in the template; HYPOTHESIS, an absent formula = 0).
+                75 => (fill(text(&line.texta)?, &[Arg::Num(required(&line.calca)? as f64), Arg::Num(value(&line.calcb)? as f64)]), tint),
+                76 => {
+                    let amount = match line.decimal_a.as_deref() {
+                        Some(literal) => Arg::Decimal(literal),
+                        None => Arg::Num(required(&line.calca)? as f64),
+                    };
+                    (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), amount]), tint)
+                }
+                77 => (
+                    fill(text(&line.texta)?, &[
+                        Arg::Text(text(&line.textb)?),
+                        Arg::Num(required(&line.calca)? as f64),
+                        Arg::Num(required(&line.calcb)? as f64),
+                    ]),
+                    tint,
+                ),
+                78 => (text(&line.textb)?.to_owned(), tint),
+                79 => {
+                    let a = required(&line.calca)?;
+                    let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
+                    (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), Arg::Num(ratio(a, b))]), tint)
+                }
+                _ => return None,
+            };
+            Some(LineOutcome::Shown(TipLine { text, tint }))
+        })();
+        resolved.unwrap_or(LineOutcome::Unresolved)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LineOutcome {
+    Shown(TipLine),
+    Hidden,
+    Unresolved,
 }
 
 fn ratio(a: i64, b: i64) -> f64 {
@@ -839,7 +870,7 @@ impl Eval<'_> {
             "ln56" => ln(4, 5),
             "dm56" => dm(4, 5),
             "ln78" => ln(6, 7),
-            "dm78" => diminishing(l, p(6), p(7)),
+            "dm78" => dm(6, 7),
             "ln91" => ln(8, 9),
             "dm91" => dm(8, 9),
             "ln21" => ln(10, 11),

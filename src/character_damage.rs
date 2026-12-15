@@ -338,29 +338,47 @@ struct ElementalSpellRule {
 
 fn parse_edmg_synergies(
     expr: &str,
+    self_skill: u16,
     params: &[Option<i32>],
     charclass: &str,
     by_class_name: &HashMap<(&str, &str), u16>,
     by_name: &HashMap<&str, u16>,
 ) -> Option<Vec<(u16, i32)>> {
-    let s = expr.trim();
+    let s = expr.trim().trim_matches('"').trim();
     if s.is_empty() {
         return Some(Vec::new());
     }
-    let resolve_param = |token: &str| -> Option<i32> {
-        let t = token.trim().trim_end_matches(')');
-        if let Some(n) = t.strip_prefix("par") {
-            let idx = n.parse::<usize>().ok()?.checked_sub(1)?;
-            params.get(idx).copied().flatten()
-        } else {
-            t.parse::<i32>().ok()
-        }
-    };
     let resolve_skill = |name: &str| -> Option<u16> {
         by_class_name
             .get(&(charclass, name))
             .copied()
             .or_else(|| by_name.get(name).copied())
+    };
+    let resolve_param_token = |token: &str| -> Option<i32> {
+        let idx = if let Some(n) = token.strip_prefix("par") {
+            n.parse::<usize>().ok()?.checked_sub(1)?
+        } else if let Some(n) = token.strip_prefix("pa") {
+            let n = n.parse::<usize>().ok()?;
+            (10..=20).contains(&n).then_some(n - 1)?
+        } else {
+            return token.parse::<i32>().ok();
+        };
+        params.get(idx).copied().flatten()
+    };
+    let resolve_param = |token: &str| -> Option<i32> {
+        let mut t = token.trim();
+        while t.starts_with('(') && t.ends_with(')') {
+            t = t[1..t.len() - 1].trim();
+        }
+        if let Some(rest) = t.strip_prefix("skill('") {
+            let (name, field) = rest.split_once("'.")?;
+            let field = field.strip_suffix(')')?;
+            if resolve_skill(name) == Some(self_skill) {
+                return resolve_param_token(field);
+            }
+            return None;
+        }
+        resolve_param_token(t.trim_end_matches(')'))
     };
     let parse_skill_blvl = |term: &str| -> Option<u16> {
         let mut t = term.trim();
@@ -372,11 +390,10 @@ fn parse_edmg_synergies(
             .or_else(|| inner.trim_end_matches(')').strip_suffix("'.blvl"))?;
         resolve_skill(name)
     };
-    // Form 1: `(skill('A'.blvl)+skill('B'.blvl)+...)*parN` or `skill('A'.blvl)*parN`
+    // Form 1: `(skill('A'.blvl)+skill('B'.blvl)+...)*parN` or `...*(skill('Self'.parN))`
     if let Some((lhs, rhs)) = s.rsplit_once('*')
-        && !rhs.contains("skill(")
+        && let Some(mult) = resolve_param(rhs)
     {
-        let mult = resolve_param(rhs)?;
         let inner = lhs.trim();
         let inner = inner.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(inner);
         if !inner.contains('*') {
@@ -617,6 +634,7 @@ impl DamageRules {
                         let cc = charclass_col.map(text).unwrap_or("");
                         if let Some(synergies) = parse_edmg_synergies(
                             sym_expr,
+                            skill,
                             &entry.params,
                             cc,
                             &by_class_name,
@@ -1659,5 +1677,42 @@ frozen orb\t5\t\t
             &[], &[], &[], &items, &ops, Some(99), &BTreeSet::new(),
         ).unwrap().unwrap();
         assert_eq!(fo1, [56, 63]);
+    }
+
+    #[test]
+    fn descdam5_warlock_quoted_and_self_param_synergies() {
+        let skilldesc = "\
+skilldesc\tdescdam\tddam calc1\tddam calc2
+miasma bolt\t5\t\t
+miasma chains\t5\t\t
+abyss\t5\t\t
+";
+        let skills = "\
+*Id\tskill\tcharclass\tskilldesc\tSrcDam\tEType\tKick\tcalc1\tcalc2\tcalc3\tcalc4\tParam1\tParam2\tParam3\tParam4\tParam5\tParam6\tParam7\tParam8\tMinDam\tMaxDam\tMinLevDam1\tMinLevDam2\tMinLevDam3\tMinLevDam4\tMinLevDam5\tMaxLevDam1\tMaxLevDam2\tMaxLevDam3\tMaxLevDam4\tMaxLevDam5\tEMin\tEMax\tEMinLev1\tEMinLev2\tEMinLev3\tEMinLev4\tEMinLev5\tEMaxLev1\tEMaxLev2\tEMaxLev3\tEMaxLev4\tEMaxLev5\tHitShift\tDmgSymPerCalc\tEDmgSymPerCalc
+395\tMiasma Bolt\twar\tmiasma bolt\t\tmag\t\t\t\t\t\t0\t0\t0\t0\t0\t0\t0\t12\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t10\t20\t2\t4\t6\t8\t10\t3\t5\t7\t9\t11\t8\t\t
+399\tMiasma Chains\twar\tmiasma chains\t\tmag\t\t\t\t\t\t0\t0\t0\t0\t0\t0\t0\t10\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t20\t30\t2\t4\t6\t8\t10\t3\t5\t7\t9\t11\t8\t\t
+402\tAbyss\twar\tabyss\t\tmag\t\t\t\t\t\t0\t0\t0\t0\t0\t0\t0\t8\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t100\t200\t10\t10\t10\t10\t10\t10\t10\t10\t10\t10\t8\t\t\"(skill('Miasma Bolt'.blvl)+skill('Miasma Chains'.blvl))*(skill('Abyss'.par8))\"
+";
+        let mut rules = DamageRules::default();
+        rules.add_skills(skills, skilldesc).unwrap();
+        let ops = OpRules::default();
+        let items = ItemRules::default();
+        // Level 1 Abyss (HitShift 8): base [100, 200], 10 hard Miasma Bolt + 5 hard Miasma Chains at par8 = 8% (+120%) -> [220, 440].
+        let range = descdam5_spell_range(
+            &rules,
+            402,
+            SkillLevel::Exact(1),
+            |id| Some(match id { 395 => 10, 399 => 5, _ => 0 }),
+            &[],
+            &[],
+            &[],
+            &items,
+            &ops,
+            Some(99),
+            &BTreeSet::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(range, [220, 440]);
     }
 }
