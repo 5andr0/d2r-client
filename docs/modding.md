@@ -83,6 +83,12 @@ value = 1.1
 [[shader_overrides]]
 slot = "world/terrain"
 wgsl_path = "shaders/terrain.wgsl"
+
+# Optional localization string override registered onto `localization.resolve`
+[[localization_overrides]]
+key = "hax"
+locale = "enUS"   # optional; omit to match every locale
+text = "Runic Hand Axe"
 ```
 
 ### Merge Semantics & Conflict Logging
@@ -123,6 +129,7 @@ with no WASI or JIT assumptions.
 | `deregister_hook` | `(handle_id: i64) -> i32` | Removes a handle owned by this mod (`1` removed, `0` not found/not owned). |
 | `log` | `(level: i32, ptr: i32, len: i32)` | Emits a log line (`0=Error, 1=Warn, 2=Info, 3=Debug`). |
 | `read_asset` | `(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Reads base unhooked game asset bytes. Pass `out_cap = 0` to query required byte length. |
+| `dispatch_hook` | `(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Emits a custom inter-mod hook (`"mod:<namespace>.<event>"`) with UTF-8 JSON bytes and copies the mutated JSON into `out_ptr` (returns `-4` for non-custom IDs, `-5` if recursion depth exceeds 8). |
 
 #### Guest Exports
 
@@ -171,6 +178,19 @@ Practical limits of `wasmi` (interpreter vs JIT):
   interaction goes through explicit hostcalls (`d2r_host`).
 - **Component Model / WASI:** Not enabled; the compact Core Wasm ABI above keeps the runtime lean
   and remains forward-compatible if an optional JIT backend is ever added behind the same ABI.
+
+### Writing a Zero-Dependency Rust Wasm Mod
+
+A complete, copy-pasteable `wasm32-unknown-unknown` guest mod template lives in
+`d2r-engine/crates/d2r-mod/examples/wasm_guest_mod.rs`. It bundles the `d2r_host` FFI bindings,
+`d2r_mod_alloc`/`d2r_mod_dealloc`, return-value packing helpers, and example callbacks on
+`table.parse_tsv`, `loot.evaluate`, `localization.resolve`, plus emitting a custom inter-mod hook
+(`"mod:example.loot_scored"`). Compile it directly with no third-party dependencies:
+
+```text
+rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -O \
+    crates/d2r-mod/examples/wasm_guest_mod.rs -o mod.wasm
+```
 
 ---
 
@@ -237,22 +257,59 @@ d2r_mod::global_hooks().dispatch::<SkillCast>(&mut payload);
 Both native Rust plugins (`ctx.register_hook::<SkillCast, _>(...)`) and `wasmi` guests
 (`register_hook("skill.cast", ...)`) work automatically on the new hook.
 
-### Built-In Hook Catalog
+### Built-In Hook Catalog & JSON Payload Schemas
 
-| Hook ID | Rust Marker | Purpose |
-| --- | --- | --- |
-| `asset.read_raw` | `AssetReadRaw` | Inspect or replace raw bytes of any loaded `data/...` file |
-| `asset.parse_json` | `AssetParseJson` | Mutate parsed JSON configs, layouts, entities, and strings |
-| `table.parse_tsv` | `TableParseTsv` | Mutate parsed D2 Excel `.txt` tables (`weapons.txt`, `armor.txt`, `misc.txt`, `skills.txt`, etc.) |
-| `localization.resolve` | `LocalizationResolve` | Intercept or override resolved localization strings |
-| `lifecycle.startup` | `LifecycleStartup` | Fired after mod initialization at startup |
-| `lifecycle.shutdown` | `LifecycleShutdown` | Fired before active mods are disabled at exit |
-| `lifecycle.world_enter` | `LifecycleWorldEnter` | Fired when entering a game world / area |
-| `lifecycle.world_leave` | `LifecycleWorldLeave` | Fired when leaving a game world / area |
-| `lifecycle.frame_tick` | `LifecycleFrameTick` | Per-frame tick hook (prefer native Rust for heavy work) |
-| `item.tooltip_build` | `ItemTooltipBuild` | Inspect, append, or modify item tooltip lines |
-| `loot.evaluate` | `LootEvaluate` | Override loot visibility, highlight color, and drop sound cue |
-| `shader.resolve_wgsl` | `ShaderResolveWgsl` | Supply or override WGSL source for named shader slots |
+All 12 built-in hooks are wired live in `d2r-engine` and `d2r-client` behind the zero-overhead
+`d2r_mod::has_global_hooks()` fast path:
+
+| Hook ID | Rust Marker | Wired Seam | Purpose |
+| --- | --- | --- | --- |
+| `asset.read_raw` | `AssetReadRaw` | `d2r-assets::mod_hooks` | Inspect or replace raw bytes of any loaded `data/...` file |
+| `asset.parse_json` | `AssetParseJson` | `d2r-assets::mod_hooks` | Mutate parsed JSON configs, layouts, entities, and strings |
+| `table.parse_tsv` | `TableParseTsv` | `d2r-assets::mod_hooks` | Mutate parsed D2 Excel `.txt` tables (`weapons.txt`, `armor.txt`, `misc.txt`, `skills.txt`, etc.) |
+| `localization.resolve` | `LocalizationResolve` | `d2r-ui::assets`, `d2r-client::wire::strings`, tooltip lookups | Intercept or override resolved localization strings by key and locale |
+| `lifecycle.startup` | `LifecycleStartup` | `d2r-client::mods::initialize` | Fired after mod initialization at startup |
+| `lifecycle.shutdown` | `LifecycleShutdown` | `d2r-client::mods::shutdown` | Fired before active mods are disabled at exit |
+| `lifecycle.world_enter` | `LifecycleWorldEnter` | `d2r-client::mods::WorldLifecycleTracker` | Fired when entering a game world / area |
+| `lifecycle.world_leave` | `LifecycleWorldLeave` | `d2r-client::mods::WorldLifecycleTracker` | Fired when leaving a game world / area or closing the session |
+| `lifecycle.frame_tick` | `LifecycleFrameTick` | `d2r-client::mods::WorldLifecycleTracker` | Per-frame tick hook (prefer native Rust for heavy work) |
+| `item.tooltip_build` | `ItemTooltipBuild` | `d2r-client::mods::apply_item_tooltip_hooks` | Inspect, append, or rewrite item tooltip lines |
+| `loot.evaluate` | `LootEvaluate` | `d2r-client::loot::Runtime` | Override loot visibility, glow/beam, label, alert, highlight color, and drop sound cue |
+| `shader.resolve_wgsl` | `ShaderResolveWgsl` | `d2r-render-core::wgsl_hooks` / `shader_checks` | Supply or override WGSL source for named WGSL shader slots (never intercepts translated DXBC/SPIR-V) |
+
+#### Exact JSON Payload Schemas (Wasm & Serialized Callbacks)
+
+- `asset.read_raw`: `{"path": "data/...", "bytes": [u8, ...]}`
+- `asset.parse_json`: `{"path": "data/...", "value": <any JSON value>}`
+- `table.parse_tsv`: `{"path": "data/global/excel/weapons.txt", "table_name": "weapons", "table": {"headers": [...], "rows": [[...], ...]}}`
+- `localization.resolve`: `{"key": "hax", "locale": "enUS", "text": "Hand Axe" | null}`
+- `lifecycle.startup`: `{"mods_dir": "..." | null, "enabled_mods": ["mod-id", ...]}`
+- `lifecycle.shutdown`: `{"reason": "client exit"}`
+- `lifecycle.world_enter`: `{"area_id": 1, "act": 0, "difficulty": 0}`
+- `lifecycle.world_leave`: `{"area_id": 1}`
+- `lifecycle.frame_tick`: `{"frame_index": 42, "dt_seconds": 0.0166}`
+- `item.tooltip_build`: `{"item_code": "hax", "item_name": "Hand Axe", "quality": 2, "lines": ["Hand Axe", "One-Hand Damage: 3 to 6", ...]}`
+- `loot.evaluate`: `{"item_code": "r30", "item_name": "Ber Rune", "quality": 2, "item_level": 85, "rarity": "normal" | null, "sockets": 0 | null, "visible": true, "glow": false, "label": null | "...", "alert": null | "...", "highlight_color": null | "gold", "sound_cue": null | "item_rune"}`
+  - Optional fields (`rarity`, `sockets`, `glow`, `label`, `alert`) default cleanly via `#[serde(default)]` if omitted by compact Wasm writers.
+- `shader.resolve_wgsl`: `{"slot": "world/terrain", "wgsl": "..."}`
+
+---
+
+## Custom Inter-Mod Hooks (`"mod:<namespace>.<event>"`)
+
+Mods can expose their own hooks so Mod B (Rust or `wasmi` Wasm) can extend Mod A without touching
+engine or client code:
+
+- Hook IDs follow the `"mod:<namespace>.<event>"` convention validated by `d2r_mod::is_custom_hook_id`.
+- **Native Rust plugins** can register with `ctx.register_json_hook("mod:economy.price_calc", ...)`
+  (or `ctx.register_serialized_hook` / typed `define_hooks!`) and emit events via
+  `ctx.dispatch_json("mod:economy.price_calc", &mut value)` or
+  `ctx.dispatch_serialized("mod:economy.price_calc", &mut bytes)`.
+- **`wasmi` Wasm guests** can listen on any `"mod:<namespace>.<event>"` via `d2r_host.register_hook`
+  and emit custom hooks via `d2r_host.dispatch_hook` (sandboxed to valid `"mod:*"` IDs with a
+  recursion depth cap of 8 and re-entrancy protection).
+- Native typed callbacks, dynamic JSON callbacks, and Wasm callbacks all interoperate on the same
+  custom hook ID in deterministic `(Phase, priority, seq)` order.
 
 ---
 

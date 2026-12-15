@@ -5,12 +5,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use d2r_assets::mod_hooks::GameFilesAssetReader;
 use d2r_mod::{
-    LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup, LifecycleStartupPayload,
-    ModManager, ModResult, PluginId,
+    HookPoint, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload, LifecycleFrameTick,
+    LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload, LifecycleStartup,
+    LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload, LifecycleWorldLeave,
+    LifecycleWorldLeavePayload, ModManager, ModResult, PluginId,
 };
+use d2r_ui::item_tooltip::{Line as TooltipLine, Tint as TooltipTint};
 
 /// Environment variable selecting the client mods directory.
 pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
@@ -167,6 +171,258 @@ pub fn load_isolated(mods_dir: &Path) -> ModResult<ModManager> {
     Ok(manager)
 }
 
+/// Resolves a localization key through the process-wide `localization.resolve` hook.
+///
+/// Fast-paths immediately when no global hooks are registered.
+#[inline]
+pub fn resolve_localized(key: &str, locale: &str, default_text: Option<&str>) -> Option<String> {
+    d2r_ui::assets::resolve_localized(key, locale, default_text)
+}
+
+/// Resolves a localization key through an explicit [`HookRegistry`]'s `localization.resolve` hooks.
+#[inline]
+pub fn resolve_localized_with(
+    hooks: &HookRegistry,
+    key: &str,
+    locale: &str,
+    default_text: Option<&str>,
+) -> Option<String> {
+    d2r_ui::assets::resolve_localized_with(hooks, key, locale, default_text)
+}
+
+/// Maps client [`crate::presentation::HoverQuality`] to classic item quality numeric codes (`1..=9`).
+#[inline]
+pub fn hover_quality_code(quality: Option<crate::presentation::HoverQuality>) -> u8 {
+    use crate::presentation::HoverQuality;
+    match quality {
+        Some(HoverQuality::Inferior) => 1,
+        Some(HoverQuality::Normal) => 2,
+        Some(HoverQuality::Superior) => 3,
+        Some(HoverQuality::Magic) => 4,
+        Some(HoverQuality::Set) => 5,
+        Some(HoverQuality::Rare) => 6,
+        Some(HoverQuality::Unique) => 7,
+        Some(HoverQuality::Crafted) => 8,
+        Some(HoverQuality::Tempered) => 9,
+        Some(HoverQuality::Other(v)) => v,
+        None => 0,
+    }
+}
+
+/// Runs process-wide `item.tooltip_build` hooks over assembled tooltip lines.
+///
+/// Zero-overhead fast path when no global hooks are registered.
+#[inline]
+pub fn apply_item_tooltip_hooks<'a>(
+    item_code: &str,
+    item_name: &str,
+    quality: u8,
+    lines: &mut Vec<TooltipLine<'a>>,
+) {
+    if !d2r_mod::has_global_hooks() {
+        return;
+    }
+    apply_item_tooltip_hooks_with(d2r_mod::global_hooks(), item_code, item_name, quality, lines);
+}
+
+/// Runs `item.tooltip_build` hooks from an explicit [`HookRegistry`] over assembled tooltip lines.
+///
+/// Existing line tints are preserved by position; newly appended lines default to
+/// [`TooltipTint::Default`] (and may embed inline `ÿc` colour codes).
+pub fn apply_item_tooltip_hooks_with<'a>(
+    hooks: &HookRegistry,
+    item_code: &str,
+    item_name: &str,
+    quality: u8,
+    lines: &mut Vec<TooltipLine<'a>>,
+) {
+    if !hooks.has_hooks(ItemTooltipBuild::ID) {
+        return;
+    }
+    let orig_tints: Vec<TooltipTint> = lines.iter().map(|line| line.tint).collect();
+    let mut payload = ItemTooltipBuildPayload {
+        item_code: item_code.to_owned(),
+        item_name: item_name.to_owned(),
+        quality,
+        lines: lines.iter().map(|line| line.text.to_string()).collect(),
+    };
+    let report = hooks.dispatch::<ItemTooltipBuild>(&mut payload);
+    if report.invoked == 0 {
+        return;
+    }
+    *lines = payload
+        .lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let tint = orig_tints.get(idx).copied().unwrap_or(TooltipTint::Default);
+            TooltipLine::new(text, tint)
+        })
+        .collect();
+}
+
+/// Tracks world area transitions and per-frame ticks for `lifecycle.world_enter`,
+/// `lifecycle.world_leave`, and `lifecycle.frame_tick`.
+///
+/// When no hooks are registered, [`on_frame_tick`] and [`on_world_snapshot`] short-circuit via a
+/// single relaxed atomic check (`d2r_mod::has_global_hooks()`) with zero locks or allocations.
+#[derive(Debug)]
+pub struct WorldLifecycleTracker {
+    active_area: Option<u32>,
+    frame_index: u64,
+    last_tick: Option<Instant>,
+    uses_global: bool,
+}
+
+impl Default for WorldLifecycleTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorldLifecycleTracker {
+    /// Creates a tracker wired to the process-wide [`d2r_mod::global_hooks`] registry.
+    pub const fn new() -> Self {
+        Self {
+            active_area: None,
+            frame_index: 0,
+            last_tick: None,
+            uses_global: true,
+        }
+    }
+
+    /// Creates an isolated tracker for tests (never dispatches to `global_hooks()` on drop).
+    pub const fn new_isolated() -> Self {
+        Self {
+            active_area: None,
+            frame_index: 0,
+            last_tick: None,
+            uses_global: false,
+        }
+    }
+
+    pub const fn active_area(&self) -> Option<u32> {
+        self.active_area
+    }
+
+    pub const fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    /// Updates world area state from a presentation snapshot and fires `lifecycle.world_leave` /
+    /// `lifecycle.world_enter` on transitions.
+    #[inline]
+    pub fn on_world_snapshot(&mut self, area_id: Option<u32>, act: u8, difficulty: u8) {
+        if area_id == self.active_area {
+            return;
+        }
+        if !d2r_mod::has_global_hooks() {
+            self.active_area = area_id;
+            return;
+        }
+        self.on_world_snapshot_with(d2r_mod::global_hooks(), area_id, act, difficulty);
+    }
+
+    /// Explicit-registry variant of [`Self::on_world_snapshot`].
+    pub fn on_world_snapshot_with(
+        &mut self,
+        hooks: &HookRegistry,
+        area_id: Option<u32>,
+        act: u8,
+        difficulty: u8,
+    ) {
+        if area_id == self.active_area {
+            return;
+        }
+        if let Some(prev) = self.active_area {
+            if hooks.has_hooks(LifecycleWorldLeave::ID) {
+                let mut payload = LifecycleWorldLeavePayload { area_id: prev };
+                hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+            }
+        }
+        self.active_area = area_id;
+        if let Some(next) = area_id {
+            if hooks.has_hooks(LifecycleWorldEnter::ID) {
+                let mut payload = LifecycleWorldEnterPayload {
+                    area_id: next,
+                    act,
+                    difficulty,
+                };
+                hooks.dispatch::<LifecycleWorldEnter>(&mut payload);
+            }
+        }
+    }
+
+    /// Dispatches `lifecycle.frame_tick` once per presented frame when hooks are active.
+    #[inline]
+    pub fn on_frame_tick(&mut self, now: Instant) {
+        let dt_seconds = self
+            .last_tick
+            .replace(now)
+            .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+        self.frame_index = self.frame_index.wrapping_add(1);
+        if !d2r_mod::has_global_hooks() {
+            return;
+        }
+        self.dispatch_frame_tick_with(d2r_mod::global_hooks(), dt_seconds);
+    }
+
+    /// Explicit-registry variant of [`Self::on_frame_tick`].
+    pub fn on_frame_tick_with(&mut self, hooks: &HookRegistry, now: Instant) {
+        let dt_seconds = self
+            .last_tick
+            .replace(now)
+            .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.dispatch_frame_tick_with(hooks, dt_seconds);
+    }
+
+    fn dispatch_frame_tick_with(&self, hooks: &HookRegistry, dt_seconds: f32) {
+        if !hooks.has_hooks(LifecycleFrameTick::ID) {
+            return;
+        }
+        let mut payload = LifecycleFrameTickPayload {
+            frame_index: self.frame_index,
+            dt_seconds,
+        };
+        hooks.dispatch::<LifecycleFrameTick>(&mut payload);
+    }
+
+    /// Fires `lifecycle.world_leave` if a world area is currently active and clears active state.
+    pub fn on_world_leave(&mut self) {
+        let Some(prev) = self.active_area.take() else {
+            return;
+        };
+        if !d2r_mod::has_global_hooks() {
+            return;
+        }
+        let hooks = d2r_mod::global_hooks();
+        if hooks.has_hooks(LifecycleWorldLeave::ID) {
+            let mut payload = LifecycleWorldLeavePayload { area_id: prev };
+            hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+        }
+    }
+
+    /// Explicit-registry variant of [`Self::on_world_leave`].
+    pub fn on_world_leave_with(&mut self, hooks: &HookRegistry) {
+        let Some(prev) = self.active_area.take() else {
+            return;
+        };
+        if hooks.has_hooks(LifecycleWorldLeave::ID) {
+            let mut payload = LifecycleWorldLeavePayload { area_id: prev };
+            hooks.dispatch::<LifecycleWorldLeave>(&mut payload);
+        }
+    }
+}
+
+impl Drop for WorldLifecycleTracker {
+    fn drop(&mut self) {
+        if self.uses_global {
+            self.on_world_leave();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +511,719 @@ number = 4
         assert!(!manager.hooks().has_any_hooks());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimal pure-Rust Core Wasm encoder for real `wasmi` client hook tests
+    // -----------------------------------------------------------------------
+
+    fn wasm_uleb(out: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn wasm_sleb_i32(out: &mut Vec<u8>, mut val: i32) {
+        loop {
+            let byte = (val & 0x7F) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn wasm_sleb_i64(out: &mut Vec<u8>, mut val: i64) {
+        loop {
+            let byte = (val & 0x7F) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn wasm_name(out: &mut Vec<u8>, s: &str) {
+        wasm_uleb(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn wasm_section(module: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        module.push(id);
+        wasm_uleb(module, payload.len() as u32);
+        module.extend_from_slice(payload);
+    }
+
+    fn wasm_func_type(params: &[u8], results: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x60];
+        wasm_uleb(&mut b, params.len() as u32);
+        b.extend_from_slice(params);
+        wasm_uleb(&mut b, results.len() as u32);
+        b.extend_from_slice(results);
+        b
+    }
+
+    fn wasm_code_body(locals: &[(u32, u8)], body: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        wasm_uleb(&mut inner, locals.len() as u32);
+        for &(count, ty) in locals {
+            wasm_uleb(&mut inner, count);
+            inner.push(ty);
+        }
+        inner.extend_from_slice(body);
+        inner.push(0x0B);
+        let mut out = Vec::new();
+        wasm_uleb(&mut out, inner.len() as u32);
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    /// Builds a real Core Wasm module that registers on `hook_name` and replaces the first
+    /// occurrence of `needle` with `replacement` in the JSON payload.
+    fn build_wasm_replacer(
+        hook_name: &str,
+        phase: i32,
+        priority: i32,
+        needle: &[u8],
+        replacement: &[u8],
+    ) -> Vec<u8> {
+        const I32: u8 = 0x7F;
+        const I64: u8 = 0x7E;
+        let hook_bytes = hook_name.as_bytes();
+        let off_hook: i32 = 0;
+        let off_needle: i32 = 256;
+        let off_repl: i32 = 512;
+        let n_len = needle.len() as i32;
+        let r_len = replacement.len() as i32;
+        let delta = r_len - n_len;
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 4);
+        sec.extend_from_slice(&wasm_func_type(&[I32; 5], &[I64]));
+        sec.extend_from_slice(&wasm_func_type(&[I32], &[I32]));
+        sec.extend_from_slice(&wasm_func_type(&[], &[]));
+        sec.extend_from_slice(&wasm_func_type(&[I32; 3], &[I64]));
+        wasm_section(&mut wasm, 1, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        wasm_name(&mut sec, "d2r_host");
+        wasm_name(&mut sec, "register_hook");
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 0);
+        wasm_section(&mut wasm, 2, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        wasm_uleb(&mut sec, 1);
+        wasm_uleb(&mut sec, 2);
+        wasm_uleb(&mut sec, 3);
+        wasm_section(&mut wasm, 3, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 4);
+        wasm_section(&mut wasm, 5, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(I32);
+        sec.push(0x01);
+        sec.push(0x41);
+        wasm_sleb_i32(&mut sec, 4096);
+        sec.push(0x0B);
+        wasm_section(&mut wasm, 6, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 4);
+        wasm_name(&mut sec, "memory");
+        sec.push(0x02);
+        wasm_uleb(&mut sec, 0);
+        for (name, idx) in [("d2r_mod_alloc", 1u32), ("d2r_mod_init", 2), ("d2r_mod_invoke", 3)] {
+            wasm_name(&mut sec, name);
+            sec.push(0x00);
+            wasm_uleb(&mut sec, idx);
+        }
+        wasm_section(&mut wasm, 7, &sec);
+
+        let body_alloc = vec![0x23, 0x00, 0x21, 0x01, 0x20, 0x01, 0x20, 0x00, 0x6A, 0x24, 0x00, 0x20, 0x01];
+        let code_alloc = wasm_code_body(&[(1, I32)], &body_alloc);
+
+        let mut body_init = Vec::new();
+        for v in [off_hook, hook_bytes.len() as i32, phase, priority, 1] {
+            body_init.push(0x41);
+            wasm_sleb_i32(&mut body_init, v);
+        }
+        body_init.extend_from_slice(&[0x10, 0x00, 0x1A]);
+        let code_init = wasm_code_body(&[], &body_init);
+
+        let mut b = Vec::new();
+        b.push(0x41);
+        wasm_sleb_i32(&mut b, -1);
+        b.extend_from_slice(&[0x21, 0x04, 0x41, 0x00, 0x21, 0x03, 0x20, 0x02, 0x41]);
+        wasm_sleb_i32(&mut b, n_len);
+        b.extend_from_slice(&[0x6B, 0x21, 0x08]);
+
+        b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        b.extend_from_slice(&[0x20, 0x03, 0x20, 0x08, 0x4A, 0x0D, 0x01]);
+        b.extend_from_slice(&[0x41, 0x01, 0x21, 0x0A, 0x41, 0x00, 0x21, 0x09]);
+        b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        b.extend_from_slice(&[0x20, 0x09, 0x41]);
+        wasm_sleb_i32(&mut b, n_len);
+        b.extend_from_slice(&[0x4E, 0x0D, 0x01]);
+        b.extend_from_slice(&[0x20, 0x01, 0x20, 0x03, 0x6A, 0x20, 0x09, 0x6A, 0x2D, 0x00, 0x00]);
+        b.push(0x41);
+        wasm_sleb_i32(&mut b, off_needle);
+        b.extend_from_slice(&[0x20, 0x09, 0x6A, 0x2D, 0x00, 0x00]);
+        b.extend_from_slice(&[0x47, 0x04, 0x40, 0x41, 0x00, 0x21, 0x0A, 0x0C, 0x02, 0x0B]);
+        b.extend_from_slice(&[0x20, 0x09, 0x41, 0x01, 0x6A, 0x21, 0x09, 0x0C, 0x00, 0x0B, 0x0B]);
+        b.extend_from_slice(&[0x20, 0x0A, 0x04, 0x40, 0x20, 0x03, 0x21, 0x04, 0x0C, 0x02, 0x0B]);
+        b.extend_from_slice(&[0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03, 0x0C, 0x00, 0x0B, 0x0B]);
+
+        b.extend_from_slice(&[0x20, 0x04, 0x41, 0x00, 0x48, 0x04, 0x40, 0x42, 0x00, 0x0F, 0x0B]);
+
+        b.extend_from_slice(&[0x20, 0x02, 0x41]);
+        wasm_sleb_i32(&mut b, delta);
+        b.extend_from_slice(&[0x6A, 0x21, 0x06, 0x20, 0x06, 0x10, 0x01, 0x21, 0x05]);
+
+        b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+        b.extend_from_slice(&[0x20, 0x07, 0x20, 0x04, 0x4E, 0x0D, 0x01]);
+        b.extend_from_slice(&[0x20, 0x05, 0x20, 0x07, 0x6A, 0x20, 0x01, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+        b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+        b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+        b.extend_from_slice(&[0x20, 0x07, 0x41]);
+        wasm_sleb_i32(&mut b, r_len);
+        b.extend_from_slice(&[0x4E, 0x0D, 0x01]);
+        b.extend_from_slice(&[0x20, 0x05, 0x20, 0x04, 0x6A, 0x20, 0x07, 0x6A]);
+        b.push(0x41);
+        wasm_sleb_i32(&mut b, off_repl);
+        b.extend_from_slice(&[0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+        b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+        b.extend_from_slice(&[0x20, 0x04, 0x41]);
+        wasm_sleb_i32(&mut b, n_len);
+        b.extend_from_slice(&[0x6A, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+        b.extend_from_slice(&[0x20, 0x07, 0x20, 0x02, 0x4E, 0x0D, 0x01]);
+        b.extend_from_slice(&[0x20, 0x05, 0x20, 0x07, 0x6A, 0x41]);
+        wasm_sleb_i32(&mut b, delta);
+        b.extend_from_slice(&[0x6A, 0x20, 0x01, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+        b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+        b.extend_from_slice(&[0x20, 0x05, 0xAD, 0x42]);
+        wasm_sleb_i64(&mut b, 32);
+        b.extend_from_slice(&[0x86, 0x20, 0x06, 0xAD, 0x84]);
+        let code_invoke = wasm_code_body(&[(8, I32)], &b);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        sec.extend_from_slice(&code_alloc);
+        sec.extend_from_slice(&code_init);
+        sec.extend_from_slice(&code_invoke);
+        wasm_section(&mut wasm, 10, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        for (off, bytes) in [(off_hook, hook_bytes), (off_needle, needle), (off_repl, replacement)] {
+            sec.push(0x00);
+            sec.push(0x41);
+            wasm_sleb_i32(&mut sec, off);
+            sec.push(0x0B);
+            wasm_uleb(&mut sec, bytes.len() as u32);
+            sec.extend_from_slice(bytes);
+        }
+        wasm_section(&mut wasm, 11, &sec);
+
+        wasm
+    }
+
+    /// Builds a real Core Wasm module that logs every payload received on `hook_name`.
+    fn build_wasm_logger(hook_name: &str, phase: i32, priority: i32) -> Vec<u8> {
+        const I32: u8 = 0x7F;
+        const I64: u8 = 0x7E;
+        let hook_bytes = hook_name.as_bytes();
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 5);
+        sec.extend_from_slice(&wasm_func_type(&[I32; 5], &[I64])); // 0 register_hook
+        sec.extend_from_slice(&wasm_func_type(&[I32; 3], &[])); // 1 log
+        sec.extend_from_slice(&wasm_func_type(&[I32], &[I32])); // 2 alloc
+        sec.extend_from_slice(&wasm_func_type(&[], &[])); // 3 init
+        sec.extend_from_slice(&wasm_func_type(&[I32; 3], &[I64])); // 4 invoke
+        wasm_section(&mut wasm, 1, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 2);
+        for (name, ty) in [("register_hook", 0u32), ("log", 1)] {
+            wasm_name(&mut sec, "d2r_host");
+            wasm_name(&mut sec, name);
+            sec.push(0x00);
+            wasm_uleb(&mut sec, ty);
+        }
+        wasm_section(&mut wasm, 2, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        wasm_uleb(&mut sec, 2);
+        wasm_uleb(&mut sec, 3);
+        wasm_uleb(&mut sec, 4);
+        wasm_section(&mut wasm, 3, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        wasm_uleb(&mut sec, 2);
+        wasm_section(&mut wasm, 5, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 4);
+        wasm_name(&mut sec, "memory");
+        sec.push(0x02);
+        wasm_uleb(&mut sec, 0);
+        for (name, idx) in [("d2r_mod_alloc", 2u32), ("d2r_mod_init", 3), ("d2r_mod_invoke", 4)] {
+            wasm_name(&mut sec, name);
+            sec.push(0x00);
+            wasm_uleb(&mut sec, idx);
+        }
+        wasm_section(&mut wasm, 7, &sec);
+
+        let mut body_alloc = vec![0x41];
+        wasm_sleb_i32(&mut body_alloc, 1024);
+        let code_alloc = wasm_code_body(&[], &body_alloc);
+
+        let mut body_init = Vec::new();
+        for v in [0i32, hook_bytes.len() as i32, phase, priority, 1] {
+            body_init.push(0x41);
+            wasm_sleb_i32(&mut body_init, v);
+        }
+        body_init.extend_from_slice(&[0x10, 0x00, 0x1A]);
+        let code_init = wasm_code_body(&[], &body_init);
+
+        // invoke(cb=0, ptr=1, len=2): log(2, ptr, len); return 0
+        let code_invoke = wasm_code_body(&[], &[0x41, 0x02, 0x20, 0x01, 0x20, 0x02, 0x10, 0x01, 0x42, 0x00]);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 3);
+        sec.extend_from_slice(&code_alloc);
+        sec.extend_from_slice(&code_init);
+        sec.extend_from_slice(&code_invoke);
+        wasm_section(&mut wasm, 10, &sec);
+
+        let mut sec = Vec::new();
+        wasm_uleb(&mut sec, 1);
+        sec.push(0x00);
+        sec.push(0x41);
+        wasm_sleb_i32(&mut sec, 0);
+        sec.push(0x0B);
+        wasm_uleb(&mut sec, hook_bytes.len() as u32);
+        sec.extend_from_slice(hook_bytes);
+        wasm_section(&mut wasm, 11, &sec);
+
+        wasm
+    }
+
+    #[derive(Default)]
+    struct TestLogger {
+        messages: Mutex<Vec<(String, String)>>,
+    }
+
+    impl d2r_mod::ModLogger for TestLogger {
+        fn log(&self, plugin_id: &str, _level: d2r_mod::LogLevel, message: &str) {
+            self.messages
+                .lock()
+                .unwrap()
+                .push((plugin_id.to_owned(), message.to_owned()));
+        }
+    }
+
+    #[test]
+    fn localization_resolve_client_strings_rust_and_wasm_with_teardown() {
+        use d2r_mod::{
+            HookFlow, LocalizationResolve, ModContext, ModPlugin, Phase, PluginMetadata,
+            WasmLimits, WasmPlugin,
+        };
+
+        struct RustLocPlugin;
+        impl ModPlugin for RustLocPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata::new("rust-loc", "Rust Loc", "1.0.0")
+            }
+            fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+                ctx.register_hook::<LocalizationResolve, _>(Phase::After, 0, |p| {
+                    if p.key == "sysmsg3" {
+                        if let Some(t) = p.text.as_mut() {
+                            t.push_str(" [Rust]");
+                        }
+                    }
+                    HookFlow::Continue
+                });
+                Ok(())
+            }
+        }
+
+        let strings = crate::wire::strings::table(&[(3641, "sysmsg3", "%s joined")]);
+        let hooks = Arc::new(HookRegistry::new());
+        // Zero-overhead unmodded lookup
+        assert_eq!(strings.resolve_key_with(&hooks, "sysmsg3").as_deref(), Some("%s joined"));
+
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        let wasm = build_wasm_replacer(
+            "localization.resolve",
+            1, // Replace
+            0,
+            br#""%s joined""#,
+            br#""%s entered""#,
+        );
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-loc", "Wasm Loc", "1.0.0"),
+                wasm,
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager.register_plugin(Box::new(RustLocPlugin)).unwrap();
+        manager.enable_all().unwrap();
+
+        assert_eq!(
+            strings.resolve_key_with(&hooks, "sysmsg3").as_deref(),
+            Some("%s entered [Rust]")
+        );
+
+        manager.disable_all();
+        assert!(!hooks.has_any_hooks());
+        assert_eq!(strings.resolve_key_with(&hooks, "sysmsg3").as_deref(), Some("%s joined"));
+    }
+
+    #[cfg(all(windows, feature = "world"))]
+    #[test]
+    fn loot_evaluate_rust_and_wasm_compose_with_existing_filter_and_teardown() {
+        use std::collections::BTreeMap;
+
+        use d2_items::items::{ItemAction, ItemMode};
+        use d2r_mod::{
+            HookFlow, LootEvaluate, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits,
+            WasmPlugin,
+        };
+
+        use crate::ground_pick::{GroundAmount, GroundItemView, GroundKey};
+        use crate::loot::{self, Facts, Runtime};
+
+        struct RustLootPlugin;
+        impl ModPlugin for RustLootPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata::new("rust-loot", "Rust Loot", "1.0.0")
+            }
+            fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+                ctx.register_hook::<LootEvaluate, _>(Phase::After, 0, |p| {
+                    if p.item_code == "uit" && p.sockets == Some(4) {
+                        p.visible = true;
+                        p.glow = true;
+                        p.highlight_color = Some("gold".to_owned());
+                        p.label = Some("4os Monarch [Mod]".to_owned());
+                        p.sound_cue = Some("item_rune".to_owned());
+                        p.alert = Some("Mod found 4os Monarch!".to_owned());
+                    }
+                    HookFlow::Continue
+                });
+                Ok(())
+            }
+        }
+
+        let mut rt = Runtime::default();
+        rt.settings.advanced_enabled = true;
+        rt.settings.advanced = loot::advanced::Script::parse(
+            br#"{"rules":[{"when":{"code":"uit"},"show":false}]}"#,
+        )
+        .unwrap();
+
+        let key = GroundKey { id: 77, spawn: 1 };
+        let drop = GroundItemView {
+            key,
+            arrival: 1,
+            subtile: [5000, 5000],
+            depth: 100.0,
+            code: Some("uit".into()),
+            label: Some("Monarch".into()),
+            art: None,
+            hover: Default::default(),
+            action: ItemAction::AddToGround,
+            mode: Some(ItemMode::Dropping),
+            held_drop: false,
+            refusal_replay: false,
+            table: None,
+            amount: GroundAmount::None,
+            size: Some([2, 4]),
+        };
+        let facts = BTreeMap::from([(
+            key,
+            Facts {
+                code: "uit".into(),
+                name: "Monarch".into(),
+                rarity: Some("normal".into()),
+                sockets: Some(4),
+                level: Some(85),
+                ..Default::default()
+            },
+        )]);
+
+        let hooks = Arc::new(HookRegistry::new());
+        let now = Instant::now();
+
+        // Unmodded: existing JSON filter hides Monarch.
+        rt.update_with_hooks(std::slice::from_ref(&drop), Some(&facts), now, Some(&hooks));
+        assert!(!rt.visible(key));
+        assert_eq!(rt.glowing().count(), 0);
+
+        // Enable both a Wasm plugin (flips visible false->true in Before) and Rust plugin (After).
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        let wasm_loot = build_wasm_replacer(
+            "loot.evaluate",
+            0, // Phase::Before
+            0,
+            br#""visible":false"#,
+            br#""visible":true"#,
+        );
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-loot", "Wasm Loot", "1.0.0"),
+                wasm_loot,
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager.register_plugin(Box::new(RustLootPlugin)).unwrap();
+        manager.enable_all().unwrap();
+
+        // Fresh drop with hooks active: Wasm + Rust override visibility, glow, label, color, sound, alert.
+        rt.reset();
+        rt.update_with_hooks(std::slice::from_ref(&drop), Some(&facts), now, Some(&hooks));
+        assert!(rt.visible(key));
+        assert_eq!(rt.name(key), Some("\u{ff}c44os Monarch [Mod]"));
+        assert_eq!(rt.glowing().collect::<Vec<_>>(), vec![key]);
+        assert_eq!(rt.take_glow_arrivals(), vec![key]);
+        assert_eq!(rt.take_sounds(), vec!["item_rune"]);
+        assert_eq!(rt.alerts().collect::<Vec<_>>(), vec!["Mod found 4os Monarch!"]);
+
+        // Disable mods: cached decisions automatically invalidate and revert to JSON filter hide!
+        manager.disable_all();
+        assert!(!hooks.has_any_hooks());
+        rt.update_with_hooks(std::slice::from_ref(&drop), Some(&facts), now, Some(&hooks));
+        assert!(!rt.visible(key));
+        assert_eq!(rt.glowing().count(), 0);
+    }
+
+    #[test]
+    fn item_tooltip_build_rust_and_wasm_modify_and_preserve_tints() {
+        use d2r_mod::{
+            HookFlow, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits, WasmPlugin,
+        };
+
+        struct RustTooltipPlugin;
+        impl ModPlugin for RustTooltipPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata::new("rust-tooltip", "Rust Tooltip", "1.0.0")
+            }
+            fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+                ctx.register_hook::<ItemTooltipBuild, _>(Phase::After, 0, |p| {
+                    if p.item_code == "hax" {
+                        p.lines.push("ÿc4[Item Tier: Normal]".to_owned());
+                    }
+                    HookFlow::Continue
+                });
+                Ok(())
+            }
+        }
+
+        let hooks = Arc::new(HookRegistry::new());
+        let base_lines = vec![
+            TooltipLine::new("Hand Axe", TooltipTint::Unique),
+            TooltipLine::new("One-Hand Damage: 3 to 6", TooltipTint::Default),
+        ];
+
+        // Zero-hook bypass leaves lines untouched.
+        let mut untouched = base_lines.clone();
+        apply_item_tooltip_hooks_with(&hooks, "hax", "Hand Axe", 7, &mut untouched);
+        assert_eq!(untouched, base_lines);
+
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        let wasm_tip = build_wasm_replacer(
+            "item.tooltip_build",
+            1, // Replace
+            0,
+            br#""One-Hand Damage: 3 to 6""#,
+            br#""One-Hand Damage: 9 to 18""#,
+        );
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-tooltip", "Wasm Tooltip", "1.0.0"),
+                wasm_tip,
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager.register_plugin(Box::new(RustTooltipPlugin)).unwrap();
+        manager.enable_all().unwrap();
+
+        let mut modded = base_lines.clone();
+        apply_item_tooltip_hooks_with(&hooks, "hax", "Hand Axe", 7, &mut modded);
+        assert_eq!(modded.len(), 3);
+        assert_eq!(modded[0], TooltipLine::new("Hand Axe", TooltipTint::Unique));
+        assert_eq!(
+            modded[1],
+            TooltipLine::new("One-Hand Damage: 9 to 18", TooltipTint::Default)
+        );
+        assert_eq!(
+            modded[2],
+            TooltipLine::new("ÿc4[Item Tier: Normal]", TooltipTint::Default)
+        );
+
+        manager.disable_all();
+        assert!(!hooks.has_any_hooks());
+        let mut after_disable = base_lines.clone();
+        apply_item_tooltip_hooks_with(&hooks, "hax", "Hand Axe", 7, &mut after_disable);
+        assert_eq!(after_disable, base_lines);
+    }
+
+    #[test]
+    fn lifecycle_world_enter_leave_and_frame_tick_rust_and_wasm() {
+        use std::time::Duration;
+
+        use d2r_mod::{
+            HookFlow, ModContext, ModPlugin, Phase, PluginMetadata, WasmLimits, WasmPlugin,
+        };
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct RustLifecyclePlugin {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl ModPlugin for RustLifecyclePlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata::new("rust-lifecycle", "Rust Lifecycle", "1.0.0")
+            }
+            fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+                let e1 = Arc::clone(&self.events);
+                ctx.register_hook::<LifecycleWorldEnter, _>(Phase::After, 0, move |p| {
+                    e1.lock()
+                        .unwrap()
+                        .push(format!("enter:{}:{}:{}", p.area_id, p.act, p.difficulty));
+                    HookFlow::Continue
+                });
+                let e2 = Arc::clone(&self.events);
+                ctx.register_hook::<LifecycleWorldLeave, _>(Phase::After, 0, move |p| {
+                    e2.lock().unwrap().push(format!("leave:{}", p.area_id));
+                    HookFlow::Continue
+                });
+                let e3 = Arc::clone(&self.events);
+                ctx.register_hook::<LifecycleFrameTick, _>(Phase::After, 0, move |p| {
+                    e3.lock()
+                        .unwrap()
+                        .push(format!("tick:{}:{:.3}", p.frame_index, p.dt_seconds));
+                    HookFlow::Continue
+                });
+                Ok(())
+            }
+        }
+
+        let hooks = Arc::new(HookRegistry::new());
+        let logger = Arc::new(TestLogger::default());
+        let mut tracker = WorldLifecycleTracker::new_isolated();
+        let t0 = Instant::now();
+
+        // Zero-hook bypass still advances tracker state without invoking callbacks.
+        tracker.on_frame_tick_with(&hooks, t0);
+        assert_eq!(tracker.frame_index(), 1);
+        assert!(events.lock().unwrap().is_empty());
+
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        manager.set_logger(logger.clone());
+        manager
+            .register_plugin(Box::new(RustLifecyclePlugin {
+                events: Arc::clone(&events),
+            }))
+            .unwrap();
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-enter-log", "Wasm Enter Log", "1.0.0"),
+                build_wasm_logger("lifecycle.world_enter", 0, 0),
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-leave-log", "Wasm Leave Log", "1.0.0"),
+                build_wasm_logger("lifecycle.world_leave", 0, 0),
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager
+            .register_plugin(Box::new(WasmPlugin::from_bytes(
+                PluginMetadata::new("wasm-tick-log", "Wasm Tick Log", "1.0.0"),
+                build_wasm_logger("lifecycle.frame_tick", 0, 0),
+                WasmLimits::default(),
+            )))
+            .unwrap();
+        manager.enable_all().unwrap();
+
+        // Enter Rogue Encampment (area 1, act 0, Hell=2), same area is no-op, tick, transition to Blood Moor (area 2), leave.
+        tracker.on_world_snapshot_with(&hooks, Some(1), 0, 2);
+        tracker.on_world_snapshot_with(&hooks, Some(1), 0, 2);
+        tracker.on_frame_tick_with(&hooks, t0 + Duration::from_millis(16));
+        tracker.on_world_snapshot_with(&hooks, Some(2), 0, 2);
+        tracker.on_world_leave_with(&hooks);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "enter:1:0:2",
+                "tick:2:0.016",
+                "leave:1",
+                "enter:2:0:2",
+                "leave:2",
+            ]
+        );
+        {
+            let wasm_logs = logger.messages.lock().unwrap();
+            assert!(
+                wasm_logs
+                    .iter()
+                    .any(|(id, msg)| id == "wasm-enter-log" && msg.contains(r#""area_id":1"#)),
+                "wasm enter log missing: {wasm_logs:?}"
+            );
+            assert!(
+                wasm_logs
+                    .iter()
+                    .any(|(id, msg)| id == "wasm-leave-log" && msg.contains(r#""area_id":2"#)),
+                "wasm leave log missing: {wasm_logs:?}"
+            );
+            assert!(
+                wasm_logs
+                    .iter()
+                    .any(|(id, msg)| id == "wasm-tick-log" && msg.contains(r#""frame_index":2"#)),
+                "wasm tick log missing: {wasm_logs:?}"
+            );
+        }
+
+        manager.disable_all();
+        assert!(!hooks.has_any_hooks());
+        events.lock().unwrap().clear();
+        tracker.on_world_snapshot_with(&hooks, Some(40), 1, 2);
+        tracker.on_frame_tick_with(&hooks, t0 + Duration::from_millis(32));
+        tracker.on_world_leave_with(&hooks);
+        assert!(events.lock().unwrap().is_empty());
     }
 }

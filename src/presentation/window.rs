@@ -2503,6 +2503,8 @@ struct App {
     /// The extent the next open uses after such a reopen.
     #[cfg(feature = "world")]
     extent_reopen: Option<[u32; 2]>,
+    /// Tracks world area enter/leave and frame ticks for mod lifecycle hooks (zero overhead unmodded).
+    mod_lifecycle: crate::mods::WorldLifecycleTracker,
 }
 
 #[derive(Clone, Copy)]
@@ -3019,6 +3021,7 @@ impl App {
             game_lease: None,
             #[cfg(all(windows, feature = "world"))]
             surface_replacements: Vec::new(),
+            mod_lifecycle: crate::mods::WorldLifecycleTracker::new(),
         }
     }
 
@@ -3030,6 +3033,14 @@ impl App {
 
     fn read_snapshot(&mut self) {
         if let (Some(ui), Some(snapshot)) = (self.ui.as_mut(), self.shared.take_latest()) {
+            let area_id = snapshot
+                .hero_level
+                .or(snapshot.world_level)
+                .or_else(|| snapshot.world_identity.map(|w| w.area))
+                .map(u32::from);
+            let act = snapshot.world_identity.map_or(0, |w| w.act);
+            let difficulty = snapshot.difficulty.unwrap_or(0).min(usize::from(u8::MAX)) as u8;
+            self.mod_lifecycle.on_world_snapshot(area_id, act, difficulty);
             ui.accept_snapshot(snapshot);
             #[cfg(feature = "world")]
             if ui.ground_sample().is_none() && let Some(gfx) = &mut self.gfx {
@@ -3399,6 +3410,7 @@ impl App {
             return Ok(());
         };
         trace::begin();
+        self.mod_lifecycle.on_frame_tick(Instant::now());
         let t_draw0 = ui_frame_trace_now();
         ui.ui.hud.timing.begin(Instant::now()); // The HUD's frame interval and CPU time
         ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
@@ -11643,6 +11655,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.mod_lifecycle.on_world_leave();
         self.release_ui_gpu();
         self.shared.close();
     }
@@ -12927,7 +12940,15 @@ fn build_item_tooltip_lines<'a>(
             tables.shields.fill(&item.hover, viewer_class, &mut facts);
         }
     }
-    let mut lines = facts.lines(item_lookup);
+    let mut lines = if d2r_mod::has_global_hooks() {
+        let mod_lookup = |key: &str| {
+            let base = item_lookup(key);
+            crate::mods::resolve_localized(key, crate::wire::strings::LANGUAGE, base.as_deref())
+        };
+        facts.lines(&mod_lookup)
+    } else {
+        facts.lines(item_lookup)
+    };
     if show_item_level {
         let value = item.hover.item_level.map(|level| level.to_string()).unwrap_or_else(|| {
             ui_strings.get("Unknown").cloned().unwrap_or_else(|| "Unknown".to_owned())
@@ -12940,6 +12961,20 @@ fn build_item_tooltip_lines<'a>(
     }
     if item.hover.identified == Some(true) && let Some(set) = item.hover.set_membership.as_ref() {
         lines.extend(set_roster_lines(set, ui_strings));
+    }
+    if d2r_mod::has_global_hooks() {
+        let item_code = item
+            .hover
+            .base_code
+            .as_deref()
+            .or(item.hover.armor_base_code.as_deref())
+            .unwrap_or("");
+        crate::mods::apply_item_tooltip_hooks(
+            item_code,
+            &item.label,
+            crate::mods::hover_quality_code(item.hover.quality),
+            &mut lines,
+        );
     }
     lines
 }

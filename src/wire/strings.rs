@@ -60,6 +60,17 @@ impl ClassicStrings {
         self.by_key.get(key).map(String::as_str)
     }
 
+    /// Resolves `key` through the process-wide `localization.resolve` hook when mods are active.
+    #[inline]
+    pub fn resolve_key(&self, key: &str) -> Option<String> {
+        crate::mods::resolve_localized(key, LANGUAGE, self.key(key))
+    }
+
+    /// Resolves `key` through an explicit [`d2r_mod::HookRegistry`]'s `localization.resolve` hooks.
+    pub fn resolve_key_with(&self, hooks: &d2r_mod::HookRegistry, key: &str) -> Option<String> {
+        crate::mods::resolve_localized_with(hooks, key, LANGUAGE, self.key(key))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }

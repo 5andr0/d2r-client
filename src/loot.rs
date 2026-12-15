@@ -1,5 +1,6 @@
 //! Window-side presentation of confirmed ground items. Filtering never changes item state.
 use crate::ground_pick::{GroundItemView, GroundKey};
+use d2r_mod::HookPoint as _;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -65,15 +66,75 @@ fn combine(mut json: advanced::Outcome, plugin: advanced::Outcome) -> advanced::
     json
 }
 
+fn rarity_to_quality(rarity: Option<&str>) -> u8 {
+    match rarity.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("lowquality" | "low" | "inferior") => 1,
+        Some("normal") => 2,
+        Some("hiquality" | "superior") => 3,
+        Some("magic") => 4,
+        Some("set") => 5,
+        Some("rare") => 6,
+        Some("unique") => 7,
+        Some("crafted") => 8,
+        Some("tempered") => 9,
+        _ => 0,
+    }
+}
+
 impl Decision {
     fn evaluate(settings: &store::Settings, facts: &Facts) -> Self {
-        let outcome = if settings.advanced_enabled {
+        let hooks = d2r_mod::has_global_hooks().then(|| d2r_mod::global_hooks().as_ref());
+        Self::evaluate_with_hooks(settings, facts, hooks)
+    }
+
+    fn evaluate_with_hooks(
+        settings: &store::Settings,
+        facts: &Facts,
+        hooks: Option<&d2r_mod::HookRegistry>,
+    ) -> Self {
+        let mut outcome = if settings.advanced_enabled {
             let plugin = settings.plugin.as_ref().and_then(|plugin| plugin.evaluate(facts));
             settings.advanced.evaluate_with_plugin(facts, plugin)
         } else {
             advanced::Outcome::default()
         };
-        let prefix_only = outcome.name.is_none().then(|| outcome.color.as_deref().and_then(advanced::color_code)).flatten();
+        let mut visible = outcome
+            .show
+            .unwrap_or_else(|| !settings.enabled || settings.native.visible(facts));
+
+        if let Some(registry) = hooks
+            && registry.has_hooks(d2r_mod::LootEvaluate::ID)
+        {
+            let mut payload = d2r_mod::LootEvaluatePayload {
+                item_code: facts.code.clone(),
+                item_name: facts.name.clone(),
+                quality: rarity_to_quality(facts.rarity.as_deref()),
+                item_level: facts.level.unwrap_or(0).min(u32::from(u8::MAX)) as u8,
+                rarity: facts.rarity.clone(),
+                sockets: facts.sockets,
+                visible,
+                glow: outcome.glow,
+                label: outcome.name.clone(),
+                alert: outcome.alert.clone(),
+                highlight_color: outcome.color.clone(),
+                sound_cue: outcome.sound.clone(),
+            };
+            let report = registry.dispatch::<d2r_mod::LootEvaluate>(&mut payload);
+            if report.invoked > 0 {
+                visible = payload.visible;
+                outcome.glow = payload.glow;
+                outcome.name = payload.label;
+                outcome.alert = payload.alert;
+                outcome.color = payload.highlight_color;
+                outcome.sound = payload.sound_cue;
+            }
+        }
+
+        let prefix_only = outcome
+            .name
+            .is_none()
+            .then(|| outcome.color.as_deref().and_then(advanced::color_code))
+            .flatten();
         let mut name = outcome.name;
         if let Some(prefix) = outcome.color.as_deref().and_then(advanced::color_code) {
             let text = name.as_deref().unwrap_or(&facts.name);
@@ -83,7 +144,7 @@ impl Decision {
         }
         Self {
             facts: facts.clone(),
-            visible: outcome.show.unwrap_or_else(|| !settings.enabled || settings.native.visible(facts)),
+            visible,
             name,
             alert: outcome.alert,
             sound: outcome.sound,
@@ -99,6 +160,7 @@ pub struct Runtime {
     pub settings: store::Settings,
     decisions: BTreeMap<GroundKey, Decision>,
     last_arrival: u64,
+    last_loot_hook_count: usize,
     alerts: VecDeque<(Instant, String)>,
     sounds: VecDeque<String>,
     glow_arrivals: Vec<GroundKey>,
@@ -117,6 +179,7 @@ impl Default for Runtime {
             settings,
             decisions: BTreeMap::new(),
             last_arrival: 0,
+            last_loot_hook_count: 0,
             alerts: VecDeque::new(),
             sounds: VecDeque::new(),
             glow_arrivals: Vec::new(),
@@ -144,7 +207,27 @@ impl Runtime {
         facts: Option<&BTreeMap<GroundKey, Facts>>,
         now: Instant,
     ) {
+        let hooks = d2r_mod::has_global_hooks().then(|| d2r_mod::global_hooks().as_ref());
+        self.update_with_hooks(items, facts, now, hooks);
+    }
+
+    /// Evaluates ground items against loot settings and an explicit [`d2r_mod::HookRegistry`].
+    pub fn update_with_hooks(
+        &mut self,
+        items: &[GroundItemView],
+        facts: Option<&BTreeMap<GroundKey, Facts>>,
+        now: Instant,
+        hooks: Option<&d2r_mod::HookRegistry>,
+    ) {
         self.alerts.retain(|(start, _)| now.saturating_duration_since(*start) < ALERT_DURATION);
+        let loot_hook_count = hooks.map_or(0, |h| h.hook_count(d2r_mod::LootEvaluate::ID));
+        if loot_hook_count != self.last_loot_hook_count {
+            self.decisions.clear();
+            self.last_loot_hook_count = loot_hook_count;
+        }
+        let has_loot_hooks = loot_hook_count > 0;
+        let active_hooks = hooks.filter(|_| has_loot_hooks);
+
         for decision in self.decisions.values_mut() {
             decision.current = false;
         }
@@ -154,16 +237,18 @@ impl Runtime {
         let previous = self.last_arrival;
         for item in items {
             self.last_arrival = self.last_arrival.max(item.arrival);
-            if !self.settings.enabled && !self.settings.advanced_enabled {
+            if !self.settings.enabled && !self.settings.advanced_enabled && !has_loot_hooks {
                 continue;
             }
             let Some(input) = facts.and_then(|map| map.get(&item.key)) else {
                 continue;
             };
-            let decision = self.decisions.entry(item.key)
-                .or_insert_with(|| Decision::evaluate(&self.settings, input));
+            let decision = self
+                .decisions
+                .entry(item.key)
+                .or_insert_with(|| Decision::evaluate_with_hooks(&self.settings, input, active_hooks));
             if decision.facts != *input {
-                *decision = Decision::evaluate(&self.settings, input);
+                *decision = Decision::evaluate_with_hooks(&self.settings, input, active_hooks);
             }
             decision.current = true;
             if item.arrival > previous && !item.held_drop && !item.refusal_replay && item.fresh_drop() {
