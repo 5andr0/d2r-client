@@ -482,6 +482,7 @@ RULES = {
                                     r"|the stage open thread panicked|stage surface refused)|realm stage (?:open|specifications):)"),
     "realm-loop-timeout": re.compile(r"REALM_LOOP: safety timeout in phase"),
     "shadow-quality-refused": re.compile(r"d2r-client options: Shadow Quality .* refused"),
+    "generated-producer-failed": re.compile(r"generated producer FAILED"),
 }
 LOADSCREEN = "loadscreen: the loading screen shows"
 LOADSCREEN_END = "loadscreen: the loading screen ends"

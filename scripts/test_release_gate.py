@@ -234,6 +234,7 @@ def main():
     check("sidestep that does not move the hero: move-loop at the 10th send", loops(verdict(*stuck)), [15])
 
     hand_drift_tests()
+    generated_producer_tests()
     output_root_tests()
     check_diagnostic_tests()
     build_slot_tests()
@@ -280,6 +281,16 @@ def hand_drift_tests():
     v = analyze("release_gate leg a start", record, START, late, "release_gate leg b start", late, up, late, legs=("a", "b"))
     check("new leg resets input and still needs its own move script",
           (drift(v), v["legs_started"], any(c.startswith("leg b:") for c in v["coverage_failures"])), ([4, 8], ["a"], True))
+
+
+def generated_producer_tests():
+    line = "906 frame 2188 generated producer FAILED 80-80: unsupported or invalid encoded graph: re-produced window differs from its catalogued row"
+    v = verdict(line)
+    rules = [f["rule"] for f in v["hard_failures"]]
+    check("generated producer FAILED triggers hard failure", ("generated-producer-failed" in rules, v["result"]), (True, "fail"))
+    check("generated producer FAILED count recorded", v["rule_counts"].get("generated-producer-failed"), 1)
+    clean = verdict("906 SRCCACHE frame 978: srccache: released after 5.0 s idle")
+    check("clean log has no generated-producer-failed", clean["rule_counts"].get("generated-producer-failed"), None)
 
 
 # Front-end fixture covering the header, loop arming, stage open, guard failures and timeout.
