@@ -981,6 +981,14 @@ impl ResistanceFeed {
                 }
                 match other {
                     Some(Effective::HardOnly(h)) if h > 0 => SkillLevel::AtLeastOne,
+                    // Innate Attack (0) and Throw (2) are universal skills absent from 0x94 on newbie
+                    // joins and when omitted by 1.14d class skill lists; once the skill list is confirmed
+                    // they evaluate at innate rank 1 (neither has skill-level scaling).
+                    None if skills.list_received()
+                        && matches!(id, character_damage::ATTACK | crate::weapon_mastery::THROW) =>
+                    {
+                        SkillLevel::Exact(1)
+                    }
                     _ => SkillLevel::Unknown,
                 }
             }

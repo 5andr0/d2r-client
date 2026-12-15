@@ -109,6 +109,18 @@ impl WhirlwindSound {
         }
     }
 
+    /// Stop any active Whirlwind voice on a confirmed server end (such as `0xA5 QueueSkillStop` for
+    /// skill 151 or hero death) even when the voice was started from state 174 without an admitted owner.
+    /// Latches against a stray restart while state 174 lingers briefly before `0xA9`.
+    pub(super) fn observe_confirmed_stop(&mut self, sounds: &mut impl SpinAudio) {
+        self.owner = None;
+        let had_voice = self.voice.is_some();
+        self.stop_voice(sounds);
+        if had_voice {
+            self.ended_by_owner = whirlwind_end_latch();
+        }
+    }
+
     fn restart_voice(&mut self, now_ms: u64, sounds: &mut impl SpinAudio) {
         self.stop_voice(sounds);
         self.voice = sounds.start_spin().map(|id| (id, now_ms));

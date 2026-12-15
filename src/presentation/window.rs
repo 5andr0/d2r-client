@@ -7079,6 +7079,9 @@ impl App {
                             if cast.hand == CastHand::Right {
                                 cast.object_target = tk_object;
                             }
+                            if corpse {
+                                cast.capture_corpse_revision(world_pointer.as_deref());
+                            }
                             cast
                         })
                         .filter(|cast| PointerHoldKind::from_press(cast) == Some(gesture.kind));

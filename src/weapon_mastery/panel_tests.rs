@@ -210,6 +210,46 @@ fn ordinary_throw_uses_active_javelin_damage_without_mastery() {
 
 #[test]
 #[ignore = "requires installed D2R tables and the Classic 1.14d state columns"]
+fn newbie_ordinary_throw_and_rank_zero_double_throw_display() {
+    let (_, tables) = installed();
+    let mut world = ClientWorld::new("Barb");
+    world.apply(&WorldEvent::PlayerAssigned {
+        id: OWNER,
+        class: 4,
+        name: b"Barb".to_vec(),
+        position: Position { x: 180, y: 200 },
+    });
+    for (id, raw) in [(0, 100), (2, 100), (12, 60)] {
+        world.apply(&WorldEvent::Attribute { id, raw });
+    }
+    load_act(&mut world);
+    all(&mut world, OWNER, &[]);
+    world.apply(&WorldEvent::SkillSelected { unit_type: 0, id: OWNER, hand: 1, skill: ATTACK, source: u32::MAX });
+    world.apply(&WorldEvent::SkillSelected { unit_type: 0, id: OWNER, hand: 0, skill: THROW, source: u32::MAX });
+    // Newbie join: no 0x94 list, LoadComplete marks the list received with no Throw entry.
+    world.apply(&WorldEvent::LoadComplete);
+    assert!(world.skills.list_received() && world.skills.skill(THROW).is_none());
+
+    let mut jav = weapon("jav");
+    world.items.insert_for_test(jav.clone());
+    assert_eq!(hand(&world, &tables, THROW).1, One([15, 35]), "innate Throw displays without 0x94 entry");
+
+    // Empty stack leaves Throw damage blank.
+    let InstanceTail::Decoded { tail, .. } = &mut jav.tail else { unreachable!() };
+    tail.quantity = TailField::Value(0);
+    world.items.insert_for_test(jav);
+    assert_eq!(hand(&world, &tables, THROW).1, Missing);
+
+    // Rank-zero Double Throw (140) leaves Character damage blank.
+    world.apply(&WorldEvent::SkillSelected { unit_type: 0, id: OWNER, hand: 0, skill: 140, source: u32::MAX });
+    let view = snapshot(&world);
+    let names = model::skill_labels(&view, &tables);
+    let sheet = model::character_sheet(&view, &tables, &names);
+    assert_eq!(sheet.right.damage, Missing, "untrained Double Throw shows no damage");
+}
+
+#[test]
+#[ignore = "requires installed D2R tables and the Classic 1.14d state columns"]
 fn classic_masteries_reach_only_the_matching_equipped_weapon() {
     let (reader, tables) = installed();
     let damage = DamageRules::parse(&text(&reader, ITEMSTATCOST), &text(&reader, WEAPONS)).unwrap();
