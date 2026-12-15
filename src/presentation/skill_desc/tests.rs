@@ -333,3 +333,60 @@ fn sorceress_passive_tooltips_use_the_installed_ln12_values() {
         assert!(has(n + 1, next), "{skill}: rank 20 value {next} missing: {text:?}");
     }
 }
+
+/// Druid Lycanthropy (224) passive tooltip and Werewolf (223) / Werebear (228) duration & life bonus scaling
+/// across learned ranks and item-granted (hard = 0, effective > 0) ranks from installed skills.txt / skilldesc.txt.
+#[test]
+fn lycanthropy_and_shapeshift_tooltips_resolve_duration_and_life_bonuses() {
+    let (_, table) = installed();
+    let druid_inputs = |lycan_hard: u8, lycan_eff: u16| -> SkillDescInputs {
+        let mut ranks = BTreeMap::new();
+        ranks.insert(223, DescRank { hard: Some(1), effective: Some(1) });
+        ranks.insert(228, DescRank { hard: Some(1), effective: Some(1) });
+        if lycan_hard > 0 || lycan_eff > 0 {
+            ranks.insert(224, DescRank { hard: Some(lycan_hard), effective: Some(lycan_eff) });
+        }
+        SkillDescInputs { ranks, mastery: [Some(0); 4], level: Some(30) }
+    };
+
+    // Rank 0 Lycanthropy: Werewolf 40 s / +25% life, Werebear 40 s / +75% life.
+    let r0 = druid_inputs(0, 0);
+    let wolf0 = table.lines(&r0, 223, TipKind::Tree).unwrap();
+    let wolf0_t = texts(&wolf0);
+    assert!(wolf0_t.contains(&"Duration: 40 seconds"), "{wolf0_t:?}");
+    assert!(wolf0_t.contains(&"Max Life: +25%"), "{wolf0_t:?}");
+    let bear0 = table.lines(&r0, 228, TipKind::Tree).unwrap();
+    let bear0_t = texts(&bear0);
+    assert!(bear0_t.contains(&"Duration: 40 seconds"), "{bear0_t:?}");
+    assert!(bear0_t.contains(&"Max Life: +75%"), "{bear0_t:?}");
+
+    // Rank 1 Lycanthropy: Lycanthropy shows +20% life / +40 s (Next: +25% / +60 s);
+    // Werewolf 80 s / +45% life; Werebear 80 s / +95% life.
+    let r1 = druid_inputs(1, 1);
+    let lyc1 = table.lines(&r1, 224, TipKind::Tree).unwrap();
+    let lyc1_t = texts(&lyc1);
+    assert!(lyc1_t.contains(&"Max Life: +20%"), "{lyc1_t:?}");
+    assert!(lyc1_t.contains(&"Duration: +40 seconds"), "{lyc1_t:?}");
+    assert!(lyc1_t.contains(&"Max Life: +25%"), "{lyc1_t:?}");
+    assert!(lyc1_t.contains(&"Duration: +60 seconds"), "{lyc1_t:?}");
+    let wolf1 = table.lines(&r1, 223, TipKind::Tree).unwrap();
+    assert!(texts(&wolf1).contains(&"Duration: 80 seconds"), "{:?}", texts(&wolf1));
+    assert!(texts(&wolf1).contains(&"Max Life: +45%"), "{:?}", texts(&wolf1));
+    let bear1 = table.lines(&r1, 228, TipKind::Tree).unwrap();
+    assert!(texts(&bear1).contains(&"Duration: 80 seconds"), "{:?}", texts(&bear1));
+    assert!(texts(&bear1).contains(&"Max Life: +95%"), "{:?}", texts(&bear1));
+
+    // Rank 5 Lycanthropy (e.g. hard 0 + item-granted 5): Werewolf 160 s / +65% life, Werebear 160 s / +115% life.
+    let r5_item = druid_inputs(0, 5);
+    let lyc5 = table.lines(&r5_item, 224, TipKind::Tree).unwrap();
+    let lyc5_t = texts(&lyc5);
+    assert!(lyc5_t.contains(&"Current Skill Level: 5 (Base: 0)"), "{lyc5_t:?}");
+    assert!(lyc5_t.contains(&"Max Life: +40%"), "{lyc5_t:?}");
+    assert!(lyc5_t.contains(&"Duration: +120 seconds"), "{lyc5_t:?}");
+    let wolf5 = table.lines(&r5_item, 223, TipKind::Tree).unwrap();
+    assert!(texts(&wolf5).contains(&"Duration: 160 seconds"), "{:?}", texts(&wolf5));
+    assert!(texts(&wolf5).contains(&"Max Life: +65%"), "{:?}", texts(&wolf5));
+    let bear5 = table.lines(&r5_item, 228, TipKind::Tree).unwrap();
+    assert!(texts(&bear5).contains(&"Duration: 160 seconds"), "{:?}", texts(&bear5));
+    assert!(texts(&bear5).contains(&"Max Life: +115%"), "{:?}", texts(&bear5));
+}

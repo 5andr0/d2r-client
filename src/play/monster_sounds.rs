@@ -799,6 +799,16 @@ impl MonsterSoundTables {
         self.skills.get(&skill_id).and_then(|s| s.anim.as_deref()).unwrap_or("SC")
     }
 
+    /// COF action mode for monster `monstats_id` casting `skill_id`.
+    /// Iron Wolf (`act3hire`) casts Inferno (41) in `hireling.txt` Mode1 = 7 (`SC`, `IWSC1HS` frame 7),
+    /// rather than `skills.txt` `anim = SQ` which would fall through to melee `IWA11HS` (frame 6).
+    pub fn skill_cast_anim_mode(&self, skill_id: u32, monstats_id: Option<&str>) -> &str {
+        if skill_id == 41 && monstats_id.is_some_and(|m| m.trim().eq_ignore_ascii_case("act3hire")) {
+            return "SC";
+        }
+        self.skill_anim_mode(skill_id)
+    }
+
     /// Data-driven `skills.txt` `stsound`, `dosound`, and resolved missile `TravelSound` for a monster skill cast.
     /// For `NecromageMissile` (338), `necromage_elem` (`0=pos, 1=cld, 2=fir, 3=lht`) picks `necromage1..4`.
     pub fn skill_cast_sounds_elem<'a>(&'a self, skill_id: u32, monstats_id: Option<&str>, necromage_elem: Option<usize>) -> Vec<&'a str> {
@@ -922,6 +932,7 @@ struct PendingCue {
     owner: Option<ServerUnitId>,
     sound: String,
     emitter: Option<[f32; 2]>,
+    loop_ms: Option<u64>,
 }
 
 /// Pure decision returned by [`MonsterSounds::decide`] (testable without an audio device).
@@ -1499,10 +1510,11 @@ impl MonsterSounds {
                         None => (0, None, None, false, None, None),
                     };
                     let skill_u32 = u32::from(*skill);
-                    // imp-live-client 1212: the cast enters its mode; that mode's cues play as for a mode packet.
+                    // The cast enters its mode; that mode's cues play as for a mode packet.
                     let voiced = unit.as_ref().is_some_and(|u| self.cast_mode_cues(tables, now_ms, id, u, skill_u32, &mut out));
-                    let cof_mode = tables.skill_anim_mode(skill_u32);
-                    let action_ticks = monstats_id.map_or(0, |mid| tables.anim_action_ticks(mid, cof_mode, 0));
+                    let cof_mode = tables.skill_cast_anim_mode(skill_u32, monstats_id);
+                    let cast_rate = unit.as_ref().and_then(|u| u.hireling_anim_rates).map_or(100, |r| r.cast_rate_pct);
+                    let action_ticks = monstats_id.map_or(0, |mid| tables.anim_action_ticks_at(mid, cof_mode, 0, cast_rate));
                     for (sound, is_action) in tables.skill_cast_timed_sounds_elem(skill_u32, monstats_id, elem) {
                         if self.allow_play((id, spawn), sound, now_ms) {
                             let delay_ticks = if is_action { action_ticks } else { 0 };
@@ -1551,10 +1563,11 @@ impl MonsterSounds {
                         Some(u) => (u.spawn, Some(pos_of(u.position)), u.monstats_id, u.is_unique, u.superunique_key, u.necromage_elem),
                         None => (0, None, None, false, None, None),
                     };
-                    // imp-live-client 1212: the cast enters its mode; that mode's cues play as for a mode packet.
+                    // The cast enters its mode; that mode's cues play as for a mode packet.
                     let voiced = unit.as_ref().is_some_and(|u| self.cast_mode_cues(tables, now_ms, id, u, *skill, &mut out));
-                    let cof_mode = tables.skill_anim_mode(*skill);
-                    let action_ticks = monstats_id.map_or(0, |mid| tables.anim_action_ticks(mid, cof_mode, 0));
+                    let cof_mode = tables.skill_cast_anim_mode(*skill, monstats_id);
+                    let cast_rate = unit.as_ref().and_then(|u| u.hireling_anim_rates).map_or(100, |r| r.cast_rate_pct);
+                    let action_ticks = monstats_id.map_or(0, |mid| tables.anim_action_ticks_at(mid, cof_mode, 0, cast_rate));
                     for (sound, is_action) in tables.skill_cast_timed_sounds_elem(*skill, monstats_id, elem) {
                         if self.allow_play((id, spawn), sound, now_ms) {
                             let delay_ticks = if is_action { action_ticks } else { 0 };
@@ -1659,18 +1672,25 @@ impl MonsterSounds {
             | WorldEvent::Cast(CastPacket::UnitHit { unit_type: 1, unit_id, .. }) => Some(ServerUnitId(*unit_id)),
             _ => None,
         };
+        let inferno_loop_ms = match event {
+            WorldEvent::Cast(CastPacket::OnUnit { unit_type: 1, skill: 41, level, .. }) => Some(inferno_stream_loop_ms(*level)),
+            WorldEvent::Cast(CastPacket::AtPoint { unit_type: 1, skill: 41, level, .. }) => Some(inferno_stream_loop_ms(*level)),
+            _ => None,
+        };
         let Some(tables) = MonsterSoundTables::installed() else {
             return;
         };
         for cue in self.decide(tables, monsters, now_ms, event) {
+            let loop_ms = inferno_loop_ms.filter(|_| cue.sound.eq_ignore_ascii_case("sorceress_inferno"));
             if cue.delay_ticks == 0 {
-                play_cue_bounded(sounds, &mut self.active_loops, owner_unit, &cue.sound, cue.emitter, listener, now_ms);
+                play_cue_bounded(sounds, &mut self.active_loops, owner_unit, &cue.sound, cue.emitter, listener, now_ms, loop_ms);
             } else {
                 self.pending.push(PendingCue {
                     due_ms: now_ms.saturating_add(u64::from(cue.delay_ticks) * TICK_MS),
                     owner: owner_unit,
                     sound: cue.sound,
                     emitter: cue.emitter,
+                    loop_ms,
                 });
             }
         }
@@ -1699,9 +1719,17 @@ impl MonsterSounds {
             }
         }
         for cue in ready {
-            play_cue_bounded(sounds, &mut self.active_loops, cue.owner, &cue.sound, cue.emitter, listener, now_ms);
+            play_cue_bounded(sounds, &mut self.active_loops, cue.owner, &cue.sound, cue.emitter, listener, now_ms, cue.loop_ms);
         }
     }
+}
+
+/// Bounded `sorceress_inferno` loop duration matching a monster Inferno stream (`skills.txt` 41):
+/// 18 ticks of 2-tick cadence emissions (`calc2 = 20`) plus `calc1 = ln12/2` flame flight at `level` (Param1 = 35, Param2 = 3).
+pub(crate) fn inferno_stream_loop_ms(level: u8) -> u64 {
+    let lvl = i32::from(level.max(1));
+    let range_ticks = ((35 + (lvl - 1) * 3) / 2).max(1) as u64;
+    ((18 + range_ticks) * TICK_MS).clamp(800, 3_000)
 }
 
 /// Play one monster cue in 3D; if its resolved `sounds.txt` row has `Loop == 1` (e.g.
@@ -1709,6 +1737,7 @@ impl MonsterSounds {
 /// `druid_arcticblast`, `monster_bonespirit`, `sorceress_chargedbolt_1`), track its voice with its owning unit for
 /// automatic `Fade Out` stop after flight expiry (900 ms for LE chargedbolt bursts, 1400 ms otherwise) and on owner
 /// death / removal / act change so missile travel loops never leak indefinitely.
+#[allow(clippy::too_many_arguments)]
 fn play_cue_bounded(
     sounds: &mut crate::item_sounds::ItemSounds,
     active_loops: &mut Vec<(Option<ServerUnitId>, u64, u64)>,
@@ -1717,6 +1746,7 @@ fn play_cue_bounded(
     emitter: Option<[f32; 2]>,
     listener: Option<Position>,
     now_ms: u64,
+    loop_ms: Option<u64>,
 ) {
     if sounds.is_looped(sound) {
         // Replace any previous active Loop=1 beam/breath/missile voice owned by the same monster so
@@ -1735,9 +1765,10 @@ fn play_cue_bounded(
         let li = listener.map(|p| [f32::from(p.x), f32::from(p.y)]).or(emitter).unwrap_or([0.0, 0.0]);
         let em = emitter.unwrap_or(li);
         // Fast projectile travel loops (bolts, arrows, spheres, LE/Scarab bursts, Healing Vortex hit)
-        // cap at 850 ms to match flight time; sustained beams/inferno/arctic blast/firewall cap at 1400 ms.
+        // cap at 850 ms to match flight time; sustained beams/inferno/arctic blast/firewall cap at 1400 ms
+        // unless a skill-specific duration (`loop_ms`) is supplied.
         let low = sound.trim().to_ascii_lowercase();
-        let dur_ms = if matches!(
+        let dur_ms = loop_ms.unwrap_or_else(|| if matches!(
             low.as_str(),
             "sorceress_chargedbolt_1"
                 | "amazon_coldarrow_1"
@@ -1761,7 +1792,7 @@ fn play_cue_bounded(
             850
         } else {
             1_400
-        };
+        });
         if let Some((voice, _, _)) = sounds.play_loop_at(sound, em, li) {
             active_loops.push((owner, voice, now_ms.saturating_add(dur_ms)));
         }
@@ -2465,6 +2496,7 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
             owner: Some(ServerUnitId(14)),
             sound: "sorceress_chargedbolt_1".to_owned(),
             emitter: Some([100.0, 200.0]),
+            loop_ms: None,
         });
         let mut sounds = crate::item_sounds::ItemSounds::silent("test");
         let reg = MonsterRegistry::new(None);
@@ -2478,5 +2510,50 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
             }),
         );
         assert!(tracker.pending.is_empty(), "pending cues of removed monster must be pruned");
+    }
+
+    #[test]
+    fn iron_wolf_inferno_aligns_with_sc_action_frame_and_stream_duration() {
+        let monstats = b"Id\tCode\tMonSound\tUMonSound\nact3hire\tIW\tact3hire\tact3hire\n";
+        let monsounds = b"Id\tHitSound\tDeathSound\nact3hire\tironwolf_hit_1\tironwolf_death_1\n";
+        let skills = b"skill\t*Id\tanim\tsrvdofunc\tsrvmissilea\nInferno\t41\tSQ\t19\tinfernoflame1\n";
+        let missiles = b"Missile\t*ID\tTravelSound\ninfernoflame1\t60\tsorceress_inferno\n";
+        let tables = MonsterSoundTables::parse(monstats, monsounds, None, Some(skills), Some(missiles)).unwrap();
+
+        assert_eq!(tables.skill_cast_anim_mode(41, Some("act3hire")), "SC");
+        assert_eq!(tables.skill_cast_anim_mode(41, Some("fetish1")), "SQ");
+        assert_eq!(inferno_stream_loop_ms(1), (18 + 17) * TICK_MS);
+        assert_eq!(inferno_stream_loop_ms(6), (18 + 25) * TICK_MS);
+        assert_eq!(inferno_stream_loop_ms(20), (18 + 46) * TICK_MS);
+
+        if let Some(installed) = MonsterSoundTables::installed() {
+            assert_eq!(installed.anim_action_ticks("act3hire", "SC", 0), 7);
+            assert_eq!(installed.anim_action_ticks("act3hire", "A1", 0), 6);
+            let mut tracker = MonsterSounds::default();
+            let cast = WorldEvent::Cast(CastPacket::OnUnit {
+                queued: false,
+                unit_type: 1,
+                unit_id: 99,
+                skill: 41,
+                level: 6,
+                target_type: 1,
+                target_id: 100,
+                item_effect: 0,
+            });
+            let lookup = |id: ServerUnitId| (id == ServerUnitId(99)).then_some(UnitSoundInfo {
+                spawn: 1,
+                mode: mode::CAST,
+                position: Position { x: 100, y: 100 },
+                monstats_id: Some("act3hire"),
+                is_unique: false,
+                superunique_key: None,
+                umods: &[],
+                necromage_elem: None,
+                hireling_anim_rates: None,
+            });
+            let cues = tracker.decide_with(installed, 1000, &cast, lookup);
+            let inferno = cues.iter().find(|c| c.sound == "sorceress_inferno").expect("sorceress_inferno cue");
+            assert_eq!(inferno.delay_ticks, 7, "Iron Wolf Inferno cue must align to IWSC1HS frame 7");
+        }
     }
 }

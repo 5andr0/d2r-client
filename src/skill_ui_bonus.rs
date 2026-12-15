@@ -167,6 +167,22 @@ pub(crate) fn bonus(fact: &Fact, skill: u16, class: u8, values: &[StatValue], sh
     b + sum(ITEM_SINGLESKILL, skill)
 }
 
+/// True when equipped items or states directly grant `skill` (`item_nonclassskill` 97 or own-class `item_singleskill` 107).
+pub(crate) fn has_direct_grant(fact: &Fact, skill: u16, class: u8, values: &[StatValue]) -> bool {
+    let skill = u32::from(skill);
+    let oskill: i64 = values.iter().filter(|v| v.stat == ITEM_NONCLASSSKILL && v.param == skill).map(|v| i64::from(v.value)).sum();
+    if oskill > 0 {
+        return true;
+    }
+    if fact.class == Some(class) {
+        let single: i64 = values.iter().filter(|v| v.stat == ITEM_SINGLESKILL && v.param == skill).map(|v| i64::from(v.value)).sum();
+        if single > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The effective ranks of this frame (module note "Precedence").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Levels {
@@ -191,6 +207,10 @@ pub fn levels(world: &ClientWorld) -> Levels {
         };
         let mine = match (&computed, &state.hard) {
             (Ok((facts, class, values, shrine)), &HardRank::Known(hard)) => facts.skills.get(&id).map(|fact| {
+                // Global / class / tab / shrine bonuses only apply when hard > 0 or a direct item grant is active.
+                if hard == 0 && !has_direct_grant(fact, id, *class, values) {
+                    return 0;
+                }
                 let level = i64::from(hard) + bonus(fact, id, *class, values, *shrine);
                 level.clamp(0, facts.max_level) as u16
             }),
@@ -372,5 +392,28 @@ mod tests {
         assert_ne!(orb.page, 0, "Frozen Orb has a skill page");
         assert_ne!(orb.etype, 0, "Frozen Orb EType cold");
         assert_eq!(f.skills[&220].class, None, "Book of Townportal: no class");
+    }
+
+    #[test]
+    fn zero_hard_skill_needs_direct_grant_for_all_or_class_bonuses() {
+        let lycanthropy = Fact { class: Some(5), page: 2, etype: 0 };
+        let global_only = [
+            sv(ITEM_ALLSKILLS, 0, 2),
+            sv(ITEM_ADDCLASSSKILLS, 5, 2),
+            sv(ITEM_ADDSKILL_TAB, 2 + 8 * 5 - 1, 3),
+        ];
+        assert!(!has_direct_grant(&lycanthropy, 224, 5, &global_only));
+        // Own-class Druid pelt granting +2 Lycanthropy enables global bonuses too.
+        let pelt = [
+            sv(ITEM_ALLSKILLS, 0, 1),
+            sv(ITEM_SINGLESKILL, 224, 2),
+        ];
+        assert!(has_direct_grant(&lycanthropy, 224, 5, &pelt));
+        assert!(!has_direct_grant(&lycanthropy, 224, 4, &pelt), "class-specific +singleskill does not grant to Barbarian");
+        assert_eq!(bonus(&lycanthropy, 224, 5, &pelt, false), 3);
+        // Non-class oskill (e.g. Wolfhowl +3 Lycanthropy on Barbarian) directly grants to any class.
+        let oskill = [sv(ITEM_NONCLASSSKILL, 224, 3), sv(ITEM_ALLSKILLS, 0, 1)];
+        assert!(has_direct_grant(&lycanthropy, 224, 4, &oskill));
+        assert_eq!(bonus(&lycanthropy, 224, 4, &oskill, false), 4);
     }
 }
