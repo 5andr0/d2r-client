@@ -55,7 +55,7 @@ mod gate_approach; // stall: the release gate approach progress and reachable ta
 mod gate_block; // gate-roof 1210: the release gate's approach against a blocking monster pack (test driver)
 mod gate_edge; // Release gate runs near the A* search boundary.
 mod item_parity; // the `Item` steps of the gate route driver (item, stash, Cube, belt and rejoin cases)
-mod ownership_check; // the local Battle.net licence signal of the player entries (Windows)
+mod ownership_check; // the local Battle.net / Steam licence signal of the player entries
 mod offline_stage; // The offline effect stage (`d2r-client stage SCENE.json --out DIR`), no login, no server
 mod move_script; // Unattended run-key run for the C2S capture (D2R_CLIENT_MOVE_SCRIPT)
 mod travel; // travel: the connected travel run's case checks (`scripts/travel_run.py`)
@@ -137,6 +137,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     hang_report::install_from_env();
     let mut args: Vec<_> = env::args().skip(1).collect();
     let mods_config = mods::take_startup_flags(&mut args)?;
+    let ownership_config = ownership_check::take_startup_flags(&mut args)?;
     ruleset::apply_startup_args(&mut args)?;
     let test_drivers = args.first().is_some_and(|arg| arg == "play" || arg == "realm")
         && args.last().is_some_and(|arg| arg == "--test-drivers");
@@ -211,6 +212,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("       d2r-client bestiary3d --check DIR [--monsters ID,ID,...] [--stage-only] (feature world)");
         println!("       d2r-client stage SCENE.json --out DIR [--hud] (feature world: offline effect stage, tools/stage)");
         println!("       d2r-client prepare-casts (feature world: converts this package's skill effects, no window)");
+        println!("       Optional: --ownership-path PATH (Wine/Proton/CrossOver/Whisky user.reg or Steam appmanifest_2536520.acf)");
         println!("Enter the decimal game ticket returned by MCP_JOINGAME.");
         println!("Commands: walk X Y, run X Y, skill ID, cast X Y, cast-on TYPE ID, read, hud, items, monsters, quit.");
         return Ok(false);
@@ -230,7 +232,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let checked_run = test_drivers || args.iter().any(|arg| arg == "--check");
     let player_entry = matches!(args.first().map(String::as_str), Some("realm" | "cinema" | "--ui-preview"));
     if player_entry && !checked_run {
-        ownership_check::require()?;
+        ownership_check::require(ownership_config.effective_path().as_deref())?;
     }
     if args.first().map(String::as_str) == Some("cinema") {
         return cinema::run(&args[1..]).map(|()| false); // cinema
