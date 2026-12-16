@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic Markdown + static HTML Mod Wiki generator for d2r-client.
 
-Introspects live clean-room specifications and source files from `d2-proto` and
+Introspects live protocol specifications and source files from `d2-proto` and
 `d2r-client` (zero external Python dependencies; standard library only):
   - `tools/gen_mod_sdk.py` (protocol catalogue model, ABI verification, SDK names)
   - `../d2-proto/spec/d2gs/*.toml` (catalogue, 0xE9-0xEC mod frames, monster status)
@@ -88,14 +88,14 @@ PAGES: tuple[PageMeta, ...] = (
         title="D2R Modding Wiki",
         nav_label="Overview & Architecture",
         group="Getting Started",
-        summary="3-tier mod system, 2-layer Wasm ABI + Typed SDK, quickstart, and categorized directory.",
+        summary="3-tier mod system, mandatory binary Wasm ABI v1, Rust & TS/AS SDKs, and quickstart.",
     ),
     PageMeta(
         slug="api-wasm-abi",
-        title="Core Wasm ABI & Host Imports",
-        nav_label="Core Wasm ABI",
+        title="Core Wasm Binary ABI & Host Imports",
+        nav_label="Core Wasm ABI (v1)",
         group="Wasm ABI & Mod Protocol",
-        summary="All 13 d2r_host imports, 8 guest exports, WasmLimits, verdicts, and 256-bit opcode masks.",
+        summary="Mandatory binary ABI v1 layout, 13 d2r_host imports, 8 guest exports, 24-byte WorldUnit records, and 256-bit masks.",
     ),
     PageMeta(
         slug="api-mod-protocol",
@@ -109,35 +109,35 @@ PAGES: tuple[PageMeta, ...] = (
         title="Automap, World & Pathfinding API",
         nav_label="Automap & World API",
         group="Automap & World API",
-        summary="automap.overlay hook, mod:automap.* host services, 6-tier rarity, A* pathing, and overlay primitives.",
+        summary="Binary automap.overlay & pathfinding ABI v1, mod:automap.* host services, 6-tier rarity, A* pathing, and overlay primitives.",
     ),
     PageMeta(
         slug="opcodes-c2s",
         title="C2S Opcodes Reference",
         nav_label="C2S Opcodes (103)",
         group="C2S Opcodes & Callbacks",
-        summary="All 96 typed (103 total) client-to-server D2GS opcodes grouped by subsystem with SDK callbacks and JSON schemas.",
+        summary="All 96 typed (103 total) client-to-server D2GS opcodes grouped by subsystem with binary ABI v1 layouts and Rust/TS SDK callbacks.",
     ),
     PageMeta(
         slug="opcodes-s2c",
         title="S2C Opcodes Reference",
         nav_label="S2C Opcodes (146)",
         group="S2C Opcodes & Callbacks",
-        summary="All 130 typed (146 total) server-to-client D2GS opcodes grouped by subsystem with SDK callbacks and JSON schemas.",
+        summary="All 130 typed (146 total) server-to-client D2GS opcodes grouped by subsystem with binary ABI v1 layouts and Rust/TS SDK callbacks.",
     ),
     PageMeta(
         slug="value-tables-and-enums",
-        title="Value Tables & Clean-Room Enums",
+        title="Value Tables & Protocol Enums",
         nav_label="Value Tables & Enums",
         group="Value Tables & Enums",
-        summary="Clean-room protocol enums, item flags/qualities/modes/body-locs, capabilities, classes, and immunities.",
+        summary="Protocol enums, item flags/qualities/modes/body-locs, capabilities, classes, and immunities.",
     ),
     PageMeta(
         slug="showcase-mods",
-        title="Showcase Mods & SDK Examples",
-        nav_label="Showcase Mods",
+        title="Showcase Mods & Binary SDK Examples",
+        nav_label="Showcase Mods & SDKs",
         group="Showcase Mods & Examples",
-        summary="Walkthroughs of ragdoll-physics, maphack, and TypeScript/AssemblyScript/Rust combat-toolkit examples.",
+        summary="Walkthroughs of ragdoll-physics, maphack, and the Rust (d2r-mod-sdk) & TypeScript/AssemblyScript binary SDK examples.",
     ),
 )
 
@@ -172,9 +172,11 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
         primary_md="api-wasm-abi.md",
         summary="Low-level Core Wasm imports/exports, 256-bit masks, 0xE9-0xEB negotiation, and 0xEC channels.",
         subentries=(
+            _sub("Binary ABI v1 Layout", "api-wasm-abi", "mandatory-binary-abi-v1-encoding"),
             _sub("Host Imports (13)", "api-wasm-abi", "host-imports-module-d2r_host"),
             _sub("Guest Exports (8)", "api-wasm-abi", "guest-exports"),
             _sub("Verdicts & 256-Bit Masks", "api-wasm-abi", "verdicts-and-256-bit-opcode-masks"),
+            _sub("24-Byte WorldUnit Records", "api-wasm-abi", "worldunit-binary-layout-query_monsters_and_corpses"),
             _sub("Execution Limits", "api-wasm-abi", "execution-limits-and-sandboxing"),
             _sub("0xE9-0xEB Handshake", "api-mod-protocol", "handshake-sequence"),
             _sub("0xEC Channels", "api-mod-protocol", "dynamic-u16-modmessage-0xec-channels"),
@@ -202,7 +204,7 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
         page_slugs=("opcodes-c2s",),
         primary_href="./opcodes-c2s.html",
         primary_md="opcodes-c2s.md",
-        summary="All 96 typed (103 total) Client-to-Server packets with TS/Rust SDK callbacks and wire JSON.",
+        summary="All 96 typed (103 total) Client-to-Server packets with binary ABI v1 layouts and Rust/TS SDK callbacks.",
         subentries=(
             _sub("Movement", "opcodes-c2s", "subsystem-movement"),
             _sub("Skills & Combat", "opcodes-c2s", "subsystem-skills-and-combat"),
@@ -219,7 +221,7 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
         page_slugs=("opcodes-s2c",),
         primary_href="./opcodes-s2c.html",
         primary_md="opcodes-s2c.md",
-        summary="All 130 typed (146 total) Server-to-Client packets with TS/Rust SDK callbacks and wire JSON.",
+        summary="All 130 typed (146 total) Server-to-Client packets with binary ABI v1 layouts and Rust/TS SDK callbacks.",
         subentries=(
             _sub("World & Rooms", "opcodes-s2c", "subsystem-world-and-rooms"),
             _sub("Monsters & Units", "opcodes-s2c", "subsystem-monsters-and-units"),
@@ -237,7 +239,7 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
         page_slugs=("value-tables-and-enums",),
         primary_href="./value-tables-and-enums.html",
         primary_md="value-tables-and-enums.md",
-        summary="Clean-room enums, item bitfields, rarity tiers, immunity masks, capabilities, and classes.",
+        summary="Protocol enums, item bitfields, rarity tiers, immunity masks, capabilities, and classes.",
         subentries=(
             _sub("Unit Types", "value-tables-and-enums", "unit-types"),
             _sub("Item Actions", "value-tables-and-enums", "item-actions"),
@@ -253,16 +255,16 @@ SIDEBAR_TREE: tuple[SidebarCategory, ...] = (
     ),
     SidebarCategory(
         id="showcase-mods",
-        title="Showcase Mods & Examples",
+        title="Showcase Mods & SDKs",
         page_slugs=("showcase-mods",),
         primary_href="./showcase-mods.html",
         primary_md="showcase-mods.md",
-        summary="End-to-end walkthroughs of ragdoll-physics (inspired by 4Spartah's D2R Ragdoll Physics Mod), maphack, and TS/AssemblyScript/Rust examples.",
+        summary="Walkthroughs of ragdoll-physics (Idea by 4Spartah), maphack (Dr0), and the Rust & TypeScript/AssemblyScript binary SDK examples.",
         subentries=(
             _sub("ragdoll-physics", "showcase-mods", "ragdoll-physics"),
             _sub("maphack (Tier 2 Wasm)", "showcase-mods", "maphack"),
-            _sub("TS / AssemblyScript Example", "showcase-mods", "typescript-and-assemblyscript-example"),
-            _sub("Rust wasm32 Example", "showcase-mods", "rust-wasm32-example"),
+            _sub("Rust Wasm SDK (d2r-mod-sdk)", "showcase-mods", "rust-wasm-sdk-d2r-mod-sdk"),
+            _sub("TS / AssemblyScript Binary SDK", "showcase-mods", "typescript-and-assemblyscript-binary-sdk"),
         ),
     ),
 )
@@ -341,7 +343,7 @@ def classify_packet_subsystem(direction: str, opcode: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Clean-Room Source Introspection
+# Source Introspection
 # ---------------------------------------------------------------------------
 
 
@@ -777,7 +779,7 @@ def load_wiki_model(proto_dir: Path) -> WikiModel:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for Markdown Formatting & JSON Envelope Synthesis
+# Helpers for Markdown Formatting & Binary ABI v1 Layout Synthesis
 # ---------------------------------------------------------------------------
 
 
@@ -795,116 +797,63 @@ def slugify_heading(text: str) -> str:
     return s
 
 
-def _sample_json_value(rust_type: str, elements: dict[str, tuple[sdk.FieldSpec, ...]]) -> Any:
+_SCALAR_BIN_SIZES: dict[str, int] = {
+    "bool": 1,
+    "u8": 1,
+    "i8": 1,
+    "u16": 2,
+    "i16": 2,
+    "u32": 4,
+    "i32": 4,
+    "u64": 8,
+    "i64": 8,
+    "f32": 4,
+    "f64": 8,
+}
+
+
+def _describe_bin_field(rust_type: str) -> str:
     if rust_type == "bool":
-        return False
+        return "u8 (0|1)"
+    if rust_type in ("u8", "i8"):
+        return rust_type
+    if rust_type in ("u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"):
+        return f"{rust_type} LE"
+    if rust_type == "Vec<u8>":
+        return "u16 LE len + bytes"
     if rust_type == "String":
-        return "example"
-    if rust_type in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"):
-        return 0
-    if rust_type == "Position":
-        return {"x": 0, "y": 0}
-    if rust_type == "UnitUpdate":
-        return {"unit_type": 1, "unit_id": 0, "position": {"x": 0, "y": 0}}
-    if rust_type == "Option<DecodedItem>":
-        return {
-            "id": 4242,
-            "action": 0,
-            "code": "cap",
-            "flags": 2064,
-            "format": 101,
-            "mode": 3,
-            "position": {"kind": "ground", "x": 5100, "y": 5200},
-            "ilvl": 85,
-            "quality": 4,
-            "quality_data": {"kind": "magic", "prefix": 123, "suffix": 456},
-            "defense": 12,
-            "durability": 9,
-            "max_durability": 12,
-            "sockets": 2,
-            "stats": [{"id": 0, "param": 0, "value": 15}],
-        }
-    if rust_type == "Option<DecodedAssignBits>":
-        return {
-            "mode": 1,
-            "unique": {
-                "champion": False,
-                "unique": True,
-                "superunique": False,
-                "minion": False,
-                "ghostly": False,
-                "umods": [5, 17],
-                "name_seed": 4660,
-            },
-            "stats": [{"stat": 67, "param": 0, "value": 25}],
-            "padding_bits": 0,
-        }
-    if rust_type == "Option<Vec<DecodedStateStat>>":
-        return [{"stat": 39, "param": 0, "value": -25}]
-    if rust_type == "Option<Vec<DecodedUnitState>>":
-        return [{"state": 12, "stats": [{"stat": 39, "param": 0, "value": 10}]}, {"state": 31}]
-    m = re.fullmatch(r"Vec<(\w+)>", rust_type)
-    if m:
-        inner = m.group(1)
-        if inner in ("u8", "u16", "u32"):
-            return []
-        if inner == "UnitUpdate":
-            return [_sample_json_value("UnitUpdate", elements)]
-        if inner in elements:
-            return [{f.name: _sample_json_value(f.rust_type, elements) for f in elements[inner]}]
-        return []
-    if rust_type in elements:
-        return {f.name: _sample_json_value(f.rust_type, elements) for f in elements[rust_type]}
-    return 0
+        return "u16 LE len + UTF-8"
+    opt_m = re.fullmatch(r"Option<(.+)>", rust_type)
+    if opt_m:
+        return f"u8 (0|1) + {opt_m.group(1)}"
+    vec_m = re.fullmatch(r"Vec<(.+)>", rust_type)
+    if vec_m:
+        return f"u16 LE count + {vec_m.group(1)}[]"
+    return rust_type
 
 
-def synthesize_envelope_json(pkt: sdk.PacketSpec, elements: dict[str, tuple[sdk.FieldSpec, ...]]) -> str:
-    body = {f.name: _sample_json_value(f.rust_type, elements) for f in pkt.fields}
-    env = pkt.envelope
-    if env.kind == "direct":
-        obj: Any = {env.outer_variant: body}
-    elif env.kind == "move_struct":
-        obj = {"Move": {env.inner_variant: body}}
-    elif env.kind == "move_unit":
-        obj = {"Move": env.inner_variant}
-    elif env.kind == "c2s_cast_point":
-        obj = {
-            "Cast": {
-                "hand": env.cast_hand,
-                "repeat": env.cast_repeat,
-                "target": {"Point": {"x": 0, "y": 0}},
-                "stand": False,
-            }
-        }
-    elif env.kind == "c2s_cast_unit":
-        obj = {
-            "Cast": {
-                "hand": env.cast_hand,
-                "repeat": env.cast_repeat,
-                "target": {"Unit": {"unit_type": 0, "unit_id": 0}},
-                "stand": env.cast_stand,
-            }
-        }
-    elif env.kind == "s2c_cast_struct":
-        obj = {"Cast": {env.inner_variant: body}}
-    elif env.kind == "s2c_cast_queued":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        merged = {fname: fval, **body}
-        obj = {"Cast": {env.inner_variant: merged}}
-    elif env.kind == "s2c_motion_updates":
-        obj = {"Motion": {"UnitUpdates": [_sample_json_value("UnitUpdate", elements)]}}
-    elif env.kind == "s2c_motion_corpse":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        obj = {"Motion": {"Corpse": {fname: fval, "assign": True, "owner": 0, "corpse": 0}}}
-    elif env.kind == "s2c_motion_struct":
-        obj = {"Motion": {env.inner_variant: body}}
-    elif env.kind == "s2c_motion_unit":
-        obj = {"Motion": env.inner_variant}
+def synthesize_binary_layout(pkt: sdk.PacketSpec) -> str:
+    dir_byte = 0 if pkt.direction == "c2s" else 1
+    dir_name = "C2S" if pkt.direction == "c2s" else "S2C"
+    header = f"[0] abi_ver: u8 = 1 | [1] dir: u8 = {dir_byte} ({dir_name}) | [2] opcode: u8 = 0x{pkt.opcode:02X}"
+    if not pkt.fields:
+        return f"{header}\nTotal size: 3 bytes (header only)"
+    lines = [header]
+    offset: int | None = 3
+    for f in pkt.fields:
+        sz = _SCALAR_BIN_SIZES.get(f.rust_type)
+        if offset is not None and sz is not None:
+            pos_str = f"[{offset}..{offset + sz}]" if sz > 1 else f"[{offset}]"
+            offset += sz
+        else:
+            pos_str = f"[{offset}+]" if offset is not None else "[var]"
+            offset = None
+        lines.append(f"  {pos_str} {f.name}: {_describe_bin_field(f.rust_type)}")
+    if offset is not None:
+        lines.append(f"Total size: {offset} bytes (fixed little-endian)")
     else:
-        obj = {env.outer_variant: body}
-    return json.dumps(obj, separators=(", ", ": "))
+        lines.append("Total size: variable-length little-endian (header + fields above)")
+    return "\n".join(lines)
 
 
 def _sdk_methods_for_packet(pkt: sdk.PacketSpec, collisions: set[str]) -> tuple[str, str, str, str]:
@@ -941,8 +890,8 @@ def render_index_md(model: WikiModel) -> str:
         "Auto-generated developer reference for the unified **`d2-mod`** modding system shared across",
         "`d2r-client`, `d2r-engine`, `d2-server`, and `d2-proto`.",
         "",
-        "> Every opcode table, host import signature, wire layout, and clean-room constant in this wiki is",
-        "> generated deterministically from live clean-room repository sources by `python tools/gen_mod_wiki.py`.",
+        "> Every opcode table, binary ABI layout, host import signature, and constant in this wiki is",
+        "> generated deterministically from the live `d2-proto` and `d2r-client` sources by `python tools/gen_mod_wiki.py`.",
         "",
         "## At a Glance",
         "",
@@ -992,14 +941,15 @@ def render_index_md(model: WikiModel) -> str:
             "",
             "```text",
             "+----------------------------------------------------------------------------+",
-            "| Layer 2: Auto-Generated Typed SDKs (`tools/gen_mod_sdk.py`)                |",
-            "|   - TypeScript / AssemblyScript: `mods/sdk/ts/`                            |",
-            "|   - Zero-dependency Rust wasm32: `mods/sdk/rust/` (`d2r-mod-sdk`)          |",
-            "|   - Typed on*/send* helpers, auto-subscribe, automatic serde envelopes     |",
+            "| Layer 2: Auto-Generated Binary SDKs (`tools/gen_mod_sdk.py`)               |",
+            "|   - Rust wasm32 (`no_std` + `alloc`): `mods/sdk/rust/` (`d2r-mod-sdk`)     |",
+            "|   - TypeScript / AssemblyScript: `mods/sdk/ts/` + `assemblyscript/`        |",
+            "|   - Typed on*/send* helpers, BinReader/BinWriter, auto-subscribe           |",
             "+----------------------------------------------------------------------------+",
-            "| Layer 1: Portable Core Wasm ABI (`d2-mod::wasm_host`)                      |",
+            "| Layer 1: Mandatory Binary Core Wasm ABI v1 (`d2-mod::wasm_host`)           |",
             f"|   - {len(sdk.EXPECTED_HOST_IMPORTS)} host imports under module \"d2r_host\"                                |",
             f"|   - {len(sdk.EXPECTED_GUEST_EXPORTS)} guest exports (memory, alloc, init, invoke, on_packet, ...)         |",
+            "|   - Zero JSON on the packet/world hot path (`MOD_BIN_ABI_VERSION = 1`)     |",
             "|   - 256-bit lock-free AtomicOpcodeMask (~1 ns unsubscribed fast path)      |",
             "+----------------------------------------------------------------------------+",
             "```",
@@ -1056,33 +1006,65 @@ def render_wasm_abi_md(model: WikiModel) -> str:
         "deregister_hook": "Removes a hook handle owned by this mod. Returns `1` if removed, `0` if not found or not owned.",
         "log": "Writes a UTF-8 log message (`level`: `0=Error, 1=Warn, 2=Info, 3=Debug`; max 8192 bytes). Level `0` (`Error`) is surfaced in the in-game Mods panel diagnostics.",
         "read_asset": "Reads unhooked base game asset bytes by virtual `data/...` path. Pass `out_cap = 0` to query required length; else copies bytes and returns length (`-1` missing/unreadable, `-2` buffer too small, `-3` invalid memory/UTF-8).",
-        "dispatch_hook": "Emits a custom inter-mod hook (`\"mod:<namespace>.<event>\"`) with UTF-8 JSON payload. Pass `out_cap = 0` to query mutated length; else writes bytes (`-1` invalid memory/UTF-8, `-2` buffer too small, `-3` memory write failed, `-4` non-custom hook ID, `-5` recursion depth > 8).",
+        "dispatch_hook": "Emits a custom inter-mod hook (`\"mod:<namespace>.<event>\"`) with a binary or structured payload. Pass `out_cap = 0` to query mutated length; else writes bytes (`-1` invalid memory/UTF-8, `-2` buffer too small, `-3` memory write failed, `-4` non-custom hook ID, `-5` recursion depth > 8).",
         "send_mod_message": f"Sends an outbound `0x{abi.mod_message_opcode:02X}` `ModMessage` frame (max `{abi.max_mod_message_payload}` bytes). `target_kind`: `0=Player(target_id)`, `1=Broadcast`, `2=Server`. Passing `channel_id = 0` routes on this mod's dynamically assigned channel. Returns `0` ok, `-1` bad memory/length, `-2` bad target/channel, `-3` no net sender, `-4` send failed.",
         "get_mod_channel_id": "Returns this mod's dynamically assigned non-zero session channel ID (`1..=65535`), or `0` if unassigned.",
         "subscribe_packet": "Dynamically sets a bit in this mod's 256-bit opcode subscription mask during `d2r_mod_init()` (`dir`: `0=C2S, 1=S2C`, `opcode`: `0..=255`). Returns `0` ok, `-1` invalid arguments.",
-        "set_packet_output": f"Stages mutated UTF-8 JSON packet bytes (max `{abi.max_mod_packet_json}` bytes) during `d2r_mod_on_packet` before returning `2` (`Modify`). Returns `0` ok, `-1` invalid memory/length.",
-        "send_packet": f"Injects a structured D2GS packet JSON (max `{abi.max_mod_packet_json}` bytes) encoded through `d2-gs`'s official bit-aligned codec to `target_kind`/`target_id`. Returns `0` ok, `-1` bad memory/length, `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed.",
-        "query_monsters_and_corpses": "Queries live authoritative monsters and corpses as a UTF-8 JSON array of `WorldUnitSnapshot`. Pass `out_cap = 0` to query length; else writes JSON (`-1` no bridge/query error, `-2` buffer too small, `-3` memory write error).",
+        "set_packet_output": f"Stages mutated canonical binary ABI v1 packet bytes (`[1, dir, opcode, ...fields]`, max `{abi.max_mod_packet_bin}` bytes) during `d2r_mod_on_packet` before returning `2` (`Modify`). Returns `0` ok, `-1` invalid memory/length.",
+        "send_packet": f"Injects a canonical binary ABI v1 D2GS packet (`[1, dir, opcode, ...fields]`, max `{abi.max_mod_packet_bin}` bytes) encoded through `d2-gs`'s official bit-aligned codec to `target_kind`/`target_id`. Returns `0` ok, `-1` bad memory/length, `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed.",
+        "query_monsters_and_corpses": f"Queries live monsters and corpses in canonical binary ABI v1 format (`[abi_ver=1][count: u16 LE]` + `count` x {abi.world_unit_record_len}-byte LE `WorldUnit` records). Pass `out_cap = 0` to query length; else writes bytes (`-1` no bridge/query error, `-2` buffer too small, `-3` memory write error).",
         "set_corpse_airborne": "Marks (`airborne != 0`) or clears (`0`) the authoritative in-transport airborne flag on a dead monster corpse. Returns `1` updated, `0` not a dead monster corpse, `-2` no world bridge, `-3` bridge error.",
         "land_corpse": "Snaps `(target_x, target_y)` to the nearest walkable tile, updates authoritative corpse coordinates, clears `airborne`, and returns packed `i64`: `>= 0` encodes `((x & 0x7FFF_FFFF) << 32) | (y & 0xFFFF_FFFF)`; `< 0` error (`-1` not a corpse, `-2` no bridge, `-3` bridge error).",
     }
 
     export_docs: dict[str, str] = {
         "memory": "Guest linear memory (bounded by `WasmLimits.max_memory_bytes`).",
-        "d2r_mod_alloc": "Allocates `len` bytes in guest linear memory for host-written UTF-8 JSON or binary payloads.",
+        "d2r_mod_alloc": "Allocates `len` bytes in guest linear memory for host-written binary payloads.",
         "d2r_mod_dealloc": "Releases host-allocated input/output buffers after each callback (`cleanup_fuel`).",
         "d2r_mod_init": "Called once when the mod is enabled (`init_fuel`). Register hooks and packet subscriptions here.",
         "d2r_mod_shutdown": "Called before disabling the mod and deregistering its hooks (`cleanup_fuel`).",
         "d2r_mod_invoke": "Receives hook callbacks registered via `register_hook` (`fuel_per_call`). Returns packed `i64` flow/buffer verdict.",
-        "d2r_mod_on_net_message": "Receives inbound `0xEC` mod-channel binary/JSON payloads routed to this mod's channel (`>= 0` ok, `< 0` error).",
-        "d2r_mod_on_packet": "Receives decoded D2GS packets (UTF-8 JSON) for subscribed opcodes. Returns `0` (`Allow`), `1` (`Block`), or `2` (`Modify`).",
+        "d2r_mod_on_net_message": "Receives inbound `0xEC` mod-channel binary payloads routed to this mod's channel (`>= 0` ok, `< 0` error).",
+        "d2r_mod_on_packet": "Receives decoded D2GS packets in mandatory canonical binary ABI v1 (`[1, dir, opcode, ...fields]`) for subscribed opcodes. Returns `0` (`Allow`), `1` (`Block`), or `2` (`Modify`).",
     }
 
     lines = [
-        "# Core Wasm ABI & Host Imports",
+        "# Core Wasm Binary ABI & Host Imports",
         "",
         "Tier 2 mods compile to portable Core WebAssembly (`wasm32-unknown-unknown`) executed inside",
         "`wasmi` with strict fuel metering and linear memory limits — no JIT or WASI runtime is required.",
+        "All packet hooks, packet injections, and world-unit queries use the **mandatory canonical",
+        "little-endian binary ABI (`MOD_BIN_ABI_VERSION = 1`)** with zero JSON overhead.",
+        "",
+        "## Mandatory Binary ABI v1 Encoding",
+        "",
+        "Every D2GS packet passed across `d2r_mod_on_packet`, `set_packet_output`, and `send_packet`",
+        "starts with a fixed 3-byte header followed immediately by that opcode's flat struct fields in",
+        "declaration order (no outer enum wrapper):",
+        "",
+        "```text",
+        "[0] abi_ver: u8  = 1            (MOD_BIN_ABI_VERSION)",
+        "[1] dir:     u8  = 0 | 1        (0 = C2S, 1 = S2C)",
+        "[2] opcode:  u8  = 0x00..0xFF   (D2GS wire opcode)",
+        "[3..] fields...                 (little-endian struct fields in declaration order)",
+        "```",
+        "",
+        "| Type | Binary Encoding (`abi_ver = 1`) |",
+        "| --- | --- |",
+        "| `bool` | 1 byte (`0` = false, `1` = true) |",
+        "| `u8` / `i8` | 1 byte |",
+        "| `u16` / `i16` | 2 bytes little-endian |",
+        "| `u32` / `i32` / `f32` | 4 bytes little-endian |",
+        "| `u64` / `i64` / `f64` | 8 bytes little-endian |",
+        "| `Option<T>` | 1-byte tag (`0` = absent, `1` = present followed by `T`) |",
+        "| `String` / `Vec<u8>` | `u16 LE` byte length + raw bytes |",
+        "| `Vec<T>` | `u16 LE` element count + `count` serialized `T` values |",
+        "| `[T; N]` / tuples | `N` elements inline (no length prefix) |",
+        "| `enum` | 1-byte `u8` discriminant + variant fields |",
+        "",
+        "Five bit-packed S2C packets (`0x9C`, `0x9D`, `0xAC`, `0xA8`, `0xAA`) append one trailing",
+        "`Option<Decoded...>` right after their struct fields (`0` when game `.txt` tables are absent,",
+        "`1` + decoded binary struct when tables are loaded). See [Host-Decoded Bitstreams](opcodes-s2c.md#host-decoded-bitstream-schemas).",
         "",
         "## Host Imports (Module `\"d2r_host\"`)",
         "",
@@ -1122,14 +1104,14 @@ def render_wasm_abi_md(model: WikiModel) -> str:
             "| --- | --- | --- |",
             "| `0` | `Allow` | Forward/process the packet unchanged (zero re-deserialization on the Wasm boundary). |",
             "| `1` | `Block` | Drop/suppress the packet completely. |",
-            "| `2` | `Modify` | Read mutated JSON staged via `set_packet_output`, validate via `d2-gs`, and re-encode wire bytes. |",
+            "| `2` | `Modify` | Read mutated binary ABI v1 bytes staged via `set_packet_output`, validate via `d2-gs`, and re-encode wire bytes. |",
             "",
             "### `d2r_mod_invoke` Packed `i64` Encoding",
             "",
             "- `0`: Payload unchanged, `HookFlow::Continue`.",
             "- `-1`: Payload unchanged, `HookFlow::Cancel` (stops remaining callbacks on this hook).",
             "- `< -1`: Guest error code (isolated to this mod; logged and displayed in Mods panel diagnostics).",
-            "- `> 0`: Mutated UTF-8 JSON buffer in guest linear memory:",
+            "- `> 0`: Mutated payload buffer in guest linear memory:",
             "  - Upper 32 bits: `out_ptr` (`u32`)",
             "  - Lower 32 bits: `(cancel_bit << 31) | (out_len & 0x7FFF_FFFF)`",
             "",
@@ -1143,9 +1125,9 @@ def render_wasm_abi_md(model: WikiModel) -> str:
             "Packet interception uses two lock-free 256-bit bitmasks (`[AtomicU64; 4]`, one for C2S and one for S2C):",
             "",
             "- Bit index for `opcode: u8`: word `opcode >> 6` (`0..=3`), bit `1u64 << (opcode & 63)`.",
-            "- **Unsubscribed bit (`0`)**: hot path skips JSON conversion and Wasm invocation completely (`~1 ns`).",
-            "- **Subscribed bit (`1`)**: host decodes the wire frame through `d2-gs`, passes UTF-8 JSON to",
-            "  `d2r_mod_on_packet`, and applies `Allow` / `Block` / `Modify`.",
+            "- **Unsubscribed bit (`0`)**: hot path skips binary decoding and Wasm invocation completely (`~1 ns`).",
+            "- **Subscribed bit (`1`)**: host decodes the wire frame through `d2-gs`, passes canonical binary",
+            "  ABI v1 bytes to `d2r_mod_on_packet`, and applies `Allow` / `Block` / `Modify`.",
             "- Subscriptions from `mod.toml` (`[hooks] c2s_opcodes` / `s2c_opcodes`) and dynamic",
             "  `d2r_host.subscribe_packet(dir, opcode)` calls during `d2r_mod_init()` are merged via bitwise OR.",
             "",
@@ -1162,9 +1144,25 @@ def render_wasm_abi_md(model: WikiModel) -> str:
             f"| `max_table_elements` | `{lim.max_table_elements:,}` | Hard cap on Wasm function table elements |",
             f"| `MAX_CUSTOM_DISPATCH_DEPTH` | `{lim.max_custom_dispatch_depth}` | Maximum nested `d2r_host.dispatch_hook` recursion depth |",
             f"| `MAX_MOD_MESSAGE_PAYLOAD` | `{abi.max_mod_message_payload:,}` (16 KiB) | Maximum `0x{abi.mod_message_opcode:02X}` payload bytes |",
-            f"| `MAX_MOD_PACKET_JSON` | `{abi.max_mod_packet_json:,}` (64 KiB) | Maximum UTF-8 JSON bytes for `set_packet_output` / `send_packet` |",
+            f"| `MAX_MOD_PACKET_BIN` | `{abi.max_mod_packet_bin:,}` (64 KiB) | Maximum canonical binary ABI v1 bytes for `set_packet_output` / `send_packet` |",
             "",
-            "## `WorldUnitSnapshot` JSON Schema (`query_monsters_and_corpses`)",
+            "## `WorldUnit` Binary Layout (`query_monsters_and_corpses`)",
+            "",
+            f"`query_monsters_and_corpses` returns a 3-byte header `[abi_ver: u8 = {abi.mod_bin_abi_version}][count: u16 LE]` followed by",
+            f"`count` fixed **{abi.world_unit_record_len}-byte little-endian records**:",
+            "",
+            "| Offset | Size | Field | Type | Notes |",
+            "| --- | --- | --- | --- | --- |",
+            "| `0..4` | 4 | `unit_id` | `u32 LE` | Live server unit GUID |",
+            "| `4..6` | 2 | `class_id` | `u16 LE` | Monster class index (`monstats.txt` record ID) |",
+            "| `6..7` | 1 | `rarity` | `u8` | `0=Normal, 1=Champion, 2=Unique, 3=SuperUnique, 4=Minion` |",
+            f"| `7..8` | 1 | `flags` | `u8` | Bit 0 (`0x0{abi.world_unit_flag_alive:X}`)=`alive`, Bit 1 (`0x0{abi.world_unit_flag_corpse:X}`)=`is_corpse`, Bit 2 (`0x0{abi.world_unit_flag_airborne:X}`)=`airborne` |",
+            "| `8..12` | 4 | `x` | `i32 LE` | Authoritative world tile/subtile X coordinate |",
+            "| `12..16` | 4 | `y` | `i32 LE` | Authoritative world tile/subtile Y coordinate |",
+            "| `16..20` | 4 | `hp` | `i32 LE` | Current hit points (`0` when dead) |",
+            "| `20..24` | 4 | `reserved` | `u32 LE` | Reserved (`0`) |",
+            "",
+            "### Decoded `WorldUnitSnapshot` Struct Fields",
             "",
             "| Field | Rust Type | TypeScript Type | Notes |",
             "| --- | --- | --- | --- |",
@@ -1223,10 +1221,12 @@ def render_wasm_abi_md(model: WikiModel) -> str:
             "}",
             "",
             "int32_t d2r_mod_on_packet(int32_t dir, uint32_t opcode, uint32_t peer_id,",
-            "                          int32_t json_ptr, int32_t json_len) {",
-            "    if (dir == 0 && opcode == 0x01) {",
-            '        const char mutated[] = "{\\"Move\\":{\\"Walk\\":{\\"x\\":1200,\\"y\\":3400}}}";',
-            "        d2r_set_packet_output((int32_t)(uintptr_t)mutated, (int32_t)(sizeof(mutated) - 1));",
+            "                          int32_t bin_ptr, int32_t bin_len) {",
+            "    // C2S 0x01 Walk binary ABI v1: [abi_ver=1][dir=0][opcode=0x01][x: u16 LE][y: u16 LE]",
+            "    if (dir == 0 && opcode == 0x01 && bin_len == 7) {",
+            "        uint8_t mutated[7] = { 1, 0, 0x01, (uint8_t)(1200 & 0xFF), (uint8_t)(1200 >> 8),",
+            "                                           (uint8_t)(3400 & 0xFF), (uint8_t)(3400 >> 8) };",
+            "        d2r_set_packet_output((int32_t)(uintptr_t)mutated, 7);",
             "        return 2; // PacketVerdict::Modify",
             "    }",
             "    return 0; // PacketVerdict::Allow",
@@ -1346,8 +1346,8 @@ def render_mod_protocol_md(model: WikiModel) -> str:
             "",
             "## Corpse Transport Walkthrough",
             "",
-            "> **Credits:** `ragdoll-physics` is a clean-room implementation inspired by **4Spartah**'s original",
-            "> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.",
+            "> **Credits:** Inspired by **4Spartah**'s original",
+            "> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods (`Author: Idea by 4Spartah`).",
             "",
             "Defined in `src/mods/ragdoll_physics.rs` (`CorpseTransportMessage`), `ragdoll-physics` syncs",
             "thrown or vortex-swirled corpses with zero per-tick traffic using three compact little-endian",
@@ -1424,9 +1424,12 @@ def render_automap_and_world_md(model: WikiModel) -> str:
         f"| `SERVICE_QUERY_MONSTERS` | `{hooks['SERVICE_QUERY_MONSTERS']}` | Mod -> Host (`dispatch_hook`) | Returns `level_id` and all live `AutomapMonster` entries with rarity tiers |",
         f"| `SERVICE_QUERY_OBJECTIVES` | `{hooks['SERVICE_QUERY_OBJECTIVES']}` | Mod -> Host (`dispatch_hook`) | Returns `exits`, `waypoints`, and `quest_goals` in plan-local HD coordinates |",
         "",
-        "### `AutomapOverlayPayload` Schema",
+        "### `AutomapOverlayPayload` Binary Schema (`abi_ver = 1`)",
         "",
         "All spatial coordinates are **plan-local HD units** (matching the automap WGSL projection).",
+        "Binary payloads begin with `[abi_ver: u8 = 1]` followed by the fields below in declaration",
+        "order (encode/decode with `d2r_mod_sdk::automap::AutomapOverlayPayload` in Rust or",
+        "`encodeAutomapOverlayBin` / `decodeAutomapOverlayBin` in TypeScript):",
         "",
         "| Field | Rust Type | TypeScript Type | Role |",
         "| --- | --- | --- | --- |",
@@ -1458,8 +1461,8 @@ def render_automap_and_world_md(model: WikiModel) -> str:
             "## Monster and Rarity Queries",
             "",
             "Live monsters are supplied in `AutomapOverlayPayload.monsters` and on-demand via",
-            "`mod:automap.query_monsters` (client-side), while server-side mods query live monsters and",
-            "corpses via [`d2r_host.query_monsters_and_corpses`](api-wasm-abi.md#worldunitsnapshot-json-schema-query_monsters_and_corpses).",
+            "`mod:automap.query_monsters` (client-side), while server-side and packet mods query live",
+            "monsters and corpses via [`d2r_host.query_monsters_and_corpses`](api-wasm-abi.md#worldunit-binary-layout-query_monsters_and_corpses).",
             "",
             "### `AutomapMonster` Fields",
             "",
@@ -1475,15 +1478,15 @@ def render_automap_and_world_md(model: WikiModel) -> str:
             "",
             "### 6-Tier `MonsterRarity` Classification",
             "",
-            "Serialized as `snake_case` strings in `AutomapMonster.rarity` (`src/ui/automap_wasm_bridge.rs`):",
+            "Encoded as a 1-byte `u8` discriminant (`0..=5`) in binary ABI v1 (`AutomapMonster.rarity`):",
             "",
-            "| Tier | Rust Variant | JSON String |",
+            "| `u8` Discriminant | Rust Variant | Label |",
             "| --- | --- | --- |",
         ]
     )
     for idx, v in enumerate(model.monster_rarities):
         snake = re.sub(r"(?<!^)(?=[A-Z])", "_", v.name).lower()
-        lines.append(f"| {idx} | `{v.name}` | `\"{snake}\"` |")
+        lines.append(f"| `{idx}` | `{v.name}` | `{snake}` |")
 
     lines.extend(
         [
@@ -1522,13 +1525,14 @@ def render_automap_and_world_md(model: WikiModel) -> str:
         [
             "## A-Star Pathfinding",
             "",
-            "Mods invoke `d2r_host.dispatch_hook(\"mod:automap.find_path\", json)` synchronously during",
-            "`automap.overlay`. The host runs 8-directional octile A* over `CollisionGrid` (blocking flags",
+            "Mods invoke `d2r_host.dispatch_hook(\"mod:automap.find_path\", payload)` synchronously during",
+            "`automap.overlay` (using `d2r_mod_sdk::automap::FindPathPayload` or `encodeFindPathBin` /",
+            "`decodeFindPathBin`). The host runs 8-directional octile A* over `CollisionGrid` (blocking flags",
             "`0x0001 | 0x0008 | 0x1000` while keeping doors `0x0800` traversable for route planning, with",
             "adaptive stride 1/2/3 and corner-cut prevention) and falls back to room-graph BFS over",
             "`AutomapGrid` when static collision is not yet resident.",
             "",
-            "### `FindPathPayload` Schema",
+            "### `FindPathPayload` Binary Schema (`abi_ver = 1`)",
             "",
             "| Field | Rust Type | TypeScript Type | Direction |",
             "| --- | --- | --- | --- |",
@@ -1570,26 +1574,25 @@ def render_automap_and_world_md(model: WikiModel) -> str:
 
     lines.extend(
         [
-            "### `MarkerShape` Values (`snake_case`)",
+            "### `MarkerShape` Discriminants (`u8`)",
             "",
-            "| Rust Variant | JSON String |",
-            "| --- | --- |",
+            "| `u8` Discriminant | Rust Variant | Label |",
+            "| --- | --- | --- |",
         ]
     )
-    for v in model.marker_shapes:
-        lines.append(f"| `{v.name}` | `\"{v.name.lower()}\"` |")
+    for idx, v in enumerate(model.marker_shapes):
+        lines.append(f"| `{idx}` | `{v.name}` | `{v.name.lower()}` |")
 
     lines.extend(
         [
             "",
             "## Walkthrough: `mods/maphack/` Tier 2 Wasm Showcase",
             "",
-            "`mods/maphack/` is a zero-dependency Core WebAssembly mod (`mods/maphack/src/lib.rs` compiled",
-            "to `mods/maphack/client.wasm`) built entirely on the generic API above:",
+            "`mods/maphack/` (**Author: Dr0**) is a zero-dependency Core WebAssembly mod",
+            "(`mods/maphack/src/lib.rs` compiled to `mods/maphack/client.wasm`) built on the generic API above:",
             "",
             "1. In `d2r_mod_init()`, calls `d2r_host.register_hook(\"automap.overlay\", 2 /* After */, 0, 1)`.",
-            "2. On every `d2r_mod_invoke(1, ...)`, parses `AutomapOverlayPayload` with a tiny zero-dependency",
-            "   JSON scanner and sets `reveal_map: true`.",
+            "2. On every `d2r_mod_invoke(1, ...)`, reads `AutomapOverlayPayload` and sets `reveal_map = true`.",
             "3. Emits rarity-colored crosses for every living monster plus labeled `star`/`diamond` badges for",
             "   Bosses and SuperUniques:",
             "",
@@ -1615,11 +1618,11 @@ def render_automap_and_world_md(model: WikiModel) -> str:
 
 
 HOST_DECODED_PACKET_NOTES: dict[int, str] = {
-    0x9C: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), `decoded` carries a full [`DecodedItem`](#decoded-decodeditem) (with `stats[]`, `set_stats`, `runeword_stats`). Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_json_with_tables`.",
-    0x9D: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), `decoded` carries a full [`DecodedItem`](#decoded-decodeditem) alongside `owner_type`/`owner_id`. Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_json_with_tables`.",
-    0xAC: "When `AssignTables` (`MonsterCatalog` / `monstats2.txt` + `itemstatcost.txt`) are loaded, `decoded` carries a [`DecodedAssignBits`](#decoded-decodedassignbits) (`mode`, `components`, `unique`, `stats[]`). Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits` automatically.",
-    0xA8: "When `itemstatcost.txt` `SendWidth` tables are loaded, `decoded_stats` carries `Vec<`[`DecodedStateStat`](#decoded-decodedstatestat)`>`. Mutating `decoded_stats` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
-    0xAA: "When `itemstatcost.txt` `SendWidth` tables are loaded, `decoded_states` carries `Vec<`[`DecodedUnitState`](#decoded-decodedunitstate)`>`. Mutating `decoded_states` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
+    0x9C: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), trailing `decoded: Option<DecodedItem>` (`0` = absent, `1` + binary [`DecodedItem`](#decoded-decodeditem)) carries full item fields and stats. Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_bin_with_tables`.",
+    0x9D: "When `.txt` tables are loaded (`ModPacketTables` / `ClientModPacketTables`), trailing `decoded: Option<DecodedItem>` carries full item fields alongside `owner_type`/`owner_id`. Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits`, `item_id`, and `action` via `encode_s2c_bytes_from_bin_with_tables`.",
+    0xAC: "When `AssignTables` (`MonsterCatalog` / `monstats2.txt` + `itemstatcost.txt`) are loaded, trailing `decoded: Option<DecodedAssignBits>` carries [`DecodedAssignBits`](#decoded-decodedassignbits) (`mode`, `components`, `unique`, `stats[]`). Mutating `decoded` and returning `PacketVerdict::Modify` re-encodes `bits` automatically.",
+    0xA8: "When `itemstatcost.txt` `SendWidth` tables are loaded, trailing `decoded_stats: Option<Vec<DecodedStateStat>>` carries [`DecodedStateStat`](#decoded-decodedstatestat) entries. Mutating `decoded_stats` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
+    0xAA: "When `itemstatcost.txt` `SendWidth` tables are loaded, trailing `decoded_states: Option<Vec<DecodedUnitState>>` carries [`DecodedUnitState`](#decoded-decodedunitstate) entries. Mutating `decoded_states` and returning `PacketVerdict::Modify` re-encodes `stats` automatically.",
 }
 
 HOST_DECODED_SEARCH_ENTRIES: tuple[tuple[str, str, str], ...] = (
@@ -1643,9 +1646,9 @@ def _render_host_decoded_schemas_md() -> list[str]:
         "",
         "Five variable-length S2C packets (`0x9C` `ItemWorld`, `0x9D` `ItemOwned`, `0xAC` `AssignNpc`, `0xA8` `SetState`, and `0xAA` `AddState`) carry bit-packed payloads whose field widths depend on the active `.txt` game tables (`itemstatcost.txt`, `itemtypes.txt`, `weapons.txt`, `armor.txt`, `misc.txt`, and `monstats2.txt`).",
         "",
-        "When the host provides `d2_gs::mod_packets::ModPacketTables` (wired in `d2r-client` via `ClientModPacketTables`), subscribed mods receive named JSON fields automatically via `decode_s2c_frame_to_json_with_tables`, and returning `PacketVerdict::Modify` re-encodes modified fields back into exact wire bitstreams via `encode_s2c_bytes_from_json_with_tables`. Unsubscribed opcodes still bypass decoding completely via the 256-bit lock-free `AtomicOpcodeMask` (~1 ns), and sessions without `.txt` tables fall back cleanly to raw wire headers.",
+        "When the host provides `d2_gs::mod_packets::ModPacketTables` (wired in `d2r-client` via `ClientModPacketTables`), subscribed mods receive a trailing binary `Option<Decoded...>` (`0` = absent, `1` + payload = present) automatically via `decode_s2c_frame_to_bin_with_tables`, and returning `PacketVerdict::Modify` re-encodes modified fields back into exact wire bitstreams via `encode_s2c_bytes_from_bin_with_tables`. Unsubscribed opcodes still bypass decoding completely via the 256-bit lock-free `AtomicOpcodeMask` (~1 ns), and sessions without `.txt` tables write `0` (`None`) cleanly.",
         "",
-        "| S2C Opcode | Packet | Added Optional JSON Field | Schema Type | Table Source |",
+        "| S2C Opcode | Packet | Trailing Binary `Option<T>` Field | Schema Type | Table Source |",
         "| --- | --- | --- | --- | --- |",
         "| [`0x9C`](#s2c-0x9c-itemworld) | `ItemWorld` | `decoded` | [`DecodedItem`](#decoded-decodeditem) | `d2_tables::SaveTables` (`itemstatcost`, `itemtypes`, `weapons`, `armor`, `misc`) |",
         "| [`0x9D`](#s2c-0x9d-itemowned) | `ItemOwned` | `decoded` | [`DecodedItem`](#decoded-decodeditem) | `d2_tables::SaveTables` (`itemstatcost`, `itemtypes`, `weapons`, `armor`, `misc`) |",
@@ -1700,22 +1703,22 @@ def _render_host_decoded_schemas_md() -> list[str]:
         ),
         (
             "DecodedItemPosition",
-            "Internally tagged (`kind`) item location enum (`ground` for modes `3`/`5`, `stored` otherwise).",
+            "Binary tagged enum (`u8` discriminant: `0 = Ground`, `1 = Stored`).",
             (
-                ("kind", "String", '"ground" | "stored"', "Discriminator tag selecting ground coordinates or stored slot."),
-                ("x, y", "u16 / u8", "number", "Ground subtile coordinates (`u16`) or container grid column/row (`u8`)."),
-                ("body_loc, page", "u8", "number", "Present when `kind == \"stored\"`: equipped `BodyLoc` and inventory `InvPage`."),
+                ("discriminant", "u8", '"ground" | "stored"', "`0` = `Ground { x: u16, y: u16 }`, `1` = `Stored { body_loc: u8, x: u8, y: u8, page: u8 }`."),
+                ("x, y", "u16 / u8", "number", "Ground subtile coordinates (`u16 LE`) or container grid column/row (`u8`)."),
+                ("body_loc, page", "u8", "number", "Present when discriminant == `1` (`Stored`): equipped `BodyLoc` and inventory `InvPage`."),
             ),
         ),
         (
             "DecodedQualityData",
-            "Internally tagged (`kind`) item quality payload (`low`, `normal`, `superior`, `magic`, `set`, `rare`, `unique`, `crafted`, `tempered`).",
+            "Binary tagged enum (`u8` discriminant `0..=8`: `0=Low, 1=Normal, 2=Superior, 3=Magic, 4=Set, 5=Rare, 6=Unique, 7=Crafted, 8=Tempered`).",
             (
-                ("kind", "String", "string union", "Quality tag matching `DecodedItem.quality` (`1..=9`)."),
-                ("index", "u8", "number", "Used by `low` and `superior`."),
-                ("prefix, suffix", "Option<u16>", "number (optional)", "Used by `magic` (11-bit affix IDs)."),
-                ("row", "Option<u16>", "number (optional)", "Used by `set` and `unique` (`setitems` / `uniqueitems` file index)."),
-                ("name1, name2, affixes", "Option<u8>, [Option<u16>; 6]", "number | (number | null)[]", "Used by `rare`, `crafted`, and `tempered` (`name1`/`name2` only)."),
+                ("discriminant", "u8", "discriminated union", "`0` Low, `1` Normal, `2` Superior, `3` Magic, `4` Set, `5` Rare, `6` Unique, `7` Crafted, `8` Tempered."),
+                ("index", "u8", "number", "Used by `0` (`Low`) and `2` (`Superior`)."),
+                ("prefix, suffix", "Option<u16>", "number (optional)", "Used by `3` (`Magic`) — 11-bit affix IDs."),
+                ("row", "Option<u16>", "number (optional)", "Used by `4` (`Set`) and `6` (`Unique`) — `setitems` / `uniqueitems` file index."),
+                ("name1, name2, affixes", "Option<u8>, [Option<u16>; 6]", "number | (number | null)[]", "Used by `5` (`Rare`), `7` (`Crafted`), and `8` (`Tempered`, `name1`/`name2` only)."),
             ),
         ),
         (
@@ -1838,23 +1841,13 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
         lines.extend(
             [
                 "",
-                "## Shared Element Structs",
-                "",
-                "Reusable nested structures referenced by S2C vector fields:",
-                "",
+        "## Shared Element Structs",
+        "",
+        "Reusable nested structures referenced by S2C vector fields (`u16 LE` count + elements inline):",
+        "",
             ]
         )
-        shared_elems: list[tuple[str, tuple[sdk.FieldSpec, ...]]] = [
-            ("Position", (sdk.FieldSpec("x", "u16"), sdk.FieldSpec("y", "u16"))),
-            (
-                "UnitUpdate",
-                (
-                    sdk.FieldSpec("unit_type", "u8"),
-                    sdk.FieldSpec("unit_id", "u32"),
-                    sdk.FieldSpec("position", "Position"),
-                ),
-            ),
-        ] + sorted(proto.elements.items())
+        shared_elems: list[tuple[str, tuple[sdk.FieldSpec, ...]]] = sorted(proto.elements.items())
         for ename, efields in shared_elems:
             lines.append(f"### Element: `{ename}`")
             lines.append("")
@@ -1930,14 +1923,14 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
             ts_type = f"{dir_upper}{pkt.pascal_name}"
             rust_type = f"{direction}::{pkt.pascal_name}"
             owner = pkt.owner or "direct"
-            envelope_json = synthesize_envelope_json(pkt, proto.elements)
+            binary_layout = synthesize_binary_layout(pkt)
 
             lines.append(f"### {dir_upper} 0x{pkt.opcode:02X}: {pkt.pascal_name}")
             lines.append("")
             meta_parts = [
                 f"- **Opcode:** `0x{pkt.opcode:02X}` (`{pkt.opcode}`) | **Snake name:** `{pkt.snake_name}` | **Status:** `{pkt.status}` | **Owner:** `{owner}`",
-                f"- **TypeScript SDK:** type `{ts_type}` | callback {ts_on} | helper {ts_send}",
                 f"- **Rust SDK (`d2r-mod-sdk`):** struct `{rust_type}` | callback {rust_on} | helper {rust_send}",
+                f"- **TypeScript SDK:** type `{ts_type}` | callback {ts_on} | helper {ts_send}",
             ]
             if pkt.note:
                 meta_parts.append(f"- **Catalogue note:** {sdk.sanitize_doc(pkt.note)}")
@@ -1958,11 +1951,11 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
                     lines.append(f"| `{f.name}` | `{f.rust_type}` | {ts_cell} |")
                 lines.append("")
             else:
-                lines.append("*No payload fields (empty packet body).*")
+                lines.append("*No payload fields (3-byte binary header only).*")
                 lines.append("")
 
-            lines.append("```json")
-            lines.append(envelope_json)
+            lines.append("```text")
+            lines.append(binary_layout)
             lines.append("```")
             lines.append("")
 
@@ -1971,10 +1964,10 @@ def render_opcodes_page_md(model: WikiModel, direction: str) -> str:
 
 def render_value_tables_md(model: WikiModel) -> str:
     lines = [
-        "# Value Tables & Clean-Room Enums",
+        "# Value Tables & Protocol Enums",
         "",
-        "All constants and enumerations on this page are extracted directly from clean-room Rust sources",
-        "and wire specifications in `d2-proto` and `d2r-client`.",
+        "All constants and enumerations on this page are extracted directly from the live `d2-proto`",
+        "and `d2r-client` Rust sources and wire specifications.",
         "",
         "## Unit Types",
         "",
@@ -2005,7 +1998,7 @@ def render_value_tables_md(model: WikiModel) -> str:
         "| --- | --- | --- |",
         "| `0` | `Allow` | Forward/process unchanged (zero re-deserialization) |",
         "| `1` | `Block` | Drop/suppress the packet completely |",
-        "| `2` | `Modify` | Replace with JSON staged via `set_packet_output` and re-encode via `d2-gs` |",
+        "| `2` | `Modify` | Replace with canonical binary ABI v1 bytes staged via `set_packet_output` and re-encode via `d2-gs` |",
         "",
         "### `ModNetTarget` (`d2-mod::net`)",
         "",
@@ -2203,14 +2196,14 @@ def render_value_tables_md(model: WikiModel) -> str:
             "",
             "### `MonsterRarity` (Automap 6-Tier) vs `UnitRarity` (Server Snapshot 5-Tier)",
             "",
-            "| Automap `MonsterRarity` (JSON) | Server `WorldUnitSnapshot.rarity` (`u8`) |",
+            "| Automap `MonsterRarity` (`u8` discriminant) | Server `WorldUnitSnapshot.rarity` (`u8`) |",
             "| --- | --- |",
-            "| `\"normal\"` (`Normal`) | `0` (`Normal`) |",
-            "| `\"minion\"` (`Minion`) | `4` (`Minion`) |",
-            "| `\"champion\"` (`Champion`) | `1` (`Champion`) |",
-            "| `\"unique\"` (`Unique`) | `2` (`Unique`) |",
-            "| `\"super_unique\"` (`SuperUnique`) | `3` (`SuperUnique`) |",
-            "| `\"boss\"` (`Boss`) | `3` (`SuperUnique` / Boss class ID) |",
+            "| `0` (`Normal`) | `0` (`Normal`) |",
+            "| `1` (`Minion`) | `4` (`Minion`) |",
+            "| `2` (`Champion`) | `1` (`Champion`) |",
+            "| `3` (`Unique`) | `2` (`Unique`) |",
+            "| `4` (`SuperUnique`) | `3` (`SuperUnique`) |",
+            "| `5` (`Boss`) | `3` (`SuperUnique` / Boss class ID) |",
             "",
             "### `SkillHand` / `CastHand` & `CastRepeat`",
             "",
@@ -2281,27 +2274,24 @@ def render_showcase_mods_md(model: WikiModel) -> str:
     rh = model.ragdoll_hooks
 
     lines = [
-        "# Showcase Mods & SDK Examples",
+        "# Showcase Mods & Binary SDK Examples",
         "",
-        "The repository ships bundled showcase mods and copy-pasteable SDK examples demonstrating all",
-        "three tiers of the modding system.",
+        "The repository ships bundled showcase mods and copy-pasteable binary Wasm SDK examples",
+        "in both **Rust (`mods/sdk/rust/`)** and **TypeScript / AssemblyScript (`mods/sdk/ts/`)**.",
         "",
         "## `ragdoll-physics`",
         "",
         "> **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original",
         "> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.",
-        "> Our bundled `ragdoll-physics` showcase is an independent, clean-room implementation inspired by",
-        "> 4Spartah's original plugin.",
         "",
-        "Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):",
+        "Adds articulated death ragdolls, directional hit-lean recoil, spell blast and vortex force",
+        "fields, and reactive world props (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):",
         "",
-        "- **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)",
-        f"- **Author:** `{rg.get('author', '4Spartah')}`",
-        "",
+        "- **Author:** `Idea by 4Spartah` — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)",
         f"- **Manifest ID:** `{rg['id']}` (`version = \"{rg['version']}\"`, `target = \"{rg.get('target', 'client')}\"`, `enabled = {str(rg.get('enabled', False)).lower()}`)",
         f"- **Environment override:** `{rh['ENV_VAR']}` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)",
-        "- **Realm & 1.14d safety:** 100% client-side visual presentation on classic realms; optionally",
-        "  upgrades to authoritative corpse transport over dynamic `0xEC` sub-opcodes (`0x01`/`0x02`/`0x03`)",
+        "- **Realm & 1.14d safety:** 100% client-side visual physics on classic realms; automatically",
+        "  upgrades to server-authoritative corpse transport over dynamic `0xEC` sub-opcodes (`0x01`/`0x02`/`0x03`)",
         "  when connected to a modded D2R server (see [Corpse Transport Walkthrough](api-mod-protocol.md#corpse-transport-walkthrough)).",
         "",
         "### Reusable Inter-Mod Physics Hooks",
@@ -2318,10 +2308,11 @@ def render_showcase_mods_md(model: WikiModel) -> str:
         "",
         "## `maphack`",
         "",
-        "Bundled Tier 2 WebAssembly automap showcase (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):",
+        "Reveals the full automap, marks monsters by rarity tier, and draws walkable A* paths to",
+        "quest objectives, exits, and waypoints (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):",
         "",
-        f"- **Manifest ID:** `{mh['id']}` (`version = \"{mh['version']}\"`, `side = \"{mh.get('side', 'client')}\"`, `client_only = {str(mh.get('client_only', True)).lower()}`, `enabled = {str(mh.get('enabled', False)).lower()}`)",
         f"- **Author:** `{mh.get('author', 'Dr0')}`",
+        f"- **Manifest ID:** `{mh['id']}` (`version = \"{mh['version']}\"`, `side = \"{mh.get('side', 'client')}\"`, `client_only = {str(mh.get('client_only', True)).lower()}`, `enabled = {str(mh.get('enabled', False)).lower()}`)",
         f"- **Wasm binary:** `{mh['wasm_module']}` (zero external crate dependencies)",
         "",
         "### Features Implemented Inside WebAssembly",
@@ -2338,37 +2329,85 @@ def render_showcase_mods_md(model: WikiModel) -> str:
         "    -C opt-level=s -C panic=abort mods/maphack/src/lib.rs -o mods/maphack/client.wasm",
         "```",
         "",
-        "See [Automap & World API](api-automap-and-world.md) for full payload schemas and color tables.",
+        "See [Automap & World API](api-automap-and-world.md) for full binary schemas and color tables.",
         "",
-        "## TypeScript and AssemblyScript Example",
+        "## Rust Wasm SDK (`d2r-mod-sdk`)",
         "",
-        "Lives under `mods/sdk/examples/ts-combat-toolkit/` (`mod.ts`, `assemblyscript_mod.ts`, `mod.toml`):",
+        "The standalone **`no_std` + `alloc`** Rust crate at `mods/sdk/rust/` (`d2r-mod-sdk`, MIT-licensed,",
+        "zero external dependencies) compiles directly to `wasm32-unknown-unknown` and gives you:",
         "",
-        f"- **Manifest ID:** `{ts_ex['id']}` (`version = \"{ts_ex['version']}\"`, `wasm_module = \"{ts_ex['wasm_module']}\"`, `required = {str(ts_ex.get('required', False)).lower()}`)",
-        "- **Demonstrates:**",
-        "  - `mod.onWalk` (`C2S 0x01`) with `PacketVerdict.modify(...)` snapping coordinates to even subtiles",
-        "  - `mod.onUnitHit` (`S2C 0x0C`) querying `queryMonstersAndCorpses()` and broadcasting on `0xEC`",
-        "  - `mod.onChat` (`C2S 0x15`) intercepting `/corpses`, `/toss`, `/hello` with `PacketVerdict.block()`",
-        "  - `setCorpseAirborne` + `landCorpse` + custom `0xEC` sub-opcodes (`0x01`, `0x02`)",
+        "- `BinReader` / `BinWriter` (`MOD_BIN_ABI_VERSION = 1` little-endian cursor matching `d2-proto` byte-for-byte).",
+        "- Typed Rust structs with `read_from` / `write_to` / `to_bin` / `from_bin` for all 103 C2S + 146 S2C packets,",
+        "  including `DecodedItem`, `DecodedAssignBits`, `DecodedStateStat`, `DecodedUnitState`, `WorldUnit`, and `automap::*`.",
+        "- Namespaced `d2r_host::*` wrappers, `ModApp` / `PacketRouter` per-opcode callbacks (`on_walk`, `on_s2c_item_world`,",
+        "  `on_unit_hit`, `on_chat`, ...), and the `export_wasm_mod!(init)` macro.",
+        "",
+        "```rust",
+        "use d2r_mod_sdk::{ModApp, PacketVerdict, export_wasm_mod, log_info, query_monsters_and_corpses};",
+        "",
+        "fn init(app: &mut ModApp) {",
+        "    app.on_walk(|_ctx, mut walk| {",
+        "        walk.x &= !1;",
+        "        walk.y &= !1;",
+        "        PacketVerdict::Modify(walk)",
+        "    });",
+        "    app.on_s2c_item_world(|_ctx, pkt| {",
+        "        if let Some(item) = pkt.decoded {",
+        '            log_info(&format!("Ground item id={} code={:?} stats={}", item.id, item.code, item.stats.len()));',
+        "        }",
+        "        PacketVerdict::Allow",
+        "    });",
+        "    let _ = query_monsters_and_corpses();",
+        "}",
+        "",
+        "export_wasm_mod!(init);",
+        "```",
+        "",
+        f"Complete runnable example: `mods/sdk/examples/rust-combat-toolkit/` (`id = \"{rs_ex['id']}\"`, `version = \"{rs_ex['version']}\"`):",
+        "",
+        "```bash",
+        "cargo build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \\",
+        "    --target wasm32-unknown-unknown --release",
+        "```",
+        "",
+        "## TypeScript and AssemblyScript Binary SDK",
+        "",
+        "Lives under `mods/sdk/ts/` (`abi.ts`, `packets.ts`, `sdk.ts`, `assemblyscript/d2r_host.ts`) with a",
+        f"runnable example at `mods/sdk/examples/ts-combat-toolkit/` (`id = \"{ts_ex['id']}\"`, `version = \"{ts_ex['version']}\"`):",
+        "",
+        "- Zero JSON on packet or world queries: uses `BinReader` / `BinWriter` (`DataView` + `Uint8Array`),",
+        "  `encodeC2SPacketBin` / `decodeC2SPacketBin`, `encodeS2CPacketBin` / `decodeS2CPacketBin`,",
+        "  `decodeWorldUnits` (24-byte LE records), and `encodeAutomapOverlayBin` / `decodeAutomapOverlayBin`.",
+        "- AssemblyScript bindings in `mods/sdk/ts/assemblyscript/d2r_host.ts` compile directly to Core `wasm32`:",
+        "",
+        "```typescript",
+        "import { BinReader, BinWriter, C2S, MOD_BIN_ABI_VERSION, PACKET_DIR_C2S, VERDICT_ALLOW, VERDICT_MODIFY, readBytes, setPacketOutputBin, subscribePacket } from \"../../ts/assemblyscript/d2r_host\";",
+        "",
+        "export function d2r_mod_init(): void {",
+        "  subscribePacket(PACKET_DIR_C2S, C2S.Walk);",
+        "}",
+        "",
+        "export function d2r_mod_on_packet(dir: i32, opcode: u32, _peerId: u32, binPtr: i32, binLen: i32): i32 {",
+        "  const r = new BinReader(readBytes(binPtr, binLen));",
+        "  if (r.readU8() != MOD_BIN_ABI_VERSION) return VERDICT_ALLOW;",
+        "  r.readU8(); r.readU8();",
+        "  if (dir == PACKET_DIR_C2S && opcode == C2S.Walk && r.remaining >= 4) {",
+        "    const x = r.readU16() & <u16>0xfffe;",
+        "    const y = r.readU16() & <u16>0xfffe;",
+        "    const w = new BinWriter(7);",
+        "    w.writePacketHeader(<u8>PACKET_DIR_C2S, <u8>C2S.Walk);",
+        "    w.writeU16(x); w.writeU16(y);",
+        "    setPacketOutputBin(w.toBytes());",
+        "    return VERDICT_MODIFY;",
+        "  }",
+        "  return VERDICT_ALLOW;",
+        "}",
+        "```",
         "",
         "```bash",
         "asc mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \\",
         "    -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \\",
         "    --optimize --runtime minimal --exportRuntime",
-        "```",
-        "",
-        "## Rust `wasm32` Example",
-        "",
-        "Lives under `mods/sdk/examples/rust-combat-toolkit/` (`Cargo.toml`, `mod.toml`, `src/lib.rs`):",
-        "",
-        f"- **Manifest ID:** `{rs_ex['id']}` (`version = \"{rs_ex['version']}\"`, `wasm_module = \"{rs_ex['wasm_module']}\"`, `required = {str(rs_ex.get('required', False)).lower()}`)",
-        "- **Demonstrates:** Zero-dependency `d2r-mod-sdk` + `export_wasm_mod!(init)` with typed `on_walk`,",
-        "  `on_unit_hit`, `on_chat`, `send_server_chat_text`, `query_monsters_and_corpses`,",
-        "  `set_corpse_airborne`, `land_corpse`, and `send_mod_message`.",
-        "",
-        "```bash",
-        "cargo build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \\",
-        "    --target wasm32-unknown-unknown --release",
         "```",
         "",
     ]
@@ -3518,7 +3557,7 @@ def render_html_page(page: PageMeta, body_html: str) -> str:
             body_html,
             "      </article>",
             '      <footer class="footer">',
-            "        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>",
+            "        <span>Generated deterministically from live protocol &amp; client sources via <code>tools/gen_mod_wiki.py</code></span>",
             f'        <a href="{raw_md_rel}" data-github-md="{github_md_path}">View raw Markdown (.md)</a>',
             "      </footer>",
             "    </main>",
@@ -3830,6 +3869,23 @@ class ModWikiTests(unittest.TestCase):
         self.assertNotIn("http://", css)
         self.assertNotIn("https://", css)
         self.assertNotIn("@import", css)
+
+    def test_zero_clean_room_wording_and_preserved_credits_and_binary_abi(self) -> None:
+        for path, content in self.outputs.items():
+            low = content.lower()
+            self.assertNotIn("clean-room", low, f"Forbidden 'clean-room' wording in {path}")
+            self.assertNotIn("clean room", low, f"Forbidden 'clean room' wording in {path}")
+        showcase_md = self.outputs[WIKI_DIR / "showcase-mods.md"]
+        self.assertIn("Idea by 4Spartah", showcase_md)
+        self.assertIn("https://www.nexusmods.com/diablo2resurrected/mods/1402", showcase_md)
+        self.assertIn("Dr0", showcase_md)
+        self.assertIn("d2r-mod-sdk", showcase_md)
+        self.assertIn("BinReader", showcase_md)
+        abi_md = self.outputs[WIKI_DIR / "api-wasm-abi.md"]
+        self.assertIn("MOD_BIN_ABI_VERSION", abi_md)
+        self.assertIn("MAX_MOD_PACKET_BIN", abi_md)
+        self.assertNotIn("MAX_MOD_PACKET_JSON", abi_md)
+        self.assertIn("24-byte little-endian records", abi_md)
 
 
 def main(argv: list[str] | None = None) -> int:

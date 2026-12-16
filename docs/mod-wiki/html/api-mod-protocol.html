@@ -30,9 +30,11 @@
       <details class="nav-cat active-cat" open>
       <summary>Wasm ABI &amp; Mod Protocol</summary>
       <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#mandatory-binary-abi-v1-encoding">Binary ABI v1 Layout</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#worldunit-binary-layout-query_monsters_and_corpses">24-Byte WorldUnit Records</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
       <li><a class="nav-sublink active-page" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
       <li><a class="nav-sublink active-page" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
@@ -90,12 +92,12 @@
       </ul>
       </details>
       <details class="nav-cat">
-      <summary>Showcase Mods &amp; Examples</summary>
+      <summary>Showcase Mods &amp; SDKs</summary>
       <ul class="nav-sublist">
       <li><a class="nav-sublink" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
       <li><a class="nav-sublink" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
-      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
-      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm-sdk-d2r-mod-sdk">Rust Wasm SDK (d2r-mod-sdk)</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-binary-sdk">TS / AssemblyScript Binary SDK</a></li>
       </ul>
       </details>
       </nav>
@@ -162,7 +164,7 @@
 <h2 id="dynamic-u16-modmessage-0xec-channels">Dynamic <code>u16</code> <code>ModMessage</code> (<code>0xEC</code>) Channels<a class="heading-anchor" href="#dynamic-u16-modmessage-0xec-channels" aria-label="Link to section">#</a></h2>
 <ul><li>During startup, <code>ModChannelMap</code> assigns each active server mod a deterministic non-zero <code>u16</code> channel ID (<code>1..=65535</code>).</li><li>In Wasm or native Rust mods, passing <strong><code>channel_id = 0</code></strong> to <code>send_mod_message</code> automatically addresses your own mod&#x27;s dynamically assigned session channel (or query it via <code>get_mod_channel_id()</code>).</li><li>To carry multiple message kinds on one channel, prefix payloads with a 1-byte or 2-byte mod-local sub-opcode.</li></ul>
 <h2 id="corpse-transport-walkthrough">Corpse Transport Walkthrough<a class="heading-anchor" href="#corpse-transport-walkthrough" aria-label="Link to section">#</a></h2>
-<blockquote><p><strong>Credits:</strong> <code>ragdoll-physics</code> is a clean-room implementation inspired by <strong>4Spartah</strong>&#x27;s original <a href="https://www.nexusmods.com/diablo2resurrected/mods/1402">D2R Ragdoll Physics Mod</a> on Nexus Mods.</p></blockquote>
+<blockquote><p><strong>Credits:</strong> Inspired by <strong>4Spartah</strong>&#x27;s original <a href="https://www.nexusmods.com/diablo2resurrected/mods/1402">D2R Ragdoll Physics Mod</a> on Nexus Mods (<code>Author: Idea by 4Spartah</code>).</p></blockquote>
 <p>Defined in <code>src/mods/ragdoll_physics.rs</code> (<code>CorpseTransportMessage</code>), <code>ragdoll-physics</code> syncs thrown or vortex-swirled corpses with zero per-tick traffic using three compact little-endian sub-opcodes over its dynamic <code>0xEC</code> channel:</p>
 <div class="table-wrap"><table><thead><tr><th>Sub-Opcode</th><th>Constant</th><th>Direction</th><th>Size</th><th>Wire Layout</th></tr></thead><tbody><tr><td><code>0x01</code></td><td><code>SUBOP_CORPSE_AIRBORNE</code></td><td>S2C</td><td>8 bytes</td><td><code>[0x01][unit_id: u32 LE][impulse_kind: u8][flight_ticks: u16 LE]</code></td></tr><tr><td><code>0x02</code></td><td><code>SUBOP_CORPSE_LANDED</code></td><td>S2C</td><td>13 bytes</td><td><code>[0x02][unit_id: u32 LE][x: i32 LE][y: i32 LE]</code></td></tr><tr><td><code>0x03</code></td><td><code>SUBOP_REQUEST_CORPSE_TRANSPORT</code></td><td>C2S</td><td>15 bytes</td><td><code>[0x03][unit_id: u32 LE][target_x: i32 LE][target_y: i32 LE][flight_ticks: u16 LE]</code></td></tr></tbody></table></div>
 <h3 id="corpseimpulsekind-values-0x01-byte-5"><code>CorpseImpulseKind</code> Values (<code>0x01</code> Byte 5)<a class="heading-anchor" href="#corpseimpulsekind-values-0x01-byte-5" aria-label="Link to section">#</a></h3>
@@ -171,7 +173,7 @@
 <ol><li><strong>Launch (<code>0x01</code> <code>CorpseAirborne</code>)</strong>: Server marks the corpse airborne via <code>set_corpse_airborne</code> and broadcasts <code>[0x01][unit_id][impulse_kind][flight_ticks]</code> on the <code>ragdoll-physics</code> channel. Clients suppress corpse hover/picking while <code>is_corpse_airborne(unit_id)</code> is <code>true</code>.</li><li><strong>Touch-Down (<code>0x02</code> <code>CorpseLanded</code>)</strong>: Server resolves the nearest valid walkable tile via <code>land_corpse</code>, updates authoritative coordinates, and broadcasts <code>[0x02][unit_id][x][y]</code> once. Clients smoothly converge the ragdoll skeleton onto <code>(x, y)</code> and re-enable corpse targeting.</li><li><strong>Client Request (<code>0x03</code> <code>RequestCorpseTransport</code>)</strong>: Client sends a validated transport request envelope <code>[0x03][unit_id][target_x][target_y][flight_ticks]</code> for server-authoritative resolution.</li></ol>
       </article>
       <footer class="footer">
-        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <span>Generated deterministically from live protocol &amp; client sources via <code>tools/gen_mod_wiki.py</code></span>
         <a href="../api-mod-protocol.md" data-github-md="docs/mod-wiki/api-mod-protocol.md">View raw Markdown (.md)</a>
       </footer>
     </main>

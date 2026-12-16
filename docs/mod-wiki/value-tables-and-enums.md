@@ -1,7 +1,7 @@
-# Value Tables & Clean-Room Enums
+# Value Tables & Protocol Enums
 
-All constants and enumerations on this page are extracted directly from clean-room Rust sources
-and wire specifications in `d2-proto` and `d2r-client`.
+All constants and enumerations on this page are extracted directly from the live `d2-proto`
+and `d2r-client` Rust sources and wire specifications.
 
 ## Unit Types
 
@@ -32,7 +32,7 @@ Referenced across `d2-gs` packet fields (`unit_type`) and `d2-items` (`NO_OWNER_
 | --- | --- | --- |
 | `0` | `Allow` | Forward/process unchanged (zero re-deserialization) |
 | `1` | `Block` | Drop/suppress the packet completely |
-| `2` | `Modify` | Replace with JSON staged via `set_packet_output` and re-encode via `d2-gs` |
+| `2` | `Modify` | Replace with canonical binary ABI v1 bytes staged via `set_packet_output` and re-encode via `d2-gs` |
 
 ### `ModNetTarget` (`d2-mod::net`)
 
@@ -271,14 +271,14 @@ Wire field `0` means no page; values `1..=6` map to:
 
 ### `MonsterRarity` (Automap 6-Tier) vs `UnitRarity` (Server Snapshot 5-Tier)
 
-| Automap `MonsterRarity` (JSON) | Server `WorldUnitSnapshot.rarity` (`u8`) |
+| Automap `MonsterRarity` (`u8` discriminant) | Server `WorldUnitSnapshot.rarity` (`u8`) |
 | --- | --- |
-| `"normal"` (`Normal`) | `0` (`Normal`) |
-| `"minion"` (`Minion`) | `4` (`Minion`) |
-| `"champion"` (`Champion`) | `1` (`Champion`) |
-| `"unique"` (`Unique`) | `2` (`Unique`) |
-| `"super_unique"` (`SuperUnique`) | `3` (`SuperUnique`) |
-| `"boss"` (`Boss`) | `3` (`SuperUnique` / Boss class ID) |
+| `0` (`Normal`) | `0` (`Normal`) |
+| `1` (`Minion`) | `4` (`Minion`) |
+| `2` (`Champion`) | `1` (`Champion`) |
+| `3` (`Unique`) | `2` (`Unique`) |
+| `4` (`SuperUnique`) | `3` (`SuperUnique`) |
+| `5` (`Boss`) | `3` (`SuperUnique` / Boss class ID) |
 
 ### `SkillHand` / `CastHand` & `CastRepeat`
 

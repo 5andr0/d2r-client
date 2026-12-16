@@ -172,8 +172,8 @@ ignored, and pre-release tags sort below the release version).
 
 ## Corpse Transport Walkthrough
 
-> **Credits:** `ragdoll-physics` is a clean-room implementation inspired by **4Spartah**'s original
-> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.
+> **Credits:** Inspired by **4Spartah**'s original
+> [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods (`Author: Idea by 4Spartah`).
 
 Defined in `src/mods/ragdoll_physics.rs` (`CorpseTransportMessage`), `ragdoll-physics` syncs
 thrown or vortex-swirled corpses with zero per-tick traffic using three compact little-endian

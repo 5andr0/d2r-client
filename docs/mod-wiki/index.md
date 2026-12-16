@@ -3,8 +3,8 @@
 Auto-generated developer reference for the unified **`d2-mod`** modding system shared across
 `d2r-client`, `d2r-engine`, `d2-server`, and `d2-proto`.
 
-> Every opcode table, host import signature, wire layout, and clean-room constant in this wiki is
-> generated deterministically from live clean-room repository sources by `python tools/gen_mod_wiki.py`.
+> Every opcode table, binary ABI layout, host import signature, and constant in this wiki is
+> generated deterministically from the live `d2-proto` and `d2r-client` sources by `python tools/gen_mod_wiki.py`.
 
 ## At a Glance
 
@@ -35,9 +35,11 @@ Unified 3-tier mod architecture, 2-layer Wasm SDK model, and package quickstart.
 
 Low-level Core Wasm imports/exports, 256-bit masks, 0xE9-0xEB negotiation, and 0xEC channels.
 
+- [Binary ABI v1 Layout](api-wasm-abi.md#mandatory-binary-abi-v1-encoding)
 - [Host Imports (13)](api-wasm-abi.md#host-imports-module-d2r_host)
 - [Guest Exports (8)](api-wasm-abi.md#guest-exports)
 - [Verdicts & 256-Bit Masks](api-wasm-abi.md#verdicts-and-256-bit-opcode-masks)
+- [24-Byte WorldUnit Records](api-wasm-abi.md#worldunit-binary-layout-query_monsters_and_corpses)
 - [Execution Limits](api-wasm-abi.md#execution-limits-and-sandboxing)
 - [0xE9-0xEB Handshake](api-mod-protocol.md#handshake-sequence)
 - [0xEC Channels](api-mod-protocol.md#dynamic-u16-modmessage-0xec-channels)
@@ -55,7 +57,7 @@ Full automap reveal, live monster rarity queries, DRLG objectives, A* pathing, a
 
 ### [C2S Opcodes & Callbacks](opcodes-c2s.md)
 
-All 96 typed (103 total) Client-to-Server packets with TS/Rust SDK callbacks and wire JSON.
+All 96 typed (103 total) Client-to-Server packets with binary ABI v1 layouts and Rust/TS SDK callbacks.
 
 - [Movement](opcodes-c2s.md#subsystem-movement)
 - [Skills & Combat](opcodes-c2s.md#subsystem-skills-and-combat)
@@ -67,7 +69,7 @@ All 96 typed (103 total) Client-to-Server packets with TS/Rust SDK callbacks and
 
 ### [S2C Opcodes & Callbacks](opcodes-s2c.md)
 
-All 130 typed (146 total) Server-to-Client packets with TS/Rust SDK callbacks and wire JSON.
+All 130 typed (146 total) Server-to-Client packets with binary ABI v1 layouts and Rust/TS SDK callbacks.
 
 - [World & Rooms](opcodes-s2c.md#subsystem-world-and-rooms)
 - [Monsters & Units](opcodes-s2c.md#subsystem-monsters-and-units)
@@ -80,7 +82,7 @@ All 130 typed (146 total) Server-to-Client packets with TS/Rust SDK callbacks an
 
 ### [Value Tables & Enums](value-tables-and-enums.md)
 
-Clean-room enums, item bitfields, rarity tiers, immunity masks, capabilities, and classes.
+Protocol enums, item bitfields, rarity tiers, immunity masks, capabilities, and classes.
 
 - [Unit Types](value-tables-and-enums.md#unit-types)
 - [Item Actions](value-tables-and-enums.md#item-actions)
@@ -93,14 +95,14 @@ Clean-room enums, item bitfields, rarity tiers, immunity masks, capabilities, an
 - [Classes, Difficulties & Editions](value-tables-and-enums.md#classes-difficulties-and-editions)
 - [Mod Protocol Codes](value-tables-and-enums.md#mod-protocol-codes)
 
-### [Showcase Mods & Examples](showcase-mods.md)
+### [Showcase Mods & SDKs](showcase-mods.md)
 
-End-to-end walkthroughs of ragdoll-physics (inspired by 4Spartah's D2R Ragdoll Physics Mod), maphack, and TS/AssemblyScript/Rust examples.
+Walkthroughs of ragdoll-physics (Idea by 4Spartah), maphack (Dr0), and the Rust & TypeScript/AssemblyScript binary SDK examples.
 
 - [ragdoll-physics](showcase-mods.md#ragdoll-physics)
 - [maphack (Tier 2 Wasm)](showcase-mods.md#maphack)
-- [TS / AssemblyScript Example](showcase-mods.md#typescript-and-assemblyscript-example)
-- [Rust wasm32 Example](showcase-mods.md#rust-wasm32-example)
+- [Rust Wasm SDK (d2r-mod-sdk)](showcase-mods.md#rust-wasm-sdk-d2r-mod-sdk)
+- [TS / AssemblyScript Binary SDK](showcase-mods.md#typescript-and-assemblyscript-binary-sdk)
 
 ## Architecture: 3-Tier Mod System
 
@@ -122,14 +124,15 @@ runtime overhead.
 
 ```text
 +----------------------------------------------------------------------------+
-| Layer 2: Auto-Generated Typed SDKs (`tools/gen_mod_sdk.py`)                |
-|   - TypeScript / AssemblyScript: `mods/sdk/ts/`                            |
-|   - Zero-dependency Rust wasm32: `mods/sdk/rust/` (`d2r-mod-sdk`)          |
-|   - Typed on*/send* helpers, auto-subscribe, automatic serde envelopes     |
+| Layer 2: Auto-Generated Binary SDKs (`tools/gen_mod_sdk.py`)               |
+|   - Rust wasm32 (`no_std` + `alloc`): `mods/sdk/rust/` (`d2r-mod-sdk`)     |
+|   - TypeScript / AssemblyScript: `mods/sdk/ts/` + `assemblyscript/`        |
+|   - Typed on*/send* helpers, BinReader/BinWriter, auto-subscribe           |
 +----------------------------------------------------------------------------+
-| Layer 1: Portable Core Wasm ABI (`d2-mod::wasm_host`)                      |
+| Layer 1: Mandatory Binary Core Wasm ABI v1 (`d2-mod::wasm_host`)           |
 |   - 13 host imports under module "d2r_host"                                |
 |   - 8 guest exports (memory, alloc, init, invoke, on_packet, ...)         |
+|   - Zero JSON on the packet/world hot path (`MOD_BIN_ABI_VERSION = 1`)     |
 |   - 256-bit lock-free AtomicOpcodeMask (~1 ns unsubscribed fast path)      |
 +----------------------------------------------------------------------------+
 ```

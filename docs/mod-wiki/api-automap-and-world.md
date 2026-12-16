@@ -18,17 +18,20 @@ and emit custom vector overlay geometry across Full Screen, Mini Map Left, and M
 | `SERVICE_QUERY_MONSTERS` | `mod:automap.query_monsters` | Mod -> Host (`dispatch_hook`) | Returns `level_id` and all live `AutomapMonster` entries with rarity tiers |
 | `SERVICE_QUERY_OBJECTIVES` | `mod:automap.query_objectives` | Mod -> Host (`dispatch_hook`) | Returns `exits`, `waypoints`, and `quest_goals` in plan-local HD coordinates |
 
-### `AutomapOverlayPayload` Schema
+### `AutomapOverlayPayload` Binary Schema (`abi_ver = 1`)
 
 All spatial coordinates are **plan-local HD units** (matching the automap WGSL projection).
+Binary payloads begin with `[abi_ver: u8 = 1]` followed by the fields below in declaration
+order (encode/decode with `d2r_mod_sdk::automap::AutomapOverlayPayload` in Rust or
+`encodeAutomapOverlayBin` / `decodeAutomapOverlayBin` in TypeScript):
 
 | Field | Rust Type | TypeScript Type | Role |
 | --- | --- | --- | --- |
 | `level_id` | `u32` | `number` | Input: active level ID (`1..=136`) |
 | `level_name` | `String` | `string` | Input: human-readable area name |
 | `act` | `u8` | `number` | Input: active act index |
-| `hero_x` | `f32` | `f32` | Input: local hero X in plan-local HD units |
-| `hero_y` | `f32` | `f32` | Input: local hero Y in plan-local HD units |
+| `hero_x` | `f32` | `number` | Input: local hero X in plan-local HD units |
+| `hero_y` | `f32` | `number` | Input: local hero Y in plan-local HD units |
 | `monsters` | `Vec<AutomapMonster>` | `AutomapMonster[]` | Input: live hostile monsters (`AutomapMonster[]`) |
 | `exits` | `Vec<AutomapExit>` | `AutomapExit[]` | Input: level warps and outdoor transitions (`AutomapExit[]`) |
 | `waypoints` | `Vec<AutomapWaypoint>` | `AutomapWaypoint[]` | Input: discovered waypoints (`AutomapWaypoint[]`) |
@@ -42,8 +45,8 @@ All spatial coordinates are **plan-local HD units** (matching the automap WGSL p
 ## Monster and Rarity Queries
 
 Live monsters are supplied in `AutomapOverlayPayload.monsters` and on-demand via
-`mod:automap.query_monsters` (client-side), while server-side mods query live monsters and
-corpses via [`d2r_host.query_monsters_and_corpses`](api-wasm-abi.md#worldunitsnapshot-json-schema-query_monsters_and_corpses).
+`mod:automap.query_monsters` (client-side), while server-side and packet mods query live
+monsters and corpses via [`d2r_host.query_monsters_and_corpses`](api-wasm-abi.md#worldunit-binary-layout-query_monsters_and_corpses).
 
 ### `AutomapMonster` Fields
 
@@ -51,24 +54,24 @@ corpses via [`d2r_host.query_monsters_and_corpses`](api-wasm-abi.md#worldunitsna
 | --- | --- | --- |
 | `id` | `u32` | `number` |
 | `class_id` | `u16` | `number` |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
 | `rarity` | `MonsterRarity` | `MonsterRarity` |
 | `alive` | `bool` | `boolean` |
 | `name` | `String` | `string` |
 
 ### 6-Tier `MonsterRarity` Classification
 
-Serialized as `snake_case` strings in `AutomapMonster.rarity` (`src/ui/automap_wasm_bridge.rs`):
+Encoded as a 1-byte `u8` discriminant (`0..=5`) in binary ABI v1 (`AutomapMonster.rarity`):
 
-| Tier | Rust Variant | JSON String |
+| `u8` Discriminant | Rust Variant | Label |
 | --- | --- | --- |
-| 0 | `Normal` | `"normal"` |
-| 1 | `Minion` | `"minion"` |
-| 2 | `Champion` | `"champion"` |
-| 3 | `Unique` | `"unique"` |
-| 4 | `SuperUnique` | `"super_unique"` |
-| 5 | `Boss` | `"boss"` |
+| `0` | `Normal` | `normal` |
+| `1` | `Minion` | `minion` |
+| `2` | `Champion` | `champion` |
+| `3` | `Unique` | `unique` |
+| `4` | `SuperUnique` | `super_unique` |
+| `5` | `Boss` | `boss` |
 
 ### Canonical Boss Class IDs (`is_boss_monster_class`)
 
@@ -104,16 +107,16 @@ on-demand via `mod:automap.query_objectives`:
 | --- | --- | --- |
 | `target_level_id` | `u32` | `number` |
 | `name` | `String` | `string` |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
 
 ### `AutomapWaypoint`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `name` | `String` | `string` |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
 
 ### `AutomapQuestGoal`
 
@@ -121,28 +124,29 @@ on-demand via `mod:automap.query_objectives`:
 | --- | --- | --- |
 | `quest` | `String` | `string` |
 | `name` | `String` | `string` |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
 
 ## A-Star Pathfinding
 
-Mods invoke `d2r_host.dispatch_hook("mod:automap.find_path", json)` synchronously during
-`automap.overlay`. The host runs 8-directional octile A* over `CollisionGrid` (blocking flags
+Mods invoke `d2r_host.dispatch_hook("mod:automap.find_path", payload)` synchronously during
+`automap.overlay` (using `d2r_mod_sdk::automap::FindPathPayload` or `encodeFindPathBin` /
+`decodeFindPathBin`). The host runs 8-directional octile A* over `CollisionGrid` (blocking flags
 `0x0001 | 0x0008 | 0x1000` while keeping doors `0x0800` traversable for route planning, with
 adaptive stride 1/2/3 and corner-cut prevention) and falls back to room-graph BFS over
 `AutomapGrid` when static collision is not yet resident.
 
-### `FindPathPayload` Schema
+### `FindPathPayload` Binary Schema (`abi_ver = 1`)
 
 | Field | Rust Type | TypeScript Type | Direction |
 | --- | --- | --- | --- |
-| `from_x` | `f32` | `f32` | Request (start X in HD units) |
-| `from_y` | `f32` | `f32` | Request (start Y in HD units) |
-| `to_x` | `f32` | `f32` | Request (goal X in HD units) |
-| `to_y` | `f32` | `f32` | Request (goal Y in HD units) |
+| `from_x` | `f32` | `number` | Request (start X in HD units) |
+| `from_y` | `f32` | `number` | Request (start Y in HD units) |
+| `to_x` | `f32` | `number` | Request (goal X in HD units) |
+| `to_y` | `f32` | `number` | Request (goal Y in HD units) |
 | `max_nodes` | `Option<u32>` | `number` | Request (optional A* expansion budget; default `16_384`, clamped `256..=65_536`) |
 | `ok` | `bool` | `boolean` | Response (`true` when `points.len() >= 2`) |
-| `points` | `Vec<[f32; 2]>` | `[f32; 2][]` | Response (simplified walkable polyline `[[x, y], ...]` in HD units) |
+| `points` | `Vec<[f32; 2]>` | `[number, number][]` | Response (simplified walkable polyline `[[x, y], ...]` in HD units) |
 
 ## Overlay Primitives
 
@@ -154,59 +158,58 @@ projected screen-space labels.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
-| `size_px` | `f32` | `f32` |
-| `rgba` | `[u8; 4]` | `[u8; 4]` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
+| `size_px` | `f32` | `number` |
+| `rgba` | `[u8; 4]` | `[number, number, number, number]` |
 
 ### `OverlayArrow`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
-| `from_x` | `f32` | `f32` |
-| `from_y` | `f32` | `f32` |
-| `to_x` | `f32` | `f32` |
-| `to_y` | `f32` | `f32` |
-| `rgba` | `[u8; 4]` | `[u8; 4]` |
+| `from_x` | `f32` | `number` |
+| `from_y` | `f32` | `number` |
+| `to_x` | `f32` | `number` |
+| `to_y` | `f32` | `number` |
+| `rgba` | `[u8; 4]` | `[number, number, number, number]` |
 | `label` | `Option<String>` | `string` |
 
 ### `OverlayPolyline`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
-| `points` | `Vec<[f32; 2]>` | `[f32; 2][]` |
-| `rgba` | `[u8; 4]` | `[u8; 4]` |
-| `width_px` | `f32` | `f32` |
+| `points` | `Vec<[f32; 2]>` | `[number, number][]` |
+| `rgba` | `[u8; 4]` | `[number, number, number, number]` |
+| `width_px` | `f32` | `number` |
 
 ### `OverlayMarker`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
-| `world_x` | `f32` | `f32` |
-| `world_y` | `f32` | `f32` |
+| `world_x` | `f32` | `number` |
+| `world_y` | `f32` | `number` |
 | `shape` | `MarkerShape` | `MarkerShape` |
-| `rgba` | `[u8; 4]` | `[u8; 4]` |
+| `rgba` | `[u8; 4]` | `[number, number, number, number]` |
 | `label` | `Option<String>` | `string` |
 
-### `MarkerShape` Values (`snake_case`)
+### `MarkerShape` Discriminants (`u8`)
 
-| Rust Variant | JSON String |
-| --- | --- |
-| `Dot` | `"dot"` |
-| `Diamond` | `"diamond"` |
-| `Square` | `"square"` |
-| `Ring` | `"ring"` |
-| `Star` | `"star"` |
-| `Cross` | `"cross"` |
+| `u8` Discriminant | Rust Variant | Label |
+| --- | --- | --- |
+| `0` | `Dot` | `dot` |
+| `1` | `Diamond` | `diamond` |
+| `2` | `Square` | `square` |
+| `3` | `Ring` | `ring` |
+| `4` | `Star` | `star` |
+| `5` | `Cross` | `cross` |
 
 ## Walkthrough: `mods/maphack/` Tier 2 Wasm Showcase
 
-`mods/maphack/` is a zero-dependency Core WebAssembly mod (`mods/maphack/src/lib.rs` compiled
-to `mods/maphack/client.wasm`) built entirely on the generic API above:
+`mods/maphack/` (**Author: Dr0**) is a zero-dependency Core WebAssembly mod
+(`mods/maphack/src/lib.rs` compiled to `mods/maphack/client.wasm`) built on the generic API above:
 
 1. In `d2r_mod_init()`, calls `d2r_host.register_hook("automap.overlay", 2 /* After */, 0, 1)`.
-2. On every `d2r_mod_invoke(1, ...)`, parses `AutomapOverlayPayload` with a tiny zero-dependency
-   JSON scanner and sets `reveal_map: true`.
+2. On every `d2r_mod_invoke(1, ...)`, reads `AutomapOverlayPayload` and sets `reveal_map = true`.
 3. Emits rarity-colored crosses for every living monster plus labeled `star`/`diamond` badges for
    Bosses and SuperUniques:
 

@@ -1,45 +1,52 @@
-# Typed Wasm Mod SDK & Developer Guide
+# Typed Binary Wasm Mod SDK & Developer Guide
 
-This guide covers the **Auto-Generated Typed Wasm Mod SDK** for building gameplay, networking, and
-world-interaction mods in **TypeScript / AssemblyScript**, **Rust**, **C / C++**, **Go (TinyGo)**,
-**C# (Wasm)**, or any other language that compiles to Core WebAssembly (`wasm32`).
+This guide covers the **Auto-Generated Binary Wasm Mod SDK** (`MOD_BIN_ABI_VERSION = 1`) for
+building gameplay, networking, item-inspection, automap, and world-interaction mods in **Rust**
+(`no_std` + `alloc`), **TypeScript / AssemblyScript**, **C / C++**, **Go (TinyGo)**, **C# (Wasm)**,
+or any other language that compiles to Core WebAssembly (`wasm32-unknown-unknown`).
 
 For Tier 1 data patches (`mod.toml` TSV/JSON/shader overrides) and Tier 3 native Rust plugins, see
-[`docs/modding.md`](modding.md).
+[`docs/modding.md`](modding.md). For the full browsable opcode and API reference, see the offline
+[Mod Wiki](mod-wiki/index.md).
 
 ---
 
-## Architecture: The 2-Layer Wasm Mod Model
+## Architecture: The 2-Layer Mandatory Binary Wasm Model
 
-The modding runtime in `d2-proto` (`d2-mod` + `d2-gs`) uses a clean two-layer design so that:
+The modding runtime in `d2-proto` (`d2-mod` + `d2-gs`) uses a mandatory little-endian binary ABI
+(`MOD_BIN_ABI_VERSION = 1`) across all Wasm packet hooks, world-unit queries, and automap overlay
+channels:
 
-- **Unmodded gameplay and unsubscribed packets pay ~1 ns** (a single relaxed atomic bit test on a
-  256-bit opcode mask — zero allocations, zero JSON serialization, zero Wasm calls).
-- **Mod authors never fight raw bit-aligned D2GS wire bytes** — every decoded packet crosses the
-  Wasm boundary as structured JSON encoded/decoded through `d2-gs`'s official codec.
+- **Zero JSON on the packet and world hot path** — unmodded gameplay and unsubscribed packets pay
+  ~1 ns (a single relaxed atomic bit test on a 256-bit opcode mask), and subscribed packets cross
+  the Wasm boundary as compact little-endian binary buffers.
+- **Mod authors never fight raw bit-aligned D2GS wire streams** — the host decodes D2GS packets
+  (including the 5 bit-packed S2C item/NPC/state packets using installed game tables) into flat
+  little-endian structs and re-encodes modified or injected binary payloads back to wire bytes.
 - **No WASI or JIT is required** — every mod is a portable Core `wasm32` module executed inside
   `wasmi` with strict per-call fuel budgets and memory limits.
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────┐
-│ Layer 2: Auto-Generated Typed SDKs (`tools/gen_mod_sdk.py`)              │
-│   • TypeScript / AssemblyScript: `mods/sdk/ts/`                          │
-│   • Zero-dependency Rust wasm32: `mods/sdk/rust/` (`d2r-mod-sdk`)        │
-│   • Typed `onWalk` / `onUnitHit` / `onChat` / `send*` / `PacketVerdict`  │
-│   • Auto-subscribes opcodes + unwraps/rewraps `d2-gs` serde envelopes    │
-├──────────────────────────────────────────────────────────────────────────┤
-│ Layer 1: Portable Core Wasm ABI (`d2-mod::wasm_host`)                    │
-│   • 13 Host imports in module `"d2r_host"`                               │
-│   • 8 Guest exports (`memory`, `d2r_mod_alloc`, `d2r_mod_init`,          │
-│     `d2r_mod_on_packet`, `d2r_mod_on_net_message`, `d2r_mod_invoke`, …)  │
-│   • Callable directly from C, C++, TinyGo, Zig, C# Wasm, AssemblyScript  │
-└──────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Layer 2: Auto-Generated Dual Binary SDKs (`tools/gen_mod_sdk.py`)            │
+│   • Rust (`no_std` + `alloc`): `mods/sdk/rust/` (`d2r-mod-sdk`, MIT)         │
+│   • TypeScript / AssemblyScript: `mods/sdk/ts/` + `assemblyscript/d2r_host`  │
+│   • `BinReader` / `BinWriter` matching `d2-proto` `MOD_BIN_ABI_VERSION = 1`  │
+│   • Typed `onWalk` / `onS2CItemWorld` / `onUnitHit` / `send*` / `PacketRouter`│
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Layer 1: Portable Core Wasm Binary ABI (`d2-mod::wasm_host` + `binary.rs`)   │
+│   • 13 Host imports in module `"d2r_host"`                                   │
+│   • 8 Guest exports (`memory`, `d2r_mod_alloc`, `d2r_mod_init`,              │
+│     `d2r_mod_on_packet`, `d2r_mod_on_net_message`, `d2r_mod_invoke`, …)      │
+│   • Callable directly from C, C++, TinyGo, Zig, C# Wasm, AssemblyScript      │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 All generated SDK files under [`mods/sdk/`](../mods/sdk/) are produced deterministically from
-`d2-proto` (`spec/d2gs/catalogue.toml`, `d2r_mod_*.toml`, `d2gs_messages.rs`, `movement.rs`,
-`skill_casts.rs`, `wasm_host.rs`, and `net.rs`), covering all **96 typed (103 total) C2S** and
-**130 typed (146 total) S2C** D2GS packets.
+`d2-proto` (`spec/d2gs/catalogue.toml`, `d2r_mod_*.toml`, `d2gs_messages.rs`, `mod_packets/`,
+`binary.rs`, `wasm_host.rs`, and `net.rs`), covering all **103 C2S** and **146 S2C** D2GS packets,
+the 5 trailing `Option<Decoded...>` bit-packed S2C decoders, 24-byte `WorldUnit` records, and
+binary Automap/Pathing overlay payloads.
 
 ---
 
@@ -66,13 +73,65 @@ wasm_module = "mod.wasm"
 # Optional declarative opcode subscriptions (also merged with dynamic subscribe_packet calls)
 [hooks]
 c2s_opcodes = [0x01, 0x15]   # C2S Walk, C2S Chat
-s2c_opcodes = [0x0C]         # S2C UnitHit
+s2c_opcodes = [0x0C, 0x9C]   # S2C UnitHit, S2C ItemWorld
 ```
 
-Complete working examples live under:
+Complete working binary examples live under:
 
+- **Rust (`wasm32-unknown-unknown`, `no_std` + `alloc`)**: [`mods/sdk/examples/rust-combat-toolkit/`](../mods/sdk/examples/rust-combat-toolkit/)
 - **TypeScript / AssemblyScript**: [`mods/sdk/examples/ts-combat-toolkit/`](../mods/sdk/examples/ts-combat-toolkit/)
-- **Rust (`wasm32`)**: [`mods/sdk/examples/rust-combat-toolkit/`](../mods/sdk/examples/rust-combat-toolkit/)
+
+---
+
+## Canonical Binary Wire Format (`MOD_BIN_ABI_VERSION = 1`)
+
+### Packet Frame Encoding
+
+Every packet buffer passed into `d2r_mod_on_packet`, returned via `set_packet_output`, or sent via
+`send_packet` uses a 3-byte header followed by the flat packet struct fields in declaration order
+(no outer wrapper enum):
+
+```text
+Offset  Size  Type   Field
+------  ----  -----  ------------------------------------------------
+0       1     u8     abi_ver = 1 (MOD_BIN_ABI_VERSION)
+1       1     u8     dir     (0 = C2S, 1 = S2C)
+2       1     u8     opcode  (D2GS packet opcode, 0x00..=0xFF)
+3..     var   bytes  Flat struct fields in declaration order (little-endian)
+```
+
+Field encoding rules (shared across `d2-proto`, `mods/sdk/rust/`, and `mods/sdk/ts/`):
+
+| Type | Binary Representation |
+| --- | --- |
+| `bool` | `1 byte`: `0` = false, `1` = true |
+| `u8`, `i8` | `1 byte` |
+| `u16`, `i16` | `2 bytes` little-endian |
+| `u32`, `i32`, `f32` | `4 bytes` little-endian |
+| `u64`, `i64`, `f64` | `8 bytes` little-endian |
+| `Option<T>` | `1 byte` tag (`0` = `None`, `1` = `Some`) followed by `T` when `1` |
+| `String`, `Vec<u8>` | `u16 LE` byte length + raw bytes |
+| `Vec<T>` | `u16 LE` element count + `count` encoded `T` values |
+| `[T; N]` | `N` inline encoded `T` values (no length prefix) |
+| `enum` | `u8` discriminant + variant fields in declaration order |
+
+Maximum binary packet buffer size is `MAX_MOD_PACKET_BIN = 65_536` bytes (64 KiB).
+
+### Bit-Packed S2C Packets with Host-Decoded Trailing Fields
+
+Five variable-length bit-packed S2C packets carry an additional trailing `Option<Decoded...>`
+struct decoded by the host from the installed game tables (when tables are loaded):
+
+| Opcode | Packet Struct | Trailing Binary Field |
+| --- | --- | --- |
+| `0x9C` | `s2c::ItemWorld` | `decoded: Option<DecodedItem>` (item code, quality, ilvl, sockets, stats, affixes) |
+| `0x9D` | `s2c::ItemOwned` | `decoded: Option<DecodedItem>` (item code, owner, quality, ilvl, sockets, stats) |
+| `0xAC` | `s2c::AssignNpc` | `decoded: Option<DecodedAssignBits>` (NPC mods, name seed, minion/champion flags) |
+| `0xA8` | `s2c::SetState` | `decoded: Option<Vec<DecodedStateStat>>` (decoded active state stat values) |
+| `0xAA` | `s2c::AddState` | `decoded: Option<Vec<DecodedUnitState>>` (decoded unit state stat entries) |
+
+When returning `Modify` on one of these packets, you can mutate the decoded fields and re-encode
+into canonical binary — the host rebuilds the exact bit-packed D2GS frame automatically.
 
 ---
 
@@ -81,18 +140,67 @@ Complete working examples live under:
 The host maintains two lock-free 256-bit masks (`AtomicOpcodeMask`, one for C2S and one for S2C).
 When a packet arrives on the wire, the host checks `mask.contains(opcode)` first:
 
-- If **bit is 0**: the packet skips JSON conversion and Wasm completely.
-- If **bit is 1**: the host decodes the packet via `d2-gs`, passes UTF-8 JSON into
-  `d2r_mod_on_packet(dir, opcode, peer_id, json_ptr, json_len)`, and applies your verdict:
-  - `0` (**`Allow`**): forward unchanged (zero re-deserialization on the Wasm boundary).
+- If **bit is 0**: the packet skips binary encoding and Wasm completely.
+- If **bit is 1**: the host decodes the packet via `d2-gs` into canonical binary ABI v1, passes
+  `(bin_ptr, bin_len)` into `d2r_mod_on_packet(dir, opcode, peer_id, bin_ptr, bin_len)`, and applies
+  your verdict:
+  - `0` (**`Allow`**): forward unchanged (zero re-encoding on the Wasm boundary).
   - `1` (**`Block`**): drop/suppress the packet completely.
-  - `2` (**`Modify`**): read mutated JSON previously written via `d2r_host.set_packet_output`,
-    deserialize into `d2-gs`, and re-encode bit-aligned wire bytes.
+  - `2` (**`Modify`**): read mutated binary bytes previously written via `d2r_host.set_packet_output`,
+    validate the header + fields, and re-encode bit-aligned wire bytes.
 
-Calling any typed `on*` method in the SDK automatically calls `d2r_host.subscribe_packet(dir, opcode)`
-for you during `d2r_mod_init()`.
+Calling any typed `on*` method in the Rust or TypeScript SDK automatically calls
+`d2r_host.subscribe_packet(dir, opcode)` during `d2r_mod_init()`.
 
-### TypeScript (`mods/sdk/ts/sdk.ts`)
+### Rust (`mods/sdk/rust`, `d2r-mod-sdk`, `no_std` + `alloc`)
+
+```rust
+use d2r_mod_sdk::{ModApp, PacketVerdict, export_wasm_mod, log_debug, log_info};
+
+fn init(app: &mut ModApp) {
+    // C2S 0x01 Walk — auto-subscribes C2S 0x01
+    app.on_walk(|_ctx, mut walk| {
+        let (x, y) = (walk.x & !1, walk.y & !1);
+        if (x, y) != (walk.x, walk.y) {
+            walk.x = x;
+            walk.y = y;
+            PacketVerdict::Modify(walk)
+        } else {
+            PacketVerdict::Allow
+        }
+    });
+
+    // S2C 0x9C ItemWorld — inspect host-decoded item stats from binary ABI v1
+    app.on_s2c_item_world(|_ctx, item_pkt| {
+        if let Some(ref item) = item_pkt.decoded
+            && let Some(ref code) = item.code
+        {
+            log_debug(&format!(
+                "ground item id={} code={code} ilvl={:?} stats={}",
+                item.id,
+                item.ilvl,
+                item.stats.len()
+            ));
+        }
+        PacketVerdict::Allow
+    });
+
+    // S2C 0x0C UnitHit — auto-subscribes S2C 0x0C
+    app.on_unit_hit(|ctx, hit| {
+        if hit.life <= 16 {
+            log_info(&format!(
+                "Unit {} nearly dead (life={}/128, peer={})",
+                hit.unit_id, hit.life, ctx.peer_id
+            ));
+        }
+        PacketVerdict::Allow
+    });
+}
+
+export_wasm_mod!(init);
+```
+
+### TypeScript / AssemblyScript (`mods/sdk/ts/sdk.ts`)
 
 ```ts
 import { D2RMod, PacketVerdict } from "../../ts/sdk";
@@ -108,6 +216,17 @@ export function setup(mod: D2RMod): void {
     return PacketVerdict.allow();
   });
 
+  // S2C 0x9C ItemWorld: read decoded item stats directly from binary ABI v1.
+  mod.onS2CItemWorld((_ctx, itemPkt) => {
+    const decoded = itemPkt.decoded;
+    if (decoded && decoded.code) {
+      mod.logDebug(
+        `ground item id=${decoded.id} code=${decoded.code} ilvl=${decoded.ilvl ?? 0} stats=${decoded.stats.length}`,
+      );
+    }
+    return PacketVerdict.allow();
+  });
+
   // S2C 0x0C UnitHit: auto-subscribes S2C 0x0C and logs low-HP hits.
   mod.onUnitHit((ctx, hit) => {
     if (hit.life <= 16) {
@@ -115,52 +234,14 @@ export function setup(mod: D2RMod): void {
     }
     return PacketVerdict.allow();
   });
-
-  // C2S 0x05/0x08/0x0C/0x0F point casts (multi-opcode helper).
-  mod.onCastAt((_ctx, cast) => {
-    if (cast.hand === "Right" && cast.x === 0 && cast.y === 0) {
-      return PacketVerdict.block();
-    }
-    return PacketVerdict.allow();
-  });
 }
 ```
 
-### Rust (`mods/sdk/rust`, `d2r-mod-sdk`)
+### C / C++ / TinyGo / C# (Layer 1 Raw Binary ABI)
 
-```rust
-use d2r_mod_sdk::{ModApp, PacketVerdict, export_wasm_mod, log_info};
-
-fn init(app: &mut ModApp) {
-    // C2S 0x01 Walk
-    app.on_walk(|_ctx, mut walk| {
-        let (x, y) = (walk.x & !1, walk.y & !1);
-        if (x, y) != (walk.x, walk.y) {
-            walk.x = x;
-            walk.y = y;
-            PacketVerdict::Modify(walk)
-        } else {
-            PacketVerdict::Allow
-        }
-    });
-
-    // S2C 0x0C UnitHit
-    app.on_unit_hit(|ctx, hit| {
-        if hit.life <= 16 {
-            log_info(&format!("Unit {} nearly dead (life={}/128, peer={})", hit.unit_id, hit.life, ctx.peer_id));
-        }
-        PacketVerdict::Allow
-    });
-}
-
-export_wasm_mod!(init);
-```
-
-### C / C++ / TinyGo / C# (Layer 1 Raw ABI)
-
-Any language that targets `wasm32` can import `"d2r_host"` directly without the TypeScript or Rust
-wrappers. Here is the exact same `C2S 0x01 Walk` subscription in C (compiled with
-`clang --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--export-all`):
+Any language that targets `wasm32` can import `"d2r_host"` directly and write the 3-byte binary
+header + little-endian fields without any SDK wrapper. Here is `C2S 0x01 Walk` (`x: u16 LE`,
+`y: u16 LE`, 7 bytes total) in C (`clang --target=wasm32 -nostdlib -Wl,--no-entry -Wl,--export-all`):
 
 ```c
 #include <stdint.h>
@@ -171,54 +252,35 @@ extern int32_t d2r_subscribe_packet(int32_t dir, uint32_t opcode);
 __attribute__((import_module("d2r_host"), import_name("set_packet_output")))
 extern int32_t d2r_set_packet_output(int32_t ptr, int32_t len);
 
-// Exported guest hooks:
 void d2r_mod_init(void) {
     d2r_subscribe_packet(0 /* C2S */, 0x01 /* Walk */);
 }
 
 int32_t d2r_mod_on_packet(int32_t dir, uint32_t opcode, uint32_t peer_id,
-                          int32_t json_ptr, int32_t json_len) {
-    if (dir == 0 && opcode == 0x01) {
-        const char mutated[] = "{\"Move\":{\"Walk\":{\"x\":1200,\"y\":3400}}}";
-        d2r_set_packet_output((int32_t)(uintptr_t)mutated, (int32_t)(sizeof(mutated) - 1));
+                          int32_t bin_ptr, int32_t bin_len) {
+    if (dir == 0 && opcode == 0x01 && bin_len >= 7) {
+        // [abi_ver=1][dir=0 (C2S)][opcode=0x01][x=1200 (0x04B0 LE)][y=3400 (0x0D48 LE)]
+        static const uint8_t mutated[7] = { 1, 0, 0x01, 0xB0, 0x04, 0x48, 0x0D };
+        d2r_set_packet_output((int32_t)(uintptr_t)mutated, 7);
         return 2; // PacketVerdict::Modify
     }
     return 0; // PacketVerdict::Allow
 }
 ```
 
-### Exact `d2-gs` Serde JSON Envelope Shapes
-
-Layer 2 SDKs unwrap and re-wrap these envelopes automatically. If you talk directly to Layer 1 from
-C, C++, TinyGo, C#, or AssemblyScript, note the exact `serde_json` representations used by
-`d2_gs::mod_packets`:
-
-| Direction & Packet | Opcode | Exact Wire JSON Envelope (`d2_gs::mod_packets`) |
-| --- | --- | --- |
-| Direct C2S (`Chat`) | `0x15` | `{"Chat":{"chat_type":1,"language":0,"message":[72,105],"target":[],"extra":[]}}` |
-| Direct S2C (`AssignNpc`) | `0xAC` | `{"AssignNpc":{"unit_id":42,"class_id":10,"x":100,"y":200,"life":128,"bits":[...]}}` |
-| Owner C2S `Move` (`Walk`) | `0x01` | `{"Move":{"Walk":{"x":1234,"y":5678}}}` |
-| Owner C2S `Move` (`Resurrect`) | `0x41` | `{"Move":"Resurrect"}` |
-| Owner C2S `Cast` (`LeftSkillAt`) | `0x05` | `{"Cast":{"hand":"Left","repeat":"Press","target":{"Point":{"x":100,"y":200}},"stand":false}}` |
-| Owner S2C `Cast` (`UnitHit`) | `0x0C` | `{"Cast":{"UnitHit":{"unit_type":1,"unit_id":99,"message":6,"hit_class":1,"life":64}}}` |
-| Owner S2C `Cast` (`ObjectState`) | `0x0E` | `{"Cast":{"ObjectState":{"unit_type":2,"unit_id":5,"message":0,"targetable":true,"anim_mode":1}}}` |
-| Owner S2C `Cast` (`SkillOnUnit`) | `0x4C` | `{"Cast":{"OnUnit":{"queued":false,"unit_type":0,"unit_id":1,"skill":36,"level":1,"target_type":1,"target_id":99,"item_effect":0}}}` |
-| Owner S2C `Motion` (`UnitPositions`) | `0x16` | `{"Motion":{"UnitUpdates":[{"unit_type":1,"unit_id":9,"position":{"x":50,"y":60}}]}}` |
-| Owner S2C `Motion` (`CorpseAssign`) | `0x8E` | `{"Motion":{"Corpse":{"player_message":false,"assign":true,"owner":1,"corpse":77}}}` |
-| Owner S2C `Motion` (`Terminated`) | `0xB0` | `{"Motion":"Terminated"}` |
-
-> **Tip on text fields:** D2GS packet text fields (`Chat.name`, `Chat.message`, `OverheadMessage.message`,
-> etc.) are raw UTF-8/ASCII byte arrays (`number[]` in TS, `Vec<u8>` in Rust) to preserve lossless
-> 1.14d byte round-tripping. Use `decodeUtf8` / `stringToByteArray` (TS) or `decode_utf8_nul` (Rust),
-> or call `sendChatText` / `sendServerChatText`.
+> **Tip on text fields:** D2GS packet text fields (`Chat.message`, `ServerChat.message`,
+> `OverheadMessage.message`, etc.) are raw UTF-8/ASCII byte buffers (`Vec<u8>` in Rust,
+> `number[]`/`Uint8Array` in TS) to preserve lossless 1.14d byte round-tripping. Use
+> `decode_utf8_nul` / `send_chat_text` / `send_server_chat_text` (Rust) or
+> `decodeUtf8` / `stringToByteArray` / `sendServerChatText` (TS).
 
 ---
 
 ## 2. Sending Typed Packets Without Fighting Bit Alignment
 
-Calling `d2r_host.send_packet(target_kind, target_id, opcode, json_ptr, json_len)` hands your
-structured JSON to the host, which deserializes it into `ClientMessage` or `ServerMessage` and
-encodes the exact bit-aligned D2GS wire frame via `d2-gs`.
+Calling `d2r_host.send_packet(target_kind, target_id, opcode, bin_ptr, bin_len)` hands your
+canonical binary packet buffer (`[abi_ver=1][dir][opcode][fields...]`) to the host, which encodes
+the exact bit-aligned D2GS wire frame via `d2-gs` and queues or transmits it cleanly.
 
 Recipients (`ModNetTarget`):
 
@@ -227,40 +289,6 @@ Recipients (`ModNetTarget`):
 | `Player(unit_id)` | `0` | live player `unit_id` | Server -> single client |
 | `Broadcast` | `1` | `0` | Server -> all connected clients |
 | `Server` | `2` | `0` | Client -> server |
-
-### TypeScript
-
-```ts
-import { D2RMod, ModNetTarget, PacketVerdict, decodeUtf8, stringToByteArray } from "../../ts/sdk";
-
-export function setupCommands(mod: D2RMod): void {
-  mod.onChat((ctx, chat) => {
-    const text = decodeUtf8(chat.message).trim();
-    if (text === "/where") {
-      // Reply directly to the sending player with a server S2C 0x26 chat packet:
-      mod.sendServerChatText(ModNetTarget.player(ctx.peerId), "Server", "You are in Sanctuary.");
-      return PacketVerdict.block();
-    }
-    if (text === "/nudge") {
-      // Inject a typed C2S 0x01 Walk packet:
-      mod.sendWalk(ModNetTarget.server(), { x: 5120, y: 5120 });
-      return PacketVerdict.block();
-    }
-    if (text === "/rawchat") {
-      // Or call the raw generated `sendChat` (C2S 0x15) directly:
-      mod.sendChat(ModNetTarget.server(), {
-        chat_type: 1,
-        language: 0,
-        message: stringToByteArray("Hello via typed sendChat!"),
-        target: [],
-        extra: [],
-      });
-      return PacketVerdict.block();
-    }
-    return PacketVerdict.allow();
-  });
-}
-```
 
 ### Rust
 
@@ -299,6 +327,39 @@ fn register_commands(app: &mut ModApp) {
 }
 ```
 
+### TypeScript
+
+```ts
+import { D2RMod, ModNetTarget, PacketVerdict, decodeUtf8, stringToByteArray } from "../../ts/sdk";
+
+export function setupCommands(mod: D2RMod): void {
+  mod.onChat((ctx, chat) => {
+    const text = decodeUtf8(chat.message).trim();
+    if (text === "/where") {
+      // Reply directly to the sending player with an S2C 0x26 chat packet:
+      mod.sendServerChatText(ModNetTarget.player(ctx.peerId), "Server", "You are in Sanctuary.");
+      return PacketVerdict.block();
+    }
+    if (text === "/nudge") {
+      // Inject a typed C2S 0x01 Walk packet in binary ABI v1:
+      mod.sendWalk(ModNetTarget.server(), { x: 5120, y: 5120 });
+      return PacketVerdict.block();
+    }
+    if (text === "/rawchat") {
+      mod.sendChat(ModNetTarget.server(), {
+        chat_type: 1,
+        language: 0,
+        message: stringToByteArray("Hello via typed sendChat!"),
+        target: [],
+        extra: [],
+      });
+      return PacketVerdict.block();
+    }
+    return PacketVerdict.allow();
+  });
+}
+```
+
 ---
 
 ## 3. Dynamic `u16` `ModMessage` (`0xEC`) Channels & Custom Sub-Opcodes
@@ -311,56 +372,64 @@ Mods **never hardcode global protocol opcodes**. During the native D2R handshake
 2. The client replies with **`ModHandshake` (`0xEA`)** reporting its installed matching mod versions.
 3. The server validates SemVer constraints and replies with **`ModReject` (`0xEB`)** (`accepted = true`
    or structured missing/outdated diagnostics).
-4. Once in-game, both sides send arbitrary binary or JSON payloads (up to **16 KiB** per frame) on
-   wire opcode **`0xEC` (`ModMessage`)**: `[0xEC][channel_id: u16 LE][length: u16 LE][payload]`.
+4. Once in-game, both sides send arbitrary binary payloads (up to **16 KiB** per frame) on wire
+   opcode **`0xEC` (`ModMessage`)**: `[0xEC][channel_id: u16 LE][length: u16 LE][payload]`.
 
 When calling `send_mod_message`, passing **`channel_id = 0`** automatically sends on your own mod's
-assigned session channel (you can also read the numeric ID with `get_mod_channel_id()`). To multiplex
-multiple custom message types inside your mod, prefix the payload with your own 1-byte or 2-byte
-sub-opcode!
-
-### TypeScript (`0xEC` Custom Sub-Opcodes)
-
-```ts
-const SUB_OP_PING = 0x01;
-const SUB_OP_PONG = 0x02;
-
-export function setupChannel(mod: D2RMod): void {
-  // Send a binary sub-opcode frame on this mod's dynamic channel (channelId = 0):
-  const ping = new Uint8Array([SUB_OP_PING, 0x2A, 0x00]);
-  mod.sendModMessage(ModNetTarget.server(), ping, 0);
-
-  // Receive inbound 0xEC frames routed exclusively to this mod's channel:
-  mod.onNetMessage((senderId, _channelId, payload) => {
-    if (payload.length === 0) return;
-    const subOp = payload[0];
-    if (subOp === SUB_OP_PING) {
-      const pong = new Uint8Array([SUB_OP_PONG, ...payload.subarray(1)]);
-      mod.sendModMessage(ModNetTarget.player(senderId), pong, 0);
-    }
-  });
-}
-```
+assigned session channel (read the numeric ID via `get_mod_channel_id()`). To multiplex multiple
+custom message types inside your mod, prefix the payload with your own 1-byte or 2-byte sub-opcode
+and serialize fields with `BinWriter` / `BinReader`.
 
 ### Rust (`0xEC` Custom Sub-Opcodes)
 
 ```rust
+use d2r_mod_sdk::{ModApp, ModNetTarget, send_mod_message};
+
 const SUB_OP_PING: u8 = 0x01;
 const SUB_OP_PONG: u8 = 0x02;
 
-fn setup_channel(app: &mut d2r_mod_sdk::ModApp) {
+fn setup_channel(app: &mut ModApp) {
     app.on_net_message(|sender_id, _channel_id, payload| {
         if let Some((&SUB_OP_PING, rest)) = payload.split_first() {
             let mut reply = Vec::with_capacity(1 + rest.len());
             reply.push(SUB_OP_PONG);
             reply.extend_from_slice(rest);
-            let _ = d2r_mod_sdk::send_mod_message(
-                d2r_mod_sdk::ModNetTarget::Player(sender_id),
+            let _ = send_mod_message(
+                ModNetTarget::Player(sender_id),
                 &reply,
                 0, // 0 => use this mod's dynamically assigned session channel
             );
         }
     });
+}
+```
+
+### TypeScript (`0xEC` Custom Sub-Opcodes)
+
+```ts
+import { BinReader, BinWriter, D2RMod, ModNetTarget } from "../../ts/sdk";
+
+const SUB_OP_PING = 0x01;
+const SUB_OP_PONG = 0x02;
+
+export function setupChannel(mod: D2RMod): void {
+  const w = new BinWriter(3);
+  w.writeU8(SUB_OP_PING);
+  w.writeU16(42);
+  mod.sendModMessage(ModNetTarget.server(), w.toBytes(), 0);
+
+  mod.onNetMessage((senderId, _channelId, payload) => {
+    if (payload.length < 3) return;
+    const r = new BinReader(payload);
+    const subOp = r.readU8();
+    if (subOp === SUB_OP_PING) {
+      const token = r.readU16();
+      const reply = new BinWriter(3);
+      reply.writeU8(SUB_OP_PONG);
+      reply.writeU16(token);
+      mod.sendModMessage(ModNetTarget.player(senderId), reply.toBytes(), 0);
+    }
+  });
 }
 ```
 
@@ -383,15 +452,29 @@ func sendCustomSubOp(playerID uint32, subOp byte, body []byte) int32 {
 
 ---
 
-## 4. World Queries & Airborne / Landed Corpse Transport
+## 4. Binary World Queries (`WorldUnit`, 24-Byte Records) & Corpse Transport
 
-Server-side mods can inspect all live monsters and corpses on-demand and coordinate physics or
-telekinetic corpse displacement cleanly with the server's collision map:
+Mods can inspect all live monsters and corpses on-demand and coordinate physics or telekinetic
+corpse displacement cleanly with the server's collision map:
 
-- **`query_monsters_and_corpses`** returns a UTF-8 JSON array of `WorldUnitSnapshot`:
-  - `unit_id: u32`, `class_id: u16`, `x: i32`, `y: i32`, `hp: i32`
-  - `alive: bool`, `is_corpse: bool`, `airborne: bool`
-  - `rarity: u8` (`0` Normal, `1` Champion, `2` Unique, `3` SuperUnique/Boss, `4` Minion)
+### `query_monsters_and_corpses` Binary Layout
+
+Header (3 bytes): `[abi_ver: u8 = 1][count: u16 LE]`, followed by `count` fixed **24-byte**
+little-endian `WorldUnit` records (`WORLD_UNIT_RECORD_LEN = 24`):
+
+| Offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0` | `4` | `u32 LE` | `unit_id` |
+| `4` | `2` | `u16 LE` | `class_id` |
+| `6` | `1` | `u8` | `flags` (`bit 0 = alive`, `bit 1 = is_corpse`, `bit 2 = airborne`) |
+| `7` | `1` | `u8` | `rarity` (`0` Normal, `1` Champion, `2` Unique, `3` SuperUnique/Boss, `4` Minion) |
+| `8` | `4` | `i32 LE` | `x` |
+| `12` | `4` | `i32 LE` | `y` |
+| `16` | `4` | `i32 LE` | `hp` |
+| `20` | `4` | `u32 LE` | `reserved` (`0`) |
+
+### Corpse Transport Host Calls
+
 - **`set_corpse_airborne(unit_id, airborne)`** marks a dead monster corpse as in-transport (`true`)
   or grounded (`false`), preventing duplicate corpse skills while a corpse is mid-flight.
 - **`land_corpse(unit_id, target_x, target_y)`** snaps `(target_x, target_y)` to the nearest valid
@@ -399,27 +482,6 @@ telekinetic corpse displacement cleanly with the server's collision map:
   and returns the final landed `(x, y)` packed into `i64`:
   - `>= 0`: `x = (ret >> 32) & 0x7FFF_FFFF`, `y = (ret & 0xFFFF_FFFF) as i32`
   - `< 0`: error (`-1` unit not found / not a corpse, `-2` no world bridge, `-3` bridge error)
-
-### TypeScript
-
-```ts
-export function flingNearestCorpse(mod: D2RMod, dx: number, dy: number): void {
-  const corpse = mod.queryMonstersAndCorpses().find((u) => u.is_corpse && !u.airborne);
-  if (!corpse) return;
-
-  if (mod.setCorpseAirborne(corpse.unit_id, true)) {
-    const landed = mod.landCorpse(corpse.unit_id, corpse.x + dx, corpse.y + dy);
-    if (landed) {
-      mod.sendModJson(ModNetTarget.broadcast(), {
-        op: "corpse_landed",
-        unitId: corpse.unit_id,
-        x: landed.x,
-        y: landed.y,
-      });
-    }
-  }
-}
-```
 
 ### Rust
 
@@ -445,6 +507,43 @@ pub fn fling_nearest_corpse(dx: i32, dy: i32) {
 }
 ```
 
+### TypeScript
+
+```ts
+import { BinWriter, D2RMod, ModNetTarget } from "../../ts/sdk";
+
+export function flingNearestCorpse(mod: D2RMod, dx: number, dy: number): void {
+  const corpse = mod.queryMonstersAndCorpses().find((u) => u.is_corpse && !u.airborne);
+  if (!corpse) return;
+
+  if (mod.setCorpseAirborne(corpse.unit_id, true)) {
+    const landed = mod.landCorpse(corpse.unit_id, corpse.x + dx, corpse.y + dy);
+    if (landed) {
+      const w = new BinWriter(13);
+      w.writeU8(0x02); // custom sub-opcode: corpse_landed
+      w.writeU32(corpse.unit_id);
+      w.writeI32(landed.x);
+      w.writeI32(landed.y);
+      mod.sendModMessage(ModNetTarget.broadcast(), w.toBytes(), 0);
+    }
+  }
+}
+```
+
+---
+
+## 5. Binary Automap & Pathing Overlays (`automap` Module)
+
+Both `mods/sdk/rust/` (`d2r_mod_sdk::packets::automap`) and `mods/sdk/ts/packets.ts` include
+typed binary encoders/decoders for the client's Automap & Pathing overlay hooks (`abi_ver = 1`):
+
+- `AutomapLevelInfo` (current level ID, act, seed, player subtile position, room bounds)
+- `AutomapOverlayBatch` / `AutomapMarker` / `AutomapPathLine` (markers, exit vectors, waypoints,
+  quest objectives, and A* path lines rendered directly onto the client automap)
+
+See the [Automap & World API page](mod-wiki/api-automap-and-world.md) in the Mod Wiki for the
+exact field layouts and hook IDs.
+
 ---
 
 ## Complete Core Wasm ABI Reference (Layer 1)
@@ -461,9 +560,9 @@ pub fn fling_nearest_corpse(dx: i32, dy: i32) {
 | `send_mod_message` | `(target_kind: i32, target_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | `0` ok; `-1` bad memory/length (> 16 KiB), `-2` bad target/channel, `-3` no net sender, `-4` send failed |
 | `get_mod_channel_id` | `() -> i32` | Assigned session channel ID (`1..=65535`), or `0` if unassigned |
 | `subscribe_packet` | `(dir: i32, opcode: u32) -> i32` | `dir`: `0=C2S, 1=S2C`, `opcode`: `0..=255`; `0` ok, `-1` invalid argument |
-| `set_packet_output` | `(ptr: i32, len: i32) -> i32` | Supplies mutated JSON (max 64 KiB) before returning `2` (`Modify`); `0` ok, `-1` invalid memory/length |
-| `send_packet` | `(target_kind: i32, target_id: u32, opcode: u32, json_ptr: i32, json_len: i32) -> i32` | `0` ok; `-1` bad memory/length (> 64 KiB), `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed |
-| `query_monsters_and_corpses` | `(out_ptr: i32, out_cap: i32) -> i32` | `out_cap=0` queries JSON byte length; else writes JSON array (`-1` no bridge/query err, `-2` small buf, `-3` write err) |
+| `set_packet_output` | `(ptr: i32, len: i32) -> i32` | Supplies mutated canonical binary packet (`abi_ver=1`, max `MAX_MOD_PACKET_BIN` = 64 KiB) before returning `2` (`Modify`); `0` ok, `-1` invalid memory/length |
+| `send_packet` | `(target_kind: i32, target_id: u32, opcode: u32, bin_ptr: i32, bin_len: i32) -> i32` | Sends canonical binary packet (`abi_ver=1`, max 64 KiB); `0` ok, `-1` bad memory/length, `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed |
+| `query_monsters_and_corpses` | `(out_ptr: i32, out_cap: i32) -> i32` | `out_cap=0` queries binary byte length (`3 + 24 * count`); else writes `[abi_ver=1][count: u16 LE][24-byte WorldUnit records...]` (`-1` no bridge/query err, `-2` small buf, `-3` write err) |
 | `set_corpse_airborne` | `(unit_id: u32, airborne: i32) -> i32` | `1` updated, `0` not a dead monster corpse, `-2` no world bridge, `-3` bridge error |
 | `land_corpse` | `(unit_id: u32, target_x: i32, target_y: i32) -> i64` | `>= 0`: `((x & 0x7FFF_FFFF) << 32) \| (y & 0xFFFF_FFFF)`; `-1` not a corpse, `-2` no bridge, `-3` error |
 
@@ -478,7 +577,7 @@ pub fn fling_nearest_corpse(dx: i32, dy: i32) {
 | `d2r_mod_shutdown` | `()` | Optional; called on disable (`cleanup_fuel = 250_000`) |
 | `d2r_mod_invoke` | `(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64` | Required if using `register_hook` (`fuel_per_call = 5_000_000`) |
 | `d2r_mod_on_net_message` | `(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Optional; inbound `0xEC` mod messages (`>= 0` ok, `< 0` error) |
-| `d2r_mod_on_packet` | `(dir: i32, opcode: u32, peer_id: u32, json_ptr: i32, json_len: i32) -> i32` | Optional; subscribed packets (`0=Allow, 1=Block, 2=Modify`) |
+| `d2r_mod_on_packet` | `(dir: i32, opcode: u32, peer_id: u32, bin_ptr: i32, bin_len: i32) -> i32` | Optional; subscribed packets in binary ABI v1 (`0=Allow, 1=Block, 2=Modify`) |
 
 ---
 
@@ -486,28 +585,33 @@ pub fn fling_nearest_corpse(dx: i32, dy: i32) {
 
 | Language | Recommended Build Command | SDK Entry Point |
 | --- | --- | --- |
+| **Rust (`no_std` + `alloc`)** | `cargo build --target wasm32-unknown-unknown --release` | `mods/sdk/rust` (`d2r-mod-sdk`, zero dependencies, MIT) |
 | **AssemblyScript / TS** | `asc assemblyscript_mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime` | `mods/sdk/ts/assemblyscript/d2r_host.ts` + `mods/sdk/ts/sdk.ts` |
-| **Rust** | `cargo build --target wasm32-unknown-unknown --release` | `mods/sdk/rust` (`d2r-mod-sdk`, zero dependencies) |
 | **C / C++ (Clang)** | `clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic mod.c -o mod.wasm` | Layer 1 `"d2r_host"` imports |
 | **Go (TinyGo)** | `tinygo build -target=wasm-unknown -no-debug -o mod.wasm .` | `//go:wasmimport d2r_host ...` |
 | **C# (.NET / Wasm)** | NativeAOT-LLVM / Wasm target with `[DllImport("d2r_host")]` & `[UnmanagedCallersOnly]` | Layer 1 `"d2r_host"` imports |
 
 ---
 
-## Regenerating & Verifying the SDK
+## Regenerating & Verifying the SDK & Mod Wiki
 
-Whenever `d2-proto`'s `spec/d2gs/catalogue.toml`, `d2gs_messages.rs`, or `wasm_host.rs` changes,
-regenerate and validate the SDK deterministically with Python 3 (standard library only):
+Whenever `d2-proto`'s `spec/d2gs/catalogue.toml`, `d2gs_messages.rs`, `mod_packets/`, `binary.rs`,
+or `wasm_host.rs` changes, regenerate and validate both SDKs and the Mod Wiki deterministically
+with Python 3 (standard library only):
 
 ```bash
-# Regenerate all TypeScript, AssemblyScript, and Rust SDK files
+# Regenerate all Rust, TypeScript, and AssemblyScript Binary SDK files
 python tools/gen_mod_sdk.py
 
-# Verify generated files match d2-proto byte-for-byte (CI check)
+# Verify generated SDK files match d2-proto byte-for-byte (CI check)
 python tools/gen_mod_sdk.py --check
 
-# Run generator self-tests (determinism, ABI invariants, full opcode/field coverage)
+# Run SDK generator self-tests (determinism, binary ABI v1 invariants, full opcode/field coverage)
 python tools/gen_mod_sdk.py --test
+
+# Regenerate & verify the offline Mod Wiki (Markdown + static HTML)
+python tools/gen_mod_wiki.py --check
+python tools/gen_mod_wiki.py --test
 ```
 
 Pass `--d2-proto <PATH>` or set `D2R_PROTO_DIR` if your `d2-proto` checkout is not a direct sibling

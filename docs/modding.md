@@ -261,10 +261,21 @@ invalid JSON:
 > Avoid heavy per-frame loops on `lifecycle.frame_tick` (use Tier 3 native Rust or WGSL shaders for
 > hot rendering paths).
 
-### Building a Zero-Dependency Rust Wasm Mod
+### Building a Rust or TypeScript / AssemblyScript Wasm Mod
 
-A copy-pasteable `wasm32-unknown-unknown` template with all `d2r_host` FFI bindings, memory
-helpers, and live hook callbacks lives in `d2-proto/crates/d2-mod/examples/wasm_guest_mod.rs`:
+For packet interception (`d2r_mod_on_packet`), packet injection (`send_packet`), world-unit queries
+(`query_monsters_and_corpses`), custom `0xEC` mod messages, and automap/pathing overlays, Wasm
+plugins use the mandatory canonical **Binary ABI v1 (`MOD_BIN_ABI_VERSION = 1`)** — zero JSON
+serialization on the hot path.
+
+Use the auto-generated dual Binary Wasm SDKs (regenerated from `d2-proto` via `tools/gen_mod_sdk.py`):
+
+- **Rust (`no_std` + `alloc`, `wasm32-unknown-unknown`)**: [`mods/sdk/rust/`](../mods/sdk/rust/) (`d2r-mod-sdk`)
+- **AssemblyScript / TypeScript**: [`mods/sdk/ts/`](../mods/sdk/ts/) (including `mods/sdk/ts/assemblyscript/d2r_host.ts`)
+- **Full SDK & Binary ABI Guide**: [`docs/modding-sdk.md`](modding-sdk.md) and the offline [Mod Wiki](mod-wiki/index.md)
+
+A minimal zero-dependency `wasm32-unknown-unknown` hook template also lives in
+`d2-proto/crates/d2-mod/examples/wasm_guest_mod.rs`:
 
 ```text
 rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib -O \
@@ -483,12 +494,12 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ## Bundled Showcase Mod: Ragdoll & World Physics (`ragdoll-physics`)
 
-> **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original
+> **Credits & Original Inspiration:** **Author: Idea by 4Spartah**, creator of the original
 > [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.
-> Our bundled `ragdoll-physics` mod is an independent, clean-room implementation inspired by
-> 4Spartah's original plugin.
+> Our bundled `ragdoll-physics` mod brings dynamic corpse ragdolls, knockback recoil, vortex
+> forces, and interactive props inspired by 4Spartah's original plugin.
 
-`d2r-client` bundles a clean-room Tier 3 presentation showcase mod (`mods/ragdoll-physics/mod.toml`,
+`d2r-client` bundles a Tier 3 presentation showcase mod (`mods/ragdoll-physics/mod.toml`,
 version `0.1.0`, `target = "client"`, `client_plugin = "ragdoll-physics"`). It is **off by default**
 so unmodded runs keep zero runtime overhead and untouched animations, and can be enabled anytime:
 

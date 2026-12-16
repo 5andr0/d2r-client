@@ -41,122 +41,141 @@ Walking, running, entity interaction, door closing, resurrection, stamina, and p
 ### C2S 0x01: Walk
 
 - **Opcode:** `0x01` (`1`) | **Snake name:** `walk` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SWalk` | callback `onWalk` / `onC2SWalk` | helper `sendWalk` / `sendC2SWalk`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Walk` | callback `on_walk` / `on_c2s_walk` | helper `send_walk` / `send_c2s_walk`
+- **TypeScript SDK:** type `C2SWalk` | callback `onWalk` / `onC2SWalk` | helper `sendWalk` / `sendC2SWalk`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Move": {"Walk": {"x": 0, "y": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x01
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x02: WalkToUnit
 
 - **Opcode:** `0x02` (`2`) | **Snake name:** `walk_to_unit` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SWalkToUnit` | callback `onWalkToUnit` / `onC2SWalkToUnit` | helper `sendWalkToUnit` / `sendC2SWalkToUnit`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::WalkToUnit` | callback `on_walk_to_unit` / `on_c2s_walk_to_unit` | helper `send_walk_to_unit` / `send_c2s_walk_to_unit`
+- **TypeScript SDK:** type `C2SWalkToUnit` | callback `onWalkToUnit` / `onC2SWalkToUnit` | helper `sendWalkToUnit` / `sendC2SWalkToUnit`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Move": {"WalkToUnit": {"unit_type": 0, "unit_id": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x02
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x03: Run
 
 - **Opcode:** `0x03` (`3`) | **Snake name:** `run` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SRun` | callback `onRun` / `onC2SRun` | helper `sendRun` / `sendC2SRun`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Run` | callback `on_run` / `on_c2s_run` | helper `send_run` / `send_c2s_run`
+- **TypeScript SDK:** type `C2SRun` | callback `onRun` / `onC2SRun` | helper `sendRun` / `sendC2SRun`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Move": {"Run": {"x": 0, "y": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x03
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x04: RunToUnit
 
 - **Opcode:** `0x04` (`4`) | **Snake name:** `run_to_unit` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SRunToUnit` | callback `onRunToUnit` / `onC2SRunToUnit` | helper `sendRunToUnit` / `sendC2SRunToUnit`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RunToUnit` | callback `on_run_to_unit` / `on_c2s_run_to_unit` | helper `send_run_to_unit` / `send_c2s_run_to_unit`
+- **TypeScript SDK:** type `C2SRunToUnit` | callback `onRunToUnit` / `onC2SRunToUnit` | helper `sendRunToUnit` / `sendC2SRunToUnit`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Move": {"RunToUnit": {"unit_type": 0, "unit_id": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x04
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x13: Interact
 
 - **Opcode:** `0x13` (`19`) | **Snake name:** `interact` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SInteract` | callback `onInteract` / `onC2SInteract` | helper `sendInteract` / `sendC2SInteract`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Interact` | callback `on_interact` / `on_c2s_interact` | helper `send_interact` / `send_c2s_interact`
+- **TypeScript SDK:** type `C2SInteract` | callback `onInteract` / `onC2SInteract` | helper `sendInteract` / `sendC2SInteract`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Interact": {"unit_type": 0, "unit_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x13
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x2D: UnselectObject
 
 - **Opcode:** `0x2D` (`45`) | **Snake name:** `unselect_object` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnselectObject` | callback `onUnselectObject` / `onC2SUnselectObject` | helper `sendUnselectObject` / `sendC2SUnselectObject`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UnselectObject` | callback `on_unselect_object` / `on_c2s_unselect_object` | helper `send_unselect_object` / `send_c2s_unselect_object`
+- **TypeScript SDK:** type `C2SUnselectObject` | callback `onUnselectObject` / `onC2SUnselectObject` | helper `sendUnselectObject` / `sendC2SUnselectObject`
 - **Catalogue note:** Refused: a realm game server ignores it and keeps the client (1.10 dropped it). Do not send it.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"UnselectObject": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x2D
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x3D: CloseDoor
 
 - **Opcode:** `0x3D` (`61`) | **Snake name:** `close_door` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SCloseDoor` | callback `onCloseDoor` / `onC2SCloseDoor` | helper `sendCloseDoor` / `sendC2SCloseDoor`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::CloseDoor` | callback `on_close_door` / `on_c2s_close_door` | helper `send_close_door` / `send_c2s_close_door`
+- **TypeScript SDK:** type `C2SCloseDoor` | callback `onCloseDoor` / `onC2SCloseDoor` | helper `sendCloseDoor` / `sendC2SCloseDoor`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `door_id` | `u32` | `number` |
 
-```json
-{"CloseDoor": {"door_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3D
+  [3..7] door_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x41: Resurrect
 
 - **Opcode:** `0x41` (`65`) | **Snake name:** `resurrect` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SResurrect` | callback `onResurrect` / `onC2SResurrect` | helper `sendResurrect` / `sendC2SResurrect`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Resurrect` | callback `on_resurrect` / `on_c2s_resurrect` | helper `send_resurrect` / `send_c2s_resurrect`
+- **TypeScript SDK:** type `C2SResurrect` | callback `onResurrect` / `onC2SResurrect` | helper `sendResurrect` / `sendC2SResurrect`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"Move": "Resurrect"}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x41
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x47: MoveMerc
 
 - **Opcode:** `0x47` (`71`) | **Snake name:** `move_merc` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SMoveMerc` | callback `onMoveMerc` / `onC2SMoveMerc` | helper `sendMoveMerc` / `sendC2SMoveMerc`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::MoveMerc` | callback `on_move_merc` / `on_c2s_move_merc` | helper `send_move_merc` / `send_c2s_move_merc`
+- **TypeScript SDK:** type `C2SMoveMerc` | callback `onMoveMerc` / `onC2SMoveMerc` | helper `sendMoveMerc` / `sendC2SMoveMerc`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -164,66 +183,76 @@ Walking, running, entity interaction, door closing, resurrection, stamina, and p
 | `x` | `u32` | `number` |
 | `y` | `u32` | `number` |
 
-```json
-{"MoveMerc": {"merc_id": 0, "x": 0, "y": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x47
+  [3..7] merc_id: u32 LE
+  [7..11] x: u32 LE
+  [11..15] y: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x48: TurnOffBusyState
 
 - **Opcode:** `0x48` (`72`) | **Snake name:** `turn_off_busy_state` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2STurnOffBusyState` | callback `onTurnOffBusyState` / `onC2STurnOffBusyState` | helper `sendTurnOffBusyState` / `sendC2STurnOffBusyState`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::TurnOffBusyState` | callback `on_turn_off_busy_state` / `on_c2s_turn_off_busy_state` | helper `send_turn_off_busy_state` / `send_c2s_turn_off_busy_state`
+- **TypeScript SDK:** type `C2STurnOffBusyState` | callback `onTurnOffBusyState` / `onC2STurnOffBusyState` | helper `sendTurnOffBusyState` / `sendC2STurnOffBusyState`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"TurnOffBusyState": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x48
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x4B: RequestReassign
 
 - **Opcode:** `0x4B` (`75`) | **Snake name:** `request_reassign` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SRequestReassign` | callback `onRequestReassign` / `onC2SRequestReassign` | helper `sendRequestReassign` / `sendC2SRequestReassign`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RequestReassign` | callback `on_request_reassign` / `on_c2s_request_reassign` | helper `send_request_reassign` / `send_c2s_request_reassign`
+- **TypeScript SDK:** type `C2SRequestReassign` | callback `onRequestReassign` / `onC2SRequestReassign` | helper `sendRequestReassign` / `sendC2SRequestReassign`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Move": {"RequestReassign": {"unit_type": 0, "unit_id": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x4B
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x53: StaminaOn
 
 - **Opcode:** `0x53` (`83`) | **Snake name:** `stamina_on` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SStaminaOn` | callback `onStaminaOn` / `onC2SStaminaOn` | helper `sendStaminaOn` / `sendC2SStaminaOn`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::StaminaOn` | callback `on_stamina_on` / `on_c2s_stamina_on` | helper `send_stamina_on` / `send_c2s_stamina_on`
+- **TypeScript SDK:** type `C2SStaminaOn` | callback `onStaminaOn` / `onC2SStaminaOn` | helper `sendStaminaOn` / `sendC2SStaminaOn`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"StaminaOn": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x53
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x54: StaminaOff
 
 - **Opcode:** `0x54` (`84`) | **Snake name:** `stamina_off` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SStaminaOff` | callback `onStaminaOff` / `onC2SStaminaOff` | helper `sendStaminaOff` / `sendC2SStaminaOff`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::StaminaOff` | callback `on_stamina_off` / `on_c2s_stamina_off` | helper `send_stamina_off` / `send_c2s_stamina_off`
+- **TypeScript SDK:** type `C2SStaminaOff` | callback `onStaminaOff` / `onC2SStaminaOff` | helper `sendStaminaOff` / `sendC2SStaminaOff`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"StaminaOff": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x54
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x59: MakeEntityMove
 
 - **Opcode:** `0x59` (`89`) | **Snake name:** `make_entity_move` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SMakeEntityMove` | callback `onMakeEntityMove` / `onC2SMakeEntityMove` | helper `sendMakeEntityMove` / `sendC2SMakeEntityMove`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::MakeEntityMove` | callback `on_make_entity_move` / `on_c2s_make_entity_move` | helper `send_make_entity_move` / `send_c2s_make_entity_move`
+- **TypeScript SDK:** type `C2SMakeEntityMove` | callback `onMakeEntityMove` / `onC2SMakeEntityMove` | helper `sendMakeEntityMove` / `sendC2SMakeEntityMove`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -232,15 +261,20 @@ Walking, running, entity interaction, door closing, resurrection, stamina, and p
 | `x` | `u32` | `number` |
 | `y` | `u32` | `number` |
 
-```json
-{"MakeEntityMove": {"unit_type": 0, "unit_id": 0, "x": 0, "y": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x59
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+  [11..15] x: u32 LE
+  [15..19] y: u32 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x5F: UpdatePlayerPos
 
 - **Opcode:** `0x5F` (`95`) | **Snake name:** `update_player_pos` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SUpdatePlayerPos` | callback `onUpdatePlayerPos` / `onC2SUpdatePlayerPos` | helper `sendUpdatePlayerPos` / `sendC2SUpdatePlayerPos`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UpdatePlayerPos` | callback `on_update_player_pos` / `on_c2s_update_player_pos` | helper `send_update_player_pos` / `send_c2s_update_player_pos`
+- **TypeScript SDK:** type `C2SUpdatePlayerPos` | callback `onUpdatePlayerPos` / `onC2SUpdatePlayerPos` | helper `sendUpdatePlayerPos` / `sendC2SUpdatePlayerPos`
 - **Catalogue note:** The 5-byte width places `y` at 0x03.
 
 | Field | Rust Type | TypeScript Type |
@@ -248,8 +282,11 @@ Walking, running, entity interaction, door closing, resurrection, stamina, and p
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Move": {"UpdatePlayerPos": {"x": 0, "y": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x5F
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 
@@ -282,242 +319,284 @@ Left/right skill casts (point & unit, held & Shift-stand), skill selection, stat
 ### C2S 0x05: LeftSkillAt
 
 - **Opcode:** `0x05` (`5`) | **Snake name:** `left_skill_at` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillAt` | callback `onLeftSkillAt` / `onC2SLeftSkillAt` | helper `sendLeftSkillAt` / `sendC2SLeftSkillAt`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillAt` | callback `on_left_skill_at` / `on_c2s_left_skill_at` | helper `send_left_skill_at` / `send_c2s_left_skill_at`
+- **TypeScript SDK:** type `C2SLeftSkillAt` | callback `onLeftSkillAt` / `onC2SLeftSkillAt` | helper `sendLeftSkillAt` / `sendC2SLeftSkillAt`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Press", "target": {"Point": {"x": 0, "y": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x05
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x06: LeftSkillOn
 
 - **Opcode:** `0x06` (`6`) | **Snake name:** `left_skill_on` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillOn` | callback `onLeftSkillOn` / `onC2SLeftSkillOn` | helper `sendLeftSkillOn` / `sendC2SLeftSkillOn`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillOn` | callback `on_left_skill_on` / `on_c2s_left_skill_on` | helper `send_left_skill_on` / `send_c2s_left_skill_on`
+- **TypeScript SDK:** type `C2SLeftSkillOn` | callback `onLeftSkillOn` / `onC2SLeftSkillOn` | helper `sendLeftSkillOn` / `sendC2SLeftSkillOn`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Press", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x06
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x07: LeftSkillOnStand
 
 - **Opcode:** `0x07` (`7`) | **Snake name:** `left_skill_on_stand` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillOnStand` | callback `onLeftSkillOnStand` / `onC2SLeftSkillOnStand` | helper `sendLeftSkillOnStand` / `sendC2SLeftSkillOnStand`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillOnStand` | callback `on_left_skill_on_stand` / `on_c2s_left_skill_on_stand` | helper `send_left_skill_on_stand` / `send_c2s_left_skill_on_stand`
+- **TypeScript SDK:** type `C2SLeftSkillOnStand` | callback `onLeftSkillOnStand` / `onC2SLeftSkillOnStand` | helper `sendLeftSkillOnStand` / `sendC2SLeftSkillOnStand`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Press", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": true}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x07
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x08: LeftSkillAtHeld
 
 - **Opcode:** `0x08` (`8`) | **Snake name:** `left_skill_at_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillAtHeld` | callback `onLeftSkillAtHeld` / `onC2SLeftSkillAtHeld` | helper `sendLeftSkillAtHeld` / `sendC2SLeftSkillAtHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillAtHeld` | callback `on_left_skill_at_held` / `on_c2s_left_skill_at_held` | helper `send_left_skill_at_held` / `send_c2s_left_skill_at_held`
+- **TypeScript SDK:** type `C2SLeftSkillAtHeld` | callback `onLeftSkillAtHeld` / `onC2SLeftSkillAtHeld` | helper `sendLeftSkillAtHeld` / `sendC2SLeftSkillAtHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Held", "target": {"Point": {"x": 0, "y": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x08
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x09: LeftSkillOnHeld
 
 - **Opcode:** `0x09` (`9`) | **Snake name:** `left_skill_on_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillOnHeld` | callback `onLeftSkillOnHeld` / `onC2SLeftSkillOnHeld` | helper `sendLeftSkillOnHeld` / `sendC2SLeftSkillOnHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillOnHeld` | callback `on_left_skill_on_held` / `on_c2s_left_skill_on_held` | helper `send_left_skill_on_held` / `send_c2s_left_skill_on_held`
+- **TypeScript SDK:** type `C2SLeftSkillOnHeld` | callback `onLeftSkillOnHeld` / `onC2SLeftSkillOnHeld` | helper `sendLeftSkillOnHeld` / `sendC2SLeftSkillOnHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Held", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x09
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x0A: LeftSkillOnStandHeld
 
 - **Opcode:** `0x0A` (`10`) | **Snake name:** `left_skill_on_stand_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SLeftSkillOnStandHeld` | callback `onLeftSkillOnStandHeld` / `onC2SLeftSkillOnStandHeld` | helper `sendLeftSkillOnStandHeld` / `sendC2SLeftSkillOnStandHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::LeftSkillOnStandHeld` | callback `on_left_skill_on_stand_held` / `on_c2s_left_skill_on_stand_held` | helper `send_left_skill_on_stand_held` / `send_c2s_left_skill_on_stand_held`
+- **TypeScript SDK:** type `C2SLeftSkillOnStandHeld` | callback `onLeftSkillOnStandHeld` / `onC2SLeftSkillOnStandHeld` | helper `sendLeftSkillOnStandHeld` / `sendC2SLeftSkillOnStandHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Left", "repeat": "Held", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": true}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0A
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x0B: SkillSignal0b
 
 - **Opcode:** `0x0B` (`11`) | **Snake name:** `skill_signal_0b` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSkillSignal0b` | callback `onSkillSignal0b` / `onC2SSkillSignal0b` | helper `sendSkillSignal0b` / `sendC2SSkillSignal0b`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SkillSignal0b` | callback `on_skill_signal_0b` / `on_c2s_skill_signal_0b` | helper `send_skill_signal_0b` / `send_c2s_skill_signal_0b`
+- **TypeScript SDK:** type `C2SSkillSignal0b` | callback `onSkillSignal0b` / `onC2SSkillSignal0b` | helper `sendSkillSignal0b` / `sendC2SSkillSignal0b`
 - **Catalogue note:** No fields (MephisTools SKILLUNK1).
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"SkillSignal0b": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0B
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x0C: RightSkillAt
 
 - **Opcode:** `0x0C` (`12`) | **Snake name:** `right_skill_at` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillAt` | callback `onRightSkillAt` / `onC2SRightSkillAt` | helper `sendRightSkillAt` / `sendC2SRightSkillAt`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillAt` | callback `on_right_skill_at` / `on_c2s_right_skill_at` | helper `send_right_skill_at` / `send_c2s_right_skill_at`
+- **TypeScript SDK:** type `C2SRightSkillAt` | callback `onRightSkillAt` / `onC2SRightSkillAt` | helper `sendRightSkillAt` / `sendC2SRightSkillAt`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Press", "target": {"Point": {"x": 0, "y": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0C
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x0D: RightSkillOn
 
 - **Opcode:** `0x0D` (`13`) | **Snake name:** `right_skill_on` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillOn` | callback `onRightSkillOn` / `onC2SRightSkillOn` | helper `sendRightSkillOn` / `sendC2SRightSkillOn`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillOn` | callback `on_right_skill_on` / `on_c2s_right_skill_on` | helper `send_right_skill_on` / `send_c2s_right_skill_on`
+- **TypeScript SDK:** type `C2SRightSkillOn` | callback `onRightSkillOn` / `onC2SRightSkillOn` | helper `sendRightSkillOn` / `sendC2SRightSkillOn`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Press", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0D
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x0E: RightSkillOnStand
 
 - **Opcode:** `0x0E` (`14`) | **Snake name:** `right_skill_on_stand` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillOnStand` | callback `onRightSkillOnStand` / `onC2SRightSkillOnStand` | helper `sendRightSkillOnStand` / `sendC2SRightSkillOnStand`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillOnStand` | callback `on_right_skill_on_stand` / `on_c2s_right_skill_on_stand` | helper `send_right_skill_on_stand` / `send_c2s_right_skill_on_stand`
+- **TypeScript SDK:** type `C2SRightSkillOnStand` | callback `onRightSkillOnStand` / `onC2SRightSkillOnStand` | helper `sendRightSkillOnStand` / `sendC2SRightSkillOnStand`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Press", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": true}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0E
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x0F: RightSkillAtHeld
 
 - **Opcode:** `0x0F` (`15`) | **Snake name:** `right_skill_at_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillAtHeld` | callback `onRightSkillAtHeld` / `onC2SRightSkillAtHeld` | helper `sendRightSkillAtHeld` / `sendC2SRightSkillAtHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillAtHeld` | callback `on_right_skill_at_held` / `on_c2s_right_skill_at_held` | helper `send_right_skill_at_held` / `send_c2s_right_skill_at_held`
+- **TypeScript SDK:** type `C2SRightSkillAtHeld` | callback `onRightSkillAtHeld` / `onC2SRightSkillAtHeld` | helper `sendRightSkillAtHeld` / `sendC2SRightSkillAtHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `x` | `u16` | `number` |
 | `y` | `u16` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Held", "target": {"Point": {"x": 0, "y": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x0F
+  [3..5] x: u16 LE
+  [5..7] y: u16 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x10: RightSkillOnHeld
 
 - **Opcode:** `0x10` (`16`) | **Snake name:** `right_skill_on_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillOnHeld` | callback `onRightSkillOnHeld` / `onC2SRightSkillOnHeld` | helper `sendRightSkillOnHeld` / `sendC2SRightSkillOnHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillOnHeld` | callback `on_right_skill_on_held` / `on_c2s_right_skill_on_held` | helper `send_right_skill_on_held` / `send_c2s_right_skill_on_held`
+- **TypeScript SDK:** type `C2SRightSkillOnHeld` | callback `onRightSkillOnHeld` / `onC2SRightSkillOnHeld` | helper `sendRightSkillOnHeld` / `sendC2SRightSkillOnHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Held", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": false}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x10
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x11: RightSkillOnStandHeld
 
 - **Opcode:** `0x11` (`17`) | **Snake name:** `right_skill_on_stand_held` | **Status:** `typed` | **Owner:** `cast`
-- **TypeScript SDK:** type `C2SRightSkillOnStandHeld` | callback `onRightSkillOnStandHeld` / `onC2SRightSkillOnStandHeld` | helper `sendRightSkillOnStandHeld` / `sendC2SRightSkillOnStandHeld`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RightSkillOnStandHeld` | callback `on_right_skill_on_stand_held` / `on_c2s_right_skill_on_stand_held` | helper `send_right_skill_on_stand_held` / `send_c2s_right_skill_on_stand_held`
+- **TypeScript SDK:** type `C2SRightSkillOnStandHeld` | callback `onRightSkillOnStandHeld` / `onC2SRightSkillOnStandHeld` | helper `sendRightSkillOnStandHeld` / `sendC2SRightSkillOnStandHeld`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"Cast": {"hand": "Right", "repeat": "Held", "target": {"Unit": {"unit_type": 0, "unit_id": 0}}, "stand": true}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x11
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x12: SkillSignal12
 
 - **Opcode:** `0x12` (`18`) | **Snake name:** `skill_signal_12` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSkillSignal12` | callback `onSkillSignal12` / `onC2SSkillSignal12` | helper `sendSkillSignal12` / `sendC2SSkillSignal12`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SkillSignal12` | callback `on_skill_signal_12` / `on_c2s_skill_signal_12` | helper `send_skill_signal_12` / `send_c2s_skill_signal_12`
+- **TypeScript SDK:** type `C2SSkillSignal12` | callback `onSkillSignal12` / `onC2SSkillSignal12` | helper `sendSkillSignal12` / `sendC2SSkillSignal12`
 - **Catalogue note:** No fields (MephisTools SKILLUNK2).
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"SkillSignal12": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x12
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x3A: StatPoint
 
 - **Opcode:** `0x3A` (`58`) | **Snake name:** `stat_point` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SStatPoint` | callback `onStatPoint` / `onC2SStatPoint` | helper `sendStatPoint` / `sendC2SStatPoint`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::StatPoint` | callback `on_stat_point` / `on_c2s_stat_point` | helper `send_stat_point` / `send_c2s_stat_point`
+- **TypeScript SDK:** type `C2SStatPoint` | callback `onStatPoint` / `onC2SStatPoint` | helper `sendStatPoint` / `sendC2SStatPoint`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `stat` | `u16` | `number` |
 
-```json
-{"StatPoint": {"stat": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3A
+  [3..5] stat: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x3B: SkillPoint
 
 - **Opcode:** `0x3B` (`59`) | **Snake name:** `skill_point` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSkillPoint` | callback `onSkillPoint` / `onC2SSkillPoint` | helper `sendSkillPoint` / `sendC2SSkillPoint`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SkillPoint` | callback `on_skill_point` / `on_c2s_skill_point` | helper `send_skill_point` / `send_c2s_skill_point`
+- **TypeScript SDK:** type `C2SSkillPoint` | callback `onSkillPoint` / `onC2SSkillPoint` | helper `sendSkillPoint` / `sendC2SSkillPoint`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `skill` | `u16` | `number` |
 
-```json
-{"SkillPoint": {"skill": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3B
+  [3..5] skill: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x3C: SelectSkill
 
 - **Opcode:** `0x3C` (`60`) | **Snake name:** `select_skill` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSelectSkill` | callback `onSelectSkill` / `onC2SSelectSkill` | helper `sendSelectSkill` / `sendC2SSelectSkill`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SelectSkill` | callback `on_select_skill` / `on_c2s_select_skill` | helper `send_select_skill` / `send_c2s_select_skill`
+- **TypeScript SDK:** type `C2SSelectSkill` | callback `onSelectSkill` / `onC2SSelectSkill` | helper `sendSelectSkill` / `sendC2SSelectSkill`
 - **Catalogue note:** The 9-byte width places the flags at 0x05.
 
 | Field | Rust Type | TypeScript Type |
@@ -526,15 +605,19 @@ Left/right skill casts (point & unit, held & Shift-stand), skill selection, stat
 | `hand` | `u16` | `number` |
 | `source` | `u32` | `number` |
 
-```json
-{"SelectSkill": {"skill": 0, "hand": 0, "source": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3C
+  [3..5] skill: u16 LE
+  [5..7] hand: u16 LE
+  [7..11] source: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x51: BindHotkey
 
 - **Opcode:** `0x51` (`81`) | **Snake name:** `bind_hotkey` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SBindHotkey` | callback `onBindHotkey` / `onC2SBindHotkey` | helper `sendBindHotkey` / `sendC2SBindHotkey`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::BindHotkey` | callback `on_bind_hotkey` / `on_c2s_bind_hotkey` | helper `send_bind_hotkey` / `send_c2s_bind_hotkey`
+- **TypeScript SDK:** type `C2SBindHotkey` | callback `onBindHotkey` / `onC2SBindHotkey` | helper `sendBindHotkey` / `sendC2SBindHotkey`
 - **Catalogue note:** The u32 at 0x01: skill bits 0-14, left hand bit 15, hotkey from bit 16 (below 16; 0xFFFF clears).
 
 | Field | Rust Type | TypeScript Type |
@@ -544,20 +627,26 @@ Left/right skill casts (point & unit, held & Shift-stand), skill selection, stat
 | `hotkey` | `u16` | `number` |
 | `item_id` | `u32` | `number` |
 
-```json
-{"BindHotkey": {"skill": 0, "left": false, "hotkey": 0, "item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x51
+  [3..5] skill: u16 LE
+  [5] left: u8 (0|1)
+  [6..8] hotkey: u16 LE
+  [8..12] item_id: u32 LE
+Total size: 12 bytes (fixed little-endian)
 ```
 
 ### C2S 0x60: SwitchEquip
 
 - **Opcode:** `0x60` (`96`) | **Snake name:** `switch_equip` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwitchEquip` | callback `onSwitchEquip` / `onC2SSwitchEquip` | helper `sendSwitchEquip` / `sendC2SSwitchEquip`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwitchEquip` | callback `on_switch_equip` / `on_c2s_switch_equip` | helper `send_switch_equip` / `send_c2s_switch_equip`
+- **TypeScript SDK:** type `C2SSwitchEquip` | callback `onSwitchEquip` / `onC2SSwitchEquip` | helper `sendSwitchEquip` / `sendC2SSwitchEquip`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"SwitchEquip": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x60
+Total size: 3 bytes (header only)
 ```
 
 
@@ -598,8 +687,8 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 ### C2S 0x16: PickupItem
 
 - **Opcode:** `0x16` (`22`) | **Snake name:** `pickup_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SPickupItem` | callback `onPickupItem` / `onC2SPickupItem` | helper `sendPickupItem` / `sendC2SPickupItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::PickupItem` | callback `on_pickup_item` / `on_c2s_pickup_item` | helper `send_pickup_item` / `send_c2s_pickup_item`
+- **TypeScript SDK:** type `C2SPickupItem` | callback `onPickupItem` / `onC2SPickupItem` | helper `sendPickupItem` / `sendC2SPickupItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -607,29 +696,35 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `unit_id` | `u32` | `number` |
 | `to_cursor` | `u32` | `number` |
 
-```json
-{"PickupItem": {"unit_type": 0, "unit_id": 0, "to_cursor": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x16
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+  [11..15] to_cursor: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x17: DropItem
 
 - **Opcode:** `0x17` (`23`) | **Snake name:** `drop_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SDropItem` | callback `onDropItem` / `onC2SDropItem` | helper `sendDropItem` / `sendC2SDropItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::DropItem` | callback `on_drop_item` / `on_c2s_drop_item` | helper `send_drop_item` / `send_c2s_drop_item`
+- **TypeScript SDK:** type `C2SDropItem` | callback `onDropItem` / `onC2SDropItem` | helper `sendDropItem` / `sendC2SDropItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"DropItem": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x17
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x18: ItemToBuffer
 
 - **Opcode:** `0x18` (`24`) | **Snake name:** `item_to_buffer` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SItemToBuffer` | callback `onItemToBuffer` / `onC2SItemToBuffer` | helper `sendItemToBuffer` / `sendC2SItemToBuffer`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ItemToBuffer` | callback `on_item_to_buffer` / `on_c2s_item_to_buffer` | helper `send_item_to_buffer` / `send_c2s_item_to_buffer`
+- **TypeScript SDK:** type `C2SItemToBuffer` | callback `onItemToBuffer` / `onC2SItemToBuffer` | helper `sendItemToBuffer` / `sendC2SItemToBuffer`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -638,103 +733,124 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `y` | `u32` | `number` |
 | `page` | `u32` | `number` |
 
-```json
-{"ItemToBuffer": {"item_id": 0, "x": 0, "y": 0, "page": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x18
+  [3..7] item_id: u32 LE
+  [7..11] x: u32 LE
+  [11..15] y: u32 LE
+  [15..19] page: u32 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x19: PickupBufferItem
 
 - **Opcode:** `0x19` (`25`) | **Snake name:** `pickup_buffer_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SPickupBufferItem` | callback `onPickupBufferItem` / `onC2SPickupBufferItem` | helper `sendPickupBufferItem` / `sendC2SPickupBufferItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::PickupBufferItem` | callback `on_pickup_buffer_item` / `on_c2s_pickup_buffer_item` | helper `send_pickup_buffer_item` / `send_c2s_pickup_buffer_item`
+- **TypeScript SDK:** type `C2SPickupBufferItem` | callback `onPickupBufferItem` / `onC2SPickupBufferItem` | helper `sendPickupBufferItem` / `sendC2SPickupBufferItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"PickupBufferItem": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x19
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1A: ItemToBody
 
 - **Opcode:** `0x1A` (`26`) | **Snake name:** `item_to_body` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SItemToBody` | callback `onItemToBody` / `onC2SItemToBody` | helper `sendItemToBody` / `sendC2SItemToBody`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ItemToBody` | callback `on_item_to_body` / `on_c2s_item_to_body` | helper `send_item_to_body` / `send_c2s_item_to_body`
+- **TypeScript SDK:** type `C2SItemToBody` | callback `onItemToBody` / `onC2SItemToBody` | helper `sendItemToBody` / `sendC2SItemToBody`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `body_loc` | `u32` | `number` |
 
-```json
-{"ItemToBody": {"item_id": 0, "body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1A
+  [3..7] item_id: u32 LE
+  [7..11] body_loc: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1B: SwapTwoHanded
 
 - **Opcode:** `0x1B` (`27`) | **Snake name:** `swap_two_handed` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwapTwoHanded` | callback `onSwapTwoHanded` / `onC2SSwapTwoHanded` | helper `sendSwapTwoHanded` / `sendC2SSwapTwoHanded`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwapTwoHanded` | callback `on_swap_two_handed` / `on_c2s_swap_two_handed` | helper `send_swap_two_handed` / `send_c2s_swap_two_handed`
+- **TypeScript SDK:** type `C2SSwapTwoHanded` | callback `onSwapTwoHanded` / `onC2SSwapTwoHanded` | helper `sendSwapTwoHanded` / `sendC2SSwapTwoHanded`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `body_loc` | `u32` | `number` |
 
-```json
-{"SwapTwoHanded": {"item_id": 0, "body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1B
+  [3..7] item_id: u32 LE
+  [7..11] body_loc: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1C: PickupBodyItem
 
 - **Opcode:** `0x1C` (`28`) | **Snake name:** `pickup_body_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SPickupBodyItem` | callback `onPickupBodyItem` / `onC2SPickupBodyItem` | helper `sendPickupBodyItem` / `sendC2SPickupBodyItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::PickupBodyItem` | callback `on_pickup_body_item` / `on_c2s_pickup_body_item` | helper `send_pickup_body_item` / `send_c2s_pickup_body_item`
+- **TypeScript SDK:** type `C2SPickupBodyItem` | callback `onPickupBodyItem` / `onC2SPickupBodyItem` | helper `sendPickupBodyItem` / `sendC2SPickupBodyItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `body_loc` | `u16` | `number` |
 
-```json
-{"PickupBodyItem": {"body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1C
+  [3..5] body_loc: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1D: SwitchBodyItem
 
 - **Opcode:** `0x1D` (`29`) | **Snake name:** `switch_body_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwitchBodyItem` | callback `onSwitchBodyItem` / `onC2SSwitchBodyItem` | helper `sendSwitchBodyItem` / `sendC2SSwitchBodyItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwitchBodyItem` | callback `on_switch_body_item` / `on_c2s_switch_body_item` | helper `send_switch_body_item` / `send_c2s_switch_body_item`
+- **TypeScript SDK:** type `C2SSwitchBodyItem` | callback `onSwitchBodyItem` / `onC2SSwitchBodyItem` | helper `sendSwitchBodyItem` / `sendC2SSwitchBodyItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `body_loc` | `u32` | `number` |
 
-```json
-{"SwitchBodyItem": {"item_id": 0, "body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1D
+  [3..7] item_id: u32 LE
+  [7..11] body_loc: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1E: SwitchBodyItem2
 
 - **Opcode:** `0x1E` (`30`) | **Snake name:** `switch_body_item_2` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwitchBodyItem2` | callback `onSwitchBodyItem2` / `onC2SSwitchBodyItem2` | helper `sendSwitchBodyItem2` / `sendC2SSwitchBodyItem2`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwitchBodyItem2` | callback `on_switch_body_item_2` / `on_c2s_switch_body_item_2` | helper `send_switch_body_item_2` / `send_c2s_switch_body_item_2`
+- **TypeScript SDK:** type `C2SSwitchBodyItem2` | callback `onSwitchBodyItem2` / `onC2SSwitchBodyItem2` | helper `sendSwitchBodyItem2` / `sendC2SSwitchBodyItem2`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `body_loc` | `u32` | `number` |
 
-```json
-{"SwitchBodyItem2": {"item_id": 0, "body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1E
+  [3..7] item_id: u32 LE
+  [7..11] body_loc: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x1F: SwitchInventoryItem
 
 - **Opcode:** `0x1F` (`31`) | **Snake name:** `switch_inventory_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwitchInventoryItem` | callback `onSwitchInventoryItem` / `onC2SSwitchInventoryItem` | helper `sendSwitchInventoryItem` / `sendC2SSwitchInventoryItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwitchInventoryItem` | callback `on_switch_inventory_item` / `on_c2s_switch_inventory_item` | helper `send_switch_inventory_item` / `send_c2s_switch_inventory_item`
+- **TypeScript SDK:** type `C2SSwitchInventoryItem` | callback `onSwitchInventoryItem` / `onC2SSwitchInventoryItem` | helper `sendSwitchInventoryItem` / `sendC2SSwitchInventoryItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -743,15 +859,20 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `x` | `u32` | `number` |
 | `y` | `u32` | `number` |
 
-```json
-{"SwitchInventoryItem": {"cursor_item_id": 0, "item_id": 0, "x": 0, "y": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x1F
+  [3..7] cursor_item_id: u32 LE
+  [7..11] item_id: u32 LE
+  [11..15] x: u32 LE
+  [15..19] y: u32 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x20: UseItem
 
 - **Opcode:** `0x20` (`32`) | **Snake name:** `use_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUseItem` | callback `onUseItem` / `onC2SUseItem` | helper `sendUseItem` / `sendC2SUseItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UseItem` | callback `on_use_item` / `on_c2s_use_item` | helper `send_use_item` / `send_c2s_use_item`
+- **TypeScript SDK:** type `C2SUseItem` | callback `onUseItem` / `onC2SUseItem` | helper `sendUseItem` / `sendC2SUseItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -759,88 +880,105 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `x` | `u32` | `number` |
 | `y` | `u32` | `number` |
 
-```json
-{"UseItem": {"item_id": 0, "x": 0, "y": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x20
+  [3..7] item_id: u32 LE
+  [7..11] x: u32 LE
+  [11..15] y: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x21: StackItem
 
 - **Opcode:** `0x21` (`33`) | **Snake name:** `stack_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SStackItem` | callback `onStackItem` / `onC2SStackItem` | helper `sendStackItem` / `sendC2SStackItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::StackItem` | callback `on_stack_item` / `on_c2s_stack_item` | helper `send_stack_item` / `send_c2s_stack_item`
+- **TypeScript SDK:** type `C2SStackItem` | callback `onStackItem` / `onC2SStackItem` | helper `sendStackItem` / `sendC2SStackItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `cursor_item_id` | `u32` | `number` |
 | `item_id` | `u32` | `number` |
 
-```json
-{"StackItem": {"cursor_item_id": 0, "item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x21
+  [3..7] cursor_item_id: u32 LE
+  [7..11] item_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x22: UnstackItem
 
 - **Opcode:** `0x22` (`34`) | **Snake name:** `unstack_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnstackItem` | callback `onUnstackItem` / `onC2SUnstackItem` | helper `sendUnstackItem` / `sendC2SUnstackItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UnstackItem` | callback `on_unstack_item` / `on_c2s_unstack_item` | helper `send_unstack_item` / `send_c2s_unstack_item`
+- **TypeScript SDK:** type `C2SUnstackItem` | callback `onUnstackItem` / `onC2SUnstackItem` | helper `sendUnstackItem` / `sendC2SUnstackItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"UnstackItem": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x22
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x23: ItemToBelt
 
 - **Opcode:** `0x23` (`35`) | **Snake name:** `item_to_belt` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SItemToBelt` | callback `onItemToBelt` / `onC2SItemToBelt` | helper `sendItemToBelt` / `sendC2SItemToBelt`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ItemToBelt` | callback `on_item_to_belt` / `on_c2s_item_to_belt` | helper `send_item_to_belt` / `send_c2s_item_to_belt`
+- **TypeScript SDK:** type `C2SItemToBelt` | callback `onItemToBelt` / `onC2SItemToBelt` | helper `sendItemToBelt` / `sendC2SItemToBelt`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `cursor_item_id` | `u32` | `number` |
 | `slot` | `u32` | `number` |
 
-```json
-{"ItemToBelt": {"cursor_item_id": 0, "slot": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x23
+  [3..7] cursor_item_id: u32 LE
+  [7..11] slot: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x24: RemoveBeltItem
 
 - **Opcode:** `0x24` (`36`) | **Snake name:** `remove_belt_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SRemoveBeltItem` | callback `onRemoveBeltItem` / `onC2SRemoveBeltItem` | helper `sendRemoveBeltItem` / `sendC2SRemoveBeltItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RemoveBeltItem` | callback `on_remove_belt_item` / `on_c2s_remove_belt_item` | helper `send_remove_belt_item` / `send_c2s_remove_belt_item`
+- **TypeScript SDK:** type `C2SRemoveBeltItem` | callback `onRemoveBeltItem` / `onC2SRemoveBeltItem` | helper `sendRemoveBeltItem` / `sendC2SRemoveBeltItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"RemoveBeltItem": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x24
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x25: SwitchBeltItem
 
 - **Opcode:** `0x25` (`37`) | **Snake name:** `switch_belt_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSwitchBeltItem` | callback `onSwitchBeltItem` / `onC2SSwitchBeltItem` | helper `sendSwitchBeltItem` / `sendC2SSwitchBeltItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SwitchBeltItem` | callback `on_switch_belt_item` / `on_c2s_switch_belt_item` | helper `send_switch_belt_item` / `send_c2s_switch_belt_item`
+- **TypeScript SDK:** type `C2SSwitchBeltItem` | callback `onSwitchBeltItem` / `onC2SSwitchBeltItem` | helper `sendSwitchBeltItem` / `sendC2SSwitchBeltItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `cursor_item_id` | `u32` | `number` |
 | `item_id` | `u32` | `number` |
 
-```json
-{"SwitchBeltItem": {"cursor_item_id": 0, "item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x25
+  [3..7] cursor_item_id: u32 LE
+  [7..11] item_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x26: UseBeltItem
 
 - **Opcode:** `0x26` (`38`) | **Snake name:** `use_belt_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUseBeltItem` | callback `onUseBeltItem` / `onC2SUseBeltItem` | helper `sendUseBeltItem` / `sendC2SUseBeltItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UseBeltItem` | callback `on_use_belt_item` / `on_c2s_use_belt_item` | helper `send_use_belt_item` / `send_c2s_use_belt_item`
+- **TypeScript SDK:** type `C2SUseBeltItem` | callback `onUseBeltItem` / `onC2SUseBeltItem` | helper `sendUseBeltItem` / `sendC2SUseBeltItem`
 - **Catalogue note:** The client writes 0 at 0x09; the server reads `item_id` and `on_merc` only.
 
 | Field | Rust Type | TypeScript Type |
@@ -849,89 +987,107 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `on_merc` | `u32` | `number` |
 | `zero_09` | `u32` | `number` |
 
-```json
-{"UseBeltItem": {"item_id": 0, "on_merc": 0, "zero_09": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x26
+  [3..7] item_id: u32 LE
+  [7..11] on_merc: u32 LE
+  [11..15] zero_09: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x27: IdentifyItem
 
 - **Opcode:** `0x27` (`39`) | **Snake name:** `identify_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SIdentifyItem` | callback `onIdentifyItem` / `onC2SIdentifyItem` | helper `sendIdentifyItem` / `sendC2SIdentifyItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::IdentifyItem` | callback `on_identify_item` / `on_c2s_identify_item` | helper `send_identify_item` / `send_c2s_identify_item`
+- **TypeScript SDK:** type `C2SIdentifyItem` | callback `onIdentifyItem` / `onC2SIdentifyItem` | helper `sendIdentifyItem` / `sendC2SIdentifyItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `tool_id` | `u32` | `number` |
 
-```json
-{"IdentifyItem": {"item_id": 0, "tool_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x27
+  [3..7] item_id: u32 LE
+  [7..11] tool_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x28: InsertSocket
 
 - **Opcode:** `0x28` (`40`) | **Snake name:** `insert_socket` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SInsertSocket` | callback `onInsertSocket` / `onC2SInsertSocket` | helper `sendInsertSocket` / `sendC2SInsertSocket`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::InsertSocket` | callback `on_insert_socket` / `on_c2s_insert_socket` | helper `send_insert_socket` / `send_c2s_insert_socket`
+- **TypeScript SDK:** type `C2SInsertSocket` | callback `onInsertSocket` / `onC2SInsertSocket` | helper `sendInsertSocket` / `sendC2SInsertSocket`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `cursor_item_id` | `u32` | `number` |
 | `item_id` | `u32` | `number` |
 
-```json
-{"InsertSocket": {"cursor_item_id": 0, "item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x28
+  [3..7] cursor_item_id: u32 LE
+  [7..11] item_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x29: ScrollToTome
 
 - **Opcode:** `0x29` (`41`) | **Snake name:** `scroll_to_tome` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SScrollToTome` | callback `onScrollToTome` / `onC2SScrollToTome` | helper `sendScrollToTome` / `sendC2SScrollToTome`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ScrollToTome` | callback `on_scroll_to_tome` / `on_c2s_scroll_to_tome` | helper `send_scroll_to_tome` / `send_c2s_scroll_to_tome`
+- **TypeScript SDK:** type `C2SScrollToTome` | callback `onScrollToTome` / `onC2SScrollToTome` | helper `sendScrollToTome` / `sendC2SScrollToTome`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `scroll_id` | `u32` | `number` |
 | `tome_id` | `u32` | `number` |
 
-```json
-{"ScrollToTome": {"scroll_id": 0, "tome_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x29
+  [3..7] scroll_id: u32 LE
+  [7..11] tome_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x2A: ItemToCube
 
 - **Opcode:** `0x2A` (`42`) | **Snake name:** `item_to_cube` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SItemToCube` | callback `onItemToCube` / `onC2SItemToCube` | helper `sendItemToCube` / `sendC2SItemToCube`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ItemToCube` | callback `on_item_to_cube` / `on_c2s_item_to_cube` | helper `send_item_to_cube` / `send_c2s_item_to_cube`
+- **TypeScript SDK:** type `C2SItemToCube` | callback `onItemToCube` / `onC2SItemToCube` | helper `sendItemToCube` / `sendC2SItemToCube`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 | `cube_id` | `u32` | `number` |
 
-```json
-{"ItemToCube": {"item_id": 0, "cube_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x2A
+  [3..7] item_id: u32 LE
+  [7..11] cube_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x3E: UpdateItemStat
 
 - **Opcode:** `0x3E` (`62`) | **Snake name:** `update_item_stat` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUpdateItemStat` | callback `onUpdateItemStat` / `onC2SUpdateItemStat` | helper `sendUpdateItemStat` / `sendC2SUpdateItemStat`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UpdateItemStat` | callback `on_update_item_stat` / `on_c2s_update_item_stat` | helper `send_update_item_stat` / `send_c2s_update_item_stat`
+- **TypeScript SDK:** type `C2SUpdateItemStat` | callback `onUpdateItemStat` / `onC2SUpdateItemStat` | helper `sendUpdateItemStat` / `sendC2SUpdateItemStat`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"UpdateItemStat": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3E
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x44: AnvilSlot
 
 - **Opcode:** `0x44` (`68`) | **Snake name:** `anvil_slot` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SAnvilSlot` | callback `onAnvilSlot` / `onC2SAnvilSlot` | helper `sendAnvilSlot` / `sendC2SAnvilSlot`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::AnvilSlot` | callback `on_anvil_slot` / `on_c2s_anvil_slot` | helper `send_anvil_slot` / `send_c2s_anvil_slot`
+- **TypeScript SDK:** type `C2SAnvilSlot` | callback `onAnvilSlot` / `onC2SAnvilSlot` | helper `sendAnvilSlot` / `sendC2SAnvilSlot`
 - **Catalogue note:** The client writes `state` 2 or 3 as a u32 (0x0F is its zero high half); the server reads `anvil_id`, `item_id` and the low 16 bits of `state`, not `player_id`.
 
 | Field | Rust Type | TypeScript Type |
@@ -942,65 +1098,80 @@ Item pickup/drop, inventory/belt/body/cube transfers, socketing, identification,
 | `state` | `u16` | `number` |
 | `zero_0f` | `u16` | `number` |
 
-```json
-{"AnvilSlot": {"player_id": 0, "anvil_id": 0, "item_id": 0, "state": 0, "zero_0f": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x44
+  [3..7] player_id: u32 LE
+  [7..11] anvil_id: u32 LE
+  [11..15] item_id: u32 LE
+  [15..17] state: u16 LE
+  [17..19] zero_0f: u16 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x4C: Transmogrify
 
 - **Opcode:** `0x4C` (`76`) | **Snake name:** `transmogrify` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2STransmogrify` | callback `onTransmogrify` / `onC2STransmogrify` | helper `sendTransmogrify` / `sendC2STransmogrify`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Transmogrify` | callback `on_transmogrify` / `on_c2s_transmogrify` | helper `send_transmogrify` / `send_c2s_transmogrify`
+- **TypeScript SDK:** type `C2STransmogrify` | callback `onTransmogrify` / `onC2STransmogrify` | helper `sendTransmogrify` / `sendC2STransmogrify`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"Transmogrify": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x4C
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x50: DropGold
 
 - **Opcode:** `0x50` (`80`) | **Snake name:** `drop_gold` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SDropGold` | callback `onDropGold` / `onC2SDropGold` | helper `sendDropGold` / `sendC2SDropGold`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::DropGold` | callback `on_drop_gold` / `on_c2s_drop_gold` | helper `send_drop_gold` / `send_c2s_drop_gold`
+- **TypeScript SDK:** type `C2SDropGold` | callback `onDropGold` / `onC2SDropGold` | helper `sendDropGold` / `sendC2SDropGold`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_id` | `u32` | `number` |
 | `gold` | `u32` | `number` |
 
-```json
-{"DropGold": {"unit_id": 0, "gold": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x50
+  [3..7] unit_id: u32 LE
+  [7..11] gold: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x61: DropPickupMercItem
 
 - **Opcode:** `0x61` (`97`) | **Snake name:** `drop_pickup_merc_item` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SDropPickupMercItem` | callback `onDropPickupMercItem` / `onC2SDropPickupMercItem` | helper `sendDropPickupMercItem` / `sendC2SDropPickupMercItem`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::DropPickupMercItem` | callback `on_drop_pickup_merc_item` / `on_c2s_drop_pickup_merc_item` | helper `send_drop_pickup_merc_item` / `send_c2s_drop_pickup_merc_item`
+- **TypeScript SDK:** type `C2SDropPickupMercItem` | callback `onDropPickupMercItem` / `onC2SDropPickupMercItem` | helper `sendDropPickupMercItem` / `sendC2SDropPickupMercItem`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `body_loc` | `u16` | `number` |
 
-```json
-{"DropPickupMercItem": {"body_loc": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x61
+  [3..5] body_loc: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x63: ShiftClickToBelt
 
 - **Opcode:** `0x63` (`99`) | **Snake name:** `shift_click_to_belt` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SShiftClickToBelt` | callback `onShiftClickToBelt` / `onC2SShiftClickToBelt` | helper `sendShiftClickToBelt` / `sendC2SShiftClickToBelt`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ShiftClickToBelt` | callback `on_shift_click_to_belt` / `on_c2s_shift_click_to_belt` | helper `send_shift_click_to_belt` / `send_c2s_shift_click_to_belt`
+- **TypeScript SDK:** type `C2SShiftClickToBelt` | callback `onShiftClickToBelt` / `onC2SShiftClickToBelt` | helper `sendShiftClickToBelt` / `sendC2SShiftClickToBelt`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"ShiftClickToBelt": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x63
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 
@@ -1028,23 +1199,26 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 ### C2S 0x2F: NpcInit
 
 - **Opcode:** `0x2F` (`47`) | **Snake name:** `npc_init` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNpcInit` | callback `onNpcInit` / `onC2SNpcInit` | helper `sendNpcInit` / `sendC2SNpcInit`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NpcInit` | callback `on_npc_init` / `on_c2s_npc_init` | helper `send_npc_init` / `send_c2s_npc_init`
+- **TypeScript SDK:** type `C2SNpcInit` | callback `onNpcInit` / `onC2SNpcInit` | helper `sendNpcInit` / `sendC2SNpcInit`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"NpcInit": {"unit_type": 0, "unit_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x2F
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x30: NpcCancel
 
 - **Opcode:** `0x30` (`48`) | **Snake name:** `npc_cancel` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNpcCancel` | callback `onNpcCancel` / `onC2SNpcCancel` | helper `sendNpcCancel` / `sendC2SNpcCancel`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NpcCancel` | callback `on_npc_cancel` / `on_c2s_npc_cancel` | helper `send_npc_cancel` / `send_c2s_npc_cancel`
+- **TypeScript SDK:** type `C2SNpcCancel` | callback `onNpcCancel` / `onC2SNpcCancel` | helper `sendNpcCancel` / `sendC2SNpcCancel`
 - **Catalogue note:** The client writes the unit type (1, monster) at 0x01; the server ignores it and looks up a monster by `unit_id`.
 
 | Field | Rust Type | TypeScript Type |
@@ -1052,15 +1226,18 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `unit_type` | `u32` | `number` |
 | `unit_id` | `u32` | `number` |
 
-```json
-{"NpcCancel": {"unit_type": 0, "unit_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x30
+  [3..7] unit_type: u32 LE
+  [7..11] unit_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x32: NpcBuy
 
 - **Opcode:** `0x32` (`50`) | **Snake name:** `npc_buy` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNpcBuy` | callback `onNpcBuy` / `onC2SNpcBuy` | helper `sendNpcBuy` / `sendC2SNpcBuy`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NpcBuy` | callback `on_npc_buy` / `on_c2s_npc_buy` | helper `send_npc_buy` / `send_c2s_npc_buy`
+- **TypeScript SDK:** type `C2SNpcBuy` | callback `onNpcBuy` / `onC2SNpcBuy` | helper `sendNpcBuy` / `sendC2SNpcBuy`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -1071,15 +1248,22 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `multibuy` | `bool` | `boolean` |
 | `cost` | `u32` | `number` |
 
-```json
-{"NpcBuy": {"npc_id": 0, "item_id": 0, "transaction_type": 0, "item_mode": 0, "multibuy": false, "cost": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x32
+  [3..7] npc_id: u32 LE
+  [7..11] item_id: u32 LE
+  [11..13] transaction_type: u16 LE
+  [13..15] item_mode: u16 LE
+  [15] multibuy: u8 (0|1)
+  [16..20] cost: u32 LE
+Total size: 20 bytes (fixed little-endian)
 ```
 
 ### C2S 0x33: NpcSell
 
 - **Opcode:** `0x33` (`51`) | **Snake name:** `npc_sell` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNpcSell` | callback `onNpcSell` / `onC2SNpcSell` | helper `sendNpcSell` / `sendC2SNpcSell`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NpcSell` | callback `on_npc_sell` / `on_c2s_npc_sell` | helper `send_npc_sell` / `send_c2s_npc_sell`
+- **TypeScript SDK:** type `C2SNpcSell` | callback `onNpcSell` / `onC2SNpcSell` | helper `sendNpcSell` / `sendC2SNpcSell`
 - **Catalogue note:** The client writes the item's mode as a u32 at 0x09 (0x0B is its zero high half) and its computed price at 0x0D; the server checks `item_mode` against the item and ignores `cost`.
 
 | Field | Rust Type | TypeScript Type |
@@ -1090,29 +1274,37 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `zero_0b` | `u16` | `number` |
 | `cost` | `u32` | `number` |
 
-```json
-{"NpcSell": {"npc_id": 0, "item_id": 0, "item_mode": 0, "zero_0b": 0, "cost": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x33
+  [3..7] npc_id: u32 LE
+  [7..11] item_id: u32 LE
+  [11..13] item_mode: u16 LE
+  [13..15] zero_0b: u16 LE
+  [15..19] cost: u32 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x34: CainIdentify
 
 - **Opcode:** `0x34` (`52`) | **Snake name:** `cain_identify` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SCainIdentify` | callback `onCainIdentify` / `onC2SCainIdentify` | helper `sendCainIdentify` / `sendC2SCainIdentify`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::CainIdentify` | callback `on_cain_identify` / `on_c2s_cain_identify` | helper `send_cain_identify` / `send_c2s_cain_identify`
+- **TypeScript SDK:** type `C2SCainIdentify` | callback `onCainIdentify` / `onC2SCainIdentify` | helper `sendCainIdentify` / `sendC2SCainIdentify`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `npc_id` | `u32` | `number` |
 
-```json
-{"CainIdentify": {"npc_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x34
+  [3..7] npc_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x35: Repair
 
 - **Opcode:** `0x35` (`53`) | **Snake name:** `repair` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SRepair` | callback `onRepair` / `onC2SRepair` | helper `sendRepair` / `sendC2SRepair`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Repair` | callback `on_repair` / `on_c2s_repair` | helper `send_repair` / `send_c2s_repair`
+- **TypeScript SDK:** type `C2SRepair` | callback `onRepair` / `onC2SRepair` | helper `sendRepair` / `sendC2SRepair`
 - **Catalogue note:** Bit 31 of `repair_flags` repairs everything (the client sends 0x80000000 from the repair-all button); the server only tests the sign. The server never reads 0x09.
 
 | Field | Rust Type | TypeScript Type |
@@ -1122,15 +1314,20 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `unused_09` | `u32` | `number` |
 | `repair_flags` | `u32` | `number` |
 
-```json
-{"Repair": {"npc_id": 0, "item_id": 0, "unused_09": 0, "repair_flags": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x35
+  [3..7] npc_id: u32 LE
+  [7..11] item_id: u32 LE
+  [11..15] unused_09: u32 LE
+  [15..19] repair_flags: u32 LE
+Total size: 19 bytes (fixed little-endian)
 ```
 
 ### C2S 0x36: Hire
 
 - **Opcode:** `0x36` (`54`) | **Snake name:** `hire` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SHire` | callback `onHire` / `onC2SHire` | helper `sendHire` / `sendC2SHire`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Hire` | callback `on_hire` / `on_c2s_hire` | helper `send_hire` / `send_c2s_hire`
+- **TypeScript SDK:** type `C2SHire` | callback `onHire` / `onC2SHire` | helper `sendHire` / `sendC2SHire`
 - **Catalogue note:** `hireling_id` is the name id of a `0x4E` hire-list row. The client writes it as a u32 widened from u16; the server reads the u16 at 5.
 
 | Field | Rust Type | TypeScript Type |
@@ -1138,29 +1335,34 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `npc_id` | `u32` | `number` |
 | `hireling_id` | `u32` | `number` |
 
-```json
-{"Hire": {"npc_id": 0, "hireling_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x36
+  [3..7] npc_id: u32 LE
+  [7..11] hireling_id: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x37: GambleIdentify
 
 - **Opcode:** `0x37` (`55`) | **Snake name:** `gamble_identify` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SGambleIdentify` | callback `onGambleIdentify` / `onC2SGambleIdentify` | helper `sendGambleIdentify` / `sendC2SGambleIdentify`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::GambleIdentify` | callback `on_gamble_identify` / `on_c2s_gamble_identify` | helper `send_gamble_identify` / `send_c2s_gamble_identify`
+- **TypeScript SDK:** type `C2SGambleIdentify` | callback `onGambleIdentify` / `onC2SGambleIdentify` | helper `sendGambleIdentify` / `sendC2SGambleIdentify`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `item_id` | `u32` | `number` |
 
-```json
-{"GambleIdentify": {"item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x37
+  [3..7] item_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x38: NpcTrade
 
 - **Opcode:** `0x38` (`56`) | **Snake name:** `npc_trade` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNpcTrade` | callback `onNpcTrade` / `onC2SNpcTrade` | helper `sendNpcTrade` / `sendC2SNpcTrade`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NpcTrade` | callback `on_npc_trade` / `on_c2s_npc_trade` | helper `send_npc_trade` / `send_c2s_npc_trade`
+- **TypeScript SDK:** type `C2SNpcTrade` | callback `onNpcTrade` / `onC2SNpcTrade` | helper `sendNpcTrade` / `sendC2SNpcTrade`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -1168,30 +1370,36 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `npc_id` | `u32` | `number` |
 | `item_id` | `u32` | `number` |
 
-```json
-{"NpcTrade": {"action": 0, "npc_id": 0, "item_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x38
+  [3..7] action: u32 LE
+  [7..11] npc_id: u32 LE
+  [11..15] item_id: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x39: BuyHealth
 
 - **Opcode:** `0x39` (`57`) | **Snake name:** `buy_health` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SBuyHealth` | callback `onBuyHealth` / `onC2SBuyHealth` | helper `sendBuyHealth` / `sendC2SBuyHealth`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::BuyHealth` | callback `on_buy_health` / `on_c2s_buy_health` | helper `send_buy_health` / `send_c2s_buy_health`
+- **TypeScript SDK:** type `C2SBuyHealth` | callback `onBuyHealth` / `onC2SBuyHealth` | helper `sendBuyHealth` / `sendC2SBuyHealth`
 - **Catalogue note:** In 1.10 it heals for gold from `npc_id` and the server drops the client that sends it; a 1.14d realm game server refuses it and keeps the client. The client never sends it. Do not send it.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `npc_id` | `u32` | `number` |
 
-```json
-{"BuyHealth": {"npc_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x39
+  [3..7] npc_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 ### C2S 0x46: MercInteract
 
 - **Opcode:** `0x46` (`70`) | **Snake name:** `merc_interact` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SMercInteract` | callback `onMercInteract` / `onC2SMercInteract` | helper `sendMercInteract` / `sendC2SMercInteract`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::MercInteract` | callback `on_merc_interact` / `on_c2s_merc_interact` | helper `send_merc_interact` / `send_c2s_merc_interact`
+- **TypeScript SDK:** type `C2SMercInteract` | callback `onMercInteract` / `onC2SMercInteract` | helper `sendMercInteract` / `sendC2SMercInteract`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -1199,29 +1407,35 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `unit_id` | `u32` | `number` |
 | `unit_type` | `u32` | `number` |
 
-```json
-{"MercInteract": {"merc_id": 0, "unit_id": 0, "unit_type": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x46
+  [3..7] merc_id: u32 LE
+  [7..11] unit_id: u32 LE
+  [11..15] unit_type: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x4D: PlayNpcMessage
 
 - **Opcode:** `0x4D` (`77`) | **Snake name:** `play_npc_message` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SPlayNpcMessage` | callback `onPlayNpcMessage` / `onC2SPlayNpcMessage` | helper `sendPlayNpcMessage` / `sendC2SPlayNpcMessage`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::PlayNpcMessage` | callback `on_play_npc_message` / `on_c2s_play_npc_message` | helper `send_play_npc_message` / `send_c2s_play_npc_message`
+- **TypeScript SDK:** type `C2SPlayNpcMessage` | callback `onPlayNpcMessage` / `onC2SPlayNpcMessage` | helper `sendPlayNpcMessage` / `sendC2SPlayNpcMessage`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `monstats` | `u16` | `number` |
 
-```json
-{"PlayNpcMessage": {"monstats": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x4D
+  [3..5] monstats: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x4F: UiButton
 
 - **Opcode:** `0x4F` (`79`) | **Snake name:** `ui_button` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUiButton` | callback `onUiButton` / `onC2SUiButton` | helper `sendUiButton` / `sendC2SUiButton`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::UiButton` | callback `on_ui_button` / `on_c2s_ui_button` | helper `send_ui_button` / `send_c2s_ui_button`
+- **TypeScript SDK:** type `C2SUiButton` | callback `onUiButton` / `onC2SUiButton` | helper `sendUiButton` / `sendC2SUiButton`
 - **Catalogue note:** One 32-bit parameter (the gold of buttons 8, 19 and 20), sent as its high half then its low half, so it is not a little-endian u32. Buttons: 2 cancel, 3 accept a trade request, 4 accept the trade, 7 green check (un-accept), 8 gold in trade, 18 close stash, 19 stash withdraw, 20 stash deposit, 23 close cube, 24 transmute.
 
 | Field | Rust Type | TypeScript Type |
@@ -1230,22 +1444,28 @@ NPC dialogs, buying/selling, Cain identify, repair, gambling, trade/UI buttons, 
 | `param_high` | `u16` | `number` |
 | `param_low` | `u16` | `number` |
 
-```json
-{"UiButton": {"button": 0, "param_high": 0, "param_low": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x4F
+  [3..5] button: u16 LE
+  [5..7] param_high: u16 LE
+  [7..9] param_low: u16 LE
+Total size: 9 bytes (fixed little-endian)
 ```
 
 ### C2S 0x62: ResurrectMerc
 
 - **Opcode:** `0x62` (`98`) | **Snake name:** `resurrect_merc` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SResurrectMerc` | callback `onResurrectMerc` / `onC2SResurrectMerc` | helper `sendResurrectMerc` / `sendC2SResurrectMerc`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ResurrectMerc` | callback `on_resurrect_merc` / `on_c2s_resurrect_merc` | helper `send_resurrect_merc` / `send_c2s_resurrect_merc`
+- **TypeScript SDK:** type `C2SResurrectMerc` | callback `onResurrectMerc` / `onC2SResurrectMerc` | helper `sendResurrectMerc` / `sendC2SResurrectMerc`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `npc_id` | `u32` | `number` |
 
-```json
-{"ResurrectMerc": {"npc_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x62
+  [3..7] npc_id: u32 LE
+Total size: 7 bytes (fixed little-endian)
 ```
 
 
@@ -1264,8 +1484,8 @@ Chat messages, overhead text, character voice phrases, squelch/hostile toggles, 
 ### C2S 0x14: OverheadMessage
 
 - **Opcode:** `0x14` (`20`) | **Snake name:** `overhead_message` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SOverheadMessage` | callback `onOverheadMessage` / `onC2SOverheadMessage` | helper `sendOverheadMessage` / `sendC2SOverheadMessage`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::OverheadMessage` | callback `on_overhead_message` / `on_c2s_overhead_message` | helper `send_overhead_message` / `send_c2s_overhead_message`
+- **TypeScript SDK:** type `C2SOverheadMessage` | callback `onOverheadMessage` / `onC2SOverheadMessage` | helper `sendOverheadMessage` / `sendC2SOverheadMessage`
 - **Catalogue note:** Two texts, then a count byte and that many bytes (the sizer).
 
 | Field | Rust Type | TypeScript Type |
@@ -1276,15 +1496,21 @@ Chat messages, overhead text, character voice phrases, squelch/hostile toggles, 
 | `target` | `Vec<u8>` | `number[]` |
 | `extra` | `Vec<u8>` | `number[]` |
 
-```json
-{"OverheadMessage": {"chat_type": 0, "language": 0, "message": [], "target": [], "extra": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x14
+  [3] chat_type: u8
+  [4] language: u8
+  [5+] message: u16 LE len + bytes
+  [var] target: u16 LE len + bytes
+  [var] extra: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x15: Chat
 
 - **Opcode:** `0x15` (`21`) | **Snake name:** `chat` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SChat` | callback `onChat` / `onC2SChat` | helper `sendChat` / `sendC2SChat`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Chat` | callback `on_chat` / `on_c2s_chat` | helper `send_chat` / `send_c2s_chat`
+- **TypeScript SDK:** type `C2SChat` | callback `onChat` / `onC2SChat` | helper `sendChat` / `sendC2SChat`
 - **Catalogue note:** Two texts (message, whisper target), then a count byte and that many bytes (the sizer).
 
 | Field | Rust Type | TypeScript Type |
@@ -1295,29 +1521,37 @@ Chat messages, overhead text, character voice phrases, squelch/hostile toggles, 
 | `target` | `Vec<u8>` | `number[]` |
 | `extra` | `Vec<u8>` | `number[]` |
 
-```json
-{"Chat": {"chat_type": 0, "language": 0, "message": [], "target": [], "extra": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x15
+  [3] chat_type: u8
+  [4] language: u8
+  [5+] message: u16 LE len + bytes
+  [var] target: u16 LE len + bytes
+  [var] extra: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x3F: CharacterPhrase
 
 - **Opcode:** `0x3F` (`63`) | **Snake name:** `character_phrase` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SCharacterPhrase` | callback `onCharacterPhrase` / `onC2SCharacterPhrase` | helper `sendCharacterPhrase` / `sendC2SCharacterPhrase`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::CharacterPhrase` | callback `on_character_phrase` / `on_c2s_character_phrase` | helper `send_character_phrase` / `send_c2s_character_phrase`
+- **TypeScript SDK:** type `C2SCharacterPhrase` | callback `onCharacterPhrase` / `onC2SCharacterPhrase` | helper `sendCharacterPhrase` / `sendC2SCharacterPhrase`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `sound` | `u16` | `number` |
 
-```json
-{"CharacterPhrase": {"sound": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x3F
+  [3..5] sound: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 ### C2S 0x5D: SquelchHostile
 
 - **Opcode:** `0x5D` (`93`) | **Snake name:** `squelch_hostile` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSquelchHostile` | callback `onSquelchHostile` / `onC2SSquelchHostile` | helper `sendSquelchHostile` / `sendC2SSquelchHostile`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SquelchHostile` | callback `on_squelch_hostile` / `on_c2s_squelch_hostile` | helper `send_squelch_hostile` / `send_c2s_squelch_hostile`
+- **TypeScript SDK:** type `C2SSquelchHostile` | callback `onSquelchHostile` / `onC2SSquelchHostile` | helper `sendSquelchHostile` / `sendC2SSquelchHostile`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
@@ -1325,23 +1559,30 @@ Chat messages, overhead text, character voice phrases, squelch/hostile toggles, 
 | `toggle` | `u8` | `number` |
 | `player_id` | `u32` | `number` |
 
-```json
-{"SquelchHostile": {"relation": 0, "toggle": 0, "player_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x5D
+  [3] relation: u8
+  [4] toggle: u8
+  [5..9] player_id: u32 LE
+Total size: 9 bytes (fixed little-endian)
 ```
 
 ### C2S 0x5E: Party
 
 - **Opcode:** `0x5E` (`94`) | **Snake name:** `party` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SParty` | callback `onParty` / `onC2SParty` | helper `sendParty` / `sendC2SParty`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Party` | callback `on_party` / `on_c2s_party` | helper `send_party` / `send_c2s_party`
+- **TypeScript SDK:** type `C2SParty` | callback `onParty` / `onC2SParty` | helper `sendParty` / `sendC2SParty`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `action` | `u8` | `number` |
 | `player_id` | `u32` | `number` |
 
-```json
-{"Party": {"action": 0, "player_id": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x5E
+  [3] action: u8
+  [4..8] player_id: u32 LE
+Total size: 8 bytes (fixed little-endian)
 ```
 
 
@@ -1360,8 +1601,8 @@ Quest logs, quest messages, town portal actions, and waypoint travel.
 ### C2S 0x31: QuestMessage
 
 - **Opcode:** `0x31` (`49`) | **Snake name:** `quest_message` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SQuestMessage` | callback `onQuestMessage` / `onC2SQuestMessage` | helper `sendQuestMessage` / `sendC2SQuestMessage`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::QuestMessage` | callback `on_quest_message` / `on_c2s_quest_message` | helper `send_quest_message` / `send_c2s_quest_message`
+- **TypeScript SDK:** type `C2SQuestMessage` | callback `onQuestMessage` / `onC2SQuestMessage` | helper `sendQuestMessage` / `sendC2SQuestMessage`
 - **Catalogue note:** `message` is a string id from the NPC's `0x27` menu, written as a u32; the server reads the u16 at 5.
 
 | Field | Rust Type | TypeScript Type |
@@ -1369,27 +1610,31 @@ Quest logs, quest messages, town portal actions, and waypoint travel.
 | `npc_id` | `u32` | `number` |
 | `message` | `u32` | `number` |
 
-```json
-{"QuestMessage": {"npc_id": 0, "message": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x31
+  [3..7] npc_id: u32 LE
+  [7..11] message: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x40: QuestLog
 
 - **Opcode:** `0x40` (`64`) | **Snake name:** `quest_log` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SQuestLog` | callback `onQuestLog` / `onC2SQuestLog` | helper `sendQuestLog` / `sendC2SQuestLog`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::QuestLog` | callback `on_quest_log` / `on_c2s_quest_log` | helper `send_quest_log` / `send_c2s_quest_log`
+- **TypeScript SDK:** type `C2SQuestLog` | callback `onQuestLog` / `onC2SQuestLog` | helper `sendQuestLog` / `sendC2SQuestLog`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"QuestLog": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x40
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x45: ChangePortal
 
 - **Opcode:** `0x45` (`69`) | **Snake name:** `change_portal` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SChangePortal` | callback `onChangePortal` / `onC2SChangePortal` | helper `sendChangePortal` / `sendC2SChangePortal`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::ChangePortal` | callback `on_change_portal` / `on_c2s_change_portal` | helper `send_change_portal` / `send_c2s_change_portal`
+- **TypeScript SDK:** type `C2SChangePortal` | callback `onChangePortal` / `onC2SChangePortal` | helper `sendChangePortal` / `sendC2SChangePortal`
 - **Catalogue note:** In 1.10 it relocates a town portal. Refused: a realm game server ignores it and keeps the client (1.10 dropped it). Do not send it.
 
 | Field | Rust Type | TypeScript Type |
@@ -1397,37 +1642,45 @@ Quest logs, quest messages, town portal actions, and waypoint travel.
 | `portal_id` | `u32` | `number` |
 | `area` | `u32` | `number` |
 
-```json
-{"ChangePortal": {"portal_id": 0, "area": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x45
+  [3..7] portal_id: u32 LE
+  [7..11] area: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x49: Waypoint
 
 - **Opcode:** `0x49` (`73`) | **Snake name:** `waypoint` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SWaypoint` | callback `onWaypoint` / `onC2SWaypoint` | helper `sendWaypoint` / `sendC2SWaypoint`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Waypoint` | callback `on_waypoint` / `on_c2s_waypoint` | helper `send_waypoint` / `send_c2s_waypoint`
+- **TypeScript SDK:** type `C2SWaypoint` | callback `onWaypoint` / `onC2SWaypoint` | helper `sendWaypoint` / `sendC2SWaypoint`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `waypoint_id` | `u32` | `number` |
 | `area` | `u32` | `number` |
 
-```json
-{"Waypoint": {"waypoint_id": 0, "area": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x49
+  [3..7] waypoint_id: u32 LE
+  [7..11] area: u32 LE
+Total size: 11 bytes (fixed little-endian)
 ```
 
 ### C2S 0x58: CloseQuest
 
 - **Opcode:** `0x58` (`88`) | **Snake name:** `close_quest` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SCloseQuest` | callback `onCloseQuest` / `onC2SCloseQuest` | helper `sendCloseQuest` / `sendC2SCloseQuest`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::CloseQuest` | callback `on_close_quest` / `on_c2s_close_quest` | helper `send_close_quest` / `send_c2s_close_quest`
+- **TypeScript SDK:** type `C2SCloseQuest` | callback `onCloseQuest` / `onC2SCloseQuest` | helper `sendCloseQuest` / `sendC2SCloseQuest`
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `quest` | `u16` | `number` |
 
-```json
-{"CloseQuest": {"quest": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x58
+  [3..5] quest: u16 LE
+Total size: 5 bytes (fixed little-endian)
 ```
 
 
@@ -1450,7 +1703,7 @@ Session lifecycle, reserved/diagnostic frames, and native D2R 3.4 C2S extensions
 | [`0x6A`](#c2s-0x6a-joinlist) | `JoinList` (`join_list`) | `typed` | `direct` | 0 | `onJoinList` / `onC2SJoinList` | `on_join_list` / `on_c2s_join_list` |
 | [`0x6B`](#c2s-0x6b-joinact) | `JoinAct` (`join_act`) | `typed` | `direct` | 0 | `onJoinAct` / `onC2SJoinAct` | `on_join_act` / `on_c2s_join_act` |
 | [`0x6C`](#c2s-0x6c-saveupload) | `SaveUpload` (`save_upload`) | `typed` | `direct` | 3 | `onSaveUpload` / `onC2SSaveUpload` | `on_save_upload` / `on_c2s_save_upload` |
-| [`0x6D`](#c2s-0x6d-ping) | `Ping` (`ping`) | `typed` | `move` | 2 | `onPing` / `onC2SPing` | `on_ping` / `on_c2s_ping` |
+| [`0x6D`](#c2s-0x6d-ping) | `Ping` (`ping`) | `typed` | `move` | 3 | `onPing` / `onC2SPing` | `on_ping` / `on_c2s_ping` |
 | [`0x6E`](#c2s-0x6e-disconnect) | `Disconnect` (`disconnect`) | `typed` | `direct` | 0 | `onDisconnect` / `onC2SDisconnect` | `on_disconnect` / `on_c2s_disconnect` |
 | [`0x6F`](#c2s-0x6f-unused6f) | `Unused6f` (`unused_6f`) | `size0` | `direct` | 0 | `onC2SUnused6f` | `on_c2s_unused_6f` |
 | [`0x70`](#c2s-0x70-requestdisconnect) | `RequestDisconnect` (`request_disconnect`) | `typed` | `direct` | 0 | `onRequestDisconnect` / `onC2SRequestDisconnect` | `on_request_disconnect` / `on_c2s_request_disconnect` |
@@ -1469,109 +1722,121 @@ Outside the classic 1.14d catalogue, native D2R sessions (`CAP_MOD_PROTOCOL` / `
 ### C2S 0x2E: Unused2e
 
 - **Opcode:** `0x2E` (`46`) | **Snake name:** `unused_2e` | **Status:** `unused` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnused2e` | callback `onUnused2e` / `onC2SUnused2e` | helper `sendUnused2e` / `sendC2SUnused2e`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unused2e` | callback `on_unused_2e` / `on_c2s_unused_2e` | helper `send_unused_2e` / `send_c2s_unused_2e`
+- **TypeScript SDK:** type `C2SUnused2e` | callback `onUnused2e` / `onC2SUnused2e` | helper `sendUnused2e` / `sendC2SUnused2e`
 - **Catalogue note:** Ignored by the server (as 0x42, 0x43); the client never sends it.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unused` | `Vec<u8>` | `number[]` |
 
-```json
-{"Unused2e": {"unused": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x2E
+  [3+] unused: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x42: Unused42
 
 - **Opcode:** `0x42` (`66`) | **Snake name:** `unused_42` | **Status:** `unused` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnused42` | callback `onUnused42` / `onC2SUnused42` | helper `sendUnused42` / `sendC2SUnused42`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unused42` | callback `on_unused_42` / `on_c2s_unused_42` | helper `send_unused_42` / `send_c2s_unused_42`
+- **TypeScript SDK:** type `C2SUnused42` | callback `onUnused42` / `onC2SUnused42` | helper `sendUnused42` / `sendC2SUnused42`
 - **Catalogue note:** Ignored by the server (as 0x2E); the client never sends it.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"Unused42": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x42
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x43: Unused43
 
 - **Opcode:** `0x43` (`67`) | **Snake name:** `unused_43` | **Status:** `unused` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnused43` | callback `onUnused43` / `onC2SUnused43` | helper `sendUnused43` / `sendC2SUnused43`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unused43` | callback `on_unused_43` / `on_c2s_unused_43` | helper `send_unused_43` / `send_c2s_unused_43`
+- **TypeScript SDK:** type `C2SUnused43` | callback `onUnused43` / `onC2SUnused43` | helper `sendUnused43` / `sendC2SUnused43`
 - **Catalogue note:** Ignored by the server, as 0x42.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"Unused43": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x43
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x52: Unused52
 
 - **Opcode:** `0x52` (`82`) | **Snake name:** `unused_52` | **Status:** `unused` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnused52` | callback `onUnused52` / `onC2SUnused52` | helper `sendUnused52` / `sendC2SUnused52`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unused52` | callback `on_unused_52` / `on_c2s_unused_52` | helper `send_unused_52` / `send_c2s_unused_52`
+- **TypeScript SDK:** type `C2SUnused52` | callback `onUnused52` / `onC2SUnused52` | helper `sendUnused52` / `sendC2SUnused52`
 - **Catalogue note:** Refused: a realm game server ignores it and keeps the client (as 0x2C, 0x2D); the client never sends it.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unused` | `Vec<u8>` | `number[]` |
 
-```json
-{"Unused52": {"unused": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x52
+  [3+] unused: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x64: Unknown64
 
 - **Opcode:** `0x64` (`100`) | **Snake name:** `unknown_64` | **Status:** `size0` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnknown64` | callback `onUnknown64` / `onC2SUnknown64` | helper `sendUnknown64` / `sendC2SUnknown64`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unknown64` | callback `on_unknown_64` / `on_c2s_unknown_64` | helper `send_unknown_64` / `send_c2s_unknown_64`
+- **TypeScript SDK:** type `C2SUnknown64` | callback `onUnknown64` / `onC2SUnknown64` | helper `sendUnknown64` / `sendC2SUnknown64`
 - **Catalogue note:** 9 bytes in older versions; now width 0.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unknown` | `Vec<u32>` | `number[]` |
 
-```json
-{"Unknown64": {"unknown": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x64
+  [3+] unknown: u16 LE count + u32[]
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x65: Unknown65
 
 - **Opcode:** `0x65` (`101`) | **Snake name:** `unknown_65` | **Status:** `size0` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnknown65` | callback `onUnknown65` / `onC2SUnknown65` | helper `sendUnknown65` / `sendC2SUnknown65`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unknown65` | callback `on_unknown_65` / `on_c2s_unknown_65` | helper `send_unknown_65` / `send_c2s_unknown_65`
+- **TypeScript SDK:** type `C2SUnknown65` | callback `onUnknown65` / `onC2SUnknown65` | helper `sendUnknown65` / `sendC2SUnknown65`
 - **Catalogue note:** 17 bytes in older versions; now width 0.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `unknown` | `Vec<u32>` | `number[]` |
 
-```json
-{"Unknown65": {"unknown": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x65
+  [3+] unknown: u16 LE count + u32[]
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x66: WardenReply
 
 - **Opcode:** `0x66` (`102`) | **Snake name:** `warden_reply` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SWardenReply` | callback `onWardenReply` / `onC2SWardenReply` | helper `sendWardenReply` / `sendC2SWardenReply`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::WardenReply` | callback `on_warden_reply` / `on_c2s_warden_reply` | helper `send_warden_reply` / `send_c2s_warden_reply`
+- **TypeScript SDK:** type `C2SWardenReply` | callback `onWardenReply` / `onC2SWardenReply` | helper `sendWardenReply` / `sendC2SWardenReply`
 - **Catalogue note:** A size above 0x1FD counts as no data. The server ignores 0x66.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `data` | `Vec<u8>` | `number[]` |
 
-```json
-{"WardenReply": {"data": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x66
+  [3+] data: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x67: NewGame
 
 - **Opcode:** `0x67` (`103`) | **Snake name:** `new_game` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SNewGame` | callback `onNewGame` / `onC2SNewGame` | helper `sendNewGame` / `sendC2SNewGame`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::NewGame` | callback `on_new_game` / `on_c2s_new_game` | helper `send_new_game` / `send_c2s_new_game`
+- **TypeScript SDK:** type `C2SNewGame` | callback `onNewGame` / `onC2SNewGame` | helper `sendNewGame` / `sendC2SNewGame`
 - **Catalogue note:** Classic ignores the game-create bytes at 0x2B and 0x2C. After native D2RX layout 2 negotiation, 0x2B requests Terror Zones (0 off, 1 on subject to eligibility). Other native values are invalid. 0x2C remains unused.
 
 | Field | Rust Type | TypeScript Type |
@@ -1588,15 +1853,27 @@ Outside the classic 1.14d catalogue, native D2R sessions (`CAP_MOD_PROTOCOL` / `
 | `unused_2c` | `i8` | `number` |
 | `locale` | `i8` | `number` |
 
-```json
-{"NewGame": {"game_name": [], "game_type": 0, "class_id": 0, "template": 0, "difficulty": 0, "client_name": [], "arena": 0, "game_flags": 0, "unused_2b": 0, "unused_2c": 0, "locale": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x67
+  [3+] game_name: u16 LE len + bytes
+  [var] game_type: u8
+  [var] class_id: u8
+  [var] template: i8
+  [var] difficulty: i8
+  [var] client_name: u16 LE len + bytes
+  [var] arena: i16 LE
+  [var] game_flags: u32 LE
+  [var] unused_2b: i8
+  [var] unused_2c: i8
+  [var] locale: i8
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x68: JoinGame
 
 - **Opcode:** `0x68` (`104`) | **Snake name:** `join_game` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SJoinGame` | callback `onJoinGame` / `onC2SJoinGame` | helper `sendJoinGame` / `sendC2SJoinGame`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::JoinGame` | callback `on_join_game` / `on_c2s_join_game` | helper `send_join_game` / `send_c2s_join_game`
+- **TypeScript SDK:** type `C2SJoinGame` | callback `onJoinGame` / `onC2SJoinGame` | helper `sendJoinGame` / `sendC2SJoinGame`
 - **Catalogue note:** `join_constant` is always 0x91A519B6; `product_constant` is 0xED5FCC50 (expansion) or 0x2185EDD6 (classic), not checked by the server; `version` 0x0E. An open (TCP/IP) game has `game_id` 1 and is followed at once by the 0x6C save parts (`d2_gs::open_game::join_request`).
 
 | Field | Rust Type | TypeScript Type |
@@ -1610,53 +1887,65 @@ Outside the classic 1.14d catalogue, native D2R sessions (`CAP_MOD_PROTOCOL` / `
 | `locale` | `u8` | `number` |
 | `client_name` | `Vec<u8>` | `number[]` |
 
-```json
-{"JoinGame": {"token": 0, "game_id": 0, "class_id": 0, "version": 0, "product_constant": 0, "join_constant": 0, "locale": 0, "client_name": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x68
+  [3..7] token: u32 LE
+  [7..9] game_id: u16 LE
+  [9] class_id: u8
+  [10..14] version: u32 LE
+  [14..18] product_constant: u32 LE
+  [18..22] join_constant: u32 LE
+  [22] locale: u8
+  [23+] client_name: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x69: EndGame
 
 - **Opcode:** `0x69` (`105`) | **Snake name:** `end_game` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SEndGame` | callback `onEndGame` / `onC2SEndGame` | helper `sendEndGame` / `sendC2SEndGame`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::EndGame` | callback `on_end_game` / `on_c2s_end_game` | helper `send_end_game` / `send_c2s_end_game`
+- **TypeScript SDK:** type `C2SEndGame` | callback `onEndGame` / `onC2SEndGame` | helper `sendEndGame` / `sendC2SEndGame`
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"EndGame": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x69
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x6A: JoinList
 
 - **Opcode:** `0x6A` (`106`) | **Snake name:** `join_list` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SJoinList` | callback `onJoinList` / `onC2SJoinList` | helper `sendJoinList` / `sendC2SJoinList`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::JoinList` | callback `on_join_list` / `on_c2s_join_list` | helper `send_join_list` / `send_c2s_join_list`
+- **TypeScript SDK:** type `C2SJoinList` | callback `onJoinList` / `onC2SJoinList` | helper `sendJoinList` / `sendC2SJoinList`
 - **Catalogue note:** Answered with S2C 0xB2 game list entries, also during a game. The TCP/IP join of the game client does not send it.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"JoinList": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6A
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x6B: JoinAct
 
 - **Opcode:** `0x6B` (`107`) | **Snake name:** `join_act` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SJoinAct` | callback `onJoinAct` / `onC2SJoinAct` | helper `sendJoinAct` / `sendC2SJoinAct`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::JoinAct` | callback `on_join_act` / `on_c2s_join_act` | helper `send_join_act` / `send_c2s_join_act`
+- **TypeScript SDK:** type `C2SJoinAct` | callback `onJoinAct` / `onC2SJoinAct` | helper `sendJoinAct` / `sendC2SJoinAct`
 - **Catalogue note:** Enter the game environment (MephisTools ENTERGAMEENVIRONMENT).
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"JoinAct": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6B
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x6C: SaveUpload
 
 - **Opcode:** `0x6C` (`108`) | **Snake name:** `save_upload` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SSaveUpload` | callback `onSaveUpload` / `onC2SSaveUpload` | helper `sendSaveUpload` / `sendC2SSaveUpload`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::SaveUpload` | callback `on_save_upload` / `on_c2s_save_upload` | helper `send_save_upload` / `send_c2s_save_upload`
+- **TypeScript SDK:** type `C2SSaveUpload` | callback `onSaveUpload` / `onC2SSaveUpload` | helper `sendSaveUpload` / `sendC2SSaveUpload`
 - **Catalogue note:** The frame is `part_size` + 7 bytes: `part_size` bytes of data from 0x06, then one trailing byte. The client sends 255-byte parts and leaves the trailer unset (any value); the server ignores it. An open-game client sends its save right after 0x68: full parts, then always a last part of `save_size` mod 255 bytes (possibly empty); the server refuses a save of 0x2000 bytes or more (`d2_gs::open_game`).
 
 | Field | Rust Type | TypeScript Type |
@@ -1665,70 +1954,82 @@ Outside the classic 1.14d catalogue, native D2R sessions (`CAP_MOD_PROTOCOL` / `
 | `data` | `Vec<u8>` | `number[]` |
 | `pad_trailer` | `u8` | `number` |
 
-```json
-{"SaveUpload": {"save_size": 0, "data": [], "pad_trailer": 0}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6C
+  [3..7] save_size: u32 LE
+  [7+] data: u16 LE len + bytes
+  [var] pad_trailer: u8
+Total size: variable-length little-endian (header + fields above)
 ```
 
 ### C2S 0x6D: Ping
 
 - **Opcode:** `0x6D` (`109`) | **Snake name:** `ping` | **Status:** `typed` | **Owner:** `move`
-- **TypeScript SDK:** type `C2SPing` | callback `onPing` / `onC2SPing` | helper `sendPing` / `sendC2SPing`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Ping` | callback `on_ping` / `on_c2s_ping` | helper `send_ping` / `send_c2s_ping`
+- **TypeScript SDK:** type `C2SPing` | callback `onPing` / `onC2SPing` | helper `sendPing` / `sendC2SPing`
 - **Catalogue note:** The movement owner writes 0 as the Warden u32.
 
 | Field | Rust Type | TypeScript Type |
 | --- | --- | --- |
 | `tick` | `u32` | `number` |
 | `delay` | `u32` | `number` |
+| `warden` | `u32` | `number` |
 
-```json
-{"Move": {"Ping": {"tick": 0, "delay": 0}}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6D
+  [3..7] tick: u32 LE
+  [7..11] delay: u32 LE
+  [11..15] warden: u32 LE
+Total size: 15 bytes (fixed little-endian)
 ```
 
 ### C2S 0x6E: Disconnect
 
 - **Opcode:** `0x6E` (`110`) | **Snake name:** `disconnect` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SDisconnect` | callback `onDisconnect` / `onC2SDisconnect` | helper `sendDisconnect` / `sendC2SDisconnect`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Disconnect` | callback `on_disconnect` / `on_c2s_disconnect` | helper `send_disconnect` / `send_c2s_disconnect`
+- **TypeScript SDK:** type `C2SDisconnect` | callback `onDisconnect` / `onC2SDisconnect` | helper `sendDisconnect` / `sendC2SDisconnect`
 - **Catalogue note:** The server accepts it without effect for every client id: it neither disconnects anyone nor drops the sender.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"Disconnect": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6E
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x6F: Unused6f
 
 - **Opcode:** `0x6F` (`111`) | **Snake name:** `unused_6f` | **Status:** `size0` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SUnused6f` | callback `onC2SUnused6f` | helper `sendC2SUnused6f`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Unused6f` | callback `on_c2s_unused_6f` | helper `send_c2s_unused_6f`
+- **TypeScript SDK:** type `C2SUnused6f` | callback `onC2SUnused6f` | helper `sendC2SUnused6f`
 - **Catalogue note:** Width 0 in the client size table; the system switch sends it to its default case.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"Unused6f": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x6F
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0x70: RequestDisconnect
 
 - **Opcode:** `0x70` (`112`) | **Snake name:** `request_disconnect` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SRequestDisconnect` | callback `onRequestDisconnect` / `onC2SRequestDisconnect` | helper `sendRequestDisconnect` / `sendC2SRequestDisconnect`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::RequestDisconnect` | callback `on_request_disconnect` / `on_c2s_request_disconnect` | helper `send_request_disconnect` / `send_c2s_request_disconnect`
+- **TypeScript SDK:** type `C2SRequestDisconnect` | callback `onRequestDisconnect` / `onC2SRequestDisconnect` | helper `sendRequestDisconnect` / `sendC2SRequestDisconnect`
 - **Catalogue note:** Requests a disconnect: a server attached to a realm then saves and disconnects the client; a server without a realm ignores it.
 
-*No payload fields (empty packet body).*
+*No payload fields (3-byte binary header only).*
 
-```json
-{"RequestDisconnect": {}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0x70
+Total size: 3 bytes (header only)
 ```
 
 ### C2S 0xFF: Admin
 
 - **Opcode:** `0xFF` (`255`) | **Snake name:** `admin` | **Status:** `typed` | **Owner:** `direct`
-- **TypeScript SDK:** type `C2SAdmin` | callback `onAdmin` / `onC2SAdmin` | helper `sendAdmin` / `sendC2SAdmin`
 - **Rust SDK (`d2r-mod-sdk`):** struct `c2s::Admin` | callback `on_admin` / `on_c2s_admin` | helper `send_admin` / `send_c2s_admin`
+- **TypeScript SDK:** type `C2SAdmin` | callback `onAdmin` / `onC2SAdmin` | helper `sendAdmin` / `sendC2SAdmin`
 - **Catalogue note:** 16 bytes on the admin queue, accepted only from an address the server's admin address check allows. `subcommand`: 0x01 server info, 0xFA connect, 0xFB disconnect, 0xFC client IP, 0xFD game info; the server reads no other byte.
 
 | Field | Rust Type | TypeScript Type |
@@ -1736,6 +2037,9 @@ Outside the classic 1.14d catalogue, native D2R sessions (`CAP_MOD_PROTOCOL` / `
 | `subcommand` | `u8` | `number` |
 | `unused` | `Vec<u8>` | `number[]` |
 
-```json
-{"Admin": {"subcommand": 0, "unused": []}}
+```text
+[0] abi_ver: u8 = 1 | [1] dir: u8 = 0 (C2S) | [2] opcode: u8 = 0xFF
+  [3] subcommand: u8
+  [4+] unused: u16 LE len + bytes
+Total size: variable-length little-endian (header + fields above)
 ```

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Value Tables &amp; Clean-Room Enums - D2R Mod Wiki</title>
+  <title>Value Tables &amp; Protocol Enums - D2R Mod Wiki</title>
   <link rel="stylesheet" href="./assets/style.css">
 </head>
 <body>
@@ -30,9 +30,11 @@
       <details class="nav-cat">
       <summary>Wasm ABI &amp; Mod Protocol</summary>
       <ul class="nav-sublist">
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#mandatory-binary-abi-v1-encoding">Binary ABI v1 Layout</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#host-imports-module-d2r_host">Host Imports (13)</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#guest-exports">Guest Exports (8)</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#verdicts-and-256-bit-opcode-masks">Verdicts &amp; 256-Bit Masks</a></li>
+      <li><a class="nav-sublink" href="./api-wasm-abi.html#worldunit-binary-layout-query_monsters_and_corpses">24-Byte WorldUnit Records</a></li>
       <li><a class="nav-sublink" href="./api-wasm-abi.html#execution-limits-and-sandboxing">Execution Limits</a></li>
       <li><a class="nav-sublink" href="./api-mod-protocol.html#handshake-sequence">0xE9-0xEB Handshake</a></li>
       <li><a class="nav-sublink" href="./api-mod-protocol.html#dynamic-u16-modmessage-0xec-channels">0xEC Channels</a></li>
@@ -90,24 +92,24 @@
       </ul>
       </details>
       <details class="nav-cat">
-      <summary>Showcase Mods &amp; Examples</summary>
+      <summary>Showcase Mods &amp; SDKs</summary>
       <ul class="nav-sublist">
       <li><a class="nav-sublink" href="./showcase-mods.html#ragdoll-physics">ragdoll-physics</a></li>
       <li><a class="nav-sublink" href="./showcase-mods.html#maphack">maphack (Tier 2 Wasm)</a></li>
-      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-example">TS / AssemblyScript Example</a></li>
-      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm32-example">Rust wasm32 Example</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#rust-wasm-sdk-d2r-mod-sdk">Rust Wasm SDK (d2r-mod-sdk)</a></li>
+      <li><a class="nav-sublink" href="./showcase-mods.html#typescript-and-assemblyscript-binary-sdk">TS / AssemblyScript Binary SDK</a></li>
       </ul>
       </details>
       </nav>
     </aside>
     <main class="content">
       <div class="topbar">
-        <span>Value Tables &amp; Enums &middot; Value Tables &amp; Clean-Room Enums</span>
+        <span>Value Tables &amp; Enums &middot; Value Tables &amp; Protocol Enums</span>
         <a class="raw-md-link" href="../value-tables-and-enums.md" data-github-md="docs/mod-wiki/value-tables-and-enums.md">View raw Markdown (.md)</a>
       </div>
       <article>
-<h1 id="value-tables--clean-room-enums">Value Tables &amp; Clean-Room Enums</h1>
-<p>All constants and enumerations on this page are extracted directly from clean-room Rust sources and wire specifications in <code>d2-proto</code> and <code>d2r-client</code>.</p>
+<h1 id="value-tables--protocol-enums">Value Tables &amp; Protocol Enums</h1>
+<p>All constants and enumerations on this page are extracted directly from the live <code>d2-proto</code> and <code>d2r-client</code> Rust sources and wire specifications.</p>
 <h2 id="unit-types">Unit Types<a class="heading-anchor" href="#unit-types" aria-label="Link to section">#</a></h2>
 <p>Referenced across <code>d2-gs</code> packet fields (<code>unit_type</code>) and <code>d2-items</code> (<code>NO_OWNER_TYPE</code>):</p>
 <div class="table-wrap"><table><thead><tr><th>Value</th><th>Name</th><th>Usage</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Player</code></td><td>Player characters</td></tr><tr><td><code>1</code></td><td><code>Monster</code></td><td>Monsters, NPCs, mercenaries, and summons</td></tr><tr><td><code>2</code></td><td><code>Object</code></td><td>Interactive world objects (waypoints, chests, shrines, doors, portals)</td></tr><tr><td><code>3</code></td><td><code>Missile</code></td><td>Projectiles and spell missiles</td></tr><tr><td><code>4</code></td><td><code>Item</code></td><td>Ground, equipped, inventory, and socketed items</td></tr><tr><td><code>5</code></td><td><code>Tile</code></td><td>Level warp / room entrance tiles</td></tr><tr><td><code>6</code></td><td><code>NoOwner</code> (<code>NO_OWNER_TYPE</code>)</td><td>Sentinel owner type in <code>0x9D</code> owned-item frames with no owner unit</td></tr></tbody></table></div>
@@ -115,7 +117,7 @@
 <h3 id="packetdirection-d2-modnet"><code>PacketDirection</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#packetdirection-d2-modnet" aria-label="Link to section">#</a></h3>
 <div class="table-wrap"><table><thead><tr><th>ABI Value</th><th>Variant</th><th>Direction</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>C2S</code></td><td>Client -&gt; Server</td></tr><tr><td><code>1</code></td><td><code>S2C</code></td><td>Server -&gt; Client</td></tr></tbody></table></div>
 <h3 id="packetverdict-d2-modnet"><code>PacketVerdict</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#packetverdict-d2-modnet" aria-label="Link to section">#</a></h3>
-<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th>Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Allow</code></td><td>Forward/process unchanged (zero re-deserialization)</td></tr><tr><td><code>1</code></td><td><code>Block</code></td><td>Drop/suppress the packet completely</td></tr><tr><td><code>2</code></td><td><code>Modify</code></td><td>Replace with JSON staged via <code>set_packet_output</code> and re-encode via <code>d2-gs</code></td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>ABI Value</th><th>Variant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Allow</code></td><td>Forward/process unchanged (zero re-deserialization)</td></tr><tr><td><code>1</code></td><td><code>Block</code></td><td>Drop/suppress the packet completely</td></tr><tr><td><code>2</code></td><td><code>Modify</code></td><td>Replace with canonical binary ABI v1 bytes staged via <code>set_packet_output</code> and re-encode via <code>d2-gs</code></td></tr></tbody></table></div>
 <h3 id="modnettarget-d2-modnet"><code>ModNetTarget</code> (<code>d2-mod::net</code>)<a class="heading-anchor" href="#modnettarget-d2-modnet" aria-label="Link to section">#</a></h3>
 <div class="table-wrap"><table><thead><tr><th><code>target_kind</code></th><th>Variant</th><th><code>target_id</code></th><th>Direction</th></tr></thead><tbody><tr><td><code>0</code></td><td><code>Player(unit_id)</code></td><td>Live player unit GUID</td><td>Server -&gt; single client</td></tr><tr><td><code>1</code></td><td><code>Broadcast</code></td><td><code>0</code></td><td>Server -&gt; all in-game clients</td></tr><tr><td><code>2</code></td><td><code>Server</code></td><td><code>0</code></td><td>Client -&gt; server</td></tr></tbody></table></div>
 <h3 id="phase--hookphase-hookflow--loglevel"><code>Phase</code> / <code>HookPhase</code>, <code>HookFlow</code> &amp; <code>LogLevel</code><a class="heading-anchor" href="#phase--hookphase-hookflow--loglevel" aria-label="Link to section">#</a></h3>
@@ -154,7 +156,7 @@
 <div class="table-wrap"><table><thead><tr><th>Wire Field</th><th>Variant</th><th>Notes</th></tr></thead><tbody><tr><td><code>1</code></td><td><code>Inventory</code></td><td>-</td></tr><tr><td><code>2</code></td><td><code>TradeOffer</code></td><td>Page 1: the trade partner&#x27;s offer, display only. The server refuses a pick-up from it.</td></tr><tr><td><code>3</code></td><td><code>Trade</code></td><td>Page 2: our own trade grid.</td></tr><tr><td><code>4</code></td><td><code>Cube</code></td><td>-</td></tr><tr><td><code>5</code></td><td><code>Stash</code></td><td>-</td></tr><tr><td><code>6</code></td><td><code>Belt</code></td><td>-</td></tr></tbody></table></div>
 <h2 id="monster-rarity">Monster Rarity<a class="heading-anchor" href="#monster-rarity" aria-label="Link to section">#</a></h2>
 <h3 id="monsterrarity-automap-6-tier-vs-unitrarity-server-snapshot-5-tier"><code>MonsterRarity</code> (Automap 6-Tier) vs <code>UnitRarity</code> (Server Snapshot 5-Tier)<a class="heading-anchor" href="#monsterrarity-automap-6-tier-vs-unitrarity-server-snapshot-5-tier" aria-label="Link to section">#</a></h3>
-<div class="table-wrap"><table><thead><tr><th>Automap <code>MonsterRarity</code> (JSON)</th><th>Server <code>WorldUnitSnapshot.rarity</code> (<code>u8</code>)</th></tr></thead><tbody><tr><td><code>&quot;normal&quot;</code> (<code>Normal</code>)</td><td><code>0</code> (<code>Normal</code>)</td></tr><tr><td><code>&quot;minion&quot;</code> (<code>Minion</code>)</td><td><code>4</code> (<code>Minion</code>)</td></tr><tr><td><code>&quot;champion&quot;</code> (<code>Champion</code>)</td><td><code>1</code> (<code>Champion</code>)</td></tr><tr><td><code>&quot;unique&quot;</code> (<code>Unique</code>)</td><td><code>2</code> (<code>Unique</code>)</td></tr><tr><td><code>&quot;super_unique&quot;</code> (<code>SuperUnique</code>)</td><td><code>3</code> (<code>SuperUnique</code>)</td></tr><tr><td><code>&quot;boss&quot;</code> (<code>Boss</code>)</td><td><code>3</code> (<code>SuperUnique</code> / Boss class ID)</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Automap <code>MonsterRarity</code> (<code>u8</code> discriminant)</th><th>Server <code>WorldUnitSnapshot.rarity</code> (<code>u8</code>)</th></tr></thead><tbody><tr><td><code>0</code> (<code>Normal</code>)</td><td><code>0</code> (<code>Normal</code>)</td></tr><tr><td><code>1</code> (<code>Minion</code>)</td><td><code>4</code> (<code>Minion</code>)</td></tr><tr><td><code>2</code> (<code>Champion</code>)</td><td><code>1</code> (<code>Champion</code>)</td></tr><tr><td><code>3</code> (<code>Unique</code>)</td><td><code>2</code> (<code>Unique</code>)</td></tr><tr><td><code>4</code> (<code>SuperUnique</code>)</td><td><code>3</code> (<code>SuperUnique</code>)</td></tr><tr><td><code>5</code> (<code>Boss</code>)</td><td><code>3</code> (<code>SuperUnique</code> / Boss class ID)</td></tr></tbody></table></div>
 <h3 id="skillhand--casthand--castrepeat"><code>SkillHand</code> / <code>CastHand</code> &amp; <code>CastRepeat</code><a class="heading-anchor" href="#skillhand--casthand--castrepeat" aria-label="Link to section">#</a></h3>
 <div class="table-wrap"><table><thead><tr><th>Enum</th><th>Variants</th></tr></thead><tbody><tr><td><code>SkillHand</code> / <code>CastHand</code></td><td><code>Left</code>, <code>Right</code></td></tr><tr><td><code>CastRepeat</code></td><td><code>Press</code>, <code>Held</code></td></tr></tbody></table></div>
 <h2 id="immunity-bits">Immunity Bits<a class="heading-anchor" href="#immunity-bits" aria-label="Link to section">#</a></h2>
@@ -172,7 +174,7 @@
 <div class="table-wrap"><table><thead><tr><th>Constant</th><th>Hex Mask</th></tr></thead><tbody><tr><td><code>CLASSIC</code></td><td><code>0x00</code></td></tr><tr><td><code>HARDCORE</code></td><td><code>0x04</code></td></tr><tr><td><code>DEAD</code></td><td><code>0x08</code></td></tr><tr><td><code>EXPANSION</code></td><td><code>0x20</code></td></tr><tr><td><code>LADDER</code></td><td><code>0x40</code></td></tr></tbody></table></div>
       </article>
       <footer class="footer">
-        <span>Generated deterministically from clean-room sources via <code>tools/gen_mod_wiki.py</code></span>
+        <span>Generated deterministically from live protocol &amp; client sources via <code>tools/gen_mod_wiki.py</code></span>
         <a href="../value-tables-and-enums.md" data-github-md="docs/mod-wiki/value-tables-and-enums.md">View raw Markdown (.md)</a>
       </footer>
     </main>

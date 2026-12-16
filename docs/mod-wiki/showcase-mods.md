@@ -1,24 +1,21 @@
-# Showcase Mods & SDK Examples
+# Showcase Mods & Binary SDK Examples
 
-The repository ships bundled showcase mods and copy-pasteable SDK examples demonstrating all
-three tiers of the modding system.
+The repository ships bundled showcase mods and copy-pasteable binary Wasm SDK examples
+in both **Rust (`mods/sdk/rust/`)** and **TypeScript / AssemblyScript (`mods/sdk/ts/`)**.
 
 ## `ragdoll-physics`
 
 > **Credits & Original Inspiration:** Full credit goes to **4Spartah**, creator of the original
 > [D2R Ragdoll Physics Mod](https://www.nexusmods.com/diablo2resurrected/mods/1402) on Nexus Mods.
-> Our bundled `ragdoll-physics` showcase is an independent, clean-room implementation inspired by
-> 4Spartah's original plugin.
 
-Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):
+Adds articulated death ragdolls, directional hit-lean recoil, spell blast and vortex force
+fields, and reactive world props (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):
 
-- **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)
-- **Author:** `Idea by 4Spartah`
-
+- **Author:** `Idea by 4Spartah` — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)
 - **Manifest ID:** `ragdoll-physics` (`version = "0.1.0"`, `target = "client"`, `enabled = false`)
 - **Environment override:** `D2R_RAGDOLL_PHYSICS` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)
-- **Realm & 1.14d safety:** 100% client-side visual presentation on classic realms; optionally
-  upgrades to authoritative corpse transport over dynamic `0xEC` sub-opcodes (`0x01`/`0x02`/`0x03`)
+- **Realm & 1.14d safety:** 100% client-side visual physics on classic realms; automatically
+  upgrades to server-authoritative corpse transport over dynamic `0xEC` sub-opcodes (`0x01`/`0x02`/`0x03`)
   when connected to a modded D2R server (see [Corpse Transport Walkthrough](api-mod-protocol.md#corpse-transport-walkthrough)).
 
 ### Reusable Inter-Mod Physics Hooks
@@ -35,10 +32,11 @@ config overrides through `d2r_host.dispatch_hook`:
 
 ## `maphack`
 
-Bundled Tier 2 WebAssembly automap showcase (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):
+Reveals the full automap, marks monsters by rarity tier, and draws walkable A* paths to
+quest objectives, exits, and waypoints (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):
 
-- **Manifest ID:** `maphack` (`version = "0.1.0"`, `side = "client"`, `client_only = true`, `enabled = false`)
 - **Author:** `Dr0`
+- **Manifest ID:** `maphack` (`version = "0.1.0"`, `side = "client"`, `client_only = true`, `enabled = false`)
 - **Wasm binary:** `client.wasm` (zero external crate dependencies)
 
 ### Features Implemented Inside WebAssembly
@@ -55,35 +53,83 @@ rustc --edition 2024 --target wasm32-unknown-unknown --crate-type cdylib \
     -C opt-level=s -C panic=abort mods/maphack/src/lib.rs -o mods/maphack/client.wasm
 ```
 
-See [Automap & World API](api-automap-and-world.md) for full payload schemas and color tables.
+See [Automap & World API](api-automap-and-world.md) for full binary schemas and color tables.
 
-## TypeScript and AssemblyScript Example
+## Rust Wasm SDK (`d2r-mod-sdk`)
 
-Lives under `mods/sdk/examples/ts-combat-toolkit/` (`mod.ts`, `assemblyscript_mod.ts`, `mod.toml`):
+The standalone **`no_std` + `alloc`** Rust crate at `mods/sdk/rust/` (`d2r-mod-sdk`, MIT-licensed,
+zero external dependencies) compiles directly to `wasm32-unknown-unknown` and gives you:
 
-- **Manifest ID:** `combat-toolkit-ts` (`version = "0.1.0"`, `wasm_module = "mod.wasm"`, `required = false`)
-- **Demonstrates:**
-  - `mod.onWalk` (`C2S 0x01`) with `PacketVerdict.modify(...)` snapping coordinates to even subtiles
-  - `mod.onUnitHit` (`S2C 0x0C`) querying `queryMonstersAndCorpses()` and broadcasting on `0xEC`
-  - `mod.onChat` (`C2S 0x15`) intercepting `/corpses`, `/toss`, `/hello` with `PacketVerdict.block()`
-  - `setCorpseAirborne` + `landCorpse` + custom `0xEC` sub-opcodes (`0x01`, `0x02`)
+- `BinReader` / `BinWriter` (`MOD_BIN_ABI_VERSION = 1` little-endian cursor matching `d2-proto` byte-for-byte).
+- Typed Rust structs with `read_from` / `write_to` / `to_bin` / `from_bin` for all 103 C2S + 146 S2C packets,
+  including `DecodedItem`, `DecodedAssignBits`, `DecodedStateStat`, `DecodedUnitState`, `WorldUnit`, and `automap::*`.
+- Namespaced `d2r_host::*` wrappers, `ModApp` / `PacketRouter` per-opcode callbacks (`on_walk`, `on_s2c_item_world`,
+  `on_unit_hit`, `on_chat`, ...), and the `export_wasm_mod!(init)` macro.
+
+```rust
+use d2r_mod_sdk::{ModApp, PacketVerdict, export_wasm_mod, log_info, query_monsters_and_corpses};
+
+fn init(app: &mut ModApp) {
+    app.on_walk(|_ctx, mut walk| {
+        walk.x &= !1;
+        walk.y &= !1;
+        PacketVerdict::Modify(walk)
+    });
+    app.on_s2c_item_world(|_ctx, pkt| {
+        if let Some(item) = pkt.decoded {
+            log_info(&format!("Ground item id={} code={:?} stats={}", item.id, item.code, item.stats.len()));
+        }
+        PacketVerdict::Allow
+    });
+    let _ = query_monsters_and_corpses();
+}
+
+export_wasm_mod!(init);
+```
+
+Complete runnable example: `mods/sdk/examples/rust-combat-toolkit/` (`id = "combat-toolkit-rust"`, `version = "0.1.0"`):
+
+```bash
+cargo build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \
+    --target wasm32-unknown-unknown --release
+```
+
+## TypeScript and AssemblyScript Binary SDK
+
+Lives under `mods/sdk/ts/` (`abi.ts`, `packets.ts`, `sdk.ts`, `assemblyscript/d2r_host.ts`) with a
+runnable example at `mods/sdk/examples/ts-combat-toolkit/` (`id = "combat-toolkit-ts"`, `version = "0.1.0"`):
+
+- Zero JSON on packet or world queries: uses `BinReader` / `BinWriter` (`DataView` + `Uint8Array`),
+  `encodeC2SPacketBin` / `decodeC2SPacketBin`, `encodeS2CPacketBin` / `decodeS2CPacketBin`,
+  `decodeWorldUnits` (24-byte LE records), and `encodeAutomapOverlayBin` / `decodeAutomapOverlayBin`.
+- AssemblyScript bindings in `mods/sdk/ts/assemblyscript/d2r_host.ts` compile directly to Core `wasm32`:
+
+```typescript
+import { BinReader, BinWriter, C2S, MOD_BIN_ABI_VERSION, PACKET_DIR_C2S, VERDICT_ALLOW, VERDICT_MODIFY, readBytes, setPacketOutputBin, subscribePacket } from "../../ts/assemblyscript/d2r_host";
+
+export function d2r_mod_init(): void {
+  subscribePacket(PACKET_DIR_C2S, C2S.Walk);
+}
+
+export function d2r_mod_on_packet(dir: i32, opcode: u32, _peerId: u32, binPtr: i32, binLen: i32): i32 {
+  const r = new BinReader(readBytes(binPtr, binLen));
+  if (r.readU8() != MOD_BIN_ABI_VERSION) return VERDICT_ALLOW;
+  r.readU8(); r.readU8();
+  if (dir == PACKET_DIR_C2S && opcode == C2S.Walk && r.remaining >= 4) {
+    const x = r.readU16() & <u16>0xfffe;
+    const y = r.readU16() & <u16>0xfffe;
+    const w = new BinWriter(7);
+    w.writePacketHeader(<u8>PACKET_DIR_C2S, <u8>C2S.Walk);
+    w.writeU16(x); w.writeU16(y);
+    setPacketOutputBin(w.toBytes());
+    return VERDICT_MODIFY;
+  }
+  return VERDICT_ALLOW;
+}
+```
 
 ```bash
 asc mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \
     -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \
     --optimize --runtime minimal --exportRuntime
-```
-
-## Rust `wasm32` Example
-
-Lives under `mods/sdk/examples/rust-combat-toolkit/` (`Cargo.toml`, `mod.toml`, `src/lib.rs`):
-
-- **Manifest ID:** `combat-toolkit-rust` (`version = "0.1.0"`, `wasm_module = "mod.wasm"`, `required = false`)
-- **Demonstrates:** Zero-dependency `d2r-mod-sdk` + `export_wasm_mod!(init)` with typed `on_walk`,
-  `on_unit_hit`, `on_chat`, `send_server_chat_text`, `query_monsters_and_corpses`,
-  `set_corpse_airborne`, `land_corpse`, and `send_mod_message`.
-
-```bash
-cargo build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \
-    --target wasm32-unknown-unknown --release
 ```
