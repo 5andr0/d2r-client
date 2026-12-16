@@ -1010,9 +1010,14 @@ mod tests {
         }
         assert!(world.ragdoll(100).unwrap().is_sleeping());
 
-        // 3. Radial Corpse Explosion wakes settled corpse; authoritative server landing converges cleanly.
+        // 3. Radial Corpse Explosion detonates at its 0.32 s cast action frame to wake the
+        //    settled corpse; authoritative server landing converges cleanly.
         let settled = world.ragdoll(100).unwrap().center_of_mass();
         world.emit_skill_cast(74, [settled.x - 1.5, 0.0, settled.z], [settled.x - 1.0, 0.0, settled.z], Some(1));
+        assert!(world.ragdoll(100).unwrap().is_sleeping());
+        for _ in 0..21 {
+            world.step(1.0 / 60.0, &flat);
+        }
         assert!(!world.ragdoll(100).unwrap().is_sleeping());
         assert!(world.is_corpse_airborne(100));
         for _ in 0..6 {
