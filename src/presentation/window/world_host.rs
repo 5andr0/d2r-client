@@ -743,6 +743,13 @@ pub(super) struct WorldView {
     /// Operating/Opened within 2 s, and the fresh-drop verdict per ground key (arrival, first seen, fresh).
     fresh_sources: Vec<([f32; 2], std::time::Instant)>,
     server_drops: std::collections::HashMap<u64, (u64, std::time::Instant, bool)>,
+    /// Live classic Diablo II 2D renderer bridge (kept beside the warm 3D `host` for 1-frame `G` switching).
+    legacy: super::legacy::LegacyClientBridge,
+    /// True while the last presented frame used classic 2D Legacy mode (routes 2D cursor picking).
+    legacy_active: bool,
+    last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
+    last_hero_life: Option<crate::play::movement::LifeState>,
+    last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
 }
 
 /// How long after an item first appears a trailing drop source can still make it
@@ -1252,7 +1259,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default() };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(windows)] self.game_lease.as_ref()) {
             Ok(gfx) => {
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
@@ -1578,18 +1585,31 @@ impl Gfx {
     }
 
     pub(super) fn attached_world_ready(&self) -> bool {
-        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready())
+        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready() || (view.legacy_active && view.ready))
             && !crate::ui::spawn_waiting()
     }
 
     pub(super) fn ground_cast_target(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return world.legacy.screen_to_world_pos(pixel, extent);
+        }
         let [x, y] = world.host.ground_target(pixel, extent)?;
         Some(Position { x, y })
     }
 
     pub(super) fn external_cursor_hits(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Vec<crate::monster_view::ActorKey>> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return Some(
+                world
+                    .legacy
+                    .cursor_hits_units(pixel)
+                    .into_iter()
+                    .filter_map(super::super::world_view::actor_of_supplier)
+                    .collect(),
+            );
+        }
         Some(world.host.external_cursor_hits(pixel, extent)?
             .into_iter().filter_map(super::super::world_view::actor_of_supplier).collect())
     }
@@ -1612,6 +1632,12 @@ impl Gfx {
             if let Some(p) = press { p.skipped("world-slot-not-open"); }
             return None;
         };
+        if world.legacy_active {
+            let [x, y] = super::ground_query::query(press, || {
+                world.legacy.screen_to_world_pos(pixel, extent).map(|p| [p.x, p.y])
+            })?;
+            return Some(Position { x, y });
+        }
         let [x, y] = super::ground_query::query(press, || world.host.walk_target(pixel, extent))?;
         Some(Position { x, y })
     }
@@ -1642,6 +1668,9 @@ impl Gfx {
     /// (`WorldFrameHost::walk_plane_target`), for a held walk without frame bounds or off the terrain.
     pub(super) fn walk_plane_target(&self, pixel: [f32; 2], extent: [u32; 2], hero: Position) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return world.legacy.screen_to_world_pos(pixel, extent);
+        }
         let [x, y] = world.host.walk_plane_target(pixel, extent, [hero.x, hero.y])?;
         Some(Position { x, y })
     }
@@ -1744,6 +1773,7 @@ impl Gfx {
     /// (`play::movement::MovementView::locomotion_at`); drawing only, the server owns the position.
     pub(super) fn set_motion(&mut self, motion: Option<d2r_render::locomotion::HeroMotion>) {
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_hero_motion = motion;
             world.host.set_local_motion(motion);
         }
     }
@@ -1780,12 +1810,14 @@ impl Gfx {
             Some(LifeState::Alive) | None => None,
         };
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_hero_life = life;
             world.host.set_local_down(down);
         }
     }
     /// Every other player unit of this frame (`play::movement::others`; drawing only).
     pub(super) fn set_others(&mut self, players: Vec<d2r_render::world_frame::OtherPlayer>) {
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_other_players = players.clone();
             world.host.set_other_players(players);
         }
     }
@@ -1863,6 +1895,15 @@ impl Gfx {
                 }
             };
             let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
+            if let Some(h) = hero {
+                if let Ok(skill_id) = u16::try_from(c.skill) {
+                    world.legacy.record_player_cast(
+                        skill_id,
+                        [f32::from(h.position.x), f32::from(h.position.y)],
+                        c.target_subtile,
+                    );
+                }
+            }
             let war_cry = c.local_war_cry
                 .filter(|cast| cast.world == world.identity && Some(cast.owner) == owner)
                 .and(local_war_cry_owner);
@@ -1987,8 +2028,12 @@ impl Gfx {
         #[cfg(windows)] glow_arrivals: &[u64],
         terrorized: bool,
         #[cfg(windows)] entry_observing: bool,
+        legacy_opts: &d2r_ui::options::store::display::LegacyVideoOptions,
+        current_level: Option<u16>,
+        cursor_px: Option<[f32; 2]>,
     ) -> Option<WorldDraw> {
-        let WorldSlot::Open(world) = &mut self.world else {
+        let Self { device, queue, world, .. } = self;
+        let WorldSlot::Open(world) = world else {
             return None;
         };
         if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
@@ -2006,6 +2051,8 @@ impl Gfx {
                 return None;
             };
             let (units, objects) = world.objects.split(commands);
+            world.legacy.sync_unit_commands(&units);
+            world.legacy.sync_objects(&objects);
             motion = feed_units(world, units, redraw.as_ref());
             feed_objects(world, objects);
             overlays
@@ -2014,6 +2061,7 @@ impl Gfx {
             Vec::new()
         };
         record_opened_objects(world, source);
+        world.legacy.sync_object_modes(source);
         #[cfg(windows)]
         {
             world.host.loot_pillars(pillars);
@@ -2027,6 +2075,41 @@ impl Gfx {
             world.hide_frame_inputs();
             return None;
         };
+        world.legacy_active = legacy_opts.active;
+        if legacy_opts.active {
+            // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
+            let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
+            let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
+            if let Some(bounds) = world.legacy.render_frame(
+                device,
+                queue,
+                swap,
+                legacy_opts,
+                world.identity,
+                level_id,
+                camera_subtile,
+                hero,
+                predicted_hero,
+                world.last_hero_motion,
+                world.last_hero_life,
+                ground,
+                &world.last_other_players,
+                cursor_px,
+            ) {
+                world.ready |= !crate::ui::spawn_waiting();
+                return Some(WorldDraw {
+                    copied_scene: None,
+                    settlement_sample: None,
+                    bounds: Some(bounds),
+                    body_frame: None,
+                    war_cry_travel: None,
+                    #[cfg(windows)]
+                    entry_ready: None,
+                    revealed: true,
+                });
+            }
+            world.legacy_active = false;
+        }
         world.host.set_focus(focus);
         // Drawn at the movement lane's predicted subtile (the camera's focus), else the confirmed
         // server position; presentation only, the server owns the position.
