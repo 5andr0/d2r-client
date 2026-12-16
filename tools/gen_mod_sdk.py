@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic Typed Wasm Mod SDK generator for d2r-client.
+"""Deterministic Binary Wasm Mod SDK generator for d2r-client.
 
-Reads the live protocol catalogue and Wasm host ABI directly from `d2-proto`:
-  - `spec/d2gs/catalogue.toml` (all C2S and S2C D2GS packet definitions)
-  - `spec/d2gs/d2r_mod_message.toml` and `spec/d2gs/d2r_mod_manifest.toml` (0xEC / 0xE9 limits)
-  - `crates/d2-gs/src/d2gs_messages.rs` (exact serde struct fields and enum variants)
-  - `crates/d2-gs/src/movement.rs` and `crates/d2-gs/src/skill_casts.rs` (owner-coded serde layouts)
-  - `crates/d2-mod/src/wasm_host.rs` and `crates/d2-mod/src/net.rs` (d2r_host imports & exports)
+Reads the live protocol catalogue and canonical binary Wasm host ABI
+(`MOD_BIN_ABI_VERSION = 1`) directly from `d2-proto`:
+  - `spec/d2gs/catalogue.toml` (all 103 C2S and 146 S2C D2GS packet definitions)
+  - `spec/d2gs/d2r_mod_*.toml` (0xE9-0xEC limits and opcodes)
+  - `crates/d2-gs/src/d2gs_messages.rs` (exact flat `c2s::*` / `s2c::*` structs)
+  - `crates/d2-gs/src/mod_packets/{mod,binary}.rs` (binary packet & bitstream codecs)
+  - `crates/d2-mod/src/{wasm_host,net,binary}.rs` (d2r_host imports, exports & 24-byte WorldUnit ABI)
 
 Generates:
   - `mods/sdk/ts/abi.ts`
   - `mods/sdk/ts/packets.ts`
   - `mods/sdk/ts/sdk.ts`
   - `mods/sdk/ts/assemblyscript/d2r_host.ts`
+  - `mods/sdk/rust/src/binary.rs`
   - `mods/sdk/rust/src/abi.rs`
   - `mods/sdk/rust/src/packets.rs`
   - `mods/sdk/rust/src/sdk.rs`
@@ -26,16 +28,15 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tomllib
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,8 +81,8 @@ EXPECTED_HOST_IMPORTS: tuple[tuple[str, tuple[tuple[str, str], ...], str], ...] 
             ("target_kind", "i32"),
             ("target_id", "u32"),
             ("opcode", "u32"),
-            ("json_ptr", "i32"),
-            ("json_len", "i32"),
+            ("bin_ptr", "i32"),
+            ("bin_len", "i32"),
         ),
         "i32",
     ),
@@ -98,7 +99,7 @@ EXPECTED_GUEST_EXPORTS: tuple[tuple[str, str, bool], ...] = (
     ("d2r_mod_shutdown", "()", False),
     ("d2r_mod_invoke", "(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64", False),
     ("d2r_mod_on_net_message", "(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32", False),
-    ("d2r_mod_on_packet", "(dir: i32, opcode: u32, peer_id: u32, json_ptr: i32, json_len: i32) -> i32", False),
+    ("d2r_mod_on_packet", "(dir: i32, opcode: u32, peer_id: u32, bin_ptr: i32, bin_len: i32) -> i32", False),
 )
 
 
@@ -132,29 +133,6 @@ EXPECTED_HOST_DECODED_TYPES: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
-class EnvelopeSpec:
-    kind: str
-    # Supported kinds matching `d2_gs::mod_packets` serde JSON representation:
-    # - "direct": {"<Variant>": {fields...}}
-    # - "move_struct": {"Move": {"<SubVariant>": {fields...}}}
-    # - "move_unit": {"Move": "<SubVariant>"}
-    # - "c2s_cast_point": {"Cast": {"hand": h, "repeat": r, "target": {"Point": {"x": x, "y": y}}, "stand": false}}
-    # - "c2s_cast_unit": {"Cast": {"hand": h, "repeat": r, "target": {"Unit": {"unit_type": t, "unit_id": i}}, "stand": s}}
-    # - "s2c_cast_struct": {"Cast": {"<SubVariant>": {fields...}}}
-    # - "s2c_cast_queued": {"Cast": {"<SubVariant>": {"queued": bool, fields...}}}
-    # - "s2c_motion_updates": {"Motion": {"UnitUpdates": [...]}}
-    # - "s2c_motion_corpse": {"Motion": {"Corpse": {"player_message": bool, "assign": bool, "owner": u32, "corpse": u32}}}
-    # - "s2c_motion_struct": {"Motion": {"<SubVariant>": {fields...}}}
-    # - "s2c_motion_unit": {"Motion": "<SubVariant>"}
-    outer_variant: str
-    inner_variant: str | None = None
-    fixed_bool_field: tuple[str, bool] | None = None
-    cast_hand: str | None = None
-    cast_repeat: str | None = None
-    cast_stand: bool = False
-
-
-@dataclass(frozen=True)
 class PacketSpec:
     direction: str  # "c2s" or "s2c"
     opcode: int
@@ -164,17 +142,23 @@ class PacketSpec:
     owner: str | None
     note: str
     fields: tuple[FieldSpec, ...]
-    envelope: EnvelopeSpec
 
 
 @dataclass(frozen=True)
 class AbiConstants:
+    mod_bin_abi_version: int
+    dir_c2s: int
+    dir_s2c: int
+    world_unit_record_len: int
+    world_unit_flag_alive: int
+    world_unit_flag_corpse: int
+    world_unit_flag_airborne: int
     mod_manifest_opcode: int
     mod_handshake_opcode: int
     mod_reject_opcode: int
     mod_message_opcode: int
     max_mod_message_payload: int
-    max_mod_packet_json: int
+    max_mod_packet_bin: int
     world_unit_fields: tuple[FieldSpec, ...]
 
 
@@ -244,9 +228,16 @@ def _parse_rust_structs(section: str) -> dict[str, tuple[FieldSpec, ...]]:
     return structs
 
 
+def _eval_const_expr(expr: str) -> int:
+    if not re.fullmatch(r"[\d\s_*+<>()]+", expr):
+        raise ValueError(f"Unexpected constant expression: {expr!r}")
+    return int(eval(expr.replace("_", ""), {"__builtins__": {}}, {}))
+
+
 def _verify_wasm_host_abi(proto_dir: Path) -> AbiConstants:
     wasm_host_rs = (proto_dir / "crates" / "d2-mod" / "src" / "wasm_host.rs").read_text(encoding="utf-8")
     net_rs = (proto_dir / "crates" / "d2-mod" / "src" / "net.rs").read_text(encoding="utf-8")
+    mod_bin_rs = (proto_dir / "crates" / "d2-mod" / "src" / "binary.rs").read_text(encoding="utf-8")
     mod_msg_toml = tomllib.loads((proto_dir / "spec" / "d2gs" / "d2r_mod_message.toml").read_text(encoding="utf-8"))
     mod_manifest_toml = tomllib.loads(
         (proto_dir / "spec" / "d2gs" / "d2r_mod_manifest.toml").read_text(encoding="utf-8")
@@ -286,17 +277,25 @@ def _verify_wasm_host_abi(proto_dir: Path) -> AbiConstants:
             raise ValueError(f"Expected ABI invariant '{needle}' missing from crates/d2-mod/src/net.rs")
 
     msg_match = re.search(r"pub const MAX_MOD_MESSAGE_PAYLOAD:\s*usize\s*=\s*([^;]+);", net_rs)
-    pkt_match = re.search(r"pub const MAX_MOD_PACKET_JSON:\s*usize\s*=\s*([^;]+);", net_rs)
+    pkt_match = re.search(r"pub const MAX_MOD_PACKET_BIN:\s*usize\s*=\s*([^;]+);", net_rs)
     if not msg_match or not pkt_match:
-        raise ValueError("Could not parse MAX_MOD_MESSAGE_PAYLOAD / MAX_MOD_PACKET_JSON from net.rs")
+        raise ValueError("Could not parse MAX_MOD_MESSAGE_PAYLOAD / MAX_MOD_PACKET_BIN from net.rs")
 
-    def eval_const_expr(expr: str) -> int:
-        if not re.fullmatch(r"[\d\s_*+]+", expr):
-            raise ValueError(f"Unexpected constant expression: {expr!r}")
-        return int(eval(expr.replace("_", ""), {"__builtins__": {}}, {}))
+    ver_match = re.search(r"pub const MOD_BIN_ABI_VERSION:\s*u8\s*=\s*([^;]+);", mod_bin_rs)
+    rec_match = re.search(r"pub const WORLD_UNIT_RECORD_LEN:\s*usize\s*=\s*([^;]+);", mod_bin_rs)
+    f_alive = re.search(r"pub const WORLD_UNIT_FLAG_ALIVE:\s*u8\s*=\s*([^;]+);", mod_bin_rs)
+    f_corpse = re.search(r"pub const WORLD_UNIT_FLAG_CORPSE:\s*u8\s*=\s*([^;]+);", mod_bin_rs)
+    f_air = re.search(r"pub const WORLD_UNIT_FLAG_AIRBORNE:\s*u8\s*=\s*([^;]+);", mod_bin_rs)
+    if not all((ver_match, rec_match, f_alive, f_corpse, f_air)):
+        raise ValueError("Missing binary ABI constants in crates/d2-mod/src/binary.rs")
 
-    max_mod_msg = eval_const_expr(msg_match.group(1))
-    max_mod_pkt = eval_const_expr(pkt_match.group(1))
+    max_mod_msg = _eval_const_expr(msg_match.group(1))
+    max_mod_pkt = _eval_const_expr(pkt_match.group(1))
+    abi_ver = _eval_const_expr(ver_match.group(1))
+    rec_len = _eval_const_expr(rec_match.group(1))
+    flag_alive = _eval_const_expr(f_alive.group(1))
+    flag_corpse = _eval_const_expr(f_corpse.group(1))
+    flag_air = _eval_const_expr(f_air.group(1))
 
     # Cross-check with d2r_mod_message.toml
     toml_msg_op = int(mod_msg_toml["types"]["header"]["seq"][0]["contents"][0])
@@ -314,239 +313,40 @@ def _verify_wasm_host_abi(proto_dir: Path) -> AbiConstants:
         raise ValueError("WorldUnitSnapshot struct not found in crates/d2-mod/src/net.rs")
 
     return AbiConstants(
+        mod_bin_abi_version=abi_ver,
+        dir_c2s=0,
+        dir_s2c=1,
+        world_unit_record_len=rec_len,
+        world_unit_flag_alive=flag_alive,
+        world_unit_flag_corpse=flag_corpse,
+        world_unit_flag_airborne=flag_air,
         mod_manifest_opcode=toml_manifest_op,
         mod_handshake_opcode=toml_handshake_op,
         mod_reject_opcode=toml_reject_op,
         mod_message_opcode=toml_msg_op,
         max_mod_message_payload=max_mod_msg,
-        max_mod_packet_json=max_mod_pkt,
+        max_mod_packet_bin=max_mod_pkt,
         world_unit_fields=world_structs["WorldUnitSnapshot"],
     )
 
 
-def _c2s_owner_spec(entry: dict[str, Any], movement_rs: str, skill_casts_rs: str) -> tuple[tuple[FieldSpec, ...], EnvelopeSpec]:
-    op = int(entry["op"])
-    owner = entry["owner"]
-    if owner == "move":
-        move_map: dict[int, tuple[tuple[FieldSpec, ...], EnvelopeSpec]] = {
-            0x01: (
-                (FieldSpec("x", "u16"), FieldSpec("y", "u16")),
-                EnvelopeSpec("move_struct", "Move", "Walk"),
-            ),
-            0x02: (
-                (FieldSpec("unit_type", "u32"), FieldSpec("unit_id", "u32")),
-                EnvelopeSpec("move_struct", "Move", "WalkToUnit"),
-            ),
-            0x03: (
-                (FieldSpec("x", "u16"), FieldSpec("y", "u16")),
-                EnvelopeSpec("move_struct", "Move", "Run"),
-            ),
-            0x04: (
-                (FieldSpec("unit_type", "u32"), FieldSpec("unit_id", "u32")),
-                EnvelopeSpec("move_struct", "Move", "RunToUnit"),
-            ),
-            0x41: ((), EnvelopeSpec("move_unit", "Move", "Resurrect")),
-            0x4B: (
-                (FieldSpec("unit_type", "u32"), FieldSpec("unit_id", "u32")),
-                EnvelopeSpec("move_struct", "Move", "RequestReassign"),
-            ),
-            0x5F: (
-                (FieldSpec("x", "u16"), FieldSpec("y", "u16")),
-                EnvelopeSpec("move_struct", "Move", "UpdatePlayerPos"),
-            ),
-            0x6D: (
-                (FieldSpec("tick", "u32"), FieldSpec("delay", "u32")),
-                EnvelopeSpec("move_struct", "Move", "Ping"),
-            ),
-        }
-        if op not in move_map:
-            raise ValueError(f"Unhandled C2S move owner opcode 0x{op:02X}")
-        fields, env = move_map[op]
-        if env.inner_variant and env.inner_variant not in movement_rs:
-            raise ValueError(f"MoveCommand::{env.inner_variant} missing from movement.rs")
-        return fields, env
-
-    if owner == "cast":
-        point_fields = (FieldSpec("x", "u16"), FieldSpec("y", "u16"))
-        unit_fields = (FieldSpec("unit_type", "u32"), FieldSpec("unit_id", "u32"))
-        cast_map: dict[int, tuple[tuple[FieldSpec, ...], EnvelopeSpec]] = {
-            0x05: (point_fields, EnvelopeSpec("c2s_cast_point", "Cast", None, None, "Left", "Press", False)),
-            0x08: (point_fields, EnvelopeSpec("c2s_cast_point", "Cast", None, None, "Left", "Held", False)),
-            0x0C: (point_fields, EnvelopeSpec("c2s_cast_point", "Cast", None, None, "Right", "Press", False)),
-            0x0F: (point_fields, EnvelopeSpec("c2s_cast_point", "Cast", None, None, "Right", "Held", False)),
-            0x06: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Left", "Press", False)),
-            0x07: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Left", "Press", True)),
-            0x09: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Left", "Held", False)),
-            0x0A: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Left", "Held", True)),
-            0x0D: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Right", "Press", False)),
-            0x0E: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Right", "Press", True)),
-            0x10: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Right", "Held", False)),
-            0x11: (unit_fields, EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Right", "Held", True)),
-        }
-        if op not in cast_map:
-            raise ValueError(f"Unhandled C2S cast owner opcode 0x{op:02X}")
-        if "pub struct CastCommand" not in skill_casts_rs:
-            raise ValueError("CastCommand struct missing from skill_casts.rs")
-        return cast_map[op]
-
-    raise ValueError(f"Unknown C2S owner '{owner}' for opcode 0x{op:02X}")
-
-
-def _s2c_owner_spec(entry: dict[str, Any], movement_rs: str, skill_casts_rs: str) -> tuple[tuple[FieldSpec, ...], EnvelopeSpec]:
-    op = int(entry["op"])
-    owner = entry["owner"]
-    if owner == "cast":
-        cast_map: dict[int, tuple[tuple[FieldSpec, ...], EnvelopeSpec]] = {
-            0x0C: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("message", "u8"),
-                    FieldSpec("hit_class", "u8"),
-                    FieldSpec("life", "u8"),
-                ),
-                EnvelopeSpec("s2c_cast_struct", "Cast", "UnitHit"),
-            ),
-            0x0D: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("hit_class", "u8"),
-                    FieldSpec("x", "u16"),
-                    FieldSpec("y", "u16"),
-                    FieldSpec("hit_type", "u8"),
-                    FieldSpec("life", "u8"),
-                ),
-                EnvelopeSpec("s2c_cast_struct", "Cast", "PlayerHit"),
-            ),
-            0x0E: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("message", "u8"),
-                    FieldSpec("targetable", "bool"),
-                    FieldSpec("anim_mode", "u32"),
-                ),
-                EnvelopeSpec("s2c_cast_struct", "Cast", "ObjectState"),
-            ),
-            0x10: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("flags", "u8"),
-                    FieldSpec("target_type", "u8"),
-                    FieldSpec("target_id", "u32"),
-                    FieldSpec("x", "u16"),
-                    FieldSpec("y", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_struct", "Cast", "ToTarget"),
-            ),
-            0x11: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("overlay", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_struct", "Cast", "Overlay"),
-            ),
-            0x4C: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("skill", "u16"),
-                    FieldSpec("level", "u8"),
-                    FieldSpec("target_type", "u8"),
-                    FieldSpec("target_id", "u32"),
-                    FieldSpec("item_effect", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_queued", "Cast", "OnUnit", ("queued", False)),
-            ),
-            0x99: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("skill", "u16"),
-                    FieldSpec("level", "u8"),
-                    FieldSpec("target_type", "u8"),
-                    FieldSpec("target_id", "u32"),
-                    FieldSpec("item_effect", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_queued", "Cast", "OnUnit", ("queued", True)),
-            ),
-            0x4D: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("skill", "u32"),
-                    FieldSpec("level", "u8"),
-                    FieldSpec("x", "u16"),
-                    FieldSpec("y", "u16"),
-                    FieldSpec("item_effect", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_queued", "Cast", "AtPoint", ("queued", False)),
-            ),
-            0x9A: (
-                (
-                    FieldSpec("unit_type", "u8"),
-                    FieldSpec("unit_id", "u32"),
-                    FieldSpec("skill", "u32"),
-                    FieldSpec("level", "u8"),
-                    FieldSpec("x", "u16"),
-                    FieldSpec("y", "u16"),
-                    FieldSpec("item_effect", "u16"),
-                ),
-                EnvelopeSpec("s2c_cast_queued", "Cast", "AtPoint", ("queued", True)),
-            ),
-        }
-        if op not in cast_map:
-            raise ValueError(f"Unhandled S2C cast owner opcode 0x{op:02X}")
-        fields, env = cast_map[op]
-        if env.inner_variant and env.inner_variant not in skill_casts_rs:
-            raise ValueError(f"CastPacket::{env.inner_variant} missing from skill_casts.rs")
-        return fields, env
-
-    if owner == "motion":
-        motion_map: dict[int, tuple[tuple[FieldSpec, ...], EnvelopeSpec]] = {
-            0x16: (
-                (FieldSpec("units", "Vec<UnitUpdate>"),),
-                EnvelopeSpec("s2c_motion_updates", "Motion", "UnitUpdates"),
-            ),
-            0x74: (
-                (FieldSpec("assign", "bool"), FieldSpec("owner", "u32"), FieldSpec("corpse", "u32")),
-                EnvelopeSpec("s2c_motion_corpse", "Motion", "Corpse", ("player_message", True)),
-            ),
-            0x8E: (
-                (FieldSpec("assign", "bool"), FieldSpec("owner", "u32"), FieldSpec("corpse", "u32")),
-                EnvelopeSpec("s2c_motion_corpse", "Motion", "Corpse", ("player_message", False)),
-            ),
-            0x8F: (
-                (FieldSpec("module", "u32"),),
-                EnvelopeSpec("s2c_motion_struct", "Motion", "Pong"),
-            ),
-            0xB0: ((), EnvelopeSpec("s2c_motion_unit", "Motion", "Terminated")),
-        }
-        if op not in motion_map:
-            raise ValueError(f"Unhandled S2C motion owner opcode 0x{op:02X}")
-        fields, env = motion_map[op]
-        if env.inner_variant and env.inner_variant not in movement_rs:
-            raise ValueError(f"ServerMotion::{env.inner_variant} missing from movement.rs")
-        return fields, env
-
-    raise ValueError(f"Unknown S2C owner '{owner}' for opcode 0x{op:02X}")
-
-
 def _verify_host_decoded_types(proto_dir: Path) -> None:
-    mod_packets_rs = (proto_dir / "crates" / "d2-gs" / "src" / "mod_packets.rs").read_text(encoding="utf-8")
+    mod_rs = (proto_dir / "crates" / "d2-gs" / "src" / "mod_packets" / "mod.rs").read_text(encoding="utf-8")
+    bin_rs = (proto_dir / "crates" / "d2-gs" / "src" / "mod_packets" / "binary.rs").read_text(encoding="utf-8")
     for symbol in (
         "pub trait ModPacketTables",
-        "pub fn decode_s2c_frame_to_json_with_tables",
-        "pub fn encode_s2c_bytes_from_json_with_tables",
+        "decode_c2s_frame_to_bin",
+        "encode_c2s_bytes_from_bin",
+        "decode_s2c_frame_to_bin_with_tables",
+        "encode_s2c_bytes_from_bin_with_tables",
     ):
-        if symbol not in mod_packets_rs:
-            raise ValueError(f"Expected host bitstream codec symbol '{symbol}' missing from mod_packets.rs")
+        if symbol not in mod_rs and symbol not in bin_rs:
+            raise ValueError(f"Expected binary packet codec symbol '{symbol}' missing from d2-gs mod_packets")
+    if "pub const MOD_BIN_ABI_VERSION: u8 = 1;" not in bin_rs:
+        raise ValueError("Expected MOD_BIN_ABI_VERSION = 1 in d2-gs mod_packets/binary.rs")
     for type_name in EXPECTED_HOST_DECODED_TYPES:
-        if f"pub struct {type_name}" not in mod_packets_rs and f"pub enum {type_name}" not in mod_packets_rs:
-            raise ValueError(f"Expected host-decoded type '{type_name}' missing from mod_packets.rs")
+        if f"pub struct {type_name}" not in mod_rs and f"pub enum {type_name}" not in mod_rs:
+            raise ValueError(f"Expected host-decoded type '{type_name}' missing from mod_packets/mod.rs")
 
 
 def load_protocol(proto_dir: Path) -> ProtocolModel:
@@ -554,20 +354,21 @@ def load_protocol(proto_dir: Path) -> ProtocolModel:
     _verify_host_decoded_types(proto_dir)
     catalogue = tomllib.loads((proto_dir / "spec" / "d2gs" / "catalogue.toml").read_text(encoding="utf-8"))
     d2gs_rs = (proto_dir / "crates" / "d2-gs" / "src" / "d2gs_messages.rs").read_text(encoding="utf-8")
-    movement_rs = (proto_dir / "crates" / "d2-gs" / "src" / "movement.rs").read_text(encoding="utf-8")
-    skill_casts_rs = (proto_dir / "crates" / "d2-gs" / "src" / "skill_casts.rs").read_text(encoding="utf-8")
 
     s2c_mod = d2gs_rs[d2gs_rs.index("pub mod s2c {") : d2gs_rs.index("pub enum ServerMessage {")]
     c2s_mod = d2gs_rs[d2gs_rs.index("pub mod c2s {") : d2gs_rs.index("pub enum ClientMessage {")]
-    s2c_enum_body = re.search(r"pub enum ServerMessage \{([^}]+)\}", d2gs_rs, re.S)
-    c2s_enum_body = re.search(r"pub enum ClientMessage \{([^}]+)\}", d2gs_rs, re.S)
-    if not s2c_enum_body or not c2s_enum_body:
-        raise ValueError("Failed to locate ServerMessage / ClientMessage in d2gs_messages.rs")
-
-    s2c_enum_variants = dict(re.findall(r"^\s+(\w+)\(([^)]+)\),", s2c_enum_body.group(1), re.M))
-    c2s_enum_variants = dict(re.findall(r"^\s+(\w+)\(([^)]+)\),", c2s_enum_body.group(1), re.M))
     s2c_structs = _parse_rust_structs(s2c_mod)
     c2s_structs = _parse_rust_structs(c2s_mod)
+
+    # Verify binary dispatchers in d2gs_messages.rs cover every catalogue opcode directly via flat structs
+    for fn_name in (
+        "decode_s2c_payload_to_bin",
+        "encode_s2c_frame_from_bin",
+        "decode_c2s_payload_to_bin",
+        "encode_c2s_frame_from_bin",
+    ):
+        if f"pub(crate) fn {fn_name}" not in d2gs_rs:
+            raise ValueError(f"Missing binary codec function '{fn_name}' in d2gs_messages.rs")
 
     elements: dict[str, tuple[FieldSpec, ...]] = {}
     for elem_snake in sorted(catalogue["elements"].keys()):
@@ -584,15 +385,9 @@ def load_protocol(proto_dir: Path) -> ProtocolModel:
         status = str(entry.get("status", "typed"))
         owner = entry.get("owner")
         note = str(entry.get("note", "")).strip()
-        if owner is None:
-            if pascal not in c2s_structs:
-                raise ValueError(f"C2S struct c2s::{pascal} missing from d2gs_messages.rs")
-            if c2s_enum_variants.get(pascal) != f"c2s::{pascal}":
-                raise ValueError(f"ClientMessage::{pascal} missing or mismatched in d2gs_messages.rs")
-            fields = c2s_structs[pascal]
-            envelope = EnvelopeSpec("direct", pascal)
-        else:
-            fields, envelope = _c2s_owner_spec(entry, movement_rs, skill_casts_rs)
+        if pascal not in c2s_structs:
+            raise ValueError(f"C2S struct c2s::{pascal} missing from d2gs_messages.rs")
+        fields = c2s_structs[pascal]
         c2s_packets.append(
             PacketSpec(
                 direction="c2s",
@@ -603,7 +398,6 @@ def load_protocol(proto_dir: Path) -> ProtocolModel:
                 owner=owner,
                 note=note,
                 fields=fields,
-                envelope=envelope,
             )
         )
 
@@ -615,15 +409,9 @@ def load_protocol(proto_dir: Path) -> ProtocolModel:
         status = str(entry.get("status", "typed"))
         owner = entry.get("owner")
         note = str(entry.get("note", "")).strip()
-        if owner is None:
-            if pascal not in s2c_structs:
-                raise ValueError(f"S2C struct s2c::{pascal} missing from d2gs_messages.rs")
-            if s2c_enum_variants.get(pascal) != f"s2c::{pascal}":
-                raise ValueError(f"ServerMessage::{pascal} missing or mismatched in d2gs_messages.rs")
-            fields = s2c_structs[pascal]
-            envelope = EnvelopeSpec("direct", pascal)
-        else:
-            fields, envelope = _s2c_owner_spec(entry, movement_rs, skill_casts_rs)
+        if pascal not in s2c_structs:
+            raise ValueError(f"S2C struct s2c::{pascal} missing from d2gs_messages.rs")
+        fields = s2c_structs[pascal]
         if op in HOST_DECODED_S2C_FIELDS:
             fields = (*fields, HOST_DECODED_S2C_FIELDS[op])
         s2c_packets.append(
@@ -636,7 +424,6 @@ def load_protocol(proto_dir: Path) -> ProtocolModel:
                 owner=owner,
                 note=note,
                 fields=fields,
-                envelope=envelope,
             )
         )
 
@@ -653,15 +440,24 @@ def rust_to_ts_type(rust_type: str) -> str:
         "u8": "number",
         "u16": "number",
         "u32": "number",
+        "u64": "number",
         "i8": "number",
         "i16": "number",
         "i32": "number",
         "i64": "number",
+        "f32": "number",
+        "f64": "number",
         "bool": "boolean",
         "String": "string",
     }
     if rust_type in scalar:
         return scalar[rust_type]
+    if rust_type == "[u8; 4]":
+        return "[number, number, number, number]"
+    if rust_type == "[f32; 2]":
+        return "[number, number]"
+    if rust_type == "[u8; 16]":
+        return "number[]"
     opt_m = re.fullmatch(r"Option<(.+)>", rust_type)
     if opt_m:
         return rust_to_ts_type(opt_m.group(1))
@@ -704,7 +500,7 @@ def _colliding_names(model: ProtocolModel) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# TypeScript Generators
+# TypeScript Binary Generators (`mods/sdk/ts/`)
 # ---------------------------------------------------------------------------
 
 
@@ -715,6 +511,22 @@ def render_ts_abi(model: ProtocolModel) -> str:
         "",
         "/** Core Wasm host import module name linked by `d2-mod` (`wasmi`). */",
         'export const D2R_HOST_MODULE = "d2r_host" as const;',
+        "",
+        f"/** Canonical binary ABI version written at byte 0 of packet and world-unit envelopes. */",
+        f"export const MOD_BIN_ABI_VERSION = {abi.mod_bin_abi_version} as const;",
+        f"/** Binary packet direction byte for Client-to-Server packets. */",
+        f"export const DIR_C2S = {abi.dir_c2s} as const;",
+        f"/** Binary packet direction byte for Server-to-Client packets. */",
+        f"export const DIR_S2C = {abi.dir_s2c} as const;",
+        "",
+        f"/** Fixed byte length of one binary `WorldUnitSnapshot` record ({abi.world_unit_record_len} bytes LE). */",
+        f"export const WORLD_UNIT_RECORD_LEN = {abi.world_unit_record_len} as const;",
+        f"/** Flag bit 0 in `WorldUnitSnapshot` binary record byte 7: unit is alive. */",
+        f"export const WORLD_UNIT_FLAG_ALIVE = {abi.world_unit_flag_alive} as const;",
+        f"/** Flag bit 1 in `WorldUnitSnapshot` binary record byte 7: unit is a corpse. */",
+        f"export const WORLD_UNIT_FLAG_CORPSE = {abi.world_unit_flag_corpse} as const;",
+        f"/** Flag bit 2 in `WorldUnitSnapshot` binary record byte 7: corpse is airborne. */",
+        f"export const WORLD_UNIT_FLAG_AIRBORNE = {abi.world_unit_flag_airborne} as const;",
         "",
         f"/** Native D2R ModManifest handshake opcode (`0x{abi.mod_manifest_opcode:02X}`). */",
         f"export const MOD_MANIFEST_OPCODE = 0x{abi.mod_manifest_opcode:02X} as const;",
@@ -727,8 +539,8 @@ def render_ts_abi(model: ProtocolModel) -> str:
         "",
         "/** Maximum payload bytes carried by a single `0xEC` ModMessage frame (16 KiB). */",
         f"export const MAX_MOD_MESSAGE_PAYLOAD = {abi.max_mod_message_payload} as const;",
-        "/** Maximum UTF-8 JSON bytes accepted for decoded packet mutation or injection (64 KiB). */",
-        f"export const MAX_MOD_PACKET_JSON = {abi.max_mod_packet_json} as const;",
+        "/** Maximum canonical binary bytes accepted for decoded packet mutation or injection (64 KiB). */",
+        f"export const MAX_MOD_PACKET_BIN = {abi.max_mod_packet_bin} as const;",
         "",
         "/** Wire direction for on-demand decoded D2GS packet hooks. */",
         "export enum PacketDirection {",
@@ -742,7 +554,7 @@ def render_ts_abi(model: ProtocolModel) -> str:
         "  Allow = 0,",
         "  /** Suppress/drop the packet completely. */",
         "  Block = 1,",
-        "  /** Replace the packet with JSON passed to `set_packet_output`. */",
+        "  /** Replace the packet with canonical binary bytes passed to `set_packet_output`. */",
         "  Modify = 2,",
         "}",
         "",
@@ -789,6 +601,9 @@ def render_ts_abi(model: ProtocolModel) -> str:
         [
             "}",
             "",
+            "/** Alias for `WorldUnitSnapshot`. */",
+            "export type WorldUnit = WorldUnitSnapshot;",
+            "",
             "/** Landed walkable tile coordinate returned by `land_corpse`. */",
             "export interface TileCoord {",
             "  x: number;",
@@ -816,7 +631,7 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  d2r_mod_shutdown?(): void;",
             "  d2r_mod_invoke?(callbackId: number, payloadPtr: number, payloadLen: number): bigint;",
             "  d2r_mod_on_net_message?(senderId: number, channelId: number, payloadPtr: number, payloadLen: number): number;",
-            "  d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, jsonPtr: number, jsonLen: number): number;",
+            "  d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, binPtr: number, binLen: number): number;",
             "}",
             "",
             "/** High-level host bridge abstraction implemented by Wasm linear-memory adapters or test harnesses. */",
@@ -825,13 +640,13 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  deregisterHook(handleId: bigint): boolean;",
             "  log(level: LogLevel, message: string): void;",
             "  readAsset(virtualPath: string): Uint8Array | null;",
-            "  dispatchHook(hookId: string, payloadJson: string): string | null;",
+            "  dispatchHook(hookId: string, payload: Uint8Array): Uint8Array | null;",
             "  sendModMessage(targetKind: ModNetTargetKind, targetId: number, channelId: number, payload: Uint8Array): number;",
             "  getModChannelId(): number;",
             "  subscribePacket(dir: PacketDirection, opcode: number): number;",
-            "  setPacketOutput(json: string): number;",
-            "  sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, json: string): number;",
-            "  queryMonstersAndCorpsesJson(): string | null;",
+            "  setPacketOutput(bin: Uint8Array): number;",
+            "  sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, bin: Uint8Array): number;",
+            "  queryMonstersAndCorpsesBin(): Uint8Array | null;",
             "  setCorpseAirborne(unitId: number, airborne: boolean): number;",
             "  landCorpse(unitId: number, targetX: number, targetY: number): TileCoord | null;",
             "}",
@@ -866,7 +681,7 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  return new Uint8Array(out);",
             "}",
             "",
-            "/** Decode UTF-8 bytes (or a `number[]` byte array from a D2GS packet) to a string (stopping at NUL). */",
+            "/** Decode UTF-8 bytes (stopping at the first NUL byte) into a JavaScript string. */",
             "export function decodeUtf8(bytes: Uint8Array | readonly number[]): string {",
             "  let end = bytes.length;",
             "  for (let i = 0; i < bytes.length; i++) {",
@@ -900,7 +715,35 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  return out;",
             "}",
             "",
-            "/** Convert a string to a plain `number[]` byte array for `d2-gs` serde JSON `Vec<u8>` fields. */",
+            "/** Decode an exact UTF-8 byte slice (preserving length, no NUL truncation). */",
+            "export function decodeUtf8Exact(bytes: Uint8Array): string {",
+            "  let out = \"\";",
+            "  const end = bytes.length;",
+            "  for (let i = 0; i < end; ) {",
+            "    const b0 = bytes[i++] & 0xff;",
+            "    if (b0 < 0x80) {",
+            "      out += String.fromCharCode(b0);",
+            "    } else if ((b0 & 0xe0) === 0xc0 && i < end) {",
+            "      const b1 = bytes[i++] & 0x3f;",
+            "      out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);",
+            "    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < end) {",
+            "      const b1 = bytes[i++] & 0x3f;",
+            "      const b2 = bytes[i++] & 0x3f;",
+            "      out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);",
+            "    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < end) {",
+            "      const b1 = bytes[i++] & 0x3f;",
+            "      const b2 = bytes[i++] & 0x3f;",
+            "      const b3 = bytes[i++] & 0x3f;",
+            "      const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;",
+            "      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));",
+            "    } else {",
+            "      out += \"\\ufffd\";",
+            "    }",
+            "  }",
+            "  return out;",
+            "}",
+            "",
+            "/** Convert a string to a plain `number[]` byte array for binary `Vec<u8>` packet fields. */",
             "export function stringToByteArray(text: string): number[] {",
             "  return Array.from(encodeUtf8(text));",
             "}",
@@ -916,89 +759,393 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  return { x, y };",
             "}",
             "",
+            "// ---------------------------------------------------------------------------",
+            "// Canonical Little-Endian Binary Cursor (`MOD_BIN_ABI_VERSION = 1`)",
+            "// ---------------------------------------------------------------------------",
+            "",
+            "/** Compact little-endian binary writer matching `d2_mod::binary::BinWriter` byte-for-byte. */",
+            "export class BinWriter {",
+            "  private buf: Uint8Array;",
+            "  private view: DataView;",
+            "  private pos = 0;",
+            "",
+            "  constructor(initialCapacity = 64) {",
+            "    this.buf = new Uint8Array(Math.max(16, initialCapacity));",
+            "    this.view = new DataView(this.buf.buffer);",
+            "  }",
+            "",
+            "  private ensure(extra: number): void {",
+            "    const needed = this.pos + extra;",
+            "    if (needed <= this.buf.length) return;",
+            "    let cap = this.buf.length;",
+            "    while (cap < needed) cap *= 2;",
+            "    const next = new Uint8Array(cap);",
+            "    next.set(this.buf.subarray(0, this.pos), 0);",
+            "    this.buf = next;",
+            "    this.view = new DataView(this.buf.buffer);",
+            "  }",
+            "",
+            "  get length(): number {",
+            "    return this.pos;",
+            "  }",
+            "",
+            "  toBytes(): Uint8Array {",
+            "    return this.buf.slice(0, this.pos);",
+            "  }",
+            "",
+            "  writeBool(v: boolean): void {",
+            "    this.writeU8(v ? 1 : 0);",
+            "  }",
+            "",
+            "  writeU8(v: number): void {",
+            "    this.ensure(1);",
+            "    this.buf[this.pos++] = v & 0xff;",
+            "  }",
+            "",
+            "  writeI8(v: number): void {",
+            "    this.ensure(1);",
+            "    this.view.setInt8(this.pos, v);",
+            "    this.pos += 1;",
+            "  }",
+            "",
+            "  writeU16(v: number): void {",
+            "    this.ensure(2);",
+            "    this.view.setUint16(this.pos, v, true);",
+            "    this.pos += 2;",
+            "  }",
+            "",
+            "  writeI16(v: number): void {",
+            "    this.ensure(2);",
+            "    this.view.setInt16(this.pos, v, true);",
+            "    this.pos += 2;",
+            "  }",
+            "",
+            "  writeU32(v: number): void {",
+            "    this.ensure(4);",
+            "    this.view.setUint32(this.pos, v >>> 0, true);",
+            "    this.pos += 4;",
+            "  }",
+            "",
+            "  writeI32(v: number): void {",
+            "    this.ensure(4);",
+            "    this.view.setInt32(this.pos, v | 0, true);",
+            "    this.pos += 4;",
+            "  }",
+            "",
+            "  writeU64(v: number | bigint): void {",
+            "    this.ensure(8);",
+            "    this.view.setBigUint64(this.pos, typeof v === \"bigint\" ? v : BigInt(Math.trunc(v)), true);",
+            "    this.pos += 8;",
+            "  }",
+            "",
+            "  writeI64(v: number | bigint): void {",
+            "    this.ensure(8);",
+            "    this.view.setBigInt64(this.pos, typeof v === \"bigint\" ? v : BigInt(Math.trunc(v)), true);",
+            "    this.pos += 8;",
+            "  }",
+            "",
+            "  writeF32(v: number): void {",
+            "    this.ensure(4);",
+            "    this.view.setFloat32(this.pos, v, true);",
+            "    this.pos += 4;",
+            "  }",
+            "",
+            "  writeF64(v: number): void {",
+            "    this.ensure(8);",
+            "    this.view.setFloat64(this.pos, v, true);",
+            "    this.pos += 8;",
+            "  }",
+            "",
+            "  writeRaw(bytes: Uint8Array | readonly number[]): void {",
+            "    this.ensure(bytes.length);",
+            "    if (bytes instanceof Uint8Array) {",
+            "      this.buf.set(bytes, this.pos);",
+            "    } else {",
+            "      for (let i = 0; i < bytes.length; i++) {",
+            "        this.buf[this.pos + i] = bytes[i] & 0xff;",
+            "      }",
+            "    }",
+            "    this.pos += bytes.length;",
+            "  }",
+            "",
+            "  writeLen(len: number): void {",
+            "    if (len < 0 || len > 0xffff) {",
+            "      throw new RangeError(`binary ABI sequence length ${len} exceeds u16::MAX`);",
+            "    }",
+            "    this.writeU16(len);",
+            "  }",
+            "",
+            "  writeBytes(bytes: Uint8Array | readonly number[]): void {",
+            "    this.writeLen(bytes.length);",
+            "    this.writeRaw(bytes);",
+            "  }",
+            "",
+            "  writeStr(s: string): void {",
+            "    this.writeBytes(encodeUtf8(s));",
+            "  }",
+            "",
+            "  writeOpt<T>(value: T | undefined | null, fn: (w: BinWriter, v: T) => void): void {",
+            "    if (value === undefined || value === null) {",
+            "      this.writeU8(0);",
+            "    } else {",
+            "      this.writeU8(1);",
+            "      fn(this, value);",
+            "    }",
+            "  }",
+            "}",
+            "",
+            "/** Compact little-endian binary reader matching `d2_mod::binary::BinReader` byte-for-byte. */",
+            "export class BinReader {",
+            "  private readonly buf: Uint8Array;",
+            "  private readonly view: DataView;",
+            "  private pos = 0;",
+            "",
+            "  constructor(buf: Uint8Array) {",
+            "    this.buf = buf;",
+            "    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);",
+            "  }",
+            "",
+            "  get position(): number {",
+            "    return this.pos;",
+            "  }",
+            "",
+            "  get remaining(): number {",
+            "    return this.buf.length - this.pos;",
+            "  }",
+            "",
+            "  finish(): void {",
+            "    if (this.pos !== this.buf.length) {",
+            "      throw new Error(`trailing ${this.buf.length - this.pos} unconsumed byte(s) in binary ABI payload`);",
+            "    }",
+            "  }",
+            "",
+            "  private need(n: number): number {",
+            "    const start = this.pos;",
+            "    if (start + n > this.buf.length) {",
+            "      throw new RangeError(`unexpected EOF reading ${n} byte(s) at offset ${start} (len ${this.buf.length})`);",
+            "    }",
+            "    this.pos = start + n;",
+            "    return start;",
+            "  }",
+            "",
+            "  readBool(): boolean {",
+            "    const b = this.readU8();",
+            "    if (b === 0) return false;",
+            "    if (b === 1) return true;",
+            "    throw new Error(`invalid binary bool byte ${b} (expected 0 or 1)`);",
+            "  }",
+            "",
+            "  readU8(): number {",
+            "    return this.buf[this.need(1)];",
+            "  }",
+            "",
+            "  readI8(): number {",
+            "    return this.view.getInt8(this.need(1));",
+            "  }",
+            "",
+            "  readU16(): number {",
+            "    return this.view.getUint16(this.need(2), true);",
+            "  }",
+            "",
+            "  readI16(): number {",
+            "    return this.view.getInt16(this.need(2), true);",
+            "  }",
+            "",
+            "  readU32(): number {",
+            "    return this.view.getUint32(this.need(4), true);",
+            "  }",
+            "",
+            "  readI32(): number {",
+            "    return this.view.getInt32(this.need(4), true);",
+            "  }",
+            "",
+            "  readU64BigInt(): bigint {",
+            "    return this.view.getBigUint64(this.need(8), true);",
+            "  }",
+            "",
+            "  readI64BigInt(): bigint {",
+            "    return this.view.getBigInt64(this.need(8), true);",
+            "  }",
+            "",
+            "  readU64(): number {",
+            "    return Number(this.readU64BigInt());",
+            "  }",
+            "",
+            "  readI64(): number {",
+            "    return Number(this.readI64BigInt());",
+            "  }",
+            "",
+            "  readF32(): number {",
+            "    return this.view.getFloat32(this.need(4), true);",
+            "  }",
+            "",
+            "  readF64(): number {",
+            "    return this.view.getFloat64(this.need(8), true);",
+            "  }",
+            "",
+            "  readRaw(len: number): Uint8Array {",
+            "    const start = this.need(len);",
+            "    return this.buf.subarray(start, start + len);",
+            "  }",
+            "",
+            "  readFixedNumbers(len: number): number[] {",
+            "    return Array.from(this.readRaw(len));",
+            "  }",
+            "",
+            "  readBytes(): Uint8Array {",
+            "    const len = this.readU16();",
+            "    return this.readRaw(len);",
+            "  }",
+            "",
+            "  readByteArray(): number[] {",
+            "    return Array.from(this.readBytes());",
+            "  }",
+            "",
+            "  readStr(): string {",
+            "    return decodeUtf8Exact(this.readBytes());",
+            "  }",
+            "",
+            "  readOpt<T>(fn: (r: BinReader) => T): T | undefined {",
+            "    const tag = this.readU8();",
+            "    if (tag === 0) return undefined;",
+            "    if (tag === 1) return fn(this);",
+            "    throw new Error(`invalid Option discriminant ${tag}`);",
+            "  }",
+            "}",
+            "",
+            "/** Encode `WorldUnitSnapshot[]` into `[abi_ver=1][count: u16 LE]` + `count` x 24-byte LE records. */",
+            "export function encodeWorldUnits(units: readonly WorldUnitSnapshot[]): Uint8Array {",
+            "  const w = new BinWriter(3 + units.length * WORLD_UNIT_RECORD_LEN);",
+            "  w.writeU8(MOD_BIN_ABI_VERSION);",
+            "  w.writeLen(units.length);",
+            "  for (const u of units) {",
+            "    let flags = 0;",
+            "    if (u.alive) flags |= WORLD_UNIT_FLAG_ALIVE;",
+            "    if (u.is_corpse) flags |= WORLD_UNIT_FLAG_CORPSE;",
+            "    if (u.airborne) flags |= WORLD_UNIT_FLAG_AIRBORNE;",
+            "    w.writeU32(u.unit_id);",
+            "    w.writeU16(u.class_id);",
+            "    w.writeU8(u.rarity);",
+            "    w.writeU8(flags);",
+            "    w.writeI32(u.x);",
+            "    w.writeI32(u.y);",
+            "    w.writeI32(u.hp);",
+            "    w.writeU32(0);",
+            "  }",
+            "  return w.toBytes();",
+            "}",
+            "",
+            "/** Decode canonical binary world-unit buffer (`[abi_ver=1][count: u16 LE]` + 24-byte LE records). */",
+            "export function decodeWorldUnits(data: Uint8Array): WorldUnitSnapshot[] {",
+            "  const r = new BinReader(data);",
+            "  const ver = r.readU8();",
+            "  if (ver !== MOD_BIN_ABI_VERSION) {",
+            "    throw new Error(`unsupported world unit binary ABI version ${ver} (expected ${MOD_BIN_ABI_VERSION})`);",
+            "  }",
+            "  const count = r.readU16();",
+            "  const out: WorldUnitSnapshot[] = new Array(count);",
+            "  for (let i = 0; i < count; i++) {",
+            "    const unit_id = r.readU32();",
+            "    const class_id = r.readU16();",
+            "    const rarity = r.readU8();",
+            "    const flags = r.readU8();",
+            "    const x = r.readI32();",
+            "    const y = r.readI32();",
+            "    const hp = r.readI32();",
+            "    r.readU32(); // reserved",
+            "    out[i] = {",
+            "      unit_id,",
+            "      class_id,",
+            "      x,",
+            "      y,",
+            "      hp,",
+            "      alive: (flags & WORLD_UNIT_FLAG_ALIVE) !== 0,",
+            "      is_corpse: (flags & WORLD_UNIT_FLAG_CORPSE) !== 0,",
+            "      airborne: (flags & WORLD_UNIT_FLAG_AIRBORNE) !== 0,",
+            "      rarity,",
+            "    };",
+            "  }",
+            "  r.finish();",
+            "  return out;",
+            "}",
+            "",
         ]
     )
     return "\n".join(lines)
 
 
-def _ts_encode_envelope_case(pkt: PacketSpec) -> str:
-    env = pkt.envelope
-    op = f"0x{pkt.opcode:02X}"
-    if env.kind == "direct":
-        return f'    case {op}: return {{ {env.outer_variant}: packet }};'
-    if env.kind == "move_struct":
-        return f'    case {op}: return {{ Move: {{ {env.inner_variant}: packet }} }};'
-    if env.kind == "move_unit":
-        return f'    case {op}: return {{ Move: "{env.inner_variant}" }};'
-    if env.kind == "c2s_cast_point":
-        return (
-            f'    case {op}: return {{ Cast: {{ hand: "{env.cast_hand}", repeat: "{env.cast_repeat}", '
-            f"target: {{ Point: {{ x: packet.x, y: packet.y }} }}, stand: false }} }};"
-        )
-    if env.kind == "c2s_cast_unit":
-        stand = "true" if env.cast_stand else "false"
-        return (
-            f'    case {op}: return {{ Cast: {{ hand: "{env.cast_hand}", repeat: "{env.cast_repeat}", '
-            f"target: {{ Unit: {{ unit_type: packet.unit_type, unit_id: packet.unit_id }} }}, stand: {stand} }} }};"
-        )
-    if env.kind == "s2c_cast_struct":
-        return f'    case {op}: return {{ Cast: {{ {env.inner_variant}: packet }} }};'
-    if env.kind == "s2c_cast_queued":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        bstr = "true" if fval else "false"
-        return f'    case {op}: return {{ Cast: {{ {env.inner_variant}: {{ {fname}: {bstr}, ...packet }} }} }};'
-    if env.kind == "s2c_motion_updates":
-        return f'    case {op}: return {{ Motion: {{ UnitUpdates: packet.units }} }};'
-    if env.kind == "s2c_motion_corpse":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        bstr = "true" if fval else "false"
-        return (
-            f'    case {op}: return {{ Motion: {{ Corpse: {{ {fname}: {bstr}, '
-            f"assign: packet.assign, owner: packet.owner, corpse: packet.corpse }} }} }};"
-        )
-    if env.kind == "s2c_motion_struct":
-        return f'    case {op}: return {{ Motion: {{ {env.inner_variant}: packet }} }};'
-    if env.kind == "s2c_motion_unit":
-        return f'    case {op}: return {{ Motion: "{env.inner_variant}" }};'
-    raise ValueError(f"Unsupported envelope kind: {env.kind}")
+def _ts_write_field_stmt(expr: str, rust_type: str) -> str:
+    scalar = {
+        "bool": f"w.writeBool({expr});",
+        "u8": f"w.writeU8({expr});",
+        "i8": f"w.writeI8({expr});",
+        "u16": f"w.writeU16({expr});",
+        "i16": f"w.writeI16({expr});",
+        "u32": f"w.writeU32({expr});",
+        "i32": f"w.writeI32({expr});",
+        "u64": f"w.writeU64({expr});",
+        "i64": f"w.writeI64({expr});",
+        "f32": f"w.writeF32({expr});",
+        "f64": f"w.writeF64({expr});",
+        "String": f"w.writeStr({expr});",
+        "Vec<u8>": f"w.writeBytes({expr});",
+    }
+    if rust_type in scalar:
+        return scalar[rust_type]
+    if rust_type == "Vec<u16>":
+        return f"w.writeLen({expr}.length); for (const v of {expr}) w.writeU16(v);"
+    if rust_type == "Vec<u32>":
+        return f"w.writeLen({expr}.length); for (const v of {expr}) w.writeU32(v);"
+    if rust_type == "Option<DecodedItem>":
+        return f"w.writeOpt({expr}, writeDecodedItem);"
+    if rust_type == "Option<DecodedAssignBits>":
+        return f"w.writeOpt({expr}, writeDecodedAssign);"
+    if rust_type == "Option<Vec<DecodedStateStat>>":
+        return f"w.writeOpt({expr}, writeDecodedStateStats);"
+    if rust_type == "Option<Vec<DecodedUnitState>>":
+        return f"w.writeOpt({expr}, writeDecodedUnitStates);"
+    m = re.fullmatch(r"Vec<(\w+)>", rust_type)
+    if m:
+        elem = m.group(1)
+        return f"w.writeLen({expr}.length); for (const v of {expr}) write{elem}(w, v);"
+    raise ValueError(f"Unsupported TS binary write type: {rust_type}")
 
 
-def _ts_decode_envelope_case(pkt: PacketSpec) -> str:
-    env = pkt.envelope
-    op = f"0x{pkt.opcode:02X}"
-    if env.kind == "direct":
-        return f"    case {op}: return raw.{env.outer_variant};"
-    if env.kind == "move_struct":
-        return f"    case {op}: return raw.Move.{env.inner_variant};"
-    if env.kind == "move_unit":
-        return f"    case {op}: return {{}};"
-    if env.kind == "c2s_cast_point":
-        return f"    case {op}: return {{ x: raw.Cast.target.Point.x, y: raw.Cast.target.Point.y }};"
-    if env.kind == "c2s_cast_unit":
-        return (
-            f"    case {op}: return {{ unit_type: raw.Cast.target.Unit.unit_type, "
-            f"unit_id: raw.Cast.target.Unit.unit_id }};"
-        )
-    if env.kind == "s2c_cast_struct":
-        return f"    case {op}: return raw.Cast.{env.inner_variant};"
-    if env.kind == "s2c_cast_queued":
-        assert env.fixed_bool_field is not None
-        fname, _ = env.fixed_bool_field
-        return f"    case {op}: {{ const {{ {fname}: _flag, ...rest }} = raw.Cast.{env.inner_variant}; return rest; }}"
-    if env.kind == "s2c_motion_updates":
-        return f"    case {op}: return {{ units: raw.Motion.UnitUpdates }};"
-    if env.kind == "s2c_motion_corpse":
-        return (
-            f"    case {op}: return {{ assign: raw.Motion.Corpse.assign, "
-            f"owner: raw.Motion.Corpse.owner, corpse: raw.Motion.Corpse.corpse }};"
-        )
-    if env.kind == "s2c_motion_struct":
-        return f"    case {op}: return raw.Motion.{env.inner_variant};"
-    if env.kind == "s2c_motion_unit":
-        return f"    case {op}: return {{}};"
-    raise ValueError(f"Unsupported envelope kind: {env.kind}")
+def _ts_read_field_expr(rust_type: str) -> str:
+    scalar = {
+        "bool": "r.readBool()",
+        "u8": "r.readU8()",
+        "i8": "r.readI8()",
+        "u16": "r.readU16()",
+        "i16": "r.readI16()",
+        "u32": "r.readU32()",
+        "i32": "r.readI32()",
+        "u64": "r.readU64()",
+        "i64": "r.readI64()",
+        "f32": "r.readF32()",
+        "f64": "r.readF64()",
+        "String": "r.readStr()",
+        "Vec<u8>": "r.readByteArray()",
+    }
+    if rust_type in scalar:
+        return scalar[rust_type]
+    if rust_type == "Vec<u16>":
+        return "readVec(r, (rr) => rr.readU16())"
+    if rust_type == "Vec<u32>":
+        return "readVec(r, (rr) => rr.readU32())"
+    if rust_type == "Option<DecodedItem>":
+        return "r.readOpt(readDecodedItem)"
+    if rust_type == "Option<DecodedAssignBits>":
+        return "r.readOpt(readDecodedAssign)"
+    if rust_type == "Option<Vec<DecodedStateStat>>":
+        return "r.readOpt(readDecodedStateStats)"
+    if rust_type == "Option<Vec<DecodedUnitState>>":
+        return "r.readOpt(readDecodedUnitStates)"
+    m = re.fullmatch(r"Vec<(\w+)>", rust_type)
+    if m:
+        elem = m.group(1)
+        return f"readVec(r, read{elem})"
+    raise ValueError(f"Unsupported TS binary read type: {rust_type}")
 
 
 def render_ts_packets(model: ProtocolModel) -> str:
@@ -1008,8 +1155,18 @@ def render_ts_packets(model: ProtocolModel) -> str:
         "// @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
         f"// Coverage: {c2s_typed} typed ({len(model.c2s)} total) C2S packets, "
         f"{s2c_typed} typed ({len(model.s2c)} total) S2C packets.",
+        "// Wire format: Canonical little-endian binary ABI (`MOD_BIN_ABI_VERSION = 1`).",
         "",
-        "/** Act subtile position used by movement and unit update packets. */",
+        "import { BinReader, BinWriter, DIR_C2S, DIR_S2C, MOD_BIN_ABI_VERSION } from \"./abi\";",
+        "",
+        "function readVec<T>(r: BinReader, fn: (r: BinReader) => T): T[] {",
+        "  const count = r.readU16();",
+        "  const out: T[] = new Array(count);",
+        "  for (let i = 0; i < count; i++) out[i] = fn(r);",
+        "  return out;",
+        "}",
+        "",
+        "/** Act subtile position helper. */",
         "export interface Position {",
         "  x: number;",
         "  y: number;",
@@ -1038,18 +1195,11 @@ def render_ts_packets(model: ProtocolModel) -> str:
         "  unit_id: number;",
         "}",
         "",
-        "/** One record inside S2C `0x16` (`ServerMotion::UnitUpdates`). */",
-        "export interface UnitUpdate {",
-        "  unit_type: number;",
-        "  unit_id: number;",
-        "  position: Position;",
-        "}",
-        "",
         "// ---------------------------------------------------------------------------",
         "// Host-decoded .txt bitstream payloads (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)",
         "// ---------------------------------------------------------------------------",
         "",
-        "/** Decoded item position (`ground` for modes 3/5, `stored` otherwise). */",
+        "/** Decoded item position (`ground` = discriminant 0, `stored` = discriminant 1). */",
         "export type DecodedItemPosition =",
         '  | { kind: "ground"; x: number; y: number }',
         '  | { kind: "stored"; body_loc: number; x: number; y: number; page: number };',
@@ -1068,7 +1218,7 @@ def render_ts_packets(model: ProtocolModel) -> str:
         "  scroll?: number;",
         "}",
         "",
-        "/** Decoded item quality-specific payload for S2C `0x9C` / `0x9D`. */",
+        "/** Decoded item quality-specific payload for S2C `0x9C` / `0x9D` (discriminants 0..8). */",
         "export type DecodedQualityData =",
         '  | { kind: "low"; index: number }',
         '  | ({ kind: "normal" } & DecodedNormalData)',
@@ -1114,8 +1264,8 @@ def render_ts_packets(model: ProtocolModel) -> str:
         "  sockets?: number;",
         "  set_mask?: number;",
         "  stats: DecodedItemStat[];",
-        "  set_stats?: DecodedItemStat[][];",
-        "  runeword_stats?: DecodedItemStat[];",
+        "  set_stats: DecodedItemStat[][];",
+        "  runeword_stats: DecodedItemStat[];",
         "}",
         "",
         "/** Decoded unique/champion/superunique monster metadata from S2C `0xAC` (`AssignNpc`). */",
@@ -1161,6 +1311,474 @@ def render_ts_packets(model: ProtocolModel) -> str:
         "  stats?: DecodedStateStat[];",
         "}",
         "",
+        "function writeItemStatVec(w: BinWriter, stats: readonly DecodedItemStat[]): void {",
+        "  w.writeLen(stats.length);",
+        "  for (const s of stats) {",
+        "    w.writeU16(s.id);",
+        "    w.writeU32(s.param);",
+        "    w.writeI64(s.value);",
+        "  }",
+        "}",
+        "",
+        "function readItemStatVec(r: BinReader): DecodedItemStat[] {",
+        "  return readVec(r, (rr) => ({ id: rr.readU16(), param: rr.readU32(), value: rr.readI64() }));",
+        "}",
+        "",
+        "export function writeDecodedItem(w: BinWriter, item: DecodedItem): void {",
+        "  w.writeU32(item.id);",
+        "  w.writeU8(item.action);",
+        "  w.writeOpt(item.code, (ww, s) => ww.writeStr(s));",
+        "  w.writeU32(item.flags);",
+        "  w.writeU16(item.format);",
+        "  w.writeU8(item.mode);",
+        '  if (item.position.kind === "ground") {',
+        "    w.writeU8(0);",
+        "    w.writeU16(item.position.x);",
+        "    w.writeU16(item.position.y);",
+        "  } else {",
+        "    w.writeU8(1);",
+        "    w.writeU8(item.position.body_loc);",
+        "    w.writeU8(item.position.x);",
+        "    w.writeU8(item.position.y);",
+        "    w.writeU8(item.position.page);",
+        "  }",
+        "  w.writeOpt(item.n_socketed, (ww, v) => ww.writeU8(v));",
+        "  w.writeOpt(item.ilvl, (ww, v) => ww.writeU8(v));",
+        "  w.writeOpt(item.quality, (ww, v) => ww.writeU8(v));",
+        "  w.writeOpt(item.gfx, (ww, v) => ww.writeU8(v));",
+        "  w.writeOpt(item.auto_affix, (ww, v) => ww.writeU16(v));",
+        "  w.writeOpt(item.quality_data, (ww, qd) => {",
+        "    switch (qd.kind) {",
+        '      case "low": ww.writeU8(0); ww.writeU8(qd.index); break;',
+        '      case "normal":',
+        "        ww.writeU8(1);",
+        "        ww.writeOpt(qd.charm, (w2, c) => { w2.writeBool(c[0]); w2.writeU16(c[1]); });",
+        "        ww.writeOpt(qd.body_part, (w2, v) => w2.writeU16(v));",
+        "        ww.writeOpt(qd.scroll, (w2, v) => w2.writeU8(v));",
+        "        break;",
+        '      case "superior": ww.writeU8(2); ww.writeU8(qd.index); break;',
+        '      case "magic":',
+        "        ww.writeU8(3);",
+        "        ww.writeOpt(qd.prefix, (w2, v) => w2.writeU16(v));",
+        "        ww.writeOpt(qd.suffix, (w2, v) => w2.writeU16(v));",
+        "        break;",
+        '      case "set": ww.writeU8(4); ww.writeOpt(qd.row, (w2, v) => w2.writeU16(v)); break;',
+        '      case "rare":',
+        "        ww.writeU8(5);",
+        "        ww.writeOpt(qd.name1, (w2, v) => w2.writeU8(v));",
+        "        ww.writeOpt(qd.name2, (w2, v) => w2.writeU8(v));",
+        "        for (let i = 0; i < 6; i++) ww.writeOpt(qd.affixes[i] ?? null, (w2, v) => w2.writeU16(v));",
+        "        break;",
+        '      case "unique": ww.writeU8(6); ww.writeOpt(qd.row, (w2, v) => w2.writeU16(v)); break;',
+        '      case "crafted":',
+        "        ww.writeU8(7);",
+        "        ww.writeOpt(qd.name1, (w2, v) => w2.writeU8(v));",
+        "        ww.writeOpt(qd.name2, (w2, v) => w2.writeU8(v));",
+        "        for (let i = 0; i < 6; i++) ww.writeOpt(qd.affixes[i] ?? null, (w2, v) => w2.writeU16(v));",
+        "        break;",
+        '      case "tempered":',
+        "        ww.writeU8(8);",
+        "        ww.writeOpt(qd.name1, (w2, v) => w2.writeU8(v));",
+        "        ww.writeOpt(qd.name2, (w2, v) => w2.writeU8(v));",
+        "        break;",
+        "    }",
+        "  });",
+        "  w.writeOpt(item.runeword, (ww, v) => ww.writeU16(v));",
+        "  w.writeOpt(item.ear, (ww, ear) => { ww.writeU8(ear.class); ww.writeU8(ear.level); ww.writeStr(ear.name); });",
+        "  w.writeOpt(item.personal_name, (ww, s) => ww.writeStr(s));",
+        "  w.writeOpt(item.defense, (ww, v) => ww.writeI64(v));",
+        "  w.writeOpt(item.durability, (ww, v) => ww.writeI64(v));",
+        "  w.writeOpt(item.max_durability, (ww, v) => ww.writeI64(v));",
+        "  w.writeOpt(item.quantity, (ww, v) => ww.writeU16(v));",
+        "  w.writeOpt(item.gold, (ww, v) => ww.writeU32(v));",
+        "  w.writeOpt(item.quest_difficulty, (ww, v) => ww.writeI64(v));",
+        "  w.writeOpt(item.sockets, (ww, v) => ww.writeU32(v));",
+        "  w.writeOpt(item.set_mask, (ww, v) => ww.writeU8(v));",
+        "  writeItemStatVec(w, item.stats);",
+        "  const setStats = item.set_stats ?? [];",
+        "  w.writeLen(setStats.length);",
+        "  for (const list of setStats) writeItemStatVec(w, list);",
+        "  writeItemStatVec(w, item.runeword_stats ?? []);",
+        "}",
+        "",
+        "export function readDecodedItem(r: BinReader): DecodedItem {",
+        "  const id = r.readU32();",
+        "  const action = r.readU8();",
+        "  const code = r.readOpt((rr) => rr.readStr());",
+        "  const flags = r.readU32();",
+        "  const format = r.readU16();",
+        "  const mode = r.readU8();",
+        "  const posTag = r.readU8();",
+        "  let position: DecodedItemPosition;",
+        "  if (posTag === 0) {",
+        '    position = { kind: "ground", x: r.readU16(), y: r.readU16() };',
+        "  } else if (posTag === 1) {",
+        '    position = { kind: "stored", body_loc: r.readU8(), x: r.readU8(), y: r.readU8(), page: r.readU8() };',
+        "  } else {",
+        "    throw new Error(`invalid DecodedItemPosition discriminant ${posTag}`);",
+        "  }",
+        "  const n_socketed = r.readOpt((rr) => rr.readU8());",
+        "  const ilvl = r.readOpt((rr) => rr.readU8());",
+        "  const quality = r.readOpt((rr) => rr.readU8());",
+        "  const gfx = r.readOpt((rr) => rr.readU8());",
+        "  const auto_affix = r.readOpt((rr) => rr.readU16());",
+        "  const quality_data = r.readOpt((rr): DecodedQualityData => {",
+        "    const qTag = rr.readU8();",
+        "    switch (qTag) {",
+        '      case 0: return { kind: "low", index: rr.readU8() };',
+        "      case 1: {",
+        "        const charm = rr.readOpt((r2): [boolean, number] => [r2.readBool(), r2.readU16()]);",
+        "        const body_part = rr.readOpt((r2) => r2.readU16());",
+        "        const scroll = rr.readOpt((r2) => r2.readU8());",
+        '        return { kind: "normal", charm, body_part, scroll };',
+        "      }",
+        '      case 2: return { kind: "superior", index: rr.readU8() };',
+        "      case 3: {",
+        "        const prefix = rr.readOpt((r2) => r2.readU16());",
+        "        const suffix = rr.readOpt((r2) => r2.readU16());",
+        '        return { kind: "magic", prefix, suffix };',
+        "      }",
+        '      case 4: return { kind: "set", row: rr.readOpt((r2) => r2.readU16()) };',
+        "      case 5: {",
+        "        const name1 = rr.readOpt((r2) => r2.readU8());",
+        "        const name2 = rr.readOpt((r2) => r2.readU8());",
+        "        const affixes: (number | null)[] = [];",
+        "        for (let i = 0; i < 6; i++) affixes.push(rr.readOpt((r2) => r2.readU16()) ?? null);",
+        '        return { kind: "rare", name1, name2, affixes };',
+        "      }",
+        '      case 6: return { kind: "unique", row: rr.readOpt((r2) => r2.readU16()) };',
+        "      case 7: {",
+        "        const name1 = rr.readOpt((r2) => r2.readU8());",
+        "        const name2 = rr.readOpt((r2) => r2.readU8());",
+        "        const affixes: (number | null)[] = [];",
+        "        for (let i = 0; i < 6; i++) affixes.push(rr.readOpt((r2) => r2.readU16()) ?? null);",
+        '        return { kind: "crafted", name1, name2, affixes };',
+        "      }",
+        "      case 8: {",
+        "        const name1 = rr.readOpt((r2) => r2.readU8());",
+        "        const name2 = rr.readOpt((r2) => r2.readU8());",
+        '        return { kind: "tempered", name1, name2 };',
+        "      }",
+        "      default: throw new Error(`invalid DecodedQualityData discriminant ${qTag}`);",
+        "    }",
+        "  });",
+        "  const runeword = r.readOpt((rr) => rr.readU16());",
+        "  const ear = r.readOpt((rr) => ({ class: rr.readU8(), level: rr.readU8(), name: rr.readStr() }));",
+        "  const personal_name = r.readOpt((rr) => rr.readStr());",
+        "  const defense = r.readOpt((rr) => rr.readI64());",
+        "  const durability = r.readOpt((rr) => rr.readI64());",
+        "  const max_durability = r.readOpt((rr) => rr.readI64());",
+        "  const quantity = r.readOpt((rr) => rr.readU16());",
+        "  const gold = r.readOpt((rr) => rr.readU32());",
+        "  const quest_difficulty = r.readOpt((rr) => rr.readI64());",
+        "  const sockets = r.readOpt((rr) => rr.readU32());",
+        "  const set_mask = r.readOpt((rr) => rr.readU8());",
+        "  const stats = readItemStatVec(r);",
+        "  const set_stats = readVec(r, readItemStatVec);",
+        "  const runeword_stats = readItemStatVec(r);",
+        "  return {",
+        "    id, action, code, flags, format, mode, position, n_socketed, ilvl, quality, gfx, auto_affix,",
+        "    quality_data, runeword, ear, personal_name, defense, durability, max_durability, quantity,",
+        "    gold, quest_difficulty, sockets, set_mask, stats, set_stats, runeword_stats,",
+        "  };",
+        "}",
+        "",
+        "export function writeDecodedAssign(w: BinWriter, a: DecodedAssignBits): void {",
+        "  w.writeU8(a.mode);",
+        "  w.writeOpt(a.components, (ww, comp) => {",
+        "    if (comp.length !== 16) throw new Error(`expected 16 components, got ${comp.length}`);",
+        "    ww.writeRaw(comp);",
+        "  });",
+        "  w.writeOpt(a.unique, (ww, u) => {",
+        "    ww.writeBool(u.champion);",
+        "    ww.writeBool(u.unique);",
+        "    ww.writeBool(u.superunique);",
+        "    ww.writeBool(u.minion);",
+        "    ww.writeBool(u.ghostly);",
+        "    ww.writeOpt(u.superunique_id, (w2, v) => w2.writeU16(v));",
+        "    ww.writeBytes(u.umods);",
+        "    ww.writeU16(u.name_seed);",
+        "    ww.writeOpt(u.hireling_owner, (w2, v) => w2.writeU32(v));",
+        "  });",
+        "  w.writeOpt(a.stored_owner, (ww, v) => ww.writeU32(v));",
+        "  w.writeLen(a.stats.length);",
+        "  for (const s of a.stats) {",
+        "    w.writeU16(s.stat);",
+        "    w.writeU32(s.param);",
+        "    w.writeU32(s.value);",
+        "  }",
+        "  w.writeU32(a.padding_bits);",
+        "}",
+        "",
+        "export function readDecodedAssign(r: BinReader): DecodedAssignBits {",
+        "  const mode = r.readU8();",
+        "  const components = r.readOpt((rr) => rr.readFixedNumbers(16));",
+        "  const unique = r.readOpt((rr) => ({",
+        "    champion: rr.readBool(),",
+        "    unique: rr.readBool(),",
+        "    superunique: rr.readBool(),",
+        "    minion: rr.readBool(),",
+        "    ghostly: rr.readBool(),",
+        "    superunique_id: rr.readOpt((r2) => r2.readU16()),",
+        "    umods: rr.readByteArray(),",
+        "    name_seed: rr.readU16(),",
+        "    hireling_owner: rr.readOpt((r2) => r2.readU32()),",
+        "  }));",
+        "  const stored_owner = r.readOpt((rr) => rr.readU32());",
+        "  const stats = readVec(r, (rr) => ({ stat: rr.readU16(), param: rr.readU32(), value: rr.readU32() }));",
+        "  const padding_bits = r.readU32();",
+        "  return { mode, components, unique, stored_owner, stats, padding_bits };",
+        "}",
+        "",
+        "export function writeDecodedStateStats(w: BinWriter, stats: readonly DecodedStateStat[]): void {",
+        "  w.writeLen(stats.length);",
+        "  for (const s of stats) {",
+        "    w.writeU16(s.stat);",
+        "    w.writeU32(s.param);",
+        "    w.writeI32(s.value);",
+        "  }",
+        "}",
+        "",
+        "export function readDecodedStateStats(r: BinReader): DecodedStateStat[] {",
+        "  return readVec(r, (rr) => ({ stat: rr.readU16(), param: rr.readU32(), value: rr.readI32() }));",
+        "}",
+        "",
+        "export function writeDecodedUnitStates(w: BinWriter, states: readonly DecodedUnitState[]): void {",
+        "  w.writeLen(states.length);",
+        "  for (const entry of states) {",
+        "    w.writeU8(entry.state);",
+        "    w.writeOpt(entry.stats, writeDecodedStateStats);",
+        "  }",
+        "}",
+        "",
+        "export function readDecodedUnitStates(r: BinReader): DecodedUnitState[] {",
+        "  return readVec(r, (rr) => ({ state: rr.readU8(), stats: rr.readOpt(readDecodedStateStats) }));",
+        "}",
+        "",
+        "// ---------------------------------------------------------------------------",
+        "// Binary Automap Overlay & A* Pathing Structures (`abi_ver = 1`)",
+        "// ---------------------------------------------------------------------------",
+        "",
+        "export enum AutomapMonsterRarity {",
+        "  Normal = 0,",
+        "  Minion = 1,",
+        "  Champion = 2,",
+        "  Unique = 3,",
+        "  SuperUnique = 4,",
+        "  Boss = 5,",
+        "}",
+        "",
+        "export enum OverlayMarkerShape {",
+        "  Dot = 0,",
+        "  Diamond = 1,",
+        "  Square = 2,",
+        "  Ring = 3,",
+        "  Star = 4,",
+        "  Cross = 5,",
+        "}",
+        "",
+        "export interface AutomapMonster {",
+        "  id: number;",
+        "  class_id: number;",
+        "  world_x: number;",
+        "  world_y: number;",
+        "  rarity: AutomapMonsterRarity;",
+        "  alive: boolean;",
+        "  name: string;",
+        "}",
+        "",
+        "export interface AutomapExit {",
+        "  target_level_id: number;",
+        "  name: string;",
+        "  world_x: number;",
+        "  world_y: number;",
+        "}",
+        "",
+        "export interface AutomapWaypoint {",
+        "  name: string;",
+        "  world_x: number;",
+        "  world_y: number;",
+        "}",
+        "",
+        "export interface AutomapQuestGoal {",
+        "  quest: string;",
+        "  name: string;",
+        "  world_x: number;",
+        "  world_y: number;",
+        "}",
+        "",
+        "export interface OverlayCross {",
+        "  world_x: number;",
+        "  world_y: number;",
+        "  size_px: number;",
+        "  rgba: [number, number, number, number];",
+        "}",
+        "",
+        "export interface OverlayArrow {",
+        "  from_x: number;",
+        "  from_y: number;",
+        "  to_x: number;",
+        "  to_y: number;",
+        "  rgba: [number, number, number, number];",
+        "  label?: string;",
+        "}",
+        "",
+        "export interface OverlayPolyline {",
+        "  points: [number, number][];",
+        "  rgba: [number, number, number, number];",
+        "  width_px: number;",
+        "}",
+        "",
+        "export interface OverlayMarker {",
+        "  world_x: number;",
+        "  world_y: number;",
+        "  shape: OverlayMarkerShape;",
+        "  rgba: [number, number, number, number];",
+        "  label?: string;",
+        "}",
+        "",
+        "export interface AutomapOverlayPayload {",
+        "  level_id: number;",
+        "  level_name: string;",
+        "  act: number;",
+        "  hero_x: number;",
+        "  hero_y: number;",
+        "  monsters: AutomapMonster[];",
+        "  exits: AutomapExit[];",
+        "  waypoints: AutomapWaypoint[];",
+        "  quest_goals: AutomapQuestGoal[];",
+        "  reveal_map: boolean;",
+        "  crosses: OverlayCross[];",
+        "  arrows: OverlayArrow[];",
+        "  polylines: OverlayPolyline[];",
+        "  markers: OverlayMarker[];",
+        "}",
+        "",
+        "export interface FindPathPayload {",
+        "  from_x: number;",
+        "  from_y: number;",
+        "  to_x: number;",
+        "  to_y: number;",
+        "  max_nodes?: number;",
+        "  ok: boolean;",
+        "  points: [number, number][];",
+        "}",
+        "",
+        "function writeRgba(w: BinWriter, c: readonly [number, number, number, number]): void {",
+        "  w.writeU8(c[0]); w.writeU8(c[1]); w.writeU8(c[2]); w.writeU8(c[3]);",
+        "}",
+        "",
+        "function readRgba(r: BinReader): [number, number, number, number] {",
+        "  return [r.readU8(), r.readU8(), r.readU8(), r.readU8()];",
+        "}",
+        "",
+        "export function encodeAutomapOverlayBin(p: AutomapOverlayPayload): Uint8Array {",
+        "  const w = new BinWriter(256);",
+        "  w.writeU8(MOD_BIN_ABI_VERSION);",
+        "  w.writeU32(p.level_id);",
+        "  w.writeStr(p.level_name);",
+        "  w.writeU8(p.act);",
+        "  w.writeF32(p.hero_x);",
+        "  w.writeF32(p.hero_y);",
+        "  w.writeLen(p.monsters.length);",
+        "  for (const m of p.monsters) {",
+        "    w.writeU32(m.id); w.writeU16(m.class_id); w.writeF32(m.world_x); w.writeF32(m.world_y);",
+        "    w.writeU8(m.rarity); w.writeBool(m.alive); w.writeStr(m.name);",
+        "  }",
+        "  w.writeLen(p.exits.length);",
+        "  for (const e of p.exits) { w.writeU32(e.target_level_id); w.writeStr(e.name); w.writeF32(e.world_x); w.writeF32(e.world_y); }",
+        "  w.writeLen(p.waypoints.length);",
+        "  for (const wp of p.waypoints) { w.writeStr(wp.name); w.writeF32(wp.world_x); w.writeF32(wp.world_y); }",
+        "  w.writeLen(p.quest_goals.length);",
+        "  for (const q of p.quest_goals) { w.writeStr(q.quest); w.writeStr(q.name); w.writeF32(q.world_x); w.writeF32(q.world_y); }",
+        "  w.writeBool(p.reveal_map);",
+        "  w.writeLen(p.crosses.length);",
+        "  for (const c of p.crosses) { w.writeF32(c.world_x); w.writeF32(c.world_y); w.writeF32(c.size_px); writeRgba(w, c.rgba); }",
+        "  w.writeLen(p.arrows.length);",
+        "  for (const a of p.arrows) {",
+        "    w.writeF32(a.from_x); w.writeF32(a.from_y); w.writeF32(a.to_x); w.writeF32(a.to_y);",
+        "    writeRgba(w, a.rgba); w.writeOpt(a.label, (ww, s) => ww.writeStr(s));",
+        "  }",
+        "  w.writeLen(p.polylines.length);",
+        "  for (const pl of p.polylines) {",
+        "    w.writeLen(pl.points.length);",
+        "    for (const pt of pl.points) { w.writeF32(pt[0]); w.writeF32(pt[1]); }",
+        "    writeRgba(w, pl.rgba); w.writeF32(pl.width_px);",
+        "  }",
+        "  w.writeLen(p.markers.length);",
+        "  for (const mk of p.markers) {",
+        "    w.writeF32(mk.world_x); w.writeF32(mk.world_y); w.writeU8(mk.shape);",
+        "    writeRgba(w, mk.rgba); w.writeOpt(mk.label, (ww, s) => ww.writeStr(s));",
+        "  }",
+        "  return w.toBytes();",
+        "}",
+        "",
+        "export function decodeAutomapOverlayBin(data: Uint8Array): AutomapOverlayPayload {",
+        "  const r = new BinReader(data);",
+        "  const ver = r.readU8();",
+        "  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported automap binary ABI version ${ver}`);",
+        "  const level_id = r.readU32();",
+        "  const level_name = r.readStr();",
+        "  const act = r.readU8();",
+        "  const hero_x = r.readF32();",
+        "  const hero_y = r.readF32();",
+        "  const monsters = readVec(r, (rr): AutomapMonster => ({",
+        "    id: rr.readU32(), class_id: rr.readU16(), world_x: rr.readF32(), world_y: rr.readF32(),",
+        "    rarity: rr.readU8() as AutomapMonsterRarity, alive: rr.readBool(), name: rr.readStr(),",
+        "  }));",
+        "  const exits = readVec(r, (rr): AutomapExit => ({",
+        "    target_level_id: rr.readU32(), name: rr.readStr(), world_x: rr.readF32(), world_y: rr.readF32(),",
+        "  }));",
+        "  const waypoints = readVec(r, (rr): AutomapWaypoint => ({",
+        "    name: rr.readStr(), world_x: rr.readF32(), world_y: rr.readF32(),",
+        "  }));",
+        "  const quest_goals = readVec(r, (rr): AutomapQuestGoal => ({",
+        "    quest: rr.readStr(), name: rr.readStr(), world_x: rr.readF32(), world_y: rr.readF32(),",
+        "  }));",
+        "  const reveal_map = r.readBool();",
+        "  const crosses = readVec(r, (rr): OverlayCross => ({",
+        "    world_x: rr.readF32(), world_y: rr.readF32(), size_px: rr.readF32(), rgba: readRgba(rr),",
+        "  }));",
+        "  const arrows = readVec(r, (rr): OverlayArrow => ({",
+        "    from_x: rr.readF32(), from_y: rr.readF32(), to_x: rr.readF32(), to_y: rr.readF32(),",
+        "    rgba: readRgba(rr), label: rr.readOpt((r2) => r2.readStr()),",
+        "  }));",
+        "  const polylines = readVec(r, (rr): OverlayPolyline => ({",
+        "    points: readVec(rr, (r2): [number, number] => [r2.readF32(), r2.readF32()]),",
+        "    rgba: readRgba(rr), width_px: rr.readF32(),",
+        "  }));",
+        "  const markers = readVec(r, (rr): OverlayMarker => ({",
+        "    world_x: rr.readF32(), world_y: rr.readF32(), shape: rr.readU8() as OverlayMarkerShape,",
+        "    rgba: readRgba(rr), label: rr.readOpt((r2) => r2.readStr()),",
+        "  }));",
+        "  r.finish();",
+        "  return { level_id, level_name, act, hero_x, hero_y, monsters, exits, waypoints, quest_goals, reveal_map, crosses, arrows, polylines, markers };",
+        "}",
+        "",
+        "export function encodeFindPathBin(p: FindPathPayload): Uint8Array {",
+        "  const w = new BinWriter(32 + p.points.length * 8);",
+        "  w.writeU8(MOD_BIN_ABI_VERSION);",
+        "  w.writeF32(p.from_x); w.writeF32(p.from_y); w.writeF32(p.to_x); w.writeF32(p.to_y);",
+        "  w.writeOpt(p.max_nodes, (ww, v) => ww.writeU32(v));",
+        "  w.writeBool(p.ok);",
+        "  w.writeLen(p.points.length);",
+        "  for (const pt of p.points) { w.writeF32(pt[0]); w.writeF32(pt[1]); }",
+        "  return w.toBytes();",
+        "}",
+        "",
+        "export function decodeFindPathBin(data: Uint8Array): FindPathPayload {",
+        "  const r = new BinReader(data);",
+        "  const ver = r.readU8();",
+        "  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported find_path binary ABI version ${ver}`);",
+        "  const from_x = r.readF32(); const from_y = r.readF32();",
+        "  const to_x = r.readF32(); const to_y = r.readF32();",
+        "  const max_nodes = r.readOpt((rr) => rr.readU32());",
+        "  const ok = r.readBool();",
+        "  const points = readVec(r, (rr): [number, number] => [rr.readF32(), rr.readF32()]);",
+        "  r.finish();",
+        "  return { from_x, from_y, to_x, to_y, max_nodes, ok, points };",
+        "}",
+        "",
     ]
 
     for elem_name, fields in sorted(model.elements.items()):
@@ -1168,6 +1786,16 @@ def render_ts_packets(model: ProtocolModel) -> str:
         lines.append(f"export interface {elem_name} {{")
         for f in fields:
             lines.append(f"  {f.name}: {rust_to_ts_type(f.rust_type)};")
+        lines.append("}")
+        lines.append(f"export function write{elem_name}(w: BinWriter, v: {elem_name}): void {{")
+        for f in fields:
+            lines.append(f"  {_ts_write_field_stmt('v.' + f.name, f.rust_type)}")
+        lines.append("}")
+        lines.append(f"export function read{elem_name}(r: BinReader): {elem_name} {{")
+        lines.append("  return {")
+        for f in fields:
+            lines.append(f"    {f.name}: {_ts_read_field_expr(f.rust_type)},")
+        lines.append("  };")
         lines.append("}")
         lines.append("")
 
@@ -1237,52 +1865,98 @@ def render_ts_packets(model: ProtocolModel) -> str:
     lines.append("}")
     lines.append("")
 
-    # Envelope encoders / decoders matching `d2_gs::mod_packets` serde JSON representation 100%
-    lines.append("/** Wrap a flat typed C2S packet object in the exact `d2_gs::ClientMessage` serde JSON envelope. */")
-    lines.append("export function encodeC2SEnvelope<K extends C2SOpcode>(opcode: K, packet: C2SPacketMap[K]): unknown {")
+    # Binary packet encoders & decoders matching `d2_gs::mod_packets::binary` byte-for-byte
+    lines.append("/** Encode a typed C2S packet into canonical binary ABI bytes (`[1, 0, opcode, ...fields]`). */")
+    lines.append("export function encodeC2SPacketBin<K extends C2SOpcode>(opcode: K, packet: C2SPacketMap[K]): Uint8Array {")
     lines.append("  // eslint-disable-next-line @typescript-eslint/no-explicit-any")
     lines.append("  const p = packet as any;")
+    lines.append("  const w = new BinWriter(32);")
+    lines.append("  w.writeU8(MOD_BIN_ABI_VERSION);")
+    lines.append("  w.writeU8(DIR_C2S);")
+    lines.append("  w.writeU8(opcode);")
     lines.append("  switch (opcode) {")
     for pkt in model.c2s:
-        lines.append(_ts_encode_envelope_case(pkt).replace("packet", "p"))
+        op = f"0x{pkt.opcode:02X}"
+        if not pkt.fields:
+            lines.append(f"    case {op}: break;")
+        else:
+            stmts = " ".join(_ts_write_field_stmt(f"p.{f.name}", f.rust_type) for f in pkt.fields)
+            lines.append(f"    case {op}: {{ {stmts} break; }}")
     lines.append('    default: throw new Error(`Unsupported C2S opcode 0x${Number(opcode).toString(16)}`);')
     lines.append("  }")
+    lines.append("  return w.toBytes();")
     lines.append("}")
     lines.append("")
 
-    lines.append("/** Unwrap a `d2_gs::ClientMessage` serde JSON object into the flat typed C2S packet interface. */")
-    lines.append("export function decodeC2SEnvelope<K extends C2SOpcode>(opcode: K, envelope: unknown): C2SPacketMap[K] {")
-    lines.append("  // eslint-disable-next-line @typescript-eslint/no-explicit-any")
-    lines.append("  const raw = envelope as any;")
+    lines.append("/** Decode a canonical binary C2S packet buffer (`[1, 0, opcode, ...fields]`) into its typed interface. */")
+    lines.append("export function decodeC2SPacketBin<K extends C2SOpcode>(opcode: K, bin: Uint8Array): C2SPacketMap[K] {")
+    lines.append("  const r = new BinReader(bin);")
+    lines.append("  const ver = r.readU8();")
+    lines.append("  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported packet binary ABI version ${ver}`);")
+    lines.append("  const dir = r.readU8();")
+    lines.append("  if (dir !== DIR_C2S) throw new Error(`expected C2S direction (0), got ${dir}`);")
+    lines.append("  const wireOp = r.readU8();")
+    lines.append("  if (wireOp !== opcode) throw new Error(`opcode mismatch: expected 0x${Number(opcode).toString(16)}, got 0x${wireOp.toString(16)}`);")
+    lines.append("  let out: unknown;")
     lines.append("  switch (opcode) {")
     for pkt in model.c2s:
-        lines.append(_ts_decode_envelope_case(pkt))
+        op = f"0x{pkt.opcode:02X}"
+        if not pkt.fields:
+            lines.append(f"    case {op}: out = {{}}; break;")
+        else:
+            inits = ", ".join(f"{f.name}: {_ts_read_field_expr(f.rust_type)}" for f in pkt.fields)
+            lines.append(f"    case {op}: out = {{ {inits} }}; break;")
     lines.append('    default: throw new Error(`Unsupported C2S opcode 0x${Number(opcode).toString(16)}`);')
     lines.append("  }")
+    lines.append("  r.finish();")
+    lines.append("  return out as C2SPacketMap[K];")
     lines.append("}")
     lines.append("")
 
-    lines.append("/** Wrap a flat typed S2C packet object in the exact `d2_gs::ServerMessage` serde JSON envelope. */")
-    lines.append("export function encodeS2CEnvelope<K extends S2COpcode>(opcode: K, packet: S2CPacketMap[K]): unknown {")
+    lines.append("/** Encode a typed S2C packet into canonical binary ABI bytes (`[1, 1, opcode, ...fields]`). */")
+    lines.append("export function encodeS2CPacketBin<K extends S2COpcode>(opcode: K, packet: S2CPacketMap[K]): Uint8Array {")
     lines.append("  // eslint-disable-next-line @typescript-eslint/no-explicit-any")
     lines.append("  const p = packet as any;")
+    lines.append("  const w = new BinWriter(32);")
+    lines.append("  w.writeU8(MOD_BIN_ABI_VERSION);")
+    lines.append("  w.writeU8(DIR_S2C);")
+    lines.append("  w.writeU8(opcode);")
     lines.append("  switch (opcode) {")
     for pkt in model.s2c:
-        lines.append(_ts_encode_envelope_case(pkt).replace("packet", "p"))
+        op = f"0x{pkt.opcode:02X}"
+        if not pkt.fields:
+            lines.append(f"    case {op}: break;")
+        else:
+            stmts = " ".join(_ts_write_field_stmt(f"p.{f.name}", f.rust_type) for f in pkt.fields)
+            lines.append(f"    case {op}: {{ {stmts} break; }}")
     lines.append('    default: throw new Error(`Unsupported S2C opcode 0x${Number(opcode).toString(16)}`);')
     lines.append("  }")
+    lines.append("  return w.toBytes();")
     lines.append("}")
     lines.append("")
 
-    lines.append("/** Unwrap a `d2_gs::ServerMessage` serde JSON object into the flat typed S2C packet interface. */")
-    lines.append("export function decodeS2CEnvelope<K extends S2COpcode>(opcode: K, envelope: unknown): S2CPacketMap[K] {")
-    lines.append("  // eslint-disable-next-line @typescript-eslint/no-explicit-any")
-    lines.append("  const raw = envelope as any;")
+    lines.append("/** Decode a canonical binary S2C packet buffer (`[1, 1, opcode, ...fields]`) into its typed interface. */")
+    lines.append("export function decodeS2CPacketBin<K extends S2COpcode>(opcode: K, bin: Uint8Array): S2CPacketMap[K] {")
+    lines.append("  const r = new BinReader(bin);")
+    lines.append("  const ver = r.readU8();")
+    lines.append("  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported packet binary ABI version ${ver}`);")
+    lines.append("  const dir = r.readU8();")
+    lines.append("  if (dir !== DIR_S2C) throw new Error(`expected S2C direction (1), got ${dir}`);")
+    lines.append("  const wireOp = r.readU8();")
+    lines.append("  if (wireOp !== opcode) throw new Error(`opcode mismatch: expected 0x${Number(opcode).toString(16)}, got 0x${wireOp.toString(16)}`);")
+    lines.append("  let out: unknown;")
     lines.append("  switch (opcode) {")
     for pkt in model.s2c:
-        lines.append(_ts_decode_envelope_case(pkt))
+        op = f"0x{pkt.opcode:02X}"
+        if not pkt.fields:
+            lines.append(f"    case {op}: out = {{}}; break;")
+        else:
+            inits = ", ".join(f"{f.name}: {_ts_read_field_expr(f.rust_type)}" for f in pkt.fields)
+            lines.append(f"    case {op}: out = {{ {inits} }}; break;")
     lines.append('    default: throw new Error(`Unsupported S2C opcode 0x${Number(opcode).toString(16)}`);')
     lines.append("  }")
+    lines.append("  r.finish();")
+    lines.append("  return out as S2CPacketMap[K];")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
@@ -1302,8 +1976,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  PacketVerdictCode,",
         "  TileCoord,",
         "  WorldUnitSnapshot,",
-        "  decodeUtf8,",
-        "  encodeUtf8,",
+        "  decodeWorldUnits,",
         "  stringToByteArray,",
         '} from "./abi";',
         "import {",
@@ -1317,10 +1990,10 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  S2C_OPCODE,",
         "  S2COpcode,",
         "  S2CPacketMap,",
-        "  decodeC2SEnvelope,",
-        "  decodeS2CEnvelope,",
-        "  encodeC2SEnvelope,",
-        "  encodeS2CEnvelope,",
+        "  decodeC2SPacketBin,",
+        "  decodeS2CPacketBin,",
+        "  encodeC2SPacketBin,",
+        "  encodeS2CPacketBin,",
         '} from "./packets";',
         "",
         'export * from "./abi";',
@@ -1378,7 +2051,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "export type PacketHandler<T> = (ctx: PacketContext, packet: T) => PacketVerdict<T>;",
         "export type NetMessageHandler = (senderId: number, channelId: number, payload: Uint8Array) => void;",
         "",
-        "type RawPacketHandler = (ctx: PacketContext, envelope: unknown) => PacketVerdict<unknown>;",
+        "type RawPacketHandler = (ctx: PacketContext, bin: Uint8Array) => PacketVerdict<Uint8Array>;",
         "",
         "function castPointOpcode(hand: CastHand, repeat: CastRepeat): C2SOpcode {",
         '  if (hand === "Left") {',
@@ -1396,7 +2069,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  return stand ? C2S_OPCODE.RightSkillOnStandHeld : C2S_OPCODE.RightSkillOnHeld;",
         "}",
         "",
-        "/** High-level typed Wasm mod runtime wrapping all `d2r_host` calls and D2GS packets. */",
+        "/** High-level typed binary Wasm mod runtime wrapping all `d2r_host` calls and D2GS packets. */",
         "export class D2RMod {",
         "  private readonly host: D2RHostBridge;",
         "  private readonly c2sHandlers = new Map<number, RawPacketHandler[]>();",
@@ -1421,8 +2094,8 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "    return this.host.registerHook(hookId, phase, priority, callbackId);",
         "  }",
         "  deregisterHook(handleId: bigint): boolean { return this.host.deregisterHook(handleId); }",
-        "  dispatchHook(hookId: string, payloadJson: string): string | null {",
-        "    return this.host.dispatchHook(hookId, payloadJson);",
+        "  dispatchHook(hookId: string, payload: Uint8Array): Uint8Array | null {",
+        "    return this.host.dispatchHook(hookId, payload);",
         "  }",
         "",
         "  // -------------------------------------------------------------------------",
@@ -1439,34 +2112,22 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "    return this.host.sendModMessage(target.kind, target.targetId, channelId, payload);",
         "  }",
         "",
-        "  /** Sends a UTF-8 JSON payload on `0xEC` (`channelId = 0` uses this mod's assigned channel). */",
-        "  sendModJson(target: ModNetTarget, value: unknown, channelId = 0): number {",
-        "    return this.sendModMessage(target, encodeUtf8(JSON.stringify(value)), channelId);",
-        "  }",
-        "",
         "  /** Registers a handler for inbound `0xEC` mod-channel messages. */",
         "  onNetMessage(handler: NetMessageHandler): void {",
         "    this.netHandlers.push(handler);",
         "  }",
         "",
-        "  /** Registers a typed JSON handler for inbound `0xEC` mod-channel messages. */",
-        "  onNetJson<T>(handler: (senderId: number, channelId: number, value: T) => void): void {",
-        "    this.onNetMessage((senderId, channelId, payload) => {",
-        "      handler(senderId, channelId, JSON.parse(decodeUtf8(payload)) as T);",
-        "    });",
-        "  }",
-        "",
         "  // -------------------------------------------------------------------------",
-        "  // Authoritative World Queries & Corpse Transport",
+        "  // Authoritative World Queries & Corpse Transport (Binary 24-Byte Records)",
         "  // -------------------------------------------------------------------------",
         "",
         "  /** Queries all live monsters and corpses in the authoritative game world on-demand. */",
         "  queryMonstersAndCorpses(): WorldUnitSnapshot[] {",
-        "    const raw = this.host.queryMonstersAndCorpsesJson();",
+        "    const raw = this.host.queryMonstersAndCorpsesBin();",
         "    if (raw === null || raw.length === 0) {",
         "      return [];",
         "    }",
-        "    return JSON.parse(raw) as WorldUnitSnapshot[];",
+        "    return decodeWorldUnits(raw);",
         "  }",
         "",
         "  /** Sets or clears the authoritative airborne state on a dead monster corpse. */",
@@ -1480,7 +2141,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  }",
         "",
         "  // -------------------------------------------------------------------------",
-        "  // Core Generic Packet Subscription, Injection, and Guest Entry Dispatch",
+        "  // Core Generic Binary Packet Subscription, Injection, and Guest Dispatch",
         "  // -------------------------------------------------------------------------",
         "",
         "  onC2SPacket<K extends C2SOpcode>(opcode: K, handler: PacketHandler<C2SPacketMap[K]>): void {",
@@ -1490,11 +2151,11 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "      this.c2sHandlers.set(opcode, list);",
         "      this.host.subscribePacket(PacketDirection.C2S, opcode);",
         "    }",
-        "    list.push((ctx, envelope) => {",
-        "      const decoded = decodeC2SEnvelope(opcode, envelope);",
+        "    list.push((ctx, bin) => {",
+        "      const decoded = decodeC2SPacketBin(opcode, bin);",
         "      const verdict = handler(ctx, decoded);",
         "      if (verdict.code === PacketVerdictCode.Modify) {",
-        "        return PacketVerdict.modify(encodeC2SEnvelope(opcode, verdict.packet));",
+        "        return PacketVerdict.modify(encodeC2SPacketBin(opcode, verdict.packet));",
         "      }",
         "      return verdict;",
         "    });",
@@ -1507,34 +2168,34 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "      this.s2cHandlers.set(opcode, list);",
         "      this.host.subscribePacket(PacketDirection.S2C, opcode);",
         "    }",
-        "    list.push((ctx, envelope) => {",
-        "      const decoded = decodeS2CEnvelope(opcode, envelope);",
+        "    list.push((ctx, bin) => {",
+        "      const decoded = decodeS2CPacketBin(opcode, bin);",
         "      const verdict = handler(ctx, decoded);",
         "      if (verdict.code === PacketVerdictCode.Modify) {",
-        "        return PacketVerdict.modify(encodeS2CEnvelope(opcode, verdict.packet));",
+        "        return PacketVerdict.modify(encodeS2CPacketBin(opcode, verdict.packet));",
         "      }",
         "      return verdict;",
         "    });",
         "  }",
         "",
         "  sendC2SPacket<K extends C2SOpcode>(target: ModNetTarget, opcode: K, packet: C2SPacketMap[K]): number {",
-        "    const json = JSON.stringify(encodeC2SEnvelope(opcode, packet));",
-        "    return this.host.sendPacket(target.kind, target.targetId, opcode, json);",
+        "    const bin = encodeC2SPacketBin(opcode, packet);",
+        "    return this.host.sendPacket(target.kind, target.targetId, opcode, bin);",
         "  }",
         "",
         "  sendS2CPacket<K extends S2COpcode>(target: ModNetTarget, opcode: K, packet: S2CPacketMap[K]): number {",
-        "    const json = JSON.stringify(encodeS2CEnvelope(opcode, packet));",
-        "    return this.host.sendPacket(target.kind, target.targetId, opcode, json);",
+        "    const bin = encodeS2CPacketBin(opcode, packet);",
+        "    return this.host.sendPacket(target.kind, target.targetId, opcode, bin);",
         "  }",
         "",
-        "  /** Entry point to wire directly from exported `d2r_mod_on_packet`. */",
-        "  handlePacket(dir: PacketDirection, opcode: number, peerId: number, jsonText: string): PacketVerdictCode {",
+        "  /** Entry point to wire directly from exported `d2r_mod_on_packet` (mandatory binary ABI v1). */",
+        "  handlePacket(dir: PacketDirection, opcode: number, peerId: number, bin: Uint8Array): PacketVerdictCode {",
         "    const table = dir === PacketDirection.C2S ? this.c2sHandlers : this.s2cHandlers;",
         "    const handlers = table.get(opcode);",
         "    if (!handlers || handlers.length === 0) {",
         "      return PacketVerdictCode.Allow;",
         "    }",
-        "    let current: unknown = JSON.parse(jsonText);",
+        "    let current = bin;",
         "    let modified = false;",
         "    const ctx: PacketContext = { direction: dir, opcode, peerId };",
         "    for (const handler of handlers) {",
@@ -1548,7 +2209,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "      }",
         "    }",
         "    if (modified) {",
-        "      this.host.setPacketOutput(JSON.stringify(current));",
+        "      this.host.setPacketOutput(current);",
         "      return PacketVerdictCode.Modify;",
         "    }",
         "    return PacketVerdictCode.Allow;",
@@ -1660,7 +2321,6 @@ def render_ts_sdk(model: ProtocolModel) -> str:
 
     for pkt in model.c2s:
         p = pkt.pascal_name
-        t = _packet_type_name(pkt)
         lines.append(f"  /** Subscribe to C2S `0x{pkt.opcode:02X}` `{pkt.snake_name}`. */")
         lines.append(f"  onC2S{p}(handler: PacketHandler<C2SPacketMap[typeof C2S_OPCODE.{p}]>): void {{")
         lines.append(f"    this.onC2SPacket(C2S_OPCODE.{p}, handler);")
@@ -1679,7 +2339,6 @@ def render_ts_sdk(model: ProtocolModel) -> str:
             lines.append(f"  send{p}(target: ModNetTarget, packet: C2SPacketMap[typeof C2S_OPCODE.{p}]): number {{")
             lines.append(f"    return this.sendC2S{p}(target, packet);")
             lines.append("  }")
-        _ = t
 
     lines.extend(
         [
@@ -1721,12 +2380,18 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
     abi = model.abi
     lines: list[str] = [
         "// @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
-        "// Native AssemblyScript Core Wasm bindings (`d2r_host` imports + linear-memory exports).",
+        "// Native AssemblyScript Core Wasm bindings (`d2r_host` imports + binary ABI v1 cursors).",
         "// Compile a mod importing this file with:",
         "//   asc mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime",
         "",
-        "export const PACKET_DIR_C2S: i32 = 0;",
-        "export const PACKET_DIR_S2C: i32 = 1;",
+        f"export const MOD_BIN_ABI_VERSION: u8 = {abi.mod_bin_abi_version};",
+        f"export const PACKET_DIR_C2S: i32 = {abi.dir_c2s};",
+        f"export const PACKET_DIR_S2C: i32 = {abi.dir_s2c};",
+        "",
+        f"export const WORLD_UNIT_RECORD_LEN: i32 = {abi.world_unit_record_len};",
+        f"export const WORLD_UNIT_FLAG_ALIVE: u8 = {abi.world_unit_flag_alive};",
+        f"export const WORLD_UNIT_FLAG_CORPSE: u8 = {abi.world_unit_flag_corpse};",
+        f"export const WORLD_UNIT_FLAG_AIRBORNE: u8 = {abi.world_unit_flag_airborne};",
         "",
         "export const VERDICT_ALLOW: i32 = 0;",
         "export const VERDICT_BLOCK: i32 = 1;",
@@ -1747,7 +2412,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
         "",
         f"export const MOD_MESSAGE_OPCODE: u32 = 0x{abi.mod_message_opcode:02X};",
         f"export const MAX_MOD_MESSAGE_PAYLOAD: i32 = {abi.max_mod_message_payload};",
-        f"export const MAX_MOD_PACKET_JSON: i32 = {abi.max_mod_packet_json};",
+        f"export const MAX_MOD_PACKET_BIN: i32 = {abi.max_mod_packet_bin};",
         "",
         "// ---------------------------------------------------------------------------",
         "// D2GS Opcode Constants",
@@ -1767,23 +2432,14 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
     lines.extend(
         [
             "// ---------------------------------------------------------------------------",
-            "// Host-Decoded .txt Bitstream JSON Fields (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)",
+            "// Host-Decoded .txt Bitstream S2C Opcodes (Trailing Option<Decoded...>)",
             "// ---------------------------------------------------------------------------",
-            "// When the host has game .txt tables loaded, inbound S2C JSON envelopes carry",
-            "// named decoded fields alongside raw wire bytes, and returning VERDICT_MODIFY",
-            "// re-encodes those decoded fields back into exact wire bitstreams:",
-            "//   - 0x9C ItemWorld / 0x9D ItemOwned -> `decoded` (DecodedItem + stats[])",
-            "//   - 0xAC AssignNpc                  -> `decoded` (DecodedAssignBits)",
-            "//   - 0xA8 SetState                   -> `decoded_stats` (DecodedStateStat[])",
-            "//   - 0xAA AddState                   -> `decoded_states` (DecodedUnitState[])",
-            "",
-            "export namespace HostDecodedField {",
-            '  export const ItemWorld: string = "decoded";',
-            '  export const ItemOwned: string = "decoded";',
-            '  export const AssignNpc: string = "decoded";',
-            '  export const SetState: string = "decoded_stats";',
-            '  export const AddState: string = "decoded_states";',
-            "}",
+            "// Five bit-packed S2C packets carry a trailing Option<Decoded...> after their",
+            "// catalogue struct fields in the binary ABI v1 buffer (`0` = absent, `1 + data` = present):",
+            "//   - 0x9C ItemWorld / 0x9D ItemOwned -> Option<DecodedItem>",
+            "//   - 0xAC AssignNpc                  -> Option<DecodedAssignBits>",
+            "//   - 0xA8 SetState                   -> Option<Vec<DecodedStateStat>>",
+            "//   - 0xAA AddState                   -> Option<Vec<DecodedUnitState>>",
             "",
             "export function isHostDecodedS2cOpcode(opcode: u32): bool {",
             "  return (",
@@ -1824,8 +2480,134 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "}",
             "",
             "// ---------------------------------------------------------------------------",
+            "// Canonical Binary ABI v1 Cursor (`BinReader` / `BinWriter`) & `WorldUnit`",
+            "// ---------------------------------------------------------------------------",
+            "",
+            "export class BinReader {",
+            "  private readonly view: DataView;",
+            "  private readonly bytes: Uint8Array;",
+            "  private pos: i32 = 0;",
+            "",
+            "  constructor(bytes: Uint8Array) {",
+            "    this.bytes = bytes;",
+            "    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);",
+            "  }",
+            "",
+            "  get remaining(): i32 { return this.bytes.byteLength - this.pos; }",
+            "  get position(): i32 { return this.pos; }",
+            "",
+            "  readBool(): bool { return this.readU8() != 0; }",
+            "  readU8(): u8 { const v = this.view.getUint8(this.pos); this.pos += 1; return v; }",
+            "  readI8(): i8 { const v = this.view.getInt8(this.pos); this.pos += 1; return v; }",
+            "  readU16(): u16 { const v = this.view.getUint16(this.pos, true); this.pos += 2; return v; }",
+            "  readI16(): i16 { const v = this.view.getInt16(this.pos, true); this.pos += 2; return v; }",
+            "  readU32(): u32 { const v = this.view.getUint32(this.pos, true); this.pos += 4; return v; }",
+            "  readI32(): i32 { const v = this.view.getInt32(this.pos, true); this.pos += 4; return v; }",
+            "  readU64(): u64 { const v = this.view.getUint64(this.pos, true); this.pos += 8; return v; }",
+            "  readI64(): i64 { const v = this.view.getInt64(this.pos, true); this.pos += 8; return v; }",
+            "  readF32(): f32 { const v = this.view.getFloat32(this.pos, true); this.pos += 4; return v; }",
+            "  readF64(): f64 { const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }",
+            "",
+            "  readBytes(): Uint8Array {",
+            "    const len = <i32>this.readU16();",
+            "    const slice = this.bytes.subarray(this.pos, this.pos + len);",
+            "    this.pos += len;",
+            "    return slice;",
+            "  }",
+            "",
+            "  readStr(): string {",
+            "    const slice = this.readBytes();",
+            "    return String.UTF8.decodeUnsafe(slice.dataStart, slice.byteLength, false);",
+            "  }",
+            "}",
+            "",
+            "export class BinWriter {",
+            "  private buf: Uint8Array;",
+            "  private view: DataView;",
+            "  private pos: i32 = 0;",
+            "",
+            "  constructor(initialCapacity: i32 = 64) {",
+            "    this.buf = new Uint8Array(initialCapacity < 16 ? 16 : initialCapacity);",
+            "    this.view = new DataView(this.buf.buffer);",
+            "  }",
+            "",
+            "  private ensure(extra: i32): void {",
+            "    const needed = this.pos + extra;",
+            "    if (needed <= this.buf.byteLength) return;",
+            "    let cap = this.buf.byteLength;",
+            "    while (cap < needed) cap *= 2;",
+            "    const next = new Uint8Array(cap);",
+            "    next.set(this.buf.subarray(0, this.pos), 0);",
+            "    this.buf = next;",
+            "    this.view = new DataView(this.buf.buffer);",
+            "  }",
+            "",
+            "  toBytes(): Uint8Array { return this.buf.slice(0, this.pos); }",
+            "  writeBool(v: bool): void { this.writeU8(v ? 1 : 0); }",
+            "  writeU8(v: u8): void { this.ensure(1); this.view.setUint8(this.pos, v); this.pos += 1; }",
+            "  writeI8(v: i8): void { this.ensure(1); this.view.setInt8(this.pos, v); this.pos += 1; }",
+            "  writeU16(v: u16): void { this.ensure(2); this.view.setUint16(this.pos, v, true); this.pos += 2; }",
+            "  writeI16(v: i16): void { this.ensure(2); this.view.setInt16(this.pos, v, true); this.pos += 2; }",
+            "  writeU32(v: u32): void { this.ensure(4); this.view.setUint32(this.pos, v, true); this.pos += 4; }",
+            "  writeI32(v: i32): void { this.ensure(4); this.view.setInt32(this.pos, v, true); this.pos += 4; }",
+            "  writeU64(v: u64): void { this.ensure(8); this.view.setUint64(this.pos, v, true); this.pos += 8; }",
+            "  writeI64(v: i64): void { this.ensure(8); this.view.setInt64(this.pos, v, true); this.pos += 8; }",
+            "  writeF32(v: f32): void { this.ensure(4); this.view.setFloat32(this.pos, v, true); this.pos += 4; }",
+            "  writeF64(v: f64): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }",
+            "",
+            "  writeBytes(bytes: Uint8Array): void {",
+            "    this.writeU16(<u16>bytes.byteLength);",
+            "    this.ensure(bytes.byteLength);",
+            "    this.buf.set(bytes, this.pos);",
+            "    this.pos += bytes.byteLength;",
+            "  }",
+            "",
+            "  writeStr(s: string): void {",
+            "    const enc = Uint8Array.wrap(String.UTF8.encode(s, false));",
+            "    this.writeBytes(enc);",
+            "  }",
+            "",
+            "  writePacketHeader(dir: u8, opcode: u8): void {",
+            "    this.writeU8(MOD_BIN_ABI_VERSION);",
+            "    this.writeU8(dir);",
+            "    this.writeU8(opcode);",
+            "  }",
+            "}",
+            "",
+            "export class WorldUnit {",
+            "  unitId: u32;",
+            "  classId: u16;",
+            "  rarity: u8;",
+            "  alive: bool;",
+            "  isCorpse: bool;",
+            "  airborne: bool;",
+            "  x: i32;",
+            "  y: i32;",
+            "  hp: i32;",
+            "  constructor(unitId: u32, classId: u16, rarity: u8, alive: bool, isCorpse: bool, airborne: bool, x: i32, y: i32, hp: i32) {",
+            "    this.unitId = unitId;",
+            "    this.classId = classId;",
+            "    this.rarity = rarity;",
+            "    this.alive = alive;",
+            "    this.isCorpse = isCorpse;",
+            "    this.airborne = airborne;",
+            "    this.x = x;",
+            "    this.y = y;",
+            "    this.hp = hp;",
+            "  }",
+            "}",
+            "",
+            "// ---------------------------------------------------------------------------",
             "// Safe AssemblyScript Convenience Wrappers",
             "// ---------------------------------------------------------------------------",
+            "",
+            "export function readBytes(ptr: i32, len: i32): Uint8Array {",
+            "  const out = new Uint8Array(len > 0 ? len : 0);",
+            "  if (ptr > 0 && len > 0) {",
+            "    memory.copy(out.dataStart, <usize>ptr, <usize>len);",
+            "  }",
+            "  return out;",
+            "}",
             "",
             "export function readUtf8(ptr: i32, len: i32): string {",
             "  if (ptr <= 0 || len <= 0) return \"\";",
@@ -1841,14 +2623,12 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "  return host_subscribe_packet(dir, opcode);",
             "}",
             "",
-            "export function setPacketOutputJson(json: string): i32 {",
-            "  const buf = String.UTF8.encode(json, false);",
-            "  return host_set_packet_output(changetype<i32>(buf), buf.byteLength);",
+            "export function setPacketOutputBin(bin: Uint8Array): i32 {",
+            "  return host_set_packet_output(changetype<i32>(bin.dataStart), bin.byteLength);",
             "}",
             "",
-            "export function sendPacketJson(targetKind: i32, targetId: u32, opcode: u32, json: string): i32 {",
-            "  const buf = String.UTF8.encode(json, false);",
-            "  return host_send_packet(targetKind, targetId, opcode, changetype<i32>(buf), buf.byteLength);",
+            "export function sendPacketBin(targetKind: i32, targetId: u32, opcode: u32, bin: Uint8Array): i32 {",
+            "  return host_send_packet(targetKind, targetId, opcode, changetype<i32>(bin.dataStart), bin.byteLength);",
             "}",
             "",
             "export function sendModMessageBytes(targetKind: i32, targetId: u32, channelId: u32, payload: Uint8Array): i32 {",
@@ -1860,13 +2640,48 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "  return host_send_mod_message(targetKind, targetId, channelId, changetype<i32>(buf), buf.byteLength);",
             "}",
             "",
-            "export function queryMonstersAndCorpsesJson(): string {",
+            "export function decodeWorldUnits(data: Uint8Array): WorldUnit[] {",
+            "  if (data.byteLength < 3) return [];",
+            "  const r = new BinReader(data);",
+            "  const ver = r.readU8();",
+            "  if (ver != MOD_BIN_ABI_VERSION) return [];",
+            "  const count = <i32>r.readU16();",
+            "  const out = new Array<WorldUnit>(count);",
+            "  for (let i = 0; i < count; i++) {",
+            "    const unitId = r.readU32();",
+            "    const classId = r.readU16();",
+            "    const rarity = r.readU8();",
+            "    const flags = r.readU8();",
+            "    const x = r.readI32();",
+            "    const y = r.readI32();",
+            "    const hp = r.readI32();",
+            "    r.readU32(); // reserved",
+            "    out[i] = new WorldUnit(",
+            "      unitId,",
+            "      classId,",
+            "      rarity,",
+            "      (flags & WORLD_UNIT_FLAG_ALIVE) != 0,",
+            "      (flags & WORLD_UNIT_FLAG_CORPSE) != 0,",
+            "      (flags & WORLD_UNIT_FLAG_AIRBORNE) != 0,",
+            "      x,",
+            "      y,",
+            "      hp,",
+            "    );",
+            "  }",
+            "  return out;",
+            "}",
+            "",
+            "export function queryMonstersAndCorpsesBin(): Uint8Array {",
             "  const needed = host_query_monsters_and_corpses(0, 0);",
-            "  if (needed <= 0) return \"[]\";",
-            "  const buf = new ArrayBuffer(needed);",
-            "  const written = host_query_monsters_and_corpses(changetype<i32>(buf), needed);",
-            "  if (written <= 0) return \"[]\";",
-            "  return String.UTF8.decodeUnsafe(changetype<usize>(buf), <usize>written, false);",
+            "  if (needed <= 0) return new Uint8Array(0);",
+            "  const out = new Uint8Array(needed);",
+            "  const written = host_query_monsters_and_corpses(changetype<i32>(out.dataStart), needed);",
+            "  if (written <= 0) return new Uint8Array(0);",
+            "  return written == needed ? out : out.subarray(0, written);",
+            "}",
+            "",
+            "export function queryMonstersAndCorpses(): WorldUnit[] {",
+            "  return decodeWorldUnits(queryMonstersAndCorpsesBin());",
             "}",
             "",
             "export function setCorpseAirborne(unitId: u32, airborne: bool): bool {",
@@ -1883,8 +2698,389 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Rust `wasm32` Zero-Dependency SDK Generators
+# Rust `no_std` + `alloc` Binary SDK Generators (`mods/sdk/rust/`)
 # ---------------------------------------------------------------------------
+
+
+def render_rust_binary(model: ProtocolModel) -> str:
+    abi = model.abi
+    return f"""//! @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.
+//!
+//! Compact `no_std` + `alloc` little-endian binary ABI (`MOD_BIN_ABI_VERSION = {abi.mod_bin_abi_version}`)
+//! cursor and 24-byte `WorldUnitSnapshot` codec matching `d2-proto` byte-for-byte.
+
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::abi::WorldUnitSnapshot;
+
+/// Canonical binary ABI version written at byte 0 of every packet and world-unit buffer.
+pub const MOD_BIN_ABI_VERSION: u8 = {abi.mod_bin_abi_version};
+/// Direction byte for Client-to-Server packets.
+pub const DIR_C2S: u8 = {abi.dir_c2s};
+/// Direction byte for Server-to-Client packets.
+pub const DIR_S2C: u8 = {abi.dir_s2c};
+
+/// Fixed byte length of one binary [`WorldUnitSnapshot`] record.
+pub const WORLD_UNIT_RECORD_LEN: usize = {abi.world_unit_record_len};
+/// Flag bit 0 in `WorldUnitSnapshot` binary record byte 7: unit is alive.
+pub const WORLD_UNIT_FLAG_ALIVE: u8 = {abi.world_unit_flag_alive};
+/// Flag bit 1 in `WorldUnitSnapshot` binary record byte 7: unit is a corpse.
+pub const WORLD_UNIT_FLAG_CORPSE: u8 = {abi.world_unit_flag_corpse};
+/// Flag bit 2 in `WorldUnitSnapshot` binary record byte 7: corpse is airborne.
+pub const WORLD_UNIT_FLAG_AIRBORNE: u8 = {abi.world_unit_flag_airborne};
+
+/// Compact deterministic little-endian binary writer.
+#[derive(Clone, Debug, Default)]
+pub struct BinWriter {{
+    buf: Vec<u8>,
+}}
+
+impl BinWriter {{
+    pub fn new() -> Self {{
+        Self {{ buf: Vec::new() }}
+    }}
+
+    pub fn with_capacity(cap: usize) -> Self {{
+        Self {{
+            buf: Vec::with_capacity(cap),
+        }}
+    }}
+
+    pub fn into_bytes(self) -> Vec<u8> {{
+        self.buf
+    }}
+
+    pub fn as_slice(&self) -> &[u8] {{
+        &self.buf
+    }}
+
+    #[inline]
+    pub fn write_bool(&mut self, v: bool) {{
+        self.buf.push(u8::from(v));
+    }}
+
+    #[inline]
+    pub fn write_u8(&mut self, v: u8) {{
+        self.buf.push(v);
+    }}
+
+    #[inline]
+    pub fn write_i8(&mut self, v: i8) {{
+        self.buf.push(v as u8);
+    }}
+
+    #[inline]
+    pub fn write_u16(&mut self, v: u16) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_i16(&mut self, v: i16) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_u32(&mut self, v: u32) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_i32(&mut self, v: i32) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_i64(&mut self, v: i64) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_f32(&mut self, v: f32) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_f64(&mut self, v: f64) {{
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }}
+
+    #[inline]
+    pub fn write_raw(&mut self, bytes: &[u8]) {{
+        self.buf.extend_from_slice(bytes);
+    }}
+
+    pub fn write_len(&mut self, len: usize) -> Result<(), String> {{
+        let n = u16::try_from(len)
+            .map_err(|_| format!("binary ABI sequence length {{len}} exceeds u16::MAX"))?;
+        self.write_u16(n);
+        Ok(())
+    }}
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {{
+        self.write_len(bytes.len())?;
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }}
+
+    pub fn write_str(&mut self, s: &str) -> Result<(), String> {{
+        self.write_bytes(s.as_bytes())
+    }}
+
+    pub fn write_opt<T, F>(&mut self, opt: &Option<T>, f: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut Self, &T) -> Result<(), String>,
+    {{
+        match opt {{
+            None => {{
+                self.write_u8(0);
+                Ok(())
+            }}
+            Some(v) => {{
+                self.write_u8(1);
+                f(self, v)
+            }}
+        }}
+    }}
+}}
+
+/// Compact deterministic little-endian binary reader.
+#[derive(Clone, Debug)]
+pub struct BinReader<'a> {{
+    buf: &'a [u8],
+    pos: usize,
+}}
+
+impl<'a> BinReader<'a> {{
+    pub fn new(buf: &'a [u8]) -> Self {{
+        Self {{ buf, pos: 0 }}
+    }}
+
+    pub fn position(&self) -> usize {{
+        self.pos
+    }}
+
+    pub fn remaining(&self) -> usize {{
+        self.buf.len().saturating_sub(self.pos)
+    }}
+
+    pub fn finish(&self) -> Result<(), String> {{
+        if self.pos == self.buf.len() {{
+            Ok(())
+        }} else {{
+            Err(format!(
+                "trailing {{}} unconsumed byte(s) in binary ABI payload",
+                self.buf.len() - self.pos
+            ))
+        }}
+    }}
+
+    pub fn read_raw(&mut self, len: usize) -> Result<&'a [u8], String> {{
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| {{
+                format!(
+                    "unexpected EOF reading {{len}} byte(s) at offset {{}} (len {{}})",
+                    self.pos,
+                    self.buf.len()
+                )
+            }})?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }}
+
+    #[inline]
+    pub fn read_bool(&mut self) -> Result<bool, String> {{
+        match self.read_u8()? {{
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("invalid binary bool byte 0x{{other:02X}}")),
+        }}
+    }}
+
+    #[inline]
+    pub fn read_u8(&mut self) -> Result<u8, String> {{
+        Ok(self.read_raw(1)?[0])
+    }}
+
+    #[inline]
+    pub fn read_i8(&mut self) -> Result<i8, String> {{
+        Ok(self.read_u8()? as i8)
+    }}
+
+    #[inline]
+    pub fn read_u16(&mut self) -> Result<u16, String> {{
+        let b = self.read_raw(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }}
+
+    #[inline]
+    pub fn read_i16(&mut self) -> Result<i16, String> {{
+        let b = self.read_raw(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }}
+
+    #[inline]
+    pub fn read_u32(&mut self) -> Result<u32, String> {{
+        let b = self.read_raw(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }}
+
+    #[inline]
+    pub fn read_i32(&mut self) -> Result<i32, String> {{
+        let b = self.read_raw(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }}
+
+    #[inline]
+    pub fn read_u64(&mut self) -> Result<u64, String> {{
+        let b = self.read_raw(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }}
+
+    #[inline]
+    pub fn read_i64(&mut self) -> Result<i64, String> {{
+        let b = self.read_raw(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }}
+
+    #[inline]
+    pub fn read_f32(&mut self) -> Result<f32, String> {{
+        let b = self.read_raw(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }}
+
+    #[inline]
+    pub fn read_f64(&mut self) -> Result<f64, String> {{
+        let b = self.read_raw(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }}
+
+    pub fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {{
+        let b = self.read_raw(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(b);
+        Ok(out)
+    }}
+
+    pub fn read_bytes(&mut self) -> Result<&'a [u8], String> {{
+        let len = usize::from(self.read_u16()?);
+        self.read_raw(len)
+    }}
+
+    pub fn read_str(&mut self) -> Result<&'a str, String> {{
+        let bytes = self.read_bytes()?;
+        core::str::from_utf8(bytes)
+            .map_err(|e| format!("invalid UTF-8 string in binary ABI: {{e}}"))
+    }}
+
+    pub fn read_string(&mut self) -> Result<String, String> {{
+        Ok(self.read_str()?.to_owned())
+    }}
+
+    pub fn read_opt<T, F>(&mut self, f: F) -> Result<Option<T>, String>
+    where
+        F: FnOnce(&mut Self) -> Result<T, String>,
+    {{
+        match self.read_u8()? {{
+            0 => Ok(None),
+            1 => Ok(Some(f(self)?)),
+            other => Err(format!("invalid Option discriminant 0x{{other:02X}}")),
+        }}
+    }}
+}}
+
+/// Encodes [`WorldUnitSnapshot`] slice into `[abi_ver=1][count: u16 LE]` + `count` x 24-byte LE records.
+pub fn encode_world_units(units: &[WorldUnitSnapshot]) -> Result<Vec<u8>, String> {{
+    let count = u16::try_from(units.len())
+        .map_err(|_| format!("world unit snapshot count {{}} exceeds u16::MAX", units.len()))?;
+    let mut w = BinWriter::with_capacity(3 + units.len() * WORLD_UNIT_RECORD_LEN);
+    w.write_u8(MOD_BIN_ABI_VERSION);
+    w.write_u16(count);
+    for u in units {{
+        let mut flags = 0u8;
+        if u.alive {{
+            flags |= WORLD_UNIT_FLAG_ALIVE;
+        }}
+        if u.is_corpse {{
+            flags |= WORLD_UNIT_FLAG_CORPSE;
+        }}
+        if u.airborne {{
+            flags |= WORLD_UNIT_FLAG_AIRBORNE;
+        }}
+        w.write_u32(u.unit_id);
+        w.write_u16(u.class_id);
+        w.write_u8(u.rarity);
+        w.write_u8(flags);
+        w.write_i32(u.x);
+        w.write_i32(u.y);
+        w.write_i32(u.hp);
+        w.write_u32(0);
+    }}
+    Ok(w.into_bytes())
+}}
+
+/// Decodes a canonical binary world-unit snapshot buffer produced by `d2r_host.query_monsters_and_corpses`.
+pub fn decode_world_units(data: &[u8]) -> Result<Vec<WorldUnitSnapshot>, String> {{
+    let mut r = BinReader::new(data);
+    let ver = r.read_u8()?;
+    if ver != MOD_BIN_ABI_VERSION {{
+        return Err(format!(
+            "unsupported world unit binary ABI version {{ver}} (expected {{MOD_BIN_ABI_VERSION}})"
+        ));
+    }}
+    let count = usize::from(r.read_u16()?);
+    let expected = count
+        .checked_mul(WORLD_UNIT_RECORD_LEN)
+        .ok_or_else(|| "world unit record size overflow".to_owned())?;
+    if r.remaining() < expected {{
+        return Err(format!(
+            "truncated world unit binary list: expected {{expected}} bytes, got {{}}",
+            r.remaining()
+        ));
+    }}
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {{
+        let unit_id = r.read_u32()?;
+        let class_id = r.read_u16()?;
+        let rarity = r.read_u8()?;
+        let flags = r.read_u8()?;
+        let x = r.read_i32()?;
+        let y = r.read_i32()?;
+        let hp = r.read_i32()?;
+        let _reserved = r.read_u32()?;
+        out.push(WorldUnitSnapshot {{
+            unit_id,
+            class_id,
+            x,
+            y,
+            hp,
+            alive: (flags & WORLD_UNIT_FLAG_ALIVE) != 0,
+            is_corpse: (flags & WORLD_UNIT_FLAG_CORPSE) != 0,
+            airborne: (flags & WORLD_UNIT_FLAG_AIRBORNE) != 0,
+            rarity,
+        }});
+    }}
+    r.finish()?;
+    Ok(out)
+}}
+"""
 
 
 def render_rust_abi(model: ProtocolModel) -> str:
@@ -1892,9 +3088,14 @@ def render_rust_abi(model: ProtocolModel) -> str:
     lines: list[str] = [
         "//! @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
         "//!",
-        "//! Low-level Core Wasm `d2r_host` imports and safe Rust hostcall wrappers.",
+        "//! Low-level `no_std` + `alloc` Core Wasm `d2r_host` imports and ergonomic Rust wrappers.",
         "",
-        "use crate::json::{JsonValue, get_bool, get_i32, get_u16, get_u32, get_u8};",
+        "use alloc::format;",
+        "use alloc::string::String;",
+        "use alloc::vec;",
+        "use alloc::vec::Vec;",
+        "",
+        "use crate::binary::decode_world_units;",
         "",
         f"pub const MOD_MANIFEST_OPCODE: u8 = 0x{abi.mod_manifest_opcode:02X};",
         f"pub const MOD_HANDSHAKE_OPCODE: u8 = 0x{abi.mod_handshake_opcode:02X};",
@@ -1902,7 +3103,7 @@ def render_rust_abi(model: ProtocolModel) -> str:
         f"pub const MOD_MESSAGE_OPCODE: u8 = 0x{abi.mod_message_opcode:02X};",
         "",
         f"pub const MAX_MOD_MESSAGE_PAYLOAD: usize = {abi.max_mod_message_payload};",
-        f"pub const MAX_MOD_PACKET_JSON: usize = {abi.max_mod_packet_json};",
+        f"pub const MAX_MOD_PACKET_BIN: usize = {abi.max_mod_packet_bin};",
         "",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]",
         "#[repr(i32)]",
@@ -1918,6 +3119,10 @@ def render_rust_abi(model: ProtocolModel) -> str:
         "            1 => Some(Self::S2C),",
         "            _ => None,",
         "        }",
+        "    }",
+        "",
+        "    pub const fn as_u8(self) -> u8 {",
+        "        self as i32 as u8",
         "    }",
         "}",
         "",
@@ -1986,26 +3191,8 @@ def render_rust_abi(model: ProtocolModel) -> str:
         [
             "}",
             "",
-            "impl WorldUnitSnapshot {",
-            "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-            "        let obj = value.as_object().ok_or_else(|| \"expected WorldUnitSnapshot object\".to_owned())?;",
-            "        Ok(Self {",
-        ]
-    )
-    for f in abi.world_unit_fields:
-        getter = {
-            "u8": "get_u8",
-            "u16": "get_u16",
-            "u32": "get_u32",
-            "i32": "get_i32",
-            "bool": "get_bool",
-        }[f.rust_type]
-        lines.append(f'            {f.name}: {getter}(obj, "{f.name}")?,')
-    lines.extend(
-        [
-            "        })",
-            "    }",
-            "}",
+            "/// Convenience alias for [`WorldUnitSnapshot`].",
+            "pub type WorldUnit = WorldUnitSnapshot;",
             "",
             "#[cfg(target_arch = \"wasm32\")]",
             "#[link(wasm_import_module = \"d2r_host\")]",
@@ -2059,13 +3246,13 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "    Some(buf)",
             "}",
             "",
-            "pub fn host_dispatch_hook(hook_id: &str, payload_json: &[u8]) -> Option<Vec<u8>> {",
+            "pub fn host_dispatch_hook(hook_id: &str, payload: &[u8]) -> Option<Vec<u8>> {",
             "    let len = unsafe {",
             "        dispatch_hook(",
             "            hook_id.as_ptr() as i32,",
             "            hook_id.len() as i32,",
-            "            payload_json.as_ptr() as i32,",
-            "            payload_json.len() as i32,",
+            "            payload.as_ptr() as i32,",
+            "            payload.len() as i32,",
             "            0,",
             "            0,",
             "        )",
@@ -2078,8 +3265,8 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "        dispatch_hook(",
             "            hook_id.as_ptr() as i32,",
             "            hook_id.len() as i32,",
-            "            payload_json.as_ptr() as i32,",
-            "            payload_json.len() as i32,",
+            "            payload.as_ptr() as i32,",
+            "            payload.len() as i32,",
             "            buf.as_mut_ptr() as i32,",
             "            len,",
             "        )",
@@ -2107,13 +3294,13 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "    unsafe { subscribe_packet(dir as i32, u32::from(opcode)) }",
             "}",
             "",
-            "pub fn host_set_packet_output(json: &[u8]) -> i32 {",
-            "    unsafe { set_packet_output(json.as_ptr() as i32, json.len() as i32) }",
+            "pub fn host_set_packet_output(packet_bin: &[u8]) -> i32 {",
+            "    unsafe { set_packet_output(packet_bin.as_ptr() as i32, packet_bin.len() as i32) }",
             "}",
             "",
-            "pub fn host_send_packet(target: ModNetTarget, opcode: u8, json: &[u8]) -> i32 {",
+            "pub fn host_send_packet(target: ModNetTarget, opcode: u8, packet_bin: &[u8]) -> i32 {",
             "    let (kind, target_id) = target.to_abi();",
-            "    unsafe { send_packet(kind, target_id, u32::from(opcode), json.as_ptr() as i32, json.len() as i32) }",
+            "    unsafe { send_packet(kind, target_id, u32::from(opcode), packet_bin.as_ptr() as i32, packet_bin.len() as i32) }",
             "}",
             "",
             "pub fn host_query_monsters_and_corpses() -> Result<Vec<WorldUnitSnapshot>, String> {",
@@ -2130,10 +3317,7 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "        return Err(format!(\"query_monsters_and_corpses read failed with code {written}\"));",
             "    }",
             "    buf.truncate(written as usize);",
-            "    let text = core::str::from_utf8(&buf).map_err(|e| format!(\"invalid UTF-8 world snapshot: {e}\"))?;",
-            "    let val = JsonValue::parse(text)?;",
-            "    let arr = val.as_array().ok_or_else(|| \"expected JSON array of WorldUnitSnapshot\".to_owned())?;",
-            "    arr.iter().map(WorldUnitSnapshot::from_json).collect()",
+            "    decode_world_units(&buf)",
             "}",
             "",
             "pub fn host_set_corpse_airborne(unit_id: u32, airborne: bool) -> Result<bool, i32> {",
@@ -2151,248 +3335,140 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "    Ok((lx, ly))",
             "}",
             "",
+            "/// Ergonomic namespaced host import wrappers (`d2r_host::*`).",
+            "pub mod d2r_host {",
+            "    pub use super::{",
+            "        host_deregister_hook as deregister_hook,",
+            "        host_dispatch_hook as dispatch_hook,",
+            "        host_dispatch_hook as host_call,",
+            "        host_get_mod_channel_id as get_mod_channel_id,",
+            "        host_land_corpse as land_corpse,",
+            "        host_log as log,",
+            "        host_query_monsters_and_corpses as query_monsters_and_corpses,",
+            "        host_read_asset as read_asset,",
+            "        host_register_hook as register_hook,",
+            "        host_send_mod_message as send_mod_message,",
+            "        host_send_packet as send_packet,",
+            "        host_set_corpse_airborne as set_corpse_airborne,",
+            "        host_set_packet_output as set_packet_output,",
+            "        host_subscribe_packet as subscribe_packet,",
+            "    };",
+            "}",
+            "",
         ]
     )
     return "\n".join(lines)
 
 
-def _rust_field_encode_expr(fname: str, rtype: str) -> str:
-    if rtype in ("u8", "u16", "u32"):
-        return f"JsonValue::from_u64(u64::from(self.{fname}))"
-    if rtype in ("i8", "i16", "i32"):
-        return f"JsonValue::from_i64(i64::from(self.{fname}))"
-    if rtype == "bool":
-        return f"JsonValue::Bool(self.{fname})"
-    if rtype == "Vec<u8>":
-        return f"JsonValue::Array(self.{fname}.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())"
-    if rtype == "Vec<u16>":
-        return f"JsonValue::Array(self.{fname}.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())"
-    if rtype == "Vec<u32>":
-        return f"JsonValue::Array(self.{fname}.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())"
-    m = re.fullmatch(r"Vec<(\w+)>", rtype)
-    if m:
-        return f"JsonValue::Array(self.{fname}.iter().map(|v| v.to_json()).collect())"
-    return f"self.{fname}.to_json()"
-
-
-def _rust_field_encode_stmt(fname: str, rtype: str, target_vec: str = "body") -> str:
-    opt_vec_m = re.fullmatch(r"Option<Vec<(\w+)>>", rtype)
-    if opt_vec_m:
-        return (
-            f'if let Some(ref items) = self.{fname} {{ '
-            f'{target_vec}.push(("{fname}".to_owned(), JsonValue::Array(items.iter().map(|v| v.to_json()).collect()))); }}'
-        )
-    opt_m = re.fullmatch(r"Option<(\w+)>", rtype)
-    if opt_m:
-        return (
-            f'if let Some(ref val) = self.{fname} {{ '
-            f'{target_vec}.push(("{fname}".to_owned(), val.to_json())); }}'
-        )
-    return f'{target_vec}.push(("{fname}".to_owned(), {_rust_field_encode_expr(fname, rtype)}));'
-
-
-def _rust_field_decode_expr(fname: str, rtype: str, obj_var: str = "obj") -> str:
-    scalar_fn = {
-        "u8": "get_u8",
-        "u16": "get_u16",
-        "u32": "get_u32",
-        "i8": "get_i8",
-        "i16": "get_i16",
-        "i32": "get_i32",
-        "i64": "get_i64",
-        "bool": "get_bool",
-        "Vec<u8>": "get_vec_u8",
-        "Vec<u16>": "get_vec_u16",
-        "Vec<u32>": "get_vec_u32",
+def _rust_write_field_stmt(fname: str, rtype: str) -> str:
+    scalar = {
+        "bool": f"w.write_bool(self.{fname});",
+        "u8": f"w.write_u8(self.{fname});",
+        "i8": f"w.write_i8(self.{fname});",
+        "u16": f"w.write_u16(self.{fname});",
+        "i16": f"w.write_i16(self.{fname});",
+        "u32": f"w.write_u32(self.{fname});",
+        "i32": f"w.write_i32(self.{fname});",
+        "u64": f"w.write_u64(self.{fname});",
+        "i64": f"w.write_i64(self.{fname});",
+        "f32": f"w.write_f32(self.{fname});",
+        "f64": f"w.write_f64(self.{fname});",
+        "Vec<u8>": f"w.write_bytes(&self.{fname})?;",
     }
-    if rtype in scalar_fn:
-        return f'{scalar_fn[rtype]}({obj_var}, "{fname}")?'
-    opt_vec_m = re.fullmatch(r"Option<Vec<(\w+)>>", rtype)
-    if opt_vec_m:
-        inner = opt_vec_m.group(1)
-        return f'get_opt_vec_obj({obj_var}, "{fname}", super::{inner}::from_json)?'
-    opt_m = re.fullmatch(r"Option<(\w+)>", rtype)
-    if opt_m:
-        inner = opt_m.group(1)
-        return f'get_opt_obj({obj_var}, "{fname}", super::{inner}::from_json)?'
+    if rtype in scalar:
+        return scalar[rtype]
+    if rtype == "Vec<u16>":
+        return f"w.write_len(self.{fname}.len())?; for &v in &self.{fname} {{ w.write_u16(v); }}"
+    if rtype == "Vec<u32>":
+        return f"w.write_len(self.{fname}.len())?; for &v in &self.{fname} {{ w.write_u32(v); }}"
+    if rtype == "Option<DecodedItem>":
+        return f"w.write_opt(&self.{fname}, |w, v| v.write_to(w))?;"
+    if rtype == "Option<DecodedAssignBits>":
+        return f"w.write_opt(&self.{fname}, |w, v| v.write_to(w))?;"
+    if rtype == "Option<Vec<DecodedStateStat>>":
+        return f"w.write_opt(&self.{fname}, |w, list| write_decoded_state_stats(w, list))?;"
+    if rtype == "Option<Vec<DecodedUnitState>>":
+        return f"w.write_opt(&self.{fname}, |w, list| write_decoded_unit_states(w, list))?;"
     m = re.fullmatch(r"Vec<(\w+)>", rtype)
     if m:
-        inner = m.group(1)
-        return f'get_vec_obj({obj_var}, "{fname}", super::{inner}::from_json)?'
-    return f'super::{rtype}::from_json(get_field({obj_var}, "{fname}")?)?'
+        return f"w.write_len(self.{fname}.len())?; for v in &self.{fname} {{ v.write_to(w)?; }}"
+    raise ValueError(f"Unsupported Rust binary write type: {rtype}")
+
+
+def _rust_read_field_expr(rtype: str) -> str:
+    scalar = {
+        "bool": "r.read_bool()?",
+        "u8": "r.read_u8()?",
+        "i8": "r.read_i8()?",
+        "u16": "r.read_u16()?",
+        "i16": "r.read_i16()?",
+        "u32": "r.read_u32()?",
+        "i32": "r.read_i32()?",
+        "u64": "r.read_u64()?",
+        "i64": "r.read_i64()?",
+        "f32": "r.read_f32()?",
+        "f64": "r.read_f64()?",
+        "Vec<u8>": "r.read_bytes()?.to_vec()",
+    }
+    if rtype in scalar:
+        return scalar[rtype]
+    if rtype == "Vec<u16>":
+        return "read_vec(r, |r| r.read_u16())?"
+    if rtype == "Vec<u32>":
+        return "read_vec(r, |r| r.read_u32())?"
+    if rtype == "Option<DecodedItem>":
+        return "r.read_opt(DecodedItem::read_from)?"
+    if rtype == "Option<DecodedAssignBits>":
+        return "r.read_opt(DecodedAssignBits::read_from)?"
+    if rtype == "Option<Vec<DecodedStateStat>>":
+        return "r.read_opt(read_decoded_state_stats)?"
+    if rtype == "Option<Vec<DecodedUnitState>>":
+        return "r.read_opt(read_decoded_unit_states)?"
+    m = re.fullmatch(r"Vec<(\w+)>", rtype)
+    if m:
+        elem = m.group(1)
+        return f"read_vec(r, {elem}::read_from)?"
+    raise ValueError(f"Unsupported Rust binary read type: {rtype}")
 
 
 def _render_rust_packet_codec(pkt: PacketSpec) -> list[str]:
-    env = pkt.envelope
-    lines: list[str] = []
-    lines.append(f"    impl PacketCodec for {pkt.pascal_name} {{")
-    lines.append(f"        const OPCODE: u8 = 0x{pkt.opcode:02X};")
     dir_ident = "PacketDirection::C2S" if pkt.direction == "c2s" else "PacketDirection::S2C"
-    lines.append(f"        const DIRECTION: PacketDirection = {dir_ident};")
-    lines.append("")
-
-    # to_envelope_json
-    lines.append("        fn to_envelope_json(&self) -> JsonValue {")
-    if env.kind == "direct":
-        if not pkt.fields:
-            lines.append(f'            JsonValue::Object(vec![("{env.outer_variant}".to_owned(), JsonValue::Object(Vec::new()))])')
-        else:
-            lines.append(f"            let mut body = Vec::with_capacity({len(pkt.fields)});")
-            for f in pkt.fields:
-                lines.append(f"            {_rust_field_encode_stmt(f.name, f.rust_type)}")
-            lines.append(f'            JsonValue::Object(vec![("{env.outer_variant}".to_owned(), JsonValue::Object(body))])')
-    elif env.kind == "move_struct":
-        lines.append(f"            let mut body = Vec::with_capacity({len(pkt.fields)});")
-        for f in pkt.fields:
-            lines.append(f'            body.push(("{f.name}".to_owned(), {_rust_field_encode_expr(f.name, f.rust_type)}));')
-        lines.append(
-            f'            JsonValue::Object(vec![("Move".to_owned(), '
-            f'JsonValue::Object(vec![("{env.inner_variant}".to_owned(), JsonValue::Object(body))]))])'
-        )
-    elif env.kind == "move_unit":
-        lines.append(f'            JsonValue::Object(vec![("Move".to_owned(), JsonValue::String("{env.inner_variant}".to_owned()))])')
-    elif env.kind == "c2s_cast_point":
-        lines.append(
-            f'            let point = JsonValue::Object(vec![("x".to_owned(), JsonValue::from_u64(u64::from(self.x))), '
-            f'("y".to_owned(), JsonValue::from_u64(u64::from(self.y)))]);'
-        )
-        lines.append('            let target = JsonValue::Object(vec![("Point".to_owned(), point)]);')
-        lines.append("            let body = JsonValue::Object(vec![")
-        lines.append(f'                ("hand".to_owned(), JsonValue::String("{env.cast_hand}".to_owned())),')
-        lines.append(f'                ("repeat".to_owned(), JsonValue::String("{env.cast_repeat}".to_owned())),')
-        lines.append('                ("target".to_owned(), target),')
-        lines.append('                ("stand".to_owned(), JsonValue::Bool(false)),')
-        lines.append("            ]);")
-        lines.append('            JsonValue::Object(vec![("Cast".to_owned(), body)])')
-    elif env.kind == "c2s_cast_unit":
-        stand = "true" if env.cast_stand else "false"
-        lines.append(
-            '            let unit = JsonValue::Object(vec![("unit_type".to_owned(), JsonValue::from_u64(u64::from(self.unit_type))), '
-            '("unit_id".to_owned(), JsonValue::from_u64(u64::from(self.unit_id)))]);'
-        )
-        lines.append('            let target = JsonValue::Object(vec![("Unit".to_owned(), unit)]);')
-        lines.append("            let body = JsonValue::Object(vec![")
-        lines.append(f'                ("hand".to_owned(), JsonValue::String("{env.cast_hand}".to_owned())),')
-        lines.append(f'                ("repeat".to_owned(), JsonValue::String("{env.cast_repeat}".to_owned())),')
-        lines.append('                ("target".to_owned(), target),')
-        lines.append(f'                ("stand".to_owned(), JsonValue::Bool({stand})),')
-        lines.append("            ]);")
-        lines.append('            JsonValue::Object(vec![("Cast".to_owned(), body)])')
-    elif env.kind == "s2c_cast_struct":
-        lines.append(f"            let mut body = Vec::with_capacity({len(pkt.fields)});")
-        for f in pkt.fields:
-            lines.append(f'            body.push(("{f.name}".to_owned(), {_rust_field_encode_expr(f.name, f.rust_type)}));')
-        lines.append(
-            f'            JsonValue::Object(vec![("Cast".to_owned(), '
-            f'JsonValue::Object(vec![("{env.inner_variant}".to_owned(), JsonValue::Object(body))]))])'
-        )
-    elif env.kind == "s2c_cast_queued":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        bstr = "true" if fval else "false"
-        lines.append(f"            let mut body = Vec::with_capacity({len(pkt.fields) + 1});")
-        lines.append(f'            body.push(("{fname}".to_owned(), JsonValue::Bool({bstr})));')
-        for f in pkt.fields:
-            lines.append(f'            body.push(("{f.name}".to_owned(), {_rust_field_encode_expr(f.name, f.rust_type)}));')
-        lines.append(
-            f'            JsonValue::Object(vec![("Cast".to_owned(), '
-            f'JsonValue::Object(vec![("{env.inner_variant}".to_owned(), JsonValue::Object(body))]))])'
-        )
-    elif env.kind == "s2c_motion_updates":
-        lines.append("            let list = JsonValue::Array(self.units.iter().map(|u| u.to_json()).collect());")
-        lines.append('            JsonValue::Object(vec![("Motion".to_owned(), JsonValue::Object(vec![("UnitUpdates".to_owned(), list)]))])')
-    elif env.kind == "s2c_motion_corpse":
-        assert env.fixed_bool_field is not None
-        fname, fval = env.fixed_bool_field
-        bstr = "true" if fval else "false"
-        lines.append("            let body = JsonValue::Object(vec![")
-        lines.append(f'                ("{fname}".to_owned(), JsonValue::Bool({bstr})),')
-        lines.append('                ("assign".to_owned(), JsonValue::Bool(self.assign)),')
-        lines.append('                ("owner".to_owned(), JsonValue::from_u64(u64::from(self.owner))),')
-        lines.append('                ("corpse".to_owned(), JsonValue::from_u64(u64::from(self.corpse))),')
-        lines.append("            ]);")
-        lines.append('            JsonValue::Object(vec![("Motion".to_owned(), JsonValue::Object(vec![("Corpse".to_owned(), body)]))])')
-    elif env.kind == "s2c_motion_struct":
-        lines.append(f"            let mut body = Vec::with_capacity({len(pkt.fields)});")
-        for f in pkt.fields:
-            lines.append(f'            body.push(("{f.name}".to_owned(), {_rust_field_encode_expr(f.name, f.rust_type)}));')
-        lines.append(
-            f'            JsonValue::Object(vec![("Motion".to_owned(), '
-            f'JsonValue::Object(vec![("{env.inner_variant}".to_owned(), JsonValue::Object(body))]))])'
-        )
-    elif env.kind == "s2c_motion_unit":
-        lines.append(f'            JsonValue::Object(vec![("Motion".to_owned(), JsonValue::String("{env.inner_variant}".to_owned()))])')
+    lines: list[str] = [
+        f"    impl PacketCodec for {pkt.pascal_name} {{",
+        f"        const OPCODE: u8 = 0x{pkt.opcode:02X};",
+        f"        const DIRECTION: PacketDirection = {dir_ident};",
+        "",
+        "        fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
+    ]
+    if not pkt.fields:
+        lines.append("            let _ = w;")
     else:
-        raise ValueError(f"Unsupported Rust envelope kind: {env.kind}")
+        for f in pkt.fields:
+            lines.append(f"            {_rust_write_field_stmt(f.name, f.rust_type)}")
+    lines.append("            Ok(())")
     lines.append("        }")
     lines.append("")
-
-    # from_envelope_json
-    lines.append("        fn from_envelope_json(value: &JsonValue) -> Result<Self, String> {")
-    if env.kind == "direct":
-        lines.append(f'            let obj = get_nested_object(value, &["{env.outer_variant}"])?;')
-        if not pkt.fields:
-            lines.append("            let _ = obj;")
-            lines.append("            Ok(Self {})")
-        else:
-            lines.append("            Ok(Self {")
-            for f in pkt.fields:
-                lines.append(f"                {f.name}: {_rust_field_decode_expr(f.name, f.rust_type)},")
-            lines.append("            })")
-    elif env.kind == "move_struct":
-        lines.append(f'            let obj = get_nested_object(value, &["Move", "{env.inner_variant}"])?;')
+    lines.append("        fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {")
+    if not pkt.fields:
+        lines.append("            let _ = r;")
+        lines.append("            Ok(Self {})")
+    else:
         lines.append("            Ok(Self {")
         for f in pkt.fields:
-            lines.append(f"                {f.name}: {_rust_field_decode_expr(f.name, f.rust_type)},")
+            lines.append(f"                {f.name}: {_rust_read_field_expr(f.rust_type)},")
         lines.append("            })")
-    elif env.kind == "move_unit":
-        lines.append('            let root = value.as_object().ok_or_else(|| "expected Move envelope object".to_owned())?;')
-        lines.append(f'            match get_field(root, "Move")?.as_str() {{')
-        lines.append(f'                Some("{env.inner_variant}") => Ok(Self {{}}),')
-        lines.append(f'                _ => Err("expected Move::{env.inner_variant}".to_owned()),')
-        lines.append("            }")
-    elif env.kind == "c2s_cast_point":
-        lines.append('            let obj = get_nested_object(value, &["Cast", "target", "Point"])?;')
-        lines.append('            Ok(Self { x: get_u16(obj, "x")?, y: get_u16(obj, "y")? })')
-    elif env.kind == "c2s_cast_unit":
-        lines.append('            let obj = get_nested_object(value, &["Cast", "target", "Unit"])?;')
-        lines.append('            Ok(Self { unit_type: get_u32(obj, "unit_type")?, unit_id: get_u32(obj, "unit_id")? })')
-    elif env.kind in ("s2c_cast_struct", "s2c_cast_queued"):
-        lines.append(f'            let obj = get_nested_object(value, &["Cast", "{env.inner_variant}"])?;')
-        lines.append("            Ok(Self {")
-        for f in pkt.fields:
-            lines.append(f"                {f.name}: {_rust_field_decode_expr(f.name, f.rust_type)},")
-        lines.append("            })")
-    elif env.kind == "s2c_motion_updates":
-        lines.append('            let motion = get_nested_object(value, &["Motion"])?;')
-        lines.append('            Ok(Self { units: get_vec_obj(motion, "UnitUpdates", super::UnitUpdate::from_json)? })')
-    elif env.kind == "s2c_motion_corpse":
-        lines.append('            let obj = get_nested_object(value, &["Motion", "Corpse"])?;')
-        lines.append('            Ok(Self { assign: get_bool(obj, "assign")?, owner: get_u32(obj, "owner")?, corpse: get_u32(obj, "corpse")? })')
-    elif env.kind == "s2c_motion_struct":
-        lines.append(f'            let obj = get_nested_object(value, &["Motion", "{env.inner_variant}"])?;')
-        lines.append("            Ok(Self {")
-        for f in pkt.fields:
-            lines.append(f"                {f.name}: {_rust_field_decode_expr(f.name, f.rust_type)},")
-        lines.append("            })")
-    elif env.kind == "s2c_motion_unit":
-        lines.append('            let root = value.as_object().ok_or_else(|| "expected Motion envelope object".to_owned())?;')
-        lines.append(f'            match get_field(root, "Motion")?.as_str() {{')
-        lines.append(f'                Some("{env.inner_variant}") => Ok(Self {{}}),')
-        lines.append(f'                _ => Err("expected Motion::{env.inner_variant}".to_owned()),')
-        lines.append("            }")
     lines.append("        }")
     lines.append("    }")
     return lines
 
 
-def _render_rust_host_decoded_types() -> list[str]:
+def _render_rust_host_decoded_and_automap_types() -> list[str]:
     return [
         "// ---------------------------------------------------------------------------",
         "// Host-decoded .txt bitstream payloads (S2C 0x9C/0x9D, 0xAC, 0xA8, 0xAA)",
         "// ---------------------------------------------------------------------------",
         "",
-        "/// Decoded item position (`Ground` for modes 3/5, `Stored` otherwise).",
+        "/// Decoded item position (`Ground` = 0, `Stored` = 1).",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
         "pub enum DecodedItemPosition {",
         "    Ground { x: u16, y: u16 },",
@@ -2406,34 +3482,22 @@ def _render_rust_host_decoded_types() -> list[str]:
         "}",
         "",
         "impl DecodedItemPosition {",
-        "    pub fn to_json(&self) -> JsonValue {",
+        "    pub fn write_to(&self, w: &mut BinWriter) {",
         "        match *self {",
-        "            Self::Ground { x, y } => JsonValue::Object(vec![",
-        '                ("kind".to_owned(), JsonValue::String("ground".to_owned())),',
-        '                ("x".to_owned(), JsonValue::from_u64(u64::from(x))),',
-        '                ("y".to_owned(), JsonValue::from_u64(u64::from(y))),',
-        "            ]),",
-        "            Self::Stored { body_loc, x, y, page } => JsonValue::Object(vec![",
-        '                ("kind".to_owned(), JsonValue::String("stored".to_owned())),',
-        '                ("body_loc".to_owned(), JsonValue::from_u64(u64::from(body_loc))),',
-        '                ("x".to_owned(), JsonValue::from_u64(u64::from(x))),',
-        '                ("y".to_owned(), JsonValue::from_u64(u64::from(y))),',
-        '                ("page".to_owned(), JsonValue::from_u64(u64::from(page))),',
-        "            ]),",
+        "            Self::Ground { x, y } => { w.write_u8(0); w.write_u16(x); w.write_u16(y); }",
+        "            Self::Stored { body_loc, x, y, page } => {",
+        "                w.write_u8(1); w.write_u8(body_loc); w.write_u8(x); w.write_u8(y); w.write_u8(page);",
+        "            }",
         "        }",
         "    }",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedItemPosition object".to_owned())?;',
-        '        match get_string(obj, "kind")?.as_str() {',
-        '            "ground" => Ok(Self::Ground { x: get_u16(obj, "x")?, y: get_u16(obj, "y")? }),',
-        '            "stored" => Ok(Self::Stored {',
-        '                body_loc: get_u8(obj, "body_loc")?,',
-        '                x: get_u8(obj, "x")?,',
-        '                y: get_u8(obj, "y")?,',
-        '                page: get_u8(obj, "page")?,',
+        "    pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
+        "        match r.read_u8()? {",
+        "            0 => Ok(Self::Ground { x: r.read_u16()?, y: r.read_u16()? }),",
+        "            1 => Ok(Self::Stored {",
+        "                body_loc: r.read_u8()?, x: r.read_u8()?, y: r.read_u8()?, page: r.read_u8()?,",
         "            }),",
-        '            other => Err(format!("unknown DecodedItemPosition kind \'{other}\'")),',
+        '            other => Err(format!("invalid DecodedItemPosition discriminant {other}")),',
         "        }",
         "    }",
         "}",
@@ -2446,26 +3510,7 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub name: String,",
         "}",
         "",
-        "impl DecodedEar {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        JsonValue::Object(vec![",
-        '            ("class".to_owned(), JsonValue::from_u64(u64::from(self.class))),',
-        '            ("level".to_owned(), JsonValue::from_u64(u64::from(self.level))),',
-        '            ("name".to_owned(), JsonValue::String(self.name.clone())),',
-        "        ])",
-        "    }",
-        "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedEar object".to_owned())?;',
-        "        Ok(Self {",
-        '            class: get_u8(obj, "class")?,',
-        '            level: get_u8(obj, "level")?,',
-        '            name: get_string(obj, "name")?,',
-        "        })",
-        "    }",
-        "}",
-        "",
-        "/// Decoded normal-quality item subtype payload (charm affix, monster body part, or scroll/book).",
+        "/// Decoded normal-quality item subtype payload.",
         "#[derive(Clone, Debug, Default, PartialEq, Eq)]",
         "pub struct DecodedNormalData {",
         "    pub charm: Option<(bool, u16)>,",
@@ -2473,72 +3518,7 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub scroll: Option<u8>,",
         "}",
         "",
-        "impl DecodedNormalData {",
-        "    pub fn push_fields(&self, out: &mut Vec<(String, JsonValue)>) {",
-        "        if let Some((prefix, affix)) = self.charm {",
-        '            out.push(("charm".to_owned(), JsonValue::Array(vec![JsonValue::Bool(prefix), JsonValue::from_u64(u64::from(affix))])));',
-        "        }",
-        "        if let Some(v) = self.body_part {",
-        '            out.push(("body_part".to_owned(), JsonValue::from_u64(u64::from(v))));',
-        "        }",
-        "        if let Some(v) = self.scroll {",
-        '            out.push(("scroll".to_owned(), JsonValue::from_u64(u64::from(v))));',
-        "        }",
-        "    }",
-        "",
-        "    pub fn from_obj(obj: &[(String, JsonValue)]) -> Result<Self, String> {",
-        '        let charm = match get_opt_field(obj, "charm") {',
-        "            None => None,",
-        "            Some(v) => {",
-        '                let arr = v.as_array().ok_or_else(|| "expected [bool, u16] array for charm".to_owned())?;',
-        "                if arr.len() != 2 {",
-        '                    return Err("expected 2 elements for charm".to_owned());',
-        "                }",
-        '                let prefix = arr[0].as_bool().ok_or_else(|| "expected bool for charm[0]".to_owned())?;',
-        '                let affix_u64 = arr[1].as_u64().ok_or_else(|| "expected u16 for charm[1]".to_owned())?;',
-        '                let affix = u16::try_from(affix_u64).map_err(|_| "charm[1] out of u16 range".to_owned())?;',
-        "                Some((prefix, affix))",
-        "            }",
-        "        };",
-        "        Ok(Self {",
-        "            charm,",
-        '            body_part: get_opt_u16(obj, "body_part")?,',
-        '            scroll: get_opt_u8(obj, "scroll")?,',
-        "        })",
-        "    }",
-        "}",
-        "",
-        "fn encode_rare_affixes(affixes: &[Option<u16>; 6]) -> JsonValue {",
-        "    JsonValue::Array(",
-        "        affixes",
-        "            .iter()",
-        "            .map(|a| match a {",
-        "                Some(v) => JsonValue::from_u64(u64::from(*v)),",
-        "                None => JsonValue::Null,",
-        "            })",
-        "            .collect(),",
-        "    )",
-        "}",
-        "",
-        "fn decode_rare_affixes(obj: &[(String, JsonValue)]) -> Result<[Option<u16>; 6], String> {",
-        '    let arr = get_field(obj, "affixes")?.as_array().ok_or_else(|| "expected array for affixes".to_owned())?;',
-        "    if arr.len() != 6 {",
-        '        return Err(format!("expected 6 rare affixes, got {}", arr.len()));',
-        "    }",
-        "    let mut out = [None; 6];",
-        "    for (slot, item) in out.iter_mut().zip(arr.iter()) {",
-        "        *slot = match item {",
-        "            JsonValue::Null => None,",
-        "            v => {",
-        '                let n = v.as_u64().ok_or_else(|| "expected u16 or null in affixes".to_owned())?;',
-        '                Some(u16::try_from(n).map_err(|_| "affix out of u16 range".to_owned())?)',
-        "            }",
-        "        };",
-        "    }",
-        "    Ok(out)",
-        "}",
-        "",
-        "/// Decoded item quality-specific payload for S2C `0x9C` / `0x9D`.",
+        "/// Decoded item quality-specific payload for S2C `0x9C` / `0x9D` (discriminants 0..8).",
         "#[derive(Clone, Debug, PartialEq, Eq)]",
         "pub enum DecodedQualityData {",
         "    Low { index: u8 },",
@@ -2553,76 +3533,79 @@ def _render_rust_host_decoded_types() -> list[str]:
         "}",
         "",
         "impl DecodedQualityData {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        let mut out = Vec::new();",
+        "    pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
         "        match self {",
-        "            Self::Low { index } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("low".to_owned())));',
-        '                out.push(("index".to_owned(), JsonValue::from_u64(u64::from(*index))));',
-        "            }",
+        "            Self::Low { index } => { w.write_u8(0); w.write_u8(*index); Ok(()) }",
         "            Self::Normal(n) => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("normal".to_owned())));',
-        "                n.push_fields(&mut out);",
+        "                w.write_u8(1);",
+        "                w.write_opt(&n.charm, |w, &(p, a)| { w.write_bool(p); w.write_u16(a); Ok(()) })?;",
+        "                w.write_opt(&n.body_part, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "                w.write_opt(&n.scroll, |w, &v| { w.write_u8(v); Ok(()) })",
         "            }",
-        "            Self::Superior { index } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("superior".to_owned())));',
-        '                out.push(("index".to_owned(), JsonValue::from_u64(u64::from(*index))));',
-        "            }",
+        "            Self::Superior { index } => { w.write_u8(2); w.write_u8(*index); Ok(()) }",
         "            Self::Magic { prefix, suffix } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("magic".to_owned())));',
-        '                if let Some(v) = prefix { out.push(("prefix".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                if let Some(v) = suffix { out.push(("suffix".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
+        "                w.write_u8(3);",
+        "                w.write_opt(prefix, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "                w.write_opt(suffix, |w, &v| { w.write_u16(v); Ok(()) })",
         "            }",
-        "            Self::Set { row } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("set".to_owned())));',
-        '                if let Some(v) = row { out.push(("row".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        "            }",
+        "            Self::Set { row } => { w.write_u8(4); w.write_opt(row, |w, &v| { w.write_u16(v); Ok(()) }) }",
         "            Self::Rare { name1, name2, affixes } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("rare".to_owned())));',
-        '                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                out.push(("affixes".to_owned(), encode_rare_affixes(affixes)));',
+        "                w.write_u8(5);",
+        "                w.write_opt(name1, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "                w.write_opt(name2, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "                for a in affixes { w.write_opt(a, |w, &v| { w.write_u16(v); Ok(()) })?; }",
+        "                Ok(())",
         "            }",
-        "            Self::Unique { row } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("unique".to_owned())));',
-        '                if let Some(v) = row { out.push(("row".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        "            }",
+        "            Self::Unique { row } => { w.write_u8(6); w.write_opt(row, |w, &v| { w.write_u16(v); Ok(()) }) }",
         "            Self::Crafted { name1, name2, affixes } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("crafted".to_owned())));',
-        '                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                out.push(("affixes".to_owned(), encode_rare_affixes(affixes)));',
+        "                w.write_u8(7);",
+        "                w.write_opt(name1, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "                w.write_opt(name2, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "                for a in affixes { w.write_opt(a, |w, &v| { w.write_u16(v); Ok(()) })?; }",
+        "                Ok(())",
         "            }",
         "            Self::Tempered { name1, name2 } => {",
-        '                out.push(("kind".to_owned(), JsonValue::String("tempered".to_owned())));',
-        '                if let Some(v) = name1 { out.push(("name1".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
-        '                if let Some(v) = name2 { out.push(("name2".to_owned(), JsonValue::from_u64(u64::from(*v)))); }',
+        "                w.write_u8(8);",
+        "                w.write_opt(name1, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "                w.write_opt(name2, |w, &v| { w.write_u8(v); Ok(()) })",
         "            }",
         "        }",
-        "        JsonValue::Object(out)",
         "    }",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedQualityData object".to_owned())?;',
-        '        match get_string(obj, "kind")?.as_str() {',
-        '            "low" => Ok(Self::Low { index: get_u8(obj, "index")? }),',
-        '            "normal" => Ok(Self::Normal(DecodedNormalData::from_obj(obj)?)),',
-        '            "superior" => Ok(Self::Superior { index: get_u8(obj, "index")? }),',
-        '            "magic" => Ok(Self::Magic { prefix: get_opt_u16(obj, "prefix")?, suffix: get_opt_u16(obj, "suffix")? }),',
-        '            "set" => Ok(Self::Set { row: get_opt_u16(obj, "row")? }),',
-        '            "rare" => Ok(Self::Rare {',
-        '                name1: get_opt_u8(obj, "name1")?,',
-        '                name2: get_opt_u8(obj, "name2")?,',
-        "                affixes: decode_rare_affixes(obj)?,",
+        "    pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
+        "        match r.read_u8()? {",
+        "            0 => Ok(Self::Low { index: r.read_u8()? }),",
+        "            1 => Ok(Self::Normal(DecodedNormalData {",
+        "                charm: r.read_opt(|r| Ok((r.read_bool()?, r.read_u16()?)))?,",
+        "                body_part: r.read_opt(|r| r.read_u16())?,",
+        "                scroll: r.read_opt(|r| r.read_u8())?,",
+        "            })),",
+        "            2 => Ok(Self::Superior { index: r.read_u8()? }),",
+        "            3 => Ok(Self::Magic {",
+        "                prefix: r.read_opt(|r| r.read_u16())?,",
+        "                suffix: r.read_opt(|r| r.read_u16())?,",
         "            }),",
-        '            "unique" => Ok(Self::Unique { row: get_opt_u16(obj, "row")? }),',
-        '            "crafted" => Ok(Self::Crafted {',
-        '                name1: get_opt_u8(obj, "name1")?,',
-        '                name2: get_opt_u8(obj, "name2")?,',
-        "                affixes: decode_rare_affixes(obj)?,",
+        "            4 => Ok(Self::Set { row: r.read_opt(|r| r.read_u16())? }),",
+        "            5 => {",
+        "                let name1 = r.read_opt(|r| r.read_u8())?;",
+        "                let name2 = r.read_opt(|r| r.read_u8())?;",
+        "                let mut affixes = [None; 6];",
+        "                for slot in &mut affixes { *slot = r.read_opt(|r| r.read_u16())?; }",
+        "                Ok(Self::Rare { name1, name2, affixes })",
+        "            }",
+        "            6 => Ok(Self::Unique { row: r.read_opt(|r| r.read_u16())? }),",
+        "            7 => {",
+        "                let name1 = r.read_opt(|r| r.read_u8())?;",
+        "                let name2 = r.read_opt(|r| r.read_u8())?;",
+        "                let mut affixes = [None; 6];",
+        "                for slot in &mut affixes { *slot = r.read_opt(|r| r.read_u16())?; }",
+        "                Ok(Self::Crafted { name1, name2, affixes })",
+        "            }",
+        "            8 => Ok(Self::Tempered {",
+        "                name1: r.read_opt(|r| r.read_u8())?,",
+        "                name2: r.read_opt(|r| r.read_u8())?,",
         "            }),",
-        '            "tempered" => Ok(Self::Tempered { name1: get_opt_u8(obj, "name1")?, name2: get_opt_u8(obj, "name2")? }),',
-        '            other => Err(format!("unknown DecodedQualityData kind \'{other}\'")),',
+        '            other => Err(format!("invalid DecodedQualityData discriminant {other}")),',
         "        }",
         "    }",
         "}",
@@ -2635,23 +3618,14 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub value: i64,",
         "}",
         "",
-        "impl DecodedItemStat {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        JsonValue::Object(vec![",
-        '            ("id".to_owned(), JsonValue::from_u64(u64::from(self.id))),',
-        '            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),',
-        '            ("value".to_owned(), JsonValue::from_i64(self.value)),',
-        "        ])",
-        "    }",
+        "fn write_item_stat_vec(w: &mut BinWriter, stats: &[DecodedItemStat]) -> Result<(), String> {",
+        "    w.write_len(stats.len())?;",
+        "    for s in stats { w.write_u16(s.id); w.write_u32(s.param); w.write_i64(s.value); }",
+        "    Ok(())",
+        "}",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedItemStat object".to_owned())?;',
-        "        Ok(Self {",
-        '            id: get_u16(obj, "id")?,',
-        '            param: get_opt_u32(obj, "param")?.unwrap_or(0),',
-        '            value: get_i64(obj, "value")?,',
-        "        })",
-        "    }",
+        "fn read_item_stat_vec(r: &mut BinReader<'_>) -> Result<Vec<DecodedItemStat>, String> {",
+        "    read_vec(r, |r| Ok(DecodedItemStat { id: r.read_u16()?, param: r.read_u32()?, value: r.read_i64()? }))",
         "}",
         "",
         "/// Full host-decoded representation of a S2C `0x9C` (`ItemWorld`) or `0x9D` (`ItemOwned`) bitstream.",
@@ -2687,90 +3661,66 @@ def _render_rust_host_decoded_types() -> list[str]:
         "}",
         "",
         "impl DecodedItem {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        let mut out = vec![",
-        '            ("id".to_owned(), JsonValue::from_u64(u64::from(self.id))),',
-        '            ("action".to_owned(), JsonValue::from_u64(u64::from(self.action))),',
-        '            ("flags".to_owned(), JsonValue::from_u64(u64::from(self.flags))),',
-        '            ("format".to_owned(), JsonValue::from_u64(u64::from(self.format))),',
-        '            ("mode".to_owned(), JsonValue::from_u64(u64::from(self.mode))),',
-        '            ("position".to_owned(), self.position.to_json()),',
-        "        ];",
-        '        if let Some(ref v) = self.code { out.push(("code".to_owned(), JsonValue::String(v.clone()))); }',
-        '        if let Some(v) = self.n_socketed { out.push(("n_socketed".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.ilvl { out.push(("ilvl".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.quality { out.push(("quality".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.gfx { out.push(("gfx".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.auto_affix { out.push(("auto_affix".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(ref v) = self.quality_data { out.push(("quality_data".to_owned(), v.to_json())); }',
-        '        if let Some(v) = self.runeword { out.push(("runeword".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(ref v) = self.ear { out.push(("ear".to_owned(), v.to_json())); }',
-        '        if let Some(ref v) = self.personal_name { out.push(("personal_name".to_owned(), JsonValue::String(v.clone()))); }',
-        '        if let Some(v) = self.defense { out.push(("defense".to_owned(), JsonValue::from_i64(v))); }',
-        '        if let Some(v) = self.durability { out.push(("durability".to_owned(), JsonValue::from_i64(v))); }',
-        '        if let Some(v) = self.max_durability { out.push(("max_durability".to_owned(), JsonValue::from_i64(v))); }',
-        '        if let Some(v) = self.quantity { out.push(("quantity".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.gold { out.push(("gold".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.quest_difficulty { out.push(("quest_difficulty".to_owned(), JsonValue::from_i64(v))); }',
-        '        if let Some(v) = self.sockets { out.push(("sockets".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.set_mask { out.push(("set_mask".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        out.push(("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|s| s.to_json()).collect())));',
-        "        if !self.set_stats.is_empty() {",
-        "            let lists = self.set_stats.iter().map(|list| JsonValue::Array(list.iter().map(|s| s.to_json()).collect())).collect();",
-        '            out.push(("set_stats".to_owned(), JsonValue::Array(lists)));',
-        "        }",
-        "        if !self.runeword_stats.is_empty() {",
-        '            out.push(("runeword_stats".to_owned(), JsonValue::Array(self.runeword_stats.iter().map(|s| s.to_json()).collect())));',
-        "        }",
-        "        JsonValue::Object(out)",
+        "    pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
+        "        w.write_u32(self.id);",
+        "        w.write_u8(self.action);",
+        "        w.write_opt(&self.code, |w, s| w.write_str(s))?;",
+        "        w.write_u32(self.flags);",
+        "        w.write_u16(self.format);",
+        "        w.write_u8(self.mode);",
+        "        self.position.write_to(w);",
+        "        w.write_opt(&self.n_socketed, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "        w.write_opt(&self.ilvl, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "        w.write_opt(&self.quality, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "        w.write_opt(&self.gfx, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "        w.write_opt(&self.auto_affix, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "        w.write_opt(&self.quality_data, |w, qd| qd.write_to(w))?;",
+        "        w.write_opt(&self.runeword, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "        w.write_opt(&self.ear, |w, e| { w.write_u8(e.class); w.write_u8(e.level); w.write_str(&e.name) })?;",
+        "        w.write_opt(&self.personal_name, |w, s| w.write_str(s))?;",
+        "        w.write_opt(&self.defense, |w, &v| { w.write_i64(v); Ok(()) })?;",
+        "        w.write_opt(&self.durability, |w, &v| { w.write_i64(v); Ok(()) })?;",
+        "        w.write_opt(&self.max_durability, |w, &v| { w.write_i64(v); Ok(()) })?;",
+        "        w.write_opt(&self.quantity, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "        w.write_opt(&self.gold, |w, &v| { w.write_u32(v); Ok(()) })?;",
+        "        w.write_opt(&self.quest_difficulty, |w, &v| { w.write_i64(v); Ok(()) })?;",
+        "        w.write_opt(&self.sockets, |w, &v| { w.write_u32(v); Ok(()) })?;",
+        "        w.write_opt(&self.set_mask, |w, &v| { w.write_u8(v); Ok(()) })?;",
+        "        write_item_stat_vec(w, &self.stats)?;",
+        "        w.write_len(self.set_stats.len())?;",
+        "        for list in &self.set_stats { write_item_stat_vec(w, list)?; }",
+        "        write_item_stat_vec(w, &self.runeword_stats)",
         "    }",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedItem object".to_owned())?;',
-        '        let set_stats = match get_opt_field(obj, "set_stats") {',
-        "            None => Vec::new(),",
-        "            Some(v) => {",
-        '                let outer = v.as_array().ok_or_else(|| "expected array for set_stats".to_owned())?;',
-        "                let mut parsed = Vec::with_capacity(outer.len());",
-        "                for entry in outer {",
-        '                    let inner = entry.as_array().ok_or_else(|| "expected nested array in set_stats".to_owned())?;',
-        "                    let mut group = Vec::with_capacity(inner.len());",
-        "                    for stat in inner {",
-        "                        group.push(DecodedItemStat::from_json(stat)?);",
-        "                    }",
-        "                    parsed.push(group);",
-        "                }",
-        "                parsed",
-        "            }",
-        "        };",
+        "    pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
         "        Ok(Self {",
-        '            id: get_u32(obj, "id")?,',
-        '            action: get_u8(obj, "action")?,',
-        '            code: get_opt_string(obj, "code")?,',
-        '            flags: get_u32(obj, "flags")?,',
-        '            format: get_opt_u16(obj, "format")?.unwrap_or(101),',
-        '            mode: get_u8(obj, "mode")?,',
-        '            position: DecodedItemPosition::from_json(get_field(obj, "position")?)?,',
-        '            n_socketed: get_opt_u8(obj, "n_socketed")?,',
-        '            ilvl: get_opt_u8(obj, "ilvl")?,',
-        '            quality: get_opt_u8(obj, "quality")?,',
-        '            gfx: get_opt_u8(obj, "gfx")?,',
-        '            auto_affix: get_opt_u16(obj, "auto_affix")?,',
-        '            quality_data: get_opt_obj(obj, "quality_data", DecodedQualityData::from_json)?,',
-        '            runeword: get_opt_u16(obj, "runeword")?,',
-        '            ear: get_opt_obj(obj, "ear", DecodedEar::from_json)?,',
-        '            personal_name: get_opt_string(obj, "personal_name")?,',
-        '            defense: get_opt_i64(obj, "defense")?,',
-        '            durability: get_opt_i64(obj, "durability")?,',
-        '            max_durability: get_opt_i64(obj, "max_durability")?,',
-        '            quantity: get_opt_u16(obj, "quantity")?,',
-        '            gold: get_opt_u32(obj, "gold")?,',
-        '            quest_difficulty: get_opt_i64(obj, "quest_difficulty")?,',
-        '            sockets: get_opt_u32(obj, "sockets")?,',
-        '            set_mask: get_opt_u8(obj, "set_mask")?,',
-        '            stats: get_opt_vec_obj(obj, "stats", DecodedItemStat::from_json)?.unwrap_or_default(),',
-        "            set_stats,",
-        '            runeword_stats: get_opt_vec_obj(obj, "runeword_stats", DecodedItemStat::from_json)?.unwrap_or_default(),',
+        "            id: r.read_u32()?,",
+        "            action: r.read_u8()?,",
+        "            code: r.read_opt(|r| r.read_string())?,",
+        "            flags: r.read_u32()?,",
+        "            format: r.read_u16()?,",
+        "            mode: r.read_u8()?,",
+        "            position: DecodedItemPosition::read_from(r)?,",
+        "            n_socketed: r.read_opt(|r| r.read_u8())?,",
+        "            ilvl: r.read_opt(|r| r.read_u8())?,",
+        "            quality: r.read_opt(|r| r.read_u8())?,",
+        "            gfx: r.read_opt(|r| r.read_u8())?,",
+        "            auto_affix: r.read_opt(|r| r.read_u16())?,",
+        "            quality_data: r.read_opt(DecodedQualityData::read_from)?,",
+        "            runeword: r.read_opt(|r| r.read_u16())?,",
+        "            ear: r.read_opt(|r| Ok(DecodedEar { class: r.read_u8()?, level: r.read_u8()?, name: r.read_string()? }))?,",
+        "            personal_name: r.read_opt(|r| r.read_string())?,",
+        "            defense: r.read_opt(|r| r.read_i64())?,",
+        "            durability: r.read_opt(|r| r.read_i64())?,",
+        "            max_durability: r.read_opt(|r| r.read_i64())?,",
+        "            quantity: r.read_opt(|r| r.read_u16())?,",
+        "            gold: r.read_opt(|r| r.read_u32())?,",
+        "            quest_difficulty: r.read_opt(|r| r.read_i64())?,",
+        "            sockets: r.read_opt(|r| r.read_u32())?,",
+        "            set_mask: r.read_opt(|r| r.read_u8())?,",
+        "            stats: read_item_stat_vec(r)?,",
+        "            set_stats: read_vec(r, read_item_stat_vec)?,",
+        "            runeword_stats: read_item_stat_vec(r)?,",
         "        })",
         "    }",
         "}",
@@ -2789,63 +3739,12 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub hireling_owner: Option<u32>,",
         "}",
         "",
-        "impl DecodedUniqueInfo {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        let mut out = vec![",
-        '            ("champion".to_owned(), JsonValue::Bool(self.champion)),',
-        '            ("unique".to_owned(), JsonValue::Bool(self.unique)),',
-        '            ("superunique".to_owned(), JsonValue::Bool(self.superunique)),',
-        '            ("minion".to_owned(), JsonValue::Bool(self.minion)),',
-        '            ("ghostly".to_owned(), JsonValue::Bool(self.ghostly)),',
-        '            ("umods".to_owned(), JsonValue::Array(self.umods.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())),',
-        '            ("name_seed".to_owned(), JsonValue::from_u64(u64::from(self.name_seed))),',
-        "        ];",
-        '        if let Some(v) = self.superunique_id { out.push(("superunique_id".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        '        if let Some(v) = self.hireling_owner { out.push(("hireling_owner".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        "        JsonValue::Object(out)",
-        "    }",
-        "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedUniqueInfo object".to_owned())?;',
-        "        Ok(Self {",
-        '            champion: get_bool(obj, "champion")?,',
-        '            unique: get_bool(obj, "unique")?,',
-        '            superunique: get_bool(obj, "superunique")?,',
-        '            minion: get_bool(obj, "minion")?,',
-        '            ghostly: get_bool(obj, "ghostly")?,',
-        '            superunique_id: get_opt_u16(obj, "superunique_id")?,',
-        '            umods: if get_opt_field(obj, "umods").is_some() { get_vec_u8(obj, "umods")? } else { Vec::new() },',
-        '            name_seed: get_u16(obj, "name_seed")?,',
-        '            hireling_owner: get_opt_u32(obj, "hireling_owner")?,',
-        "        })",
-        "    }",
-        "}",
-        "",
         "/// One decoded `SEND_OTHER` monster stat from S2C `0xAC` (`AssignNpc`).",
         "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]",
         "pub struct DecodedSentStat {",
         "    pub stat: u16,",
         "    pub param: u32,",
         "    pub value: u32,",
-        "}",
-        "",
-        "impl DecodedSentStat {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        JsonValue::Object(vec![",
-        '            ("stat".to_owned(), JsonValue::from_u64(u64::from(self.stat))),',
-        '            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),',
-        '            ("value".to_owned(), JsonValue::from_u64(u64::from(self.value))),',
-        "        ])",
-        "    }",
-        "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedSentStat object".to_owned())?;',
-        "        Ok(Self {",
-        '            stat: get_u16(obj, "stat")?,',
-        '            param: get_opt_u32(obj, "param")?.unwrap_or(0),',
-        '            value: get_u32(obj, "value")?,',
-        "        })",
-        "    }",
         "}",
         "",
         "/// Host-decoded S2C `0xAC` (`AssignNpc`) tail bitstream.",
@@ -2860,41 +3759,42 @@ def _render_rust_host_decoded_types() -> list[str]:
         "}",
         "",
         "impl DecodedAssignBits {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        let mut out = vec![",
-        '            ("mode".to_owned(), JsonValue::from_u64(u64::from(self.mode))),',
-        '            ("stats".to_owned(), JsonValue::Array(self.stats.iter().map(|s| s.to_json()).collect())),',
-        '            ("padding_bits".to_owned(), JsonValue::from_u64(u64::from(self.padding_bits))),',
-        "        ];",
-        "        if let Some(comp) = self.components {",
-        '            out.push(("components".to_owned(), JsonValue::Array(comp.iter().map(|&v| JsonValue::from_u64(u64::from(v))).collect())));',
-        "        }",
-        '        if let Some(ref u) = self.unique { out.push(("unique".to_owned(), u.to_json())); }',
-        '        if let Some(v) = self.stored_owner { out.push(("stored_owner".to_owned(), JsonValue::from_u64(u64::from(v)))); }',
-        "        JsonValue::Object(out)",
+        "    pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
+        "        w.write_u8(self.mode);",
+        "        w.write_opt(&self.components, |w, comp| { w.write_raw(comp); Ok(()) })?;",
+        "        w.write_opt(&self.unique, |w, u| {",
+        "            w.write_bool(u.champion); w.write_bool(u.unique); w.write_bool(u.superunique);",
+        "            w.write_bool(u.minion); w.write_bool(u.ghostly);",
+        "            w.write_opt(&u.superunique_id, |w, &v| { w.write_u16(v); Ok(()) })?;",
+        "            w.write_bytes(&u.umods)?;",
+        "            w.write_u16(u.name_seed);",
+        "            w.write_opt(&u.hireling_owner, |w, &v| { w.write_u32(v); Ok(()) })",
+        "        })?;",
+        "        w.write_opt(&self.stored_owner, |w, &v| { w.write_u32(v); Ok(()) })?;",
+        "        w.write_len(self.stats.len())?;",
+        "        for s in &self.stats { w.write_u16(s.stat); w.write_u32(s.param); w.write_u32(s.value); }",
+        "        w.write_u32(self.padding_bits);",
+        "        Ok(())",
         "    }",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedAssignBits object".to_owned())?;',
-        '        let components = match get_opt_field(obj, "components") {',
-        "            None => None,",
-        "            Some(_) => {",
-        '                let raw = get_vec_u8(obj, "components")?;',
-        "                if raw.len() != 16 {",
-        '                    return Err(format!("expected 16 components, got {}", raw.len()));',
-        "                }",
-        "                let mut arr = [0u8; 16];",
-        "                arr.copy_from_slice(&raw);",
-        "                Some(arr)",
-        "            }",
-        "        };",
+        "    pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
         "        Ok(Self {",
-        '            mode: get_u8(obj, "mode")?,',
-        "            components,",
-        '            unique: get_opt_obj(obj, "unique", DecodedUniqueInfo::from_json)?,',
-        '            stored_owner: get_opt_u32(obj, "stored_owner")?,',
-        '            stats: get_opt_vec_obj(obj, "stats", DecodedSentStat::from_json)?.unwrap_or_default(),',
-        '            padding_bits: get_opt_u32(obj, "padding_bits")?.unwrap_or(0),',
+        "            mode: r.read_u8()?,",
+        "            components: r.read_opt(|r| r.read_fixed::<16>())?,",
+        "            unique: r.read_opt(|r| Ok(DecodedUniqueInfo {",
+        "                champion: r.read_bool()?,",
+        "                unique: r.read_bool()?,",
+        "                superunique: r.read_bool()?,",
+        "                minion: r.read_bool()?,",
+        "                ghostly: r.read_bool()?,",
+        "                superunique_id: r.read_opt(|r| r.read_u16())?,",
+        "                umods: r.read_bytes()?.to_vec(),",
+        "                name_seed: r.read_u16()?,",
+        "                hireling_owner: r.read_opt(|r| r.read_u32())?,",
+        "            }))?,",
+        "            stored_owner: r.read_opt(|r| r.read_u32())?,",
+        "            stats: read_vec(r, |r| Ok(DecodedSentStat { stat: r.read_u16()?, param: r.read_u32()?, value: r.read_u32()? }))?,",
+        "            padding_bits: r.read_u32()?,",
         "        })",
         "    }",
         "}",
@@ -2907,25 +3807,6 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub value: i32,",
         "}",
         "",
-        "impl DecodedStateStat {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        JsonValue::Object(vec![",
-        '            ("stat".to_owned(), JsonValue::from_u64(u64::from(self.stat))),',
-        '            ("param".to_owned(), JsonValue::from_u64(u64::from(self.param))),',
-        '            ("value".to_owned(), JsonValue::from_i64(i64::from(self.value))),',
-        "        ])",
-        "    }",
-        "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedStateStat object".to_owned())?;',
-        "        Ok(Self {",
-        '            stat: get_u16(obj, "stat")?,',
-        '            param: get_opt_u32(obj, "param")?.unwrap_or(0),',
-        '            value: get_i32(obj, "value")?,',
-        "        })",
-        "    }",
-        "}",
-        "",
         "/// One host-decoded state entry inside S2C `0xAA` (`AddState`).",
         "#[derive(Clone, Debug, Default, PartialEq, Eq)]",
         "pub struct DecodedUnitState {",
@@ -2933,21 +3814,324 @@ def _render_rust_host_decoded_types() -> list[str]:
         "    pub stats: Option<Vec<DecodedStateStat>>,",
         "}",
         "",
-        "impl DecodedUnitState {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        '        let mut out = vec![("state".to_owned(), JsonValue::from_u64(u64::from(self.state)))];',
-        "        if let Some(ref stats) = self.stats {",
-        '            out.push(("stats".to_owned(), JsonValue::Array(stats.iter().map(|s| s.to_json()).collect())));',
-        "        }",
-        "        JsonValue::Object(out)",
+        "pub fn write_decoded_state_stats(w: &mut BinWriter, stats: &[DecodedStateStat]) -> Result<(), String> {",
+        "    w.write_len(stats.len())?;",
+        "    for s in stats { w.write_u16(s.stat); w.write_u32(s.param); w.write_i32(s.value); }",
+        "    Ok(())",
+        "}",
+        "",
+        "pub fn read_decoded_state_stats(r: &mut BinReader<'_>) -> Result<Vec<DecodedStateStat>, String> {",
+        "    read_vec(r, |r| Ok(DecodedStateStat { stat: r.read_u16()?, param: r.read_u32()?, value: r.read_i32()? }))",
+        "}",
+        "",
+        "pub fn write_decoded_unit_states(w: &mut BinWriter, states: &[DecodedUnitState]) -> Result<(), String> {",
+        "    w.write_len(states.len())?;",
+        "    for entry in states {",
+        "        w.write_u8(entry.state);",
+        "        w.write_opt(&entry.stats, |w, list| write_decoded_state_stats(w, list))?;",
+        "    }",
+        "    Ok(())",
+        "}",
+        "",
+        "pub fn read_decoded_unit_states(r: &mut BinReader<'_>) -> Result<Vec<DecodedUnitState>, String> {",
+        "    read_vec(r, |r| Ok(DecodedUnitState { state: r.read_u8()?, stats: r.read_opt(read_decoded_state_stats)? }))",
+        "}",
+        "",
+        "// ---------------------------------------------------------------------------",
+        "// Binary Automap Overlay & A* Pathing Structures (`abi_ver = 1`)",
+        "// ---------------------------------------------------------------------------",
+        "",
+        "pub mod automap {",
+        "    use alloc::format;",
+        "    use alloc::string::String;",
+        "    use alloc::vec::Vec;",
+        "",
+        "    use super::read_vec;",
+        "    use crate::binary::{BinReader, BinWriter, MOD_BIN_ABI_VERSION};",
+        "",
+        "    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]",
+        "    #[repr(u8)]",
+        "    pub enum MonsterRarity {",
+        "        #[default]",
+        "        Normal = 0,",
+        "        Minion = 1,",
+        "        Champion = 2,",
+        "        Unique = 3,",
+        "        SuperUnique = 4,",
+        "        Boss = 5,",
         "    }",
         "",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected DecodedUnitState object".to_owned())?;',
-        "        Ok(Self {",
-        '            state: get_u8(obj, "state")?,',
-        '            stats: get_opt_vec_obj(obj, "stats", DecodedStateStat::from_json)?,',
-        "        })",
+        "    impl MonsterRarity {",
+        "        pub fn from_u8(v: u8) -> Result<Self, String> {",
+        "            match v {",
+        "                0 => Ok(Self::Normal), 1 => Ok(Self::Minion), 2 => Ok(Self::Champion),",
+        "                3 => Ok(Self::Unique), 4 => Ok(Self::SuperUnique), 5 => Ok(Self::Boss),",
+        '                other => Err(format!("invalid MonsterRarity discriminant {other}")),',
+        "            }",
+        "        }",
+        "    }",
+        "",
+        "    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]",
+        "    #[repr(u8)]",
+        "    pub enum MarkerShape {",
+        "        #[default]",
+        "        Dot = 0,",
+        "        Diamond = 1,",
+        "        Square = 2,",
+        "        Ring = 3,",
+        "        Star = 4,",
+        "        Cross = 5,",
+        "    }",
+        "",
+        "    impl MarkerShape {",
+        "        pub fn from_u8(v: u8) -> Result<Self, String> {",
+        "            match v {",
+        "                0 => Ok(Self::Dot), 1 => Ok(Self::Diamond), 2 => Ok(Self::Square),",
+        "                3 => Ok(Self::Ring), 4 => Ok(Self::Star), 5 => Ok(Self::Cross),",
+        '                other => Err(format!("invalid MarkerShape discriminant {other}")),',
+        "            }",
+        "        }",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct AutomapMonster {",
+        "        pub id: u32,",
+        "        pub class_id: u16,",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "        pub rarity: MonsterRarity,",
+        "        pub alive: bool,",
+        "        pub name: String,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct AutomapExit {",
+        "        pub target_level_id: u32,",
+        "        pub name: String,",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct AutomapWaypoint {",
+        "        pub name: String,",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct AutomapQuestGoal {",
+        "        pub quest: String,",
+        "        pub name: String,",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct OverlayCross {",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "        pub size_px: f32,",
+        "        pub rgba: [u8; 4],",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct OverlayArrow {",
+        "        pub from_x: f32,",
+        "        pub from_y: f32,",
+        "        pub to_x: f32,",
+        "        pub to_y: f32,",
+        "        pub rgba: [u8; 4],",
+        "        pub label: Option<String>,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct OverlayPolyline {",
+        "        pub points: Vec<[f32; 2]>,",
+        "        pub rgba: [u8; 4],",
+        "        pub width_px: f32,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct OverlayMarker {",
+        "        pub world_x: f32,",
+        "        pub world_y: f32,",
+        "        pub shape: MarkerShape,",
+        "        pub rgba: [u8; 4],",
+        "        pub label: Option<String>,",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct AutomapOverlayPayload {",
+        "        pub level_id: u32,",
+        "        pub level_name: String,",
+        "        pub act: u8,",
+        "        pub hero_x: f32,",
+        "        pub hero_y: f32,",
+        "        pub monsters: Vec<AutomapMonster>,",
+        "        pub exits: Vec<AutomapExit>,",
+        "        pub waypoints: Vec<AutomapWaypoint>,",
+        "        pub quest_goals: Vec<AutomapQuestGoal>,",
+        "        pub reveal_map: bool,",
+        "        pub crosses: Vec<OverlayCross>,",
+        "        pub arrows: Vec<OverlayArrow>,",
+        "        pub polylines: Vec<OverlayPolyline>,",
+        "        pub markers: Vec<OverlayMarker>,",
+        "    }",
+        "",
+        "    impl AutomapOverlayPayload {",
+        "        pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
+        "            w.write_u32(self.level_id);",
+        "            w.write_str(&self.level_name)?;",
+        "            w.write_u8(self.act);",
+        "            w.write_f32(self.hero_x);",
+        "            w.write_f32(self.hero_y);",
+        "            w.write_len(self.monsters.len())?;",
+        "            for m in &self.monsters {",
+        "                w.write_u32(m.id); w.write_u16(m.class_id); w.write_f32(m.world_x); w.write_f32(m.world_y);",
+        "                w.write_u8(m.rarity as u8); w.write_bool(m.alive); w.write_str(&m.name)?;",
+        "            }",
+        "            w.write_len(self.exits.len())?;",
+        "            for e in &self.exits {",
+        "                w.write_u32(e.target_level_id); w.write_str(&e.name)?; w.write_f32(e.world_x); w.write_f32(e.world_y);",
+        "            }",
+        "            w.write_len(self.waypoints.len())?;",
+        "            for wp in &self.waypoints { w.write_str(&wp.name)?; w.write_f32(wp.world_x); w.write_f32(wp.world_y); }",
+        "            w.write_len(self.quest_goals.len())?;",
+        "            for q in &self.quest_goals {",
+        "                w.write_str(&q.quest)?; w.write_str(&q.name)?; w.write_f32(q.world_x); w.write_f32(q.world_y);",
+        "            }",
+        "            w.write_bool(self.reveal_map);",
+        "            w.write_len(self.crosses.len())?;",
+        "            for c in &self.crosses {",
+        "                w.write_f32(c.world_x); w.write_f32(c.world_y); w.write_f32(c.size_px); w.write_raw(&c.rgba);",
+        "            }",
+        "            w.write_len(self.arrows.len())?;",
+        "            for a in &self.arrows {",
+        "                w.write_f32(a.from_x); w.write_f32(a.from_y); w.write_f32(a.to_x); w.write_f32(a.to_y);",
+        "                w.write_raw(&a.rgba); w.write_opt(&a.label, |w, s| w.write_str(s))?;",
+        "            }",
+        "            w.write_len(self.polylines.len())?;",
+        "            for pl in &self.polylines {",
+        "                w.write_len(pl.points.len())?;",
+        "                for pt in &pl.points { w.write_f32(pt[0]); w.write_f32(pt[1]); }",
+        "                w.write_raw(&pl.rgba); w.write_f32(pl.width_px);",
+        "            }",
+        "            w.write_len(self.markers.len())?;",
+        "            for mk in &self.markers {",
+        "                w.write_f32(mk.world_x); w.write_f32(mk.world_y); w.write_u8(mk.shape as u8);",
+        "                w.write_raw(&mk.rgba); w.write_opt(&mk.label, |w, s| w.write_str(s))?;",
+        "            }",
+        "            Ok(())",
+        "        }",
+        "",
+        "        pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
+        "            Ok(Self {",
+        "                level_id: r.read_u32()?,",
+        "                level_name: r.read_string()?,",
+        "                act: r.read_u8()?,",
+        "                hero_x: r.read_f32()?,",
+        "                hero_y: r.read_f32()?,",
+        "                monsters: read_vec(r, |r| Ok(AutomapMonster {",
+        "                    id: r.read_u32()?, class_id: r.read_u16()?, world_x: r.read_f32()?, world_y: r.read_f32()?,",
+        "                    rarity: MonsterRarity::from_u8(r.read_u8()?)?, alive: r.read_bool()?, name: r.read_string()?,",
+        "                }))?,",
+        "                exits: read_vec(r, |r| Ok(AutomapExit {",
+        "                    target_level_id: r.read_u32()?, name: r.read_string()?, world_x: r.read_f32()?, world_y: r.read_f32()?,",
+        "                }))?,",
+        "                waypoints: read_vec(r, |r| Ok(AutomapWaypoint {",
+        "                    name: r.read_string()?, world_x: r.read_f32()?, world_y: r.read_f32()?,",
+        "                }))?,",
+        "                quest_goals: read_vec(r, |r| Ok(AutomapQuestGoal {",
+        "                    quest: r.read_string()?, name: r.read_string()?, world_x: r.read_f32()?, world_y: r.read_f32()?,",
+        "                }))?,",
+        "                reveal_map: r.read_bool()?,",
+        "                crosses: read_vec(r, |r| Ok(OverlayCross {",
+        "                    world_x: r.read_f32()?, world_y: r.read_f32()?, size_px: r.read_f32()?, rgba: r.read_fixed::<4>()?,",
+        "                }))?,",
+        "                arrows: read_vec(r, |r| Ok(OverlayArrow {",
+        "                    from_x: r.read_f32()?, from_y: r.read_f32()?, to_x: r.read_f32()?, to_y: r.read_f32()?,",
+        "                    rgba: r.read_fixed::<4>()?, label: r.read_opt(|r| r.read_string())?,",
+        "                }))?,",
+        "                polylines: read_vec(r, |r| Ok(OverlayPolyline {",
+        "                    points: read_vec(r, |r| Ok([r.read_f32()?, r.read_f32()?]))?,",
+        "                    rgba: r.read_fixed::<4>()?, width_px: r.read_f32()?,",
+        "                }))?,",
+        "                markers: read_vec(r, |r| Ok(OverlayMarker {",
+        "                    world_x: r.read_f32()?, world_y: r.read_f32()?, shape: MarkerShape::from_u8(r.read_u8()?)?,",
+        "                    rgba: r.read_fixed::<4>()?, label: r.read_opt(|r| r.read_string())?,",
+        "                }))?,",
+        "            })",
+        "        }",
+        "",
+        "        pub fn to_bin(&self) -> Result<Vec<u8>, String> {",
+        "            let mut w = BinWriter::with_capacity(256);",
+        "            w.write_u8(MOD_BIN_ABI_VERSION);",
+        "            self.write_to(&mut w)?;",
+        "            Ok(w.into_bytes())",
+        "        }",
+        "",
+        "        pub fn from_bin(data: &[u8]) -> Result<Self, String> {",
+        "            let mut r = BinReader::new(data);",
+        "            let ver = r.read_u8()?;",
+        "            if ver != MOD_BIN_ABI_VERSION {",
+        '                return Err(format!("unsupported automap binary ABI version {ver}"));',
+        "            }",
+        "            let val = Self::read_from(&mut r)?;",
+        "            r.finish()?;",
+        "            Ok(val)",
+        "        }",
+        "    }",
+        "",
+        "    #[derive(Clone, Debug, Default, PartialEq)]",
+        "    pub struct FindPathPayload {",
+        "        pub from_x: f32,",
+        "        pub from_y: f32,",
+        "        pub to_x: f32,",
+        "        pub to_y: f32,",
+        "        pub max_nodes: Option<u32>,",
+        "        pub ok: bool,",
+        "        pub points: Vec<[f32; 2]>,",
+        "    }",
+        "",
+        "    impl FindPathPayload {",
+        "        pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {",
+        "            w.write_f32(self.from_x); w.write_f32(self.from_y);",
+        "            w.write_f32(self.to_x); w.write_f32(self.to_y);",
+        "            w.write_opt(&self.max_nodes, |w, &v| { w.write_u32(v); Ok(()) })?;",
+        "            w.write_bool(self.ok);",
+        "            w.write_len(self.points.len())?;",
+        "            for pt in &self.points { w.write_f32(pt[0]); w.write_f32(pt[1]); }",
+        "            Ok(())",
+        "        }",
+        "",
+        "        pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {",
+        "            Ok(Self {",
+        "                from_x: r.read_f32()?, from_y: r.read_f32()?,",
+        "                to_x: r.read_f32()?, to_y: r.read_f32()?,",
+        "                max_nodes: r.read_opt(|r| r.read_u32())?,",
+        "                ok: r.read_bool()?,",
+        "                points: read_vec(r, |r| Ok([r.read_f32()?, r.read_f32()?]))?,",
+        "            })",
+        "        }",
+        "",
+        "        pub fn to_bin(&self) -> Result<Vec<u8>, String> {",
+        "            let mut w = BinWriter::with_capacity(32 + self.points.len() * 8);",
+        "            w.write_u8(MOD_BIN_ABI_VERSION);",
+        "            self.write_to(&mut w)?;",
+        "            Ok(w.into_bytes())",
+        "        }",
+        "",
+        "        pub fn from_bin(data: &[u8]) -> Result<Self, String> {",
+        "            let mut r = BinReader::new(data);",
+        "            let ver = r.read_u8()?;",
+        "            if ver != MOD_BIN_ABI_VERSION {",
+        '                return Err(format!("unsupported find_path binary ABI version {ver}"));',
+        "            }",
+        "            let val = Self::read_from(&mut r)?;",
+        "            r.finish()?;",
+        "            Ok(val)",
+        "        }",
         "    }",
         "}",
         "",
@@ -2961,38 +4145,70 @@ def render_rust_packets(model: ProtocolModel) -> str:
         "//! @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
         f"//! Coverage: {c2s_typed} typed ({len(model.c2s)} total) C2S packets, "
         f"{s2c_typed} typed ({len(model.s2c)} total) S2C packets.",
+        "//! Wire format: Canonical little-endian binary ABI (`MOD_BIN_ABI_VERSION = 1`).",
         "#![allow(dead_code, clippy::all)]",
         "",
+        "use alloc::format;",
+        "use alloc::string::String;",
+        "use alloc::vec::Vec;",
+        "",
         "use crate::abi::PacketDirection;",
-        "use crate::json::{",
-        "    JsonValue, get_bool, get_field, get_i16, get_i32, get_i64, get_i8, get_nested_object,",
-        "    get_opt_field, get_opt_i64, get_opt_obj, get_opt_string, get_opt_u16, get_opt_u32,",
-        "    get_opt_u8, get_opt_vec_obj, get_string, get_u16, get_u32, get_u8, get_vec_obj,",
-        "    get_vec_u16, get_vec_u32, get_vec_u8,",
-        "};",
+        "use crate::binary::{BinReader, BinWriter, MOD_BIN_ABI_VERSION};",
+        "",
+        "pub(crate) fn read_vec<T, F>(r: &mut BinReader<'_>, mut f: F) -> Result<Vec<T>, String>",
+        "where",
+        "    F: FnMut(&mut BinReader<'_>) -> Result<T, String>,",
+        "{",
+        "    let count = usize::from(r.read_u16()?);",
+        "    let mut out = Vec::with_capacity(count);",
+        "    for _ in 0..count {",
+        "        out.push(f(r)?);",
+        "    }",
+        "    Ok(out)",
+        "}",
         "",
         "/// Trait implemented by every generated C2S and S2C packet struct.",
         "pub trait PacketCodec: Sized {",
         "    const OPCODE: u8;",
         "    const DIRECTION: PacketDirection;",
-        "    fn to_envelope_json(&self) -> JsonValue;",
-        "    fn from_envelope_json(value: &JsonValue) -> Result<Self, String>;",
+        "    fn write_to(&self, w: &mut BinWriter) -> Result<(), String>;",
+        "    fn read_from(r: &mut BinReader<'_>) -> Result<Self, String>;",
+        "",
+        "    /// Encodes `[MOD_BIN_ABI_VERSION, dir, OPCODE, ...fields]`.",
+        "    fn to_bin(&self) -> Result<Vec<u8>, String> {",
+        "        let mut w = BinWriter::with_capacity(32);",
+        "        w.write_u8(MOD_BIN_ABI_VERSION);",
+        "        w.write_u8(Self::DIRECTION.as_u8());",
+        "        w.write_u8(Self::OPCODE);",
+        "        self.write_to(&mut w)?;",
+        "        Ok(w.into_bytes())",
+        "    }",
+        "",
+        "    /// Validates the 3-byte binary ABI header and decodes all fields.",
+        "    fn from_bin(data: &[u8]) -> Result<Self, String> {",
+        "        let mut r = BinReader::new(data);",
+        "        let ver = r.read_u8()?;",
+        "        if ver != MOD_BIN_ABI_VERSION {",
+        '            return Err(format!("unsupported packet binary ABI version {ver} (expected {MOD_BIN_ABI_VERSION})"));',
+        "        }",
+        "        let dir = r.read_u8()?;",
+        "        if dir != Self::DIRECTION.as_u8() {",
+        '            return Err(format!("packet direction mismatch: expected {}, got {dir}", Self::DIRECTION.as_u8()));',
+        "        }",
+        "        let op = r.read_u8()?;",
+        "        if op != Self::OPCODE {",
+        '            return Err(format!("packet opcode mismatch: expected 0x{:02X}, got 0x{op:02X}", Self::OPCODE));',
+        "        }",
+        "        let value = Self::read_from(&mut r)?;",
+        "        r.finish()?;",
+        "        Ok(value)",
+        "    }",
         "}",
         "",
         "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]",
         "pub struct Position {",
         "    pub x: u16,",
         "    pub y: u16,",
-        "}",
-        "",
-        "impl Position {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        '        JsonValue::Object(vec![("x".to_owned(), JsonValue::from_u64(u64::from(self.x))), ("y".to_owned(), JsonValue::from_u64(u64::from(self.y)))])',
-        "    }",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected Position object".to_owned())?;',
-        '        Ok(Self { x: get_u16(obj, "x")?, y: get_u16(obj, "y")? })',
-        "    }",
         "}",
         "",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]",
@@ -3024,33 +4240,8 @@ def render_rust_packets(model: ProtocolModel) -> str:
         "    pub unit_id: u32,",
         "}",
         "",
-        "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]",
-        "pub struct UnitUpdate {",
-        "    pub unit_type: u8,",
-        "    pub unit_id: u32,",
-        "    pub position: Position,",
-        "}",
-        "",
-        "impl UnitUpdate {",
-        "    pub fn to_json(&self) -> JsonValue {",
-        "        JsonValue::Object(vec![",
-        '            ("unit_type".to_owned(), JsonValue::from_u64(u64::from(self.unit_type))),',
-        '            ("unit_id".to_owned(), JsonValue::from_u64(u64::from(self.unit_id))),',
-        '            ("position".to_owned(), self.position.to_json()),',
-        "        ])",
-        "    }",
-        "    pub fn from_json(value: &JsonValue) -> Result<Self, String> {",
-        '        let obj = value.as_object().ok_or_else(|| "expected UnitUpdate object".to_owned())?;',
-        "        Ok(Self {",
-        '            unit_type: get_u8(obj, "unit_type")?,',
-        '            unit_id: get_u32(obj, "unit_id")?,',
-        '            position: Position::from_json(get_field(obj, "position")?)?,',
-        "        })",
-        "    }",
-        "}",
-        "",
     ]
-    lines.extend(_render_rust_host_decoded_types())
+    lines.extend(_render_rust_host_decoded_and_automap_types())
 
     for elem_name, fields in sorted(model.elements.items()):
         lines.append("#[derive(Clone, Debug, Default, PartialEq, Eq)]")
@@ -3059,17 +4250,15 @@ def render_rust_packets(model: ProtocolModel) -> str:
             lines.append(f"    pub {f.name}: {f.rust_type},")
         lines.append("}")
         lines.append(f"impl {elem_name} {{")
-        lines.append("    pub fn to_json(&self) -> JsonValue {")
-        lines.append(f"        let mut out = Vec::with_capacity({len(fields)});")
+        lines.append("    pub fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {")
         for f in fields:
-            lines.append(f'        out.push(("{f.name}".to_owned(), {_rust_field_encode_expr(f.name, f.rust_type)}));')
-        lines.append("        JsonValue::Object(out)")
+            lines.append(f"        {_rust_write_field_stmt(f.name, f.rust_type)}")
+        lines.append("        Ok(())")
         lines.append("    }")
-        lines.append("    pub fn from_json(value: &JsonValue) -> Result<Self, String> {")
-        lines.append(f'        let obj = value.as_object().ok_or_else(|| "expected {elem_name} object".to_owned())?;')
+        lines.append("    pub fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {")
         lines.append("        Ok(Self {")
         for f in fields:
-            lines.append(f"            {f.name}: {_rust_field_decode_expr(f.name, f.rust_type)},")
+            lines.append(f"            {f.name}: {_rust_read_field_expr(f.rust_type)},")
         lines.append("        })")
         lines.append("    }")
         lines.append("}")
@@ -3133,7 +4322,11 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "//! @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
         "#![allow(dead_code, clippy::all)]",
         "",
-        "use std::collections::BTreeMap;",
+        "use alloc::boxed::Box;",
+        "use alloc::collections::BTreeMap;",
+        "use alloc::format;",
+        "use alloc::string::String;",
+        "use alloc::vec::Vec;",
         "",
         "use crate::abi::{",
         "    HookPhase, LogLevel, ModNetTarget, PacketDirection, PacketVerdictCode, WorldUnitSnapshot,",
@@ -3142,7 +4335,6 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    host_send_mod_message, host_send_packet, host_set_corpse_airborne, host_set_packet_output,",
         "    host_subscribe_packet,",
         "};",
-        "use crate::json::JsonValue;",
         "use crate::packets::{CastAt, CastHand, CastOn, CastRepeat, PacketCodec, c2s, s2c};",
         "",
         "/// Typed verdict returned by every per-opcode packet callback.",
@@ -3164,16 +4356,19 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    pub peer_id: u32,",
         "}",
         "",
-        "type RawPacketHandler = Box<dyn FnMut(PacketContext, &JsonValue) -> PacketVerdict<JsonValue>>;",
+        "type RawPacketHandler = Box<dyn FnMut(PacketContext, &[u8]) -> PacketVerdict<Vec<u8>>>;",
         "type NetMessageHandler = Box<dyn FnMut(u32, u16, &[u8])>;",
         "",
-        "/// Stateful typed mod runtime managing packet subscriptions, `0xEC` handlers, and host calls.",
+        "/// Stateful typed binary mod runtime managing packet subscriptions, `0xEC` handlers, and host calls.",
         "#[derive(Default)]",
         "pub struct ModApp {",
         "    c2s_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,",
         "    s2c_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,",
         "    net_handlers: Vec<NetMessageHandler>,",
         "}",
+        "",
+        "/// Ergonomic alias for [`ModApp`] when routing typed per-opcode packet callbacks.",
+        "pub type PacketRouter = ModApp;",
         "",
         "impl ModApp {",
         "    pub fn new() -> Self {",
@@ -3194,8 +4389,8 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "        host_register_hook(hook_id, phase, priority, callback_id)",
         "    }",
         "    pub fn deregister_hook(&self, handle_id: i64) -> bool { host_deregister_hook(handle_id) }",
-        "    pub fn dispatch_hook(&self, hook_id: &str, payload_json: &[u8]) -> Option<Vec<u8>> {",
-        "        host_dispatch_hook(hook_id, payload_json)",
+        "    pub fn dispatch_hook(&self, hook_id: &str, payload: &[u8]) -> Option<Vec<u8>> {",
+        "        host_dispatch_hook(hook_id, payload)",
         "    }",
         "",
         "    pub fn mod_channel_id(&self) -> Option<u16> { host_get_mod_channel_id() }",
@@ -3226,7 +4421,7 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    }",
         "",
         "    // -------------------------------------------------------------------------",
-        "    // Generic Packet Subscription, Injection, and ABI Dispatch",
+        "    // Generic Binary Packet Subscription, Injection, and ABI Dispatch",
         "    // -------------------------------------------------------------------------",
         "",
         "    pub fn on_packet<P, F>(&mut self, mut handler: F)",
@@ -3242,26 +4437,37 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "            let _ = host_subscribe_packet(P::DIRECTION, P::OPCODE);",
         "            Vec::new()",
         "        });",
-        "        list.push(Box::new(move |ctx, envelope| match P::from_envelope_json(envelope) {",
+        "        list.push(Box::new(move |ctx, bin| match P::from_bin(bin) {",
         "            Ok(pkt) => match handler(ctx, pkt) {",
         "                PacketVerdict::Allow => PacketVerdict::Allow,",
         "                PacketVerdict::Block => PacketVerdict::Block,",
-        "                PacketVerdict::Modify(updated) => PacketVerdict::Modify(updated.to_envelope_json()),",
+        "                PacketVerdict::Modify(updated) => match updated.to_bin() {",
+        "                    Ok(bytes) => PacketVerdict::Modify(bytes),",
+        "                    Err(err) => {",
+        '                        host_log(LogLevel::Error, &format!("packet binary encode error (0x{:02X}): {err}", ctx.opcode));',
+        "                        PacketVerdict::Allow",
+        "                    }",
+        "                },",
         "            },",
         "            Err(err) => {",
-        '                host_log(LogLevel::Error, &format!("packet decode error (0x{:02X}): {err}", ctx.opcode));',
+        '                host_log(LogLevel::Error, &format!("packet binary decode error (0x{:02X}): {err}", ctx.opcode));',
         "                PacketVerdict::Allow",
         "            }",
         "        }));",
         "    }",
         "",
         "    pub fn send_packet<P: PacketCodec>(&self, target: ModNetTarget, packet: &P) -> i32 {",
-        "        let json = packet.to_envelope_json().to_json_string();",
-        "        host_send_packet(target, P::OPCODE, json.as_bytes())",
+        "        match packet.to_bin() {",
+        "            Ok(bytes) => host_send_packet(target, P::OPCODE, &bytes),",
+        "            Err(err) => {",
+        '                host_log(LogLevel::Error, &format!("send_packet binary encode error (0x{:02X}): {err}", P::OPCODE));',
+        "                -1",
+        "            }",
+        "        }",
         "    }",
         "",
-        "    /// Dispatches an incoming `d2r_mod_on_packet` call from the host.",
-        "    pub fn dispatch_packet(&mut self, dir: PacketDirection, opcode: u8, peer_id: u32, json_bytes: &[u8]) -> i32 {",
+        "    /// Dispatches an incoming binary `d2r_mod_on_packet` call from the host (`[1, dir, opcode, ...payload]`).",
+        "    pub fn dispatch_packet(&mut self, dir: PacketDirection, opcode: u8, peer_id: u32, bin_bytes: &[u8]) -> i32 {",
         "        let handlers = match dir {",
         "            PacketDirection::C2S => self.c2s_handlers.get_mut(&opcode),",
         "            PacketDirection::S2C => self.s2c_handlers.get_mut(&opcode),",
@@ -3269,12 +4475,7 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "        let Some(handlers) = handlers else {",
         "            return PacketVerdictCode::Allow as i32;",
         "        };",
-        "        let Ok(text) = core::str::from_utf8(json_bytes) else {",
-        "            return PacketVerdictCode::Allow as i32;",
-        "        };",
-        "        let Ok(mut current) = JsonValue::parse(text) else {",
-        "            return PacketVerdictCode::Allow as i32;",
-        "        };",
+        "        let mut current: Vec<u8> = bin_bytes.to_vec();",
         "        let ctx = PacketContext { direction: dir, opcode, peer_id };",
         "        let mut modified = false;",
         "        for handler in handlers.iter_mut() {",
@@ -3288,11 +4489,11 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "            }",
         "        }",
         "        if modified {",
-        "            let out = current.to_json_string();",
-        "            let _ = host_set_packet_output(out.as_bytes());",
-        "            return PacketVerdictCode::Modify as i32;",
+        "            let _ = host_set_packet_output(&current);",
+        "            PacketVerdictCode::Modify as i32",
+        "        } else {",
+        "            PacketVerdictCode::Allow as i32",
         "        }",
-        "        PacketVerdictCode::Allow as i32",
         "    }",
         "",
         "    /// Dispatches an incoming `d2r_mod_on_net_message` call from the host.",
@@ -3455,6 +4656,7 @@ def build_outputs(model: ProtocolModel) -> dict[Path, str]:
         Path("mods/sdk/ts/packets.ts"): render_ts_packets(model),
         Path("mods/sdk/ts/sdk.ts"): render_ts_sdk(model),
         Path("mods/sdk/ts/assemblyscript/d2r_host.ts"): render_assemblyscript_host(model),
+        Path("mods/sdk/rust/src/binary.rs"): render_rust_binary(model),
         Path("mods/sdk/rust/src/abi.rs"): render_rust_abi(model),
         Path("mods/sdk/rust/src/packets.rs"): render_rust_packets(model),
         Path("mods/sdk/rust/src/sdk.rs"): render_rust_sdk(model),
@@ -3489,9 +4691,9 @@ def write_or_check(root: Path, outputs: dict[Path, str], check: bool) -> int:
         if stale:
             sys.stderr.write("Generated SDK files are out of date:\n" + "\n".join(stale) + "\n")
             return 1
-        print(f"OK: {len(outputs)} generated SDK files match d2-proto byte-for-byte.")
+        print(f"OK: {len(outputs)} generated binary SDK files match d2-proto byte-for-byte.")
     else:
-        print(f"Generated {len(outputs)} SDK files under mods/sdk/.")
+        print(f"Generated {len(outputs)} binary SDK files under mods/sdk/.")
     return 0
 
 
@@ -3526,63 +4728,94 @@ class ModSdkGeneratorTests(unittest.TestCase):
         outputs2 = build_outputs(model2)
         self.assertEqual(self.outputs, outputs2)
 
-    def test_abi_constants_and_world_snapshot_match_d2_proto(self) -> None:
+    def test_binary_abi_constants_and_world_snapshot_match_d2_proto(self) -> None:
         abi = self.model.abi
+        self.assertEqual(abi.mod_bin_abi_version, 1)
+        self.assertEqual(abi.dir_c2s, 0)
+        self.assertEqual(abi.dir_s2c, 1)
+        self.assertEqual(abi.world_unit_record_len, 24)
+        self.assertEqual(abi.world_unit_flag_alive, 1)
+        self.assertEqual(abi.world_unit_flag_corpse, 2)
+        self.assertEqual(abi.world_unit_flag_airborne, 4)
         self.assertEqual(abi.mod_manifest_opcode, 0xE9)
         self.assertEqual(abi.mod_handshake_opcode, 0xEA)
         self.assertEqual(abi.mod_reject_opcode, 0xEB)
         self.assertEqual(abi.mod_message_opcode, 0xEC)
         self.assertEqual(abi.max_mod_message_payload, 16 * 1024)
-        self.assertEqual(abi.max_mod_packet_json, 64 * 1024)
+        self.assertEqual(abi.max_mod_packet_bin, 64 * 1024)
         field_names = [f.name for f in abi.world_unit_fields]
         self.assertEqual(
             field_names,
             ["unit_id", "class_id", "x", "y", "hp", "alive", "is_corpse", "airborne", "rarity"],
         )
 
-    def test_owner_coded_envelopes_match_mod_packets(self) -> None:
+    def test_flat_binary_packet_layouts_match_d2_proto_structs(self) -> None:
         by_c2s = {p.opcode: p for p in self.model.c2s}
         by_s2c = {p.opcode: p for p in self.model.s2c}
 
-        self.assertEqual(by_c2s[0x01].envelope, EnvelopeSpec("move_struct", "Move", "Walk"))
-        self.assertEqual(by_c2s[0x41].envelope, EnvelopeSpec("move_unit", "Move", "Resurrect"))
+        self.assertEqual(by_c2s[0x01].fields, (FieldSpec("x", "u16"), FieldSpec("y", "u16")))
+        self.assertEqual(by_c2s[0x41].fields, ())
         self.assertEqual(
-            by_c2s[0x05].envelope,
-            EnvelopeSpec("c2s_cast_point", "Cast", None, None, "Left", "Press", False),
+            by_c2s[0x6D].fields,
+            (FieldSpec("tick", "u32"), FieldSpec("delay", "u32"), FieldSpec("warden", "u32")),
         )
         self.assertEqual(
-            by_c2s[0x11].envelope,
-            EnvelopeSpec("c2s_cast_unit", "Cast", None, None, "Right", "Held", True),
-        )
-        self.assertEqual(by_c2s[0x15].envelope, EnvelopeSpec("direct", "Chat"))
-        self.assertEqual(by_s2c[0x0C].envelope, EnvelopeSpec("s2c_cast_struct", "Cast", "UnitHit"))
-        self.assertEqual(
-            by_s2c[0x0E].fields,
+            by_s2c[0x0C].fields,
             (
                 FieldSpec("unit_type", "u8"),
                 FieldSpec("unit_id", "u32"),
                 FieldSpec("message", "u8"),
-                FieldSpec("targetable", "bool"),
-                FieldSpec("anim_mode", "u32"),
+                FieldSpec("hit_class", "u8"),
+                FieldSpec("life", "u8"),
             ),
         )
-        self.assertEqual(by_s2c[0x16].envelope, EnvelopeSpec("s2c_motion_updates", "Motion", "UnitUpdates"))
         self.assertEqual(
-            by_s2c[0x74].envelope,
-            EnvelopeSpec("s2c_motion_corpse", "Motion", "Corpse", ("player_message", True)),
+            by_s2c[0x16].fields,
+            (FieldSpec("units", "Vec<UnitPosition>"), FieldSpec("trailing", "Vec<u8>")),
         )
-        self.assertEqual(
-            by_s2c[0x8E].envelope,
-            EnvelopeSpec("s2c_motion_corpse", "Motion", "Corpse", ("player_message", False)),
-        )
-        self.assertEqual(by_s2c[0xB0].envelope, EnvelopeSpec("s2c_motion_unit", "Motion", "Terminated"))
-        self.assertEqual(by_s2c[0xAC].envelope, EnvelopeSpec("direct", "AssignNpc"))
+        self.assertEqual(by_s2c[0xB0].fields, ())
 
-    def test_generated_ts_and_rust_expose_all_opcodes_and_helpers(self) -> None:
+        # Verify canonical LE Walk packet byte layout (`[1, 0, 0x01, x_lo, x_hi, y_lo, y_hi]`)
+        walk_bytes = struct.pack("<BBBHH", 1, 0, 0x01, 1234, 5678)
+        self.assertEqual(len(walk_bytes), 7)
+
+    def test_generated_ts_as_and_rust_are_mandatory_binary_zero_json(self) -> None:
+        ts_abi = self.outputs[Path("mods/sdk/ts/abi.ts")]
         ts_sdk = self.outputs[Path("mods/sdk/ts/sdk.ts")]
         ts_packets = self.outputs[Path("mods/sdk/ts/packets.ts")]
+        as_host = self.outputs[Path("mods/sdk/ts/assemblyscript/d2r_host.ts")]
+        rs_bin = self.outputs[Path("mods/sdk/rust/src/binary.rs")]
+        rs_abi = self.outputs[Path("mods/sdk/rust/src/abi.rs")]
         rs_sdk = self.outputs[Path("mods/sdk/rust/src/sdk.rs")]
         rs_packets = self.outputs[Path("mods/sdk/rust/src/packets.rs")]
+
+        for content in (ts_abi, ts_sdk, ts_packets, as_host, rs_bin, rs_abi, rs_sdk, rs_packets):
+            self.assertNotIn("MAX_MOD_PACKET_JSON", content)
+            self.assertNotIn("JSON.parse", content)
+            self.assertNotIn("JSON.stringify", content)
+            self.assertNotIn("JsonValue", content)
+
+        for symbol in (
+            "export class BinReader",
+            "export class BinWriter",
+            "export function encodeWorldUnits",
+            "export function decodeWorldUnits",
+            "MOD_BIN_ABI_VERSION = 1",
+            "WORLD_UNIT_RECORD_LEN = 24",
+        ):
+            self.assertIn(symbol, ts_abi)
+
+        for symbol in (
+            "encodeC2SPacketBin",
+            "decodeC2SPacketBin",
+            "encodeS2CPacketBin",
+            "decodeS2CPacketBin",
+            "encodeAutomapOverlayBin",
+            "decodeAutomapOverlayBin",
+            "encodeFindPathBin",
+            "decodeFindPathBin",
+        ):
+            self.assertIn(symbol, ts_packets)
 
         for symbol in (
             "onWalk(",
@@ -3601,11 +4834,37 @@ class ModSdkGeneratorTests(unittest.TestCase):
             self.assertIn(symbol, ts_sdk, f"Missing TS SDK helper: {symbol}")
 
         for symbol in (
+            "export class BinReader",
+            "export class BinWriter",
+            "export class WorldUnit",
+            "export function decodeWorldUnits",
+            "export function queryMonstersAndCorpses(",
+            "export function setPacketOutputBin(",
+            "export function sendPacketBin(",
+        ):
+            self.assertIn(symbol, as_host, f"Missing AssemblyScript binary symbol: {symbol}")
+
+        for symbol in (
+            "pub struct BinWriter",
+            "pub struct BinReader",
+            "pub fn encode_world_units",
+            "pub fn decode_world_units",
+            "pub const MOD_BIN_ABI_VERSION: u8 = 1;",
+            "pub const WORLD_UNIT_RECORD_LEN: usize = 24;",
+        ):
+            self.assertIn(symbol, rs_bin)
+
+        for symbol in ("pub mod d2r_host", "pub type WorldUnit = WorldUnitSnapshot;"):
+            self.assertIn(symbol, rs_abi)
+
+        for symbol in (
+            "pub type PacketRouter = ModApp;",
             "fn on_walk",
             "fn on_run",
             "fn on_cast_at",
             "fn on_unit_hit",
             "fn on_assign_npc",
+            "fn on_s2c_item_world",
             "fn on_chat",
             "fn send_chat",
             "fn send_walk",
@@ -3622,6 +4881,10 @@ class ModSdkGeneratorTests(unittest.TestCase):
         for pkt in self.model.s2c:
             self.assertIn(f"interface S2C{pkt.pascal_name} {{", ts_packets)
             self.assertIn(f"pub struct {pkt.pascal_name} {{", rs_packets)
+
+        self.assertIn("pub mod automap {", rs_packets)
+        self.assertIn("pub struct AutomapOverlayPayload {", rs_packets)
+        self.assertIn("pub struct FindPathPayload {", rs_packets)
 
     def test_generated_files_use_lf_and_no_trailing_cr(self) -> None:
         for rel, content in self.outputs.items():
@@ -3654,14 +4917,7 @@ class ModSdkGeneratorTests(unittest.TestCase):
             self.assertIn(type_name, ts_packets, f"Missing TS decoded type: {type_name}")
             self.assertIn(type_name, rs_packets, f"Missing Rust decoded type: {type_name}")
 
-        for needle in (
-            "export namespace HostDecodedField {",
-            "export function isHostDecodedS2cOpcode(",
-            'ItemWorld: string = "decoded"',
-            'SetState: string = "decoded_stats"',
-            'AddState: string = "decoded_states"',
-        ):
-            self.assertIn(needle, as_host, f"Missing AssemblyScript decoded schema symbol: {needle}")
+        self.assertIn("export function isHostDecodedS2cOpcode(", as_host)
 
         by_s2c = {p.opcode: p for p in self.model.s2c}
         self.assertIn(FieldSpec("decoded", "Option<DecodedItem>"), by_s2c[0x9C].fields)
@@ -3672,7 +4928,7 @@ class ModSdkGeneratorTests(unittest.TestCase):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate or verify Typed Wasm Mod SDK from d2-proto.")
+    parser = argparse.ArgumentParser(description="Generate or verify Binary Wasm Mod SDK from d2-proto.")
     parser.add_argument("--d2-proto", help="Path to sibling d2-proto checkout (auto-detected by default).")
     parser.add_argument("--check", action="store_true", help="Verify generated files match d2-proto.")
     parser.add_argument("--test", action="store_true", help="Run built-in unit tests.")

@@ -9,8 +9,7 @@ import {
   PacketVerdictCode,
   TileCoord,
   WorldUnitSnapshot,
-  decodeUtf8,
-  encodeUtf8,
+  decodeWorldUnits,
   stringToByteArray,
 } from "./abi";
 import {
@@ -24,10 +23,10 @@ import {
   S2C_OPCODE,
   S2COpcode,
   S2CPacketMap,
-  decodeC2SEnvelope,
-  decodeS2CEnvelope,
-  encodeC2SEnvelope,
-  encodeS2CEnvelope,
+  decodeC2SPacketBin,
+  decodeS2CPacketBin,
+  encodeC2SPacketBin,
+  encodeS2CPacketBin,
 } from "./packets";
 
 export * from "./abi";
@@ -85,7 +84,7 @@ export interface PacketContext {
 export type PacketHandler<T> = (ctx: PacketContext, packet: T) => PacketVerdict<T>;
 export type NetMessageHandler = (senderId: number, channelId: number, payload: Uint8Array) => void;
 
-type RawPacketHandler = (ctx: PacketContext, envelope: unknown) => PacketVerdict<unknown>;
+type RawPacketHandler = (ctx: PacketContext, bin: Uint8Array) => PacketVerdict<Uint8Array>;
 
 function castPointOpcode(hand: CastHand, repeat: CastRepeat): C2SOpcode {
   if (hand === "Left") {
@@ -103,7 +102,7 @@ function castUnitOpcode(hand: CastHand, repeat: CastRepeat, stand: boolean): C2S
   return stand ? C2S_OPCODE.RightSkillOnStandHeld : C2S_OPCODE.RightSkillOnHeld;
 }
 
-/** High-level typed Wasm mod runtime wrapping all `d2r_host` calls and D2GS packets. */
+/** High-level typed binary Wasm mod runtime wrapping all `d2r_host` calls and D2GS packets. */
 export class D2RMod {
   private readonly host: D2RHostBridge;
   private readonly c2sHandlers = new Map<number, RawPacketHandler[]>();
@@ -128,8 +127,8 @@ export class D2RMod {
     return this.host.registerHook(hookId, phase, priority, callbackId);
   }
   deregisterHook(handleId: bigint): boolean { return this.host.deregisterHook(handleId); }
-  dispatchHook(hookId: string, payloadJson: string): string | null {
-    return this.host.dispatchHook(hookId, payloadJson);
+  dispatchHook(hookId: string, payload: Uint8Array): Uint8Array | null {
+    return this.host.dispatchHook(hookId, payload);
   }
 
   // -------------------------------------------------------------------------
@@ -146,34 +145,22 @@ export class D2RMod {
     return this.host.sendModMessage(target.kind, target.targetId, channelId, payload);
   }
 
-  /** Sends a UTF-8 JSON payload on `0xEC` (`channelId = 0` uses this mod's assigned channel). */
-  sendModJson(target: ModNetTarget, value: unknown, channelId = 0): number {
-    return this.sendModMessage(target, encodeUtf8(JSON.stringify(value)), channelId);
-  }
-
   /** Registers a handler for inbound `0xEC` mod-channel messages. */
   onNetMessage(handler: NetMessageHandler): void {
     this.netHandlers.push(handler);
   }
 
-  /** Registers a typed JSON handler for inbound `0xEC` mod-channel messages. */
-  onNetJson<T>(handler: (senderId: number, channelId: number, value: T) => void): void {
-    this.onNetMessage((senderId, channelId, payload) => {
-      handler(senderId, channelId, JSON.parse(decodeUtf8(payload)) as T);
-    });
-  }
-
   // -------------------------------------------------------------------------
-  // Authoritative World Queries & Corpse Transport
+  // Authoritative World Queries & Corpse Transport (Binary 24-Byte Records)
   // -------------------------------------------------------------------------
 
   /** Queries all live monsters and corpses in the authoritative game world on-demand. */
   queryMonstersAndCorpses(): WorldUnitSnapshot[] {
-    const raw = this.host.queryMonstersAndCorpsesJson();
+    const raw = this.host.queryMonstersAndCorpsesBin();
     if (raw === null || raw.length === 0) {
       return [];
     }
-    return JSON.parse(raw) as WorldUnitSnapshot[];
+    return decodeWorldUnits(raw);
   }
 
   /** Sets or clears the authoritative airborne state on a dead monster corpse. */
@@ -187,7 +174,7 @@ export class D2RMod {
   }
 
   // -------------------------------------------------------------------------
-  // Core Generic Packet Subscription, Injection, and Guest Entry Dispatch
+  // Core Generic Binary Packet Subscription, Injection, and Guest Dispatch
   // -------------------------------------------------------------------------
 
   onC2SPacket<K extends C2SOpcode>(opcode: K, handler: PacketHandler<C2SPacketMap[K]>): void {
@@ -197,11 +184,11 @@ export class D2RMod {
       this.c2sHandlers.set(opcode, list);
       this.host.subscribePacket(PacketDirection.C2S, opcode);
     }
-    list.push((ctx, envelope) => {
-      const decoded = decodeC2SEnvelope(opcode, envelope);
+    list.push((ctx, bin) => {
+      const decoded = decodeC2SPacketBin(opcode, bin);
       const verdict = handler(ctx, decoded);
       if (verdict.code === PacketVerdictCode.Modify) {
-        return PacketVerdict.modify(encodeC2SEnvelope(opcode, verdict.packet));
+        return PacketVerdict.modify(encodeC2SPacketBin(opcode, verdict.packet));
       }
       return verdict;
     });
@@ -214,34 +201,34 @@ export class D2RMod {
       this.s2cHandlers.set(opcode, list);
       this.host.subscribePacket(PacketDirection.S2C, opcode);
     }
-    list.push((ctx, envelope) => {
-      const decoded = decodeS2CEnvelope(opcode, envelope);
+    list.push((ctx, bin) => {
+      const decoded = decodeS2CPacketBin(opcode, bin);
       const verdict = handler(ctx, decoded);
       if (verdict.code === PacketVerdictCode.Modify) {
-        return PacketVerdict.modify(encodeS2CEnvelope(opcode, verdict.packet));
+        return PacketVerdict.modify(encodeS2CPacketBin(opcode, verdict.packet));
       }
       return verdict;
     });
   }
 
   sendC2SPacket<K extends C2SOpcode>(target: ModNetTarget, opcode: K, packet: C2SPacketMap[K]): number {
-    const json = JSON.stringify(encodeC2SEnvelope(opcode, packet));
-    return this.host.sendPacket(target.kind, target.targetId, opcode, json);
+    const bin = encodeC2SPacketBin(opcode, packet);
+    return this.host.sendPacket(target.kind, target.targetId, opcode, bin);
   }
 
   sendS2CPacket<K extends S2COpcode>(target: ModNetTarget, opcode: K, packet: S2CPacketMap[K]): number {
-    const json = JSON.stringify(encodeS2CEnvelope(opcode, packet));
-    return this.host.sendPacket(target.kind, target.targetId, opcode, json);
+    const bin = encodeS2CPacketBin(opcode, packet);
+    return this.host.sendPacket(target.kind, target.targetId, opcode, bin);
   }
 
-  /** Entry point to wire directly from exported `d2r_mod_on_packet`. */
-  handlePacket(dir: PacketDirection, opcode: number, peerId: number, jsonText: string): PacketVerdictCode {
+  /** Entry point to wire directly from exported `d2r_mod_on_packet` (mandatory binary ABI v1). */
+  handlePacket(dir: PacketDirection, opcode: number, peerId: number, bin: Uint8Array): PacketVerdictCode {
     const table = dir === PacketDirection.C2S ? this.c2sHandlers : this.s2cHandlers;
     const handlers = table.get(opcode);
     if (!handlers || handlers.length === 0) {
       return PacketVerdictCode.Allow;
     }
-    let current: unknown = JSON.parse(jsonText);
+    let current = bin;
     let modified = false;
     const ctx: PacketContext = { direction: dir, opcode, peerId };
     for (const handler of handlers) {
@@ -255,7 +242,7 @@ export class D2RMod {
       }
     }
     if (modified) {
-      this.host.setPacketOutput(JSON.stringify(current));
+      this.host.setPacketOutput(current);
       return PacketVerdictCode.Modify;
     }
     return PacketVerdictCode.Allow;

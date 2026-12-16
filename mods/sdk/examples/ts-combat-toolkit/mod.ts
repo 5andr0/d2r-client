@@ -1,25 +1,27 @@
 /**
- * Self-contained TypeScript example mod using `mods/sdk/ts`.
+ * Self-contained TypeScript example mod using the mandatory binary `mods/sdk/ts`.
  *
  * Demonstrates:
- *  - Typed `onWalk` (`C2S 0x01`) with `PacketVerdict.modify(...)`
- *  - Typed `onUnitHit` (`S2C 0x0C`) with `queryMonstersAndCorpses()` + `sendModMessage()`
+ *  - Typed `onWalk` (`C2S 0x01`) with binary `PacketVerdict.modify(...)`
+ *  - Typed `onS2CItemWorld` (`S2C 0x9C`) reading host-decoded binary `DecodedItem` stats
+ *  - Typed `onUnitHit` (`S2C 0x0C`) with binary 24-byte `queryMonstersAndCorpses()` + binary `0xEC` framing
  *  - Typed `onChat` (`C2S 0x15`) intercepting slash commands with `PacketVerdict.block()`
  *    and replying through `sendServerChatText()` / `sendChat()`
  *  - Airborne corpse launch (`setCorpseAirborne`) and walkable-tile landing (`landCorpse`)
  */
 
 import {
+  BinReader,
+  BinWriter,
   D2RHostBridge,
   D2RMod,
   ModNetTarget,
   PacketVerdict,
   decodeUtf8,
-  encodeUtf8,
   stringToByteArray,
 } from "../../ts/sdk";
 
-/** Custom mod-defined sub-opcodes multiplexed inside `0xEC` ModMessage payloads. */
+/** Custom mod-defined binary sub-opcodes multiplexed inside `0xEC` ModMessage payloads. */
 const SUB_OP_HIT_BANNER = 0x01;
 const SUB_OP_CORPSE_LANDED = 0x02;
 
@@ -38,26 +40,36 @@ export function registerCombatToolkit(host: D2RHostBridge): D2RMod {
     return PacketVerdict.allow();
   });
 
-  // 2. Intercept S2C UnitHit (0x0C): notify peers over dynamic 0xEC channel when a unit drops low.
+  // 2. Intercept S2C ItemWorld (0x9C): inspect decoded item stats directly from binary ABI v1.
+  mod.onS2CItemWorld((_ctx, itemPkt) => {
+    const decoded = itemPkt.decoded;
+    if (decoded && decoded.code) {
+      mod.logDebug(
+        `ground item id=${decoded.id} code=${decoded.code} ilvl=${decoded.ilvl ?? 0} stats=${decoded.stats.length}`,
+      );
+    }
+    return PacketVerdict.allow();
+  });
+
+  // 3. Intercept S2C UnitHit (0x0C): query binary 24-byte WorldUnits and broadcast on 0xEC.
   mod.onUnitHit((_ctx, hit) => {
     if (hit.life === 0) {
       const units = mod.queryMonstersAndCorpses();
       const corpse = units.find((u) => u.unit_id === hit.unit_id && u.is_corpse);
       if (corpse) {
-        // Pack custom sub-opcode + JSON payload into a single `0xEC` ModMessage frame.
-        const body = encodeUtf8(
-          JSON.stringify({ unitId: corpse.unit_id, classId: corpse.class_id, x: corpse.x, y: corpse.y }),
-        );
-        const frame = new Uint8Array(1 + body.length);
-        frame[0] = SUB_OP_HIT_BANNER;
-        frame.set(body, 1);
-        mod.sendModMessage(ModNetTarget.broadcast(), frame, 0);
+        const w = new BinWriter(15);
+        w.writeU8(SUB_OP_HIT_BANNER);
+        w.writeU32(corpse.unit_id);
+        w.writeU16(corpse.class_id);
+        w.writeI32(corpse.x);
+        w.writeI32(corpse.y);
+        mod.sendModMessage(ModNetTarget.broadcast(), w.toBytes(), 0);
       }
     }
     return PacketVerdict.allow();
   });
 
-  // 3. Intercept C2S Chat (0x15): handle `/corpses` and `/toss` commands locally and block wire echo.
+  // 4. Intercept C2S Chat (0x15): handle `/corpses` and `/toss` commands locally and block wire echo.
   mod.onChat((ctx, chat) => {
     const text = decodeUtf8(chat.message).trim();
     if (text === "/corpses") {
@@ -77,24 +89,22 @@ export function registerCombatToolkit(host: D2RHostBridge): D2RMod {
       if (corpse && mod.setCorpseAirborne(corpse.unit_id, true)) {
         const landed = mod.landCorpse(corpse.unit_id, corpse.x + 4, corpse.y + 2);
         if (landed) {
-          const payload = encodeUtf8(
-            JSON.stringify({ unitId: corpse.unit_id, x: landed.x, y: landed.y }),
-          );
-          const frame = new Uint8Array(1 + payload.length);
-          frame[0] = SUB_OP_CORPSE_LANDED;
-          frame.set(payload, 1);
-          mod.sendModMessage(ModNetTarget.broadcast(), frame, 0);
+          const w = new BinWriter(13);
+          w.writeU8(SUB_OP_CORPSE_LANDED);
+          w.writeU32(corpse.unit_id);
+          w.writeI32(landed.x);
+          w.writeI32(landed.y);
+          mod.sendModMessage(ModNetTarget.broadcast(), w.toBytes(), 0);
         }
       }
       return PacketVerdict.block();
     }
 
     if (text === "/hello") {
-      // Example using the raw typed `sendChat` (C2S 0x15) helper directly.
       mod.sendChat(ModNetTarget.server(), {
         chat_type: 1,
         language: 0,
-        message: stringToByteArray("Greetings from the typed Wasm SDK!"),
+        message: stringToByteArray("Greetings from the binary Wasm SDK!"),
         target: [],
         extra: [],
       });
@@ -104,12 +114,19 @@ export function registerCombatToolkit(host: D2RHostBridge): D2RMod {
     return PacketVerdict.allow();
   });
 
-  // 4. Handle inbound `0xEC` custom channel messages.
+  // 5. Handle inbound binary `0xEC` custom channel messages.
   mod.onNetMessage((senderId, chId, payload) => {
     if (payload.length === 0) return;
-    const subOp = payload[0];
-    const body = decodeUtf8(payload.subarray(1));
-    mod.logDebug(`0xEC ch=${chId} from=${senderId} subOp=0x${subOp.toString(16)} body=${body}`);
+    const r = new BinReader(payload);
+    const subOp = r.readU8();
+    if (subOp === SUB_OP_CORPSE_LANDED && r.remaining >= 12) {
+      const unitId = r.readU32();
+      const x = r.readI32();
+      const y = r.readI32();
+      mod.logDebug(`0xEC ch=${chId} from=${senderId} landed unit=${unitId} at (${x}, ${y})`);
+    } else {
+      mod.logDebug(`0xEC ch=${chId} from=${senderId} subOp=0x${subOp.toString(16)} len=${payload.length}`);
+    }
   });
 
   return mod;

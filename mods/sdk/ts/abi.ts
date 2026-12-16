@@ -3,6 +3,22 @@
 /** Core Wasm host import module name linked by `d2-mod` (`wasmi`). */
 export const D2R_HOST_MODULE = "d2r_host" as const;
 
+/** Canonical binary ABI version written at byte 0 of packet and world-unit envelopes. */
+export const MOD_BIN_ABI_VERSION = 1 as const;
+/** Binary packet direction byte for Client-to-Server packets. */
+export const DIR_C2S = 0 as const;
+/** Binary packet direction byte for Server-to-Client packets. */
+export const DIR_S2C = 1 as const;
+
+/** Fixed byte length of one binary `WorldUnitSnapshot` record (24 bytes LE). */
+export const WORLD_UNIT_RECORD_LEN = 24 as const;
+/** Flag bit 0 in `WorldUnitSnapshot` binary record byte 7: unit is alive. */
+export const WORLD_UNIT_FLAG_ALIVE = 1 as const;
+/** Flag bit 1 in `WorldUnitSnapshot` binary record byte 7: unit is a corpse. */
+export const WORLD_UNIT_FLAG_CORPSE = 2 as const;
+/** Flag bit 2 in `WorldUnitSnapshot` binary record byte 7: corpse is airborne. */
+export const WORLD_UNIT_FLAG_AIRBORNE = 4 as const;
+
 /** Native D2R ModManifest handshake opcode (`0xE9`). */
 export const MOD_MANIFEST_OPCODE = 0xE9 as const;
 /** Native D2R ModHandshake opcode (`0xEA`). */
@@ -14,8 +30,8 @@ export const MOD_MESSAGE_OPCODE = 0xEC as const;
 
 /** Maximum payload bytes carried by a single `0xEC` ModMessage frame (16 KiB). */
 export const MAX_MOD_MESSAGE_PAYLOAD = 16384 as const;
-/** Maximum UTF-8 JSON bytes accepted for decoded packet mutation or injection (64 KiB). */
-export const MAX_MOD_PACKET_JSON = 65536 as const;
+/** Maximum canonical binary bytes accepted for decoded packet mutation or injection (64 KiB). */
+export const MAX_MOD_PACKET_BIN = 65536 as const;
 
 /** Wire direction for on-demand decoded D2GS packet hooks. */
 export enum PacketDirection {
@@ -29,7 +45,7 @@ export enum PacketVerdictCode {
   Allow = 0,
   /** Suppress/drop the packet completely. */
   Block = 1,
-  /** Replace the packet with JSON passed to `set_packet_output`. */
+  /** Replace the packet with canonical binary bytes passed to `set_packet_output`. */
   Modify = 2,
 }
 
@@ -80,6 +96,9 @@ export interface WorldUnitSnapshot {
   rarity: number;
 }
 
+/** Alias for `WorldUnitSnapshot`. */
+export type WorldUnit = WorldUnitSnapshot;
+
 /** Landed walkable tile coordinate returned by `land_corpse`. */
 export interface TileCoord {
   x: number;
@@ -97,7 +116,7 @@ export interface D2RHostImports {
   get_mod_channel_id(): number;
   subscribe_packet(dir: number, opcode: number): number;
   set_packet_output(ptr: number, len: number): number;
-  send_packet(targetKind: number, targetId: number, opcode: number, jsonPtr: number, jsonLen: number): number;
+  send_packet(targetKind: number, targetId: number, opcode: number, binPtr: number, binLen: number): number;
   query_monsters_and_corpses(outPtr: number, outCap: number): number;
   set_corpse_airborne(unitId: number, airborne: number): number;
   land_corpse(unitId: number, targetX: number, targetY: number): bigint;
@@ -112,7 +131,7 @@ export interface D2RModGuestExports {
   d2r_mod_shutdown?(): void;
   d2r_mod_invoke?(callbackId: number, payloadPtr: number, payloadLen: number): bigint;
   d2r_mod_on_net_message?(senderId: number, channelId: number, payloadPtr: number, payloadLen: number): number;
-  d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, jsonPtr: number, jsonLen: number): number;
+  d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, binPtr: number, binLen: number): number;
 }
 
 /** High-level host bridge abstraction implemented by Wasm linear-memory adapters or test harnesses. */
@@ -121,13 +140,13 @@ export interface D2RHostBridge {
   deregisterHook(handleId: bigint): boolean;
   log(level: LogLevel, message: string): void;
   readAsset(virtualPath: string): Uint8Array | null;
-  dispatchHook(hookId: string, payloadJson: string): string | null;
+  dispatchHook(hookId: string, payload: Uint8Array): Uint8Array | null;
   sendModMessage(targetKind: ModNetTargetKind, targetId: number, channelId: number, payload: Uint8Array): number;
   getModChannelId(): number;
   subscribePacket(dir: PacketDirection, opcode: number): number;
-  setPacketOutput(json: string): number;
-  sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, json: string): number;
-  queryMonstersAndCorpsesJson(): string | null;
+  setPacketOutput(bin: Uint8Array): number;
+  sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, bin: Uint8Array): number;
+  queryMonstersAndCorpsesBin(): Uint8Array | null;
   setCorpseAirborne(unitId: number, airborne: boolean): number;
   landCorpse(unitId: number, targetX: number, targetY: number): TileCoord | null;
 }
@@ -162,7 +181,7 @@ export function encodeUtf8(text: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-/** Decode UTF-8 bytes (or a `number[]` byte array from a D2GS packet) to a string (stopping at NUL). */
+/** Decode UTF-8 bytes (stopping at the first NUL byte) into a JavaScript string. */
 export function decodeUtf8(bytes: Uint8Array | readonly number[]): string {
   let end = bytes.length;
   for (let i = 0; i < bytes.length; i++) {
@@ -196,7 +215,35 @@ export function decodeUtf8(bytes: Uint8Array | readonly number[]): string {
   return out;
 }
 
-/** Convert a string to a plain `number[]` byte array for `d2-gs` serde JSON `Vec<u8>` fields. */
+/** Decode an exact UTF-8 byte slice (preserving length, no NUL truncation). */
+export function decodeUtf8Exact(bytes: Uint8Array): string {
+  let out = "";
+  const end = bytes.length;
+  for (let i = 0; i < end; ) {
+    const b0 = bytes[i++] & 0xff;
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < end) {
+      const b1 = bytes[i++] & 0x3f;
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < end) {
+      const b1 = bytes[i++] & 0x3f;
+      const b2 = bytes[i++] & 0x3f;
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < end) {
+      const b1 = bytes[i++] & 0x3f;
+      const b2 = bytes[i++] & 0x3f;
+      const b3 = bytes[i++] & 0x3f;
+      const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += "\ufffd";
+    }
+  }
+  return out;
+}
+
+/** Convert a string to a plain `number[]` byte array for binary `Vec<u8>` packet fields. */
 export function stringToByteArray(text: string): number[] {
   return Array.from(encodeUtf8(text));
 }
@@ -210,4 +257,314 @@ export function unpackLandCorpseResult(packed: bigint): TileCoord | null {
   const yRaw = Number(packed & 0xffff_ffffn);
   const y = yRaw | 0;
   return { x, y };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Little-Endian Binary Cursor (`MOD_BIN_ABI_VERSION = 1`)
+// ---------------------------------------------------------------------------
+
+/** Compact little-endian binary writer matching `d2_mod::binary::BinWriter` byte-for-byte. */
+export class BinWriter {
+  private buf: Uint8Array;
+  private view: DataView;
+  private pos = 0;
+
+  constructor(initialCapacity = 64) {
+    this.buf = new Uint8Array(Math.max(16, initialCapacity));
+    this.view = new DataView(this.buf.buffer);
+  }
+
+  private ensure(extra: number): void {
+    const needed = this.pos + extra;
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length;
+    while (cap < needed) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.pos), 0);
+    this.buf = next;
+    this.view = new DataView(this.buf.buffer);
+  }
+
+  get length(): number {
+    return this.pos;
+  }
+
+  toBytes(): Uint8Array {
+    return this.buf.slice(0, this.pos);
+  }
+
+  writeBool(v: boolean): void {
+    this.writeU8(v ? 1 : 0);
+  }
+
+  writeU8(v: number): void {
+    this.ensure(1);
+    this.buf[this.pos++] = v & 0xff;
+  }
+
+  writeI8(v: number): void {
+    this.ensure(1);
+    this.view.setInt8(this.pos, v);
+    this.pos += 1;
+  }
+
+  writeU16(v: number): void {
+    this.ensure(2);
+    this.view.setUint16(this.pos, v, true);
+    this.pos += 2;
+  }
+
+  writeI16(v: number): void {
+    this.ensure(2);
+    this.view.setInt16(this.pos, v, true);
+    this.pos += 2;
+  }
+
+  writeU32(v: number): void {
+    this.ensure(4);
+    this.view.setUint32(this.pos, v >>> 0, true);
+    this.pos += 4;
+  }
+
+  writeI32(v: number): void {
+    this.ensure(4);
+    this.view.setInt32(this.pos, v | 0, true);
+    this.pos += 4;
+  }
+
+  writeU64(v: number | bigint): void {
+    this.ensure(8);
+    this.view.setBigUint64(this.pos, typeof v === "bigint" ? v : BigInt(Math.trunc(v)), true);
+    this.pos += 8;
+  }
+
+  writeI64(v: number | bigint): void {
+    this.ensure(8);
+    this.view.setBigInt64(this.pos, typeof v === "bigint" ? v : BigInt(Math.trunc(v)), true);
+    this.pos += 8;
+  }
+
+  writeF32(v: number): void {
+    this.ensure(4);
+    this.view.setFloat32(this.pos, v, true);
+    this.pos += 4;
+  }
+
+  writeF64(v: number): void {
+    this.ensure(8);
+    this.view.setFloat64(this.pos, v, true);
+    this.pos += 8;
+  }
+
+  writeRaw(bytes: Uint8Array | readonly number[]): void {
+    this.ensure(bytes.length);
+    if (bytes instanceof Uint8Array) {
+      this.buf.set(bytes, this.pos);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        this.buf[this.pos + i] = bytes[i] & 0xff;
+      }
+    }
+    this.pos += bytes.length;
+  }
+
+  writeLen(len: number): void {
+    if (len < 0 || len > 0xffff) {
+      throw new RangeError(`binary ABI sequence length ${len} exceeds u16::MAX`);
+    }
+    this.writeU16(len);
+  }
+
+  writeBytes(bytes: Uint8Array | readonly number[]): void {
+    this.writeLen(bytes.length);
+    this.writeRaw(bytes);
+  }
+
+  writeStr(s: string): void {
+    this.writeBytes(encodeUtf8(s));
+  }
+
+  writeOpt<T>(value: T | undefined | null, fn: (w: BinWriter, v: T) => void): void {
+    if (value === undefined || value === null) {
+      this.writeU8(0);
+    } else {
+      this.writeU8(1);
+      fn(this, value);
+    }
+  }
+}
+
+/** Compact little-endian binary reader matching `d2_mod::binary::BinReader` byte-for-byte. */
+export class BinReader {
+  private readonly buf: Uint8Array;
+  private readonly view: DataView;
+  private pos = 0;
+
+  constructor(buf: Uint8Array) {
+    this.buf = buf;
+    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  get position(): number {
+    return this.pos;
+  }
+
+  get remaining(): number {
+    return this.buf.length - this.pos;
+  }
+
+  finish(): void {
+    if (this.pos !== this.buf.length) {
+      throw new Error(`trailing ${this.buf.length - this.pos} unconsumed byte(s) in binary ABI payload`);
+    }
+  }
+
+  private need(n: number): number {
+    const start = this.pos;
+    if (start + n > this.buf.length) {
+      throw new RangeError(`unexpected EOF reading ${n} byte(s) at offset ${start} (len ${this.buf.length})`);
+    }
+    this.pos = start + n;
+    return start;
+  }
+
+  readBool(): boolean {
+    const b = this.readU8();
+    if (b === 0) return false;
+    if (b === 1) return true;
+    throw new Error(`invalid binary bool byte ${b} (expected 0 or 1)`);
+  }
+
+  readU8(): number {
+    return this.buf[this.need(1)];
+  }
+
+  readI8(): number {
+    return this.view.getInt8(this.need(1));
+  }
+
+  readU16(): number {
+    return this.view.getUint16(this.need(2), true);
+  }
+
+  readI16(): number {
+    return this.view.getInt16(this.need(2), true);
+  }
+
+  readU32(): number {
+    return this.view.getUint32(this.need(4), true);
+  }
+
+  readI32(): number {
+    return this.view.getInt32(this.need(4), true);
+  }
+
+  readU64BigInt(): bigint {
+    return this.view.getBigUint64(this.need(8), true);
+  }
+
+  readI64BigInt(): bigint {
+    return this.view.getBigInt64(this.need(8), true);
+  }
+
+  readU64(): number {
+    return Number(this.readU64BigInt());
+  }
+
+  readI64(): number {
+    return Number(this.readI64BigInt());
+  }
+
+  readF32(): number {
+    return this.view.getFloat32(this.need(4), true);
+  }
+
+  readF64(): number {
+    return this.view.getFloat64(this.need(8), true);
+  }
+
+  readRaw(len: number): Uint8Array {
+    const start = this.need(len);
+    return this.buf.subarray(start, start + len);
+  }
+
+  readFixedNumbers(len: number): number[] {
+    return Array.from(this.readRaw(len));
+  }
+
+  readBytes(): Uint8Array {
+    const len = this.readU16();
+    return this.readRaw(len);
+  }
+
+  readByteArray(): number[] {
+    return Array.from(this.readBytes());
+  }
+
+  readStr(): string {
+    return decodeUtf8Exact(this.readBytes());
+  }
+
+  readOpt<T>(fn: (r: BinReader) => T): T | undefined {
+    const tag = this.readU8();
+    if (tag === 0) return undefined;
+    if (tag === 1) return fn(this);
+    throw new Error(`invalid Option discriminant ${tag}`);
+  }
+}
+
+/** Encode `WorldUnitSnapshot[]` into `[abi_ver=1][count: u16 LE]` + `count` x 24-byte LE records. */
+export function encodeWorldUnits(units: readonly WorldUnitSnapshot[]): Uint8Array {
+  const w = new BinWriter(3 + units.length * WORLD_UNIT_RECORD_LEN);
+  w.writeU8(MOD_BIN_ABI_VERSION);
+  w.writeLen(units.length);
+  for (const u of units) {
+    let flags = 0;
+    if (u.alive) flags |= WORLD_UNIT_FLAG_ALIVE;
+    if (u.is_corpse) flags |= WORLD_UNIT_FLAG_CORPSE;
+    if (u.airborne) flags |= WORLD_UNIT_FLAG_AIRBORNE;
+    w.writeU32(u.unit_id);
+    w.writeU16(u.class_id);
+    w.writeU8(u.rarity);
+    w.writeU8(flags);
+    w.writeI32(u.x);
+    w.writeI32(u.y);
+    w.writeI32(u.hp);
+    w.writeU32(0);
+  }
+  return w.toBytes();
+}
+
+/** Decode canonical binary world-unit buffer (`[abi_ver=1][count: u16 LE]` + 24-byte LE records). */
+export function decodeWorldUnits(data: Uint8Array): WorldUnitSnapshot[] {
+  const r = new BinReader(data);
+  const ver = r.readU8();
+  if (ver !== MOD_BIN_ABI_VERSION) {
+    throw new Error(`unsupported world unit binary ABI version ${ver} (expected ${MOD_BIN_ABI_VERSION})`);
+  }
+  const count = r.readU16();
+  const out: WorldUnitSnapshot[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const unit_id = r.readU32();
+    const class_id = r.readU16();
+    const rarity = r.readU8();
+    const flags = r.readU8();
+    const x = r.readI32();
+    const y = r.readI32();
+    const hp = r.readI32();
+    r.readU32(); // reserved
+    out[i] = {
+      unit_id,
+      class_id,
+      x,
+      y,
+      hp,
+      alive: (flags & WORLD_UNIT_FLAG_ALIVE) !== 0,
+      is_corpse: (flags & WORLD_UNIT_FLAG_CORPSE) !== 0,
+      airborne: (flags & WORLD_UNIT_FLAG_AIRBORNE) !== 0,
+      rarity,
+    };
+  }
+  r.finish();
+  return out;
 }

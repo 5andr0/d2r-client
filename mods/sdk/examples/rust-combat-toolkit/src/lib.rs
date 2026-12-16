@@ -1,6 +1,6 @@
-//! Self-contained Rust `wasm32-unknown-unknown` example mod using `d2r-mod-sdk`.
+//! Self-contained Rust `wasm32-unknown-unknown` example mod using the binary `d2r-mod-sdk`.
 //!
-//! Build (on a host or CI machine with the `wasm32-unknown-unknown` target installed):
+//! Build (with the `wasm32-unknown-unknown` target installed):
 //! ```text
 //! cargo build --manifest-path mods/sdk/examples/rust-combat-toolkit/Cargo.toml \
 //!     --target wasm32-unknown-unknown --release
@@ -21,7 +21,7 @@ fn init(app: &mut ModApp) {
         "combat-toolkit-rust initialized on dynamic 0xEC channel {channel}"
     ));
 
-    // 1. Typed C2S Walk (0x01): snap odd targets to even subtiles via PacketVerdict::Modify.
+    // 1. Typed C2S Walk (0x01): snap odd targets to even subtiles via binary PacketVerdict::Modify.
     app.on_walk(|_ctx, mut walk| {
         let snapped_x = walk.x & !1;
         let snapped_y = walk.y & !1;
@@ -34,7 +34,23 @@ fn init(app: &mut ModApp) {
         }
     });
 
-    // 2. Typed S2C UnitHit (0x0C): inspect kills, query authoritative corpses, broadcast on 0xEC.
+    // 2. Typed S2C ItemWorld (0x9C): inspect host-decoded item stats directly from binary ABI v1.
+    app.on_s2c_item_world(|_ctx, item_pkt| {
+        if let Some(ref item) = item_pkt.decoded
+            && let Some(ref code) = item.code
+        {
+            log_debug(&format!(
+                "ground item id={} code={code} ilvl={:?} quality={:?} stats={}",
+                item.id,
+                item.ilvl,
+                item.quality,
+                item.stats.len()
+            ));
+        }
+        PacketVerdict::Allow
+    });
+
+    // 3. Typed S2C UnitHit (0x0C): inspect kills, query 24-byte binary WorldUnits, broadcast on 0xEC.
     app.on_unit_hit(|_ctx, hit| {
         if hit.life == 0
             && let Ok(units) = query_monsters_and_corpses()
@@ -50,7 +66,7 @@ fn init(app: &mut ModApp) {
         PacketVerdict::Allow
     });
 
-    // 3. Typed C2S Chat (0x15): handle slash commands cleanly and block raw chat echo.
+    // 4. Typed C2S Chat (0x15): handle slash commands cleanly and block raw chat echo.
     app.on_chat(|ctx, chat| {
         let msg = decode_utf8_nul(&chat.message);
         let text = msg.trim();
@@ -99,7 +115,7 @@ fn init(app: &mut ModApp) {
         PacketVerdict::Allow
     });
 
-    // 4. Inbound dynamic `0xEC` mod-channel messages.
+    // 5. Inbound dynamic `0xEC` mod-channel messages.
     app.on_net_message(|sender_id, channel_id, payload| {
         if let Some((&sub_op, rest)) = payload.split_first() {
             log_debug(&format!(
