@@ -13,7 +13,7 @@ use d2_gs::d2gs::CLIENT_NEVER_SEND;
 use d2_gs::d2r::{MAX_MOD_MESSAGE_PAYLOAD, ModManifest};
 use d2_gs::mod_packets;
 use d2_mod::{
-    MAX_MOD_PACKET_JSON, ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModResult,
+    MAX_MOD_PACKET_BIN, ModChannelMap, ModManager, ModNetSender, ModNetTarget, ModResult,
     OutboundModMessage, OutboundPacketInjection,
 };
 
@@ -215,22 +215,20 @@ impl ModNetSender for ClientModNetSender {
         &self,
         target: ModNetTarget,
         opcode: u8,
-        packet_json: &[u8],
+        packet_bin: &[u8],
     ) -> Result<(), String> {
         if target != ModNetTarget::Server {
             return Err(format!(
                 "client mods may only inject packets to ModNetTarget::Server (got {target:?})"
             ));
         }
-        if packet_json.len() > MAX_MOD_PACKET_JSON {
+        if packet_bin.len() > MAX_MOD_PACKET_BIN {
             return Err(format!(
-                "injected packet JSON ({} bytes) exceeds limit ({MAX_MOD_PACKET_JSON})",
-                packet_json.len()
+                "injected packet binary ({} bytes) exceeds limit ({MAX_MOD_PACKET_BIN})",
+                packet_bin.len()
             ));
         }
-        let value: serde_json::Value = serde_json::from_slice(packet_json)
-            .map_err(|err| format!("invalid injected packet JSON: {err}"))?;
-        let (decoded_op, _) = mod_packets::encode_c2s_bytes_from_json(&value)?;
+        let (decoded_op, _) = mod_packets::encode_c2s_bytes_from_bin(packet_bin)?;
         if decoded_op != opcode {
             return Err(format!(
                 "injected packet opcode mismatch: header 0x{opcode:02X}, payload 0x{decoded_op:02X}"
@@ -253,7 +251,7 @@ impl ModNetSender for ClientModNetSender {
         active.outbound_packets.push_back(OutboundPacketInjection {
             target,
             opcode,
-            packet_json: packet_json.to_vec(),
+            packet_bin: packet_bin.to_vec(),
         });
         Ok(())
     }
@@ -556,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn send_packet_validates_c2s_json_queues_fifo_and_clears_on_disconnect() {
+    fn send_packet_validates_c2s_bin_queues_fifo_and_clears_on_disconnect() {
         use d2_gs::d2gs::Position;
         use d2_gs::d2gs_messages::ClientMessage;
         use d2_gs::movement::MoveCommand;
@@ -567,40 +565,64 @@ mod tests {
             ModNetSessionGuard::activate_isolated(&mut manager, ModChannelMap::new());
 
         let walk_msg = ClientMessage::Move(MoveCommand::Walk(Position { x: 5100, y: 5020 }));
-        let walk_json = serde_json::to_vec(&mod_packets::encode_c2s_json(&walk_msg).unwrap()).unwrap();
+        let (walk_op, walk_bin) = mod_packets::decode_c2s_frame_to_bin(&walk_msg.encode()).unwrap();
+        assert_eq!(walk_op, 0x01);
+        assert_eq!(
+            walk_bin,
+            vec![
+                mod_packets::MOD_BIN_ABI_VERSION,
+                mod_packets::DIR_C2S,
+                0x01,
+                (5100u16 & 0xFF) as u8,
+                (5100u16 >> 8) as u8,
+                (5020u16 & 0xFF) as u8,
+                (5020u16 >> 8) as u8,
+            ]
+        );
 
         // Target other than Server is rejected.
         assert!(
             sender
-                .send_packet(ModNetTarget::Broadcast, 0x01, &walk_json)
+                .send_packet(ModNetTarget::Broadcast, 0x01, &walk_bin)
                 .is_err()
         );
         // Header opcode mismatch is rejected.
         assert!(
             sender
-                .send_packet(ModNetTarget::Server, 0x03, &walk_json)
+                .send_packet(ModNetTarget::Server, 0x03, &walk_bin)
+                .is_err()
+        );
+        // Invalid ABI version is rejected.
+        let mut bad_abi = walk_bin.clone();
+        bad_abi[0] = 99;
+        assert!(
+            sender
+                .send_packet(ModNetTarget::Server, 0x01, &bad_abi)
                 .is_err()
         );
         // Valid C2S Walk (0x01) queues cleanly and drains FIFO.
         sender
-            .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+            .send_packet(ModNetTarget::Server, 0x01, &walk_bin)
             .unwrap();
         let drained = sender.drain_outbound_packets();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].opcode, 0x01);
         assert_eq!(drained[0].target, ModNetTarget::Server);
-        let parsed: serde_json::Value = serde_json::from_slice(&drained[0].packet_json).unwrap();
-        assert_eq!(mod_packets::decode_c2s_json(&parsed).unwrap(), walk_msg);
+        assert_eq!(drained[0].packet_bin, walk_bin);
+        let (rt_op, rt_wire) =
+            mod_packets::encode_c2s_bytes_from_bin(&drained[0].packet_bin).unwrap();
+        assert_eq!(rt_op, 0x01);
+        assert_eq!(ClientMessage::decode(&rt_wire).unwrap(), walk_msg);
 
         // Disconnecting clears queued packet injections and rejects later calls.
         sender
-            .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+            .send_packet(ModNetTarget::Server, 0x01, &walk_bin)
             .unwrap();
         drop(guard);
         assert!(sender.drain_outbound_packets().is_empty());
         assert!(
             sender
-                .send_packet(ModNetTarget::Server, 0x01, &walk_json)
+                .send_packet(ModNetTarget::Server, 0x01, &walk_bin)
                 .is_err()
         );
     }

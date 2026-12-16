@@ -2117,13 +2117,14 @@ pub fn sync_packet_masks() {
     }
 }
 
-/// Dispatches a decoded D2GS packet against the active client [`ModManager`].
+/// Dispatches a decoded D2GS packet in canonical binary ABI format
+/// (`[abi_ver=1][dir][opcode][payload...]`) against the active client [`ModManager`].
 pub fn dispatch_packet_hook(
     dir: d2_mod::PacketDirection,
     peer_id: u32,
     opcode: u8,
-    packet: &mut serde_json::Value,
+    packet_bin: &mut Vec<u8>,
 ) -> d2_mod::PacketVerdict {
-    with_manager(|manager| manager.dispatch_packet(dir, peer_id, opcode, packet))
+    with_manager(|manager| manager.dispatch_packet(dir, peer_id, opcode, packet_bin))
         .unwrap_or(d2_mod::PacketVerdict::Allow)
 }

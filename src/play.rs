@@ -10071,25 +10071,17 @@ impl PlayNetwork {
                         }
                     }
                 }
-                // Drain queued outbound injected C2S packets via Session::send_c2s_json.
+                // Drain queued outbound injected C2S packets via Session::send_c2s_bin.
                 for injection in mod_net::drain_outbound_packet_injections() {
-                    match serde_json::from_slice::<serde_json::Value>(&injection.packet_json) {
-                        Ok(pkt) => match net.session.send_c2s_json(&pkt) {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-                                eprintln!(
-                                    "d2r-client mod-net: rejected invalid injected C2S 0x{:02X}: {err}",
-                                    injection.opcode
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        },
-                        Err(err) => {
+                    match net.session.send_c2s_bin(&injection.packet_bin) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                             eprintln!(
-                                "d2r-client mod-net: malformed injected C2S 0x{:02X} JSON: {err}",
+                                "d2r-client mod-net: rejected invalid injected C2S 0x{:02X}: {err}",
                                 injection.opcode
                             );
                         }
+                        Err(err) => return Err(err),
                     }
                 }
                 // Refresh client-side ModWorldBridge snapshot when mods or airborne corpses are active.
