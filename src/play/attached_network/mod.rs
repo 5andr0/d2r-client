@@ -1,11 +1,11 @@
 //! D2GS entry for the realm window's attached gameplay path.
 
 mod job;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod admission_tests;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/play/attached_network/_hook_attached_network.rs"));
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod refusal_tests;
 #[cfg(test)]
 mod realm_tests;

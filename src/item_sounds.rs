@@ -1569,7 +1569,7 @@ impl ItemSounds {
     }
 
     /// Rebind the UI settings and hosted audio mixer to this existing output after a checked realm return.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub fn restore_ui_mixer(&self) {
         if let Some(mixer) = self.mixer.as_ref() {
             crate::ui::audio::adopt_mixer(mixer);

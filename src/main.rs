@@ -2,7 +2,7 @@
 // (src/core_lib.rs); the glob keeps their crate:: paths. play, presentation::window, realm_ui, the gate drivers and
 // the join bench compile here.
 use d2r_client_core::*;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod chronicle;
 mod play;
 /// crates/client-split: the library's presentation with the window (and its entry points) on top.
@@ -162,7 +162,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     stablepath::enter();
     ui::boot::settings_folder(); // ~/.d2r-client, older folders copied once
     // The DXIL and particle pair caches, set before any thread exists.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     // SAFETY: no other thread exists yet.
     unsafe {
         d2r_render::world_host::client::WorldScene::process_caches()
@@ -179,7 +179,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(feature = "world")]
     d2r_bestiary_view::audio::host(None);
     ui::boot::early_exports(); // The stored Video options for the world host, before any thread
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     stop::watch(); // Only with D2R_STOP_FILE set (capped runners)
     #[cfg(all(windows, feature = "world"))]
     {
@@ -241,7 +241,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("join-bench") {
         return joinbench::run(&args[1..]).map(|()| false); // Headless join timing
     }
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     if args.first().map(String::as_str) == Some(offline_stage::VERB) {
         return offline_stage::run(&args[1..]).map(|()| false); // The offline effect stage
     }

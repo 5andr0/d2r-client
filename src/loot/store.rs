@@ -3,8 +3,13 @@ use super::{advanced::Script, native::Profile};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use crate::unix_fs_compat::{MetadataExt, OpenOptionsExt};
 
 const PROFILE: &str = "loot.fltr";
 const FLAGS: &str = "loot-settings.json";
@@ -105,14 +110,25 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     save_in(&directory()?, settings)
 }
 
-// Pin every directory against replacement, starting at a local drive root.
-// In particular, never follow a junction when creating a missing descendant.
-pub(super) fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+// The shape of a settings path the pin accepts. Windows: a local drive root, then plain names without `:`
+// (alternate streams). Unix: an absolute path of plain names, no `.`, `..` or relative start.
+#[cfg(windows)]
+fn safe_path(dir: &Path) -> bool {
     let mut parts = dir.components();
-    if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        || parts.next() != Some(Component::RootDir)
-        || !parts.all(|part| matches!(part, Component::Normal(name) if !name.as_encoded_bytes().contains(&b':')))
-    {
+    matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && parts.all(|part| matches!(part, Component::Normal(name) if !name.as_encoded_bytes().contains(&b':')))
+}
+
+#[cfg(unix)]
+fn safe_path(dir: &Path) -> bool {
+    crate::unix_fs_compat::is_plain_absolute(dir)
+}
+
+// Pin every directory against replacement, starting at a local drive root (Unix: the filesystem root).
+// In particular, never follow a junction (Unix: a symlink) when creating a missing descendant.
+pub(super) fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+    if !safe_path(dir) {
         return Err(io::Error::other("Unsafe loot settings path"));
     }
     let mut guards = Vec::new();
@@ -322,7 +338,14 @@ fn check_recovery(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn writer(dir: &Path) -> Result<File, String> {
+// The writer lock. Windows: a delete-on-close file nobody else can open while it exists, so its presence means a
+// save is running. Unix: an advisory exclusive lock on the file (the kernel drops it when the process ends, however
+// it ends), and the file is unlinked on release. A lock file left behind by a crash holds no lock and is reused.
+#[cfg(windows)]
+type Writer = File;
+
+#[cfg(windows)]
+fn writer(dir: &Path) -> Result<Writer, String> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -330,6 +353,52 @@ fn writer(dir: &Path) -> Result<File, String> {
         .custom_flags(0x0400_0000 | OPEN_REPARSE_POINT)
         .open(dir.join(LOCK))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+struct Writer {
+    file: File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Unlink while the lock is still held, and only the file this writer locked (never a newer one).
+        let ours = |meta: &fs::Metadata| crate::unix_fs_compat::identity(meta);
+        if let (Ok(held), Ok(named)) = (self.file.metadata(), fs::symlink_metadata(&self.path)) {
+            if ours(&held) == ours(&named) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn writer(dir: &Path) -> Result<Writer, String> {
+    let path = dir.join(LOCK);
+    match crate::unix_fs_compat::lock_file_exclusive(&path) {
+        Ok(Some(file)) => Ok(Writer { file, path }),
+        Ok(None) => Err("Loot save in progress. Retry.".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Is a writer inside its save? Windows: the lock file exists. Unix: it exists and its exclusive lock is held (a
+// leftover file with no holder is stale, not a save in progress).
+#[cfg(windows)]
+fn save_in_progress(dir: &Path) -> Result<bool, String> {
+    Ok(!absent(&dir.join(LOCK))?)
+}
+
+#[cfg(unix)]
+fn save_in_progress(dir: &Path) -> Result<bool, String> {
+    let file = match OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(dir.join(LOCK)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        result => result.map_err(|e| e.to_string())?,
+    };
+    // A shared lock is granted unless a writer holds the exclusive one; it is released as `file` drops.
+    Ok(!crate::unix_fs_compat::try_lock_shared(&file).map_err(|e| e.to_string())?)
 }
 
 fn load_in(dir: &Path) -> Result<Settings, String> {
@@ -346,7 +415,7 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
     // writes and replacement. Recheck absent names and the writer marker while
     // the handles are live, including a first save into an empty directory.
     let idle = || {
-        if !absent(&dir.join(LOCK))? {
+        if save_in_progress(dir)? {
             return Err("Loot save in progress. Retry Reload.".to_owned());
         }
         check_recovery(dir)
@@ -445,6 +514,7 @@ fn save_in(dir: &Path, settings: &Settings) -> Result<(), String> {
 
 // Rename only the handle whose bytes we checked. Never replace a racing
 // destination, and never unlink an unverified pathname during cleanup.
+#[cfg(windows)]
 mod handle {
     use super::*;
     use std::ffi::c_void;
@@ -498,6 +568,74 @@ mod handle {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+// Unix: the name of an open file comes from /proc/self/fd/N. A rename moves the file's own directory entry, so that
+// name follows the file through later moves (a hard link and an unlink would leave the descriptor pointing at a
+// deleted name). renameat2(RENAME_NOREPLACE) refuses an existing destination with EEXIST, never replacing a racing
+// one. Unlike the Windows handle rename, the source is still named by path: it is checked to be the inode this
+// handle holds just before the call, which narrows the window to the call itself (the writer lock keeps every
+// cooperating saver out of it). A file already unlinked (" (deleted)") has no name to move.
+#[cfg(unix)]
+mod handle {
+    use super::*;
+    use crate::unix_fs_compat::identity;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn name_of(file: &File) -> io::Result<PathBuf> {
+        let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            return Err(io::Error::new(ErrorKind::NotFound, "The loot file was already removed"));
+        }
+        Ok(path)
+    }
+
+    // `name` refers to the inode `file` holds.
+    fn is_same(file: &File, name: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(name) {
+            Ok(named) => Ok(identity(&named) == identity(&file.metadata()?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn move_to(file: &File, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("Invalid loot settings path"));
+        }
+        let old = name_of(file)?;
+        if !is_same(file, &old)? {
+            return Err(io::Error::other("The loot file changed under its name"));
+        }
+        let from = std::ffi::CString::new(old.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        let to = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("Invalid loot settings path"))?;
+        // SAFETY: two NUL-terminated absolute paths that outlive the call; RENAME_NOREPLACE never overwrites `to`.
+        let moved = unsafe {
+            libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        if moved != 0 {
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => io::Error::other(
+                    "The loot settings folder's filesystem cannot rename without replacing",
+                ),
+                _ => error,
+            });
+        }
+        Ok(())
+    }
+
+    // Remove the file's name, only while that name still is this inode.
+    pub(super) fn discard(file: &File) -> io::Result<()> {
+        match name_of(file) {
+            Ok(name) if is_same(file, &name)? => fs::remove_file(name),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -636,6 +774,21 @@ pub fn copy_profile(profile: &Profile) -> Result<(), String> {
     clipboard::write(text)
 }
 
+// There is no clipboard exchange off Windows: the Paste and Copy actions report this, never panic.
+#[cfg(unix)]
+mod clipboard {
+    const UNAVAILABLE: &str = "The loot profile clipboard is available on Windows only";
+
+    pub(super) fn read() -> Result<String, String> {
+        Err(UNAVAILABLE.into())
+    }
+
+    pub(super) fn write(_text: &str) -> Result<(), String> {
+        Err(UNAVAILABLE.into())
+    }
+}
+
+#[cfg(windows)]
 mod clipboard {
     use super::MAX_BYTES;
     use std::ffi::c_void;
@@ -1175,6 +1328,8 @@ mod tests {
         assert!(!dir.join(FLAGS).exists());
     }
 
+    // Holds a file with a Windows share mode, which has no Unix counterpart.
+    #[cfg(windows)]
     #[test]
     fn flags_only_save_rejects_stale_clone_and_retries_after_denied_rename() {
         let root = Scratch::new();
@@ -1205,6 +1360,8 @@ mod tests {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
     }
 
+    // Holds a file with a Windows share mode, which has no Unix counterpart.
+    #[cfg(windows)]
     #[test]
     fn denied_settings_rename_restores_old_profile_or_absence() {
         let root = Scratch::new();
@@ -1259,6 +1416,8 @@ mod tests {
         assert!(saved.enabled);
     }
 
+    // Holds a file with a Windows share mode, which has no Unix counterpart.
+    #[cfg(windows)]
     #[test]
     fn same_name_rule_edit_and_failed_load_fallback_cannot_be_overwritten() {
         let root = Scratch::new();
@@ -1312,5 +1471,152 @@ mod tests {
         assert!(old.native.name.is_empty());
         assert_eq!(fs::read_to_string(occupied).unwrap(), "occupied");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    }
+}
+
+// The Unix store: advisory locks, the symlink-refusing pin and rename-by-name moves (the Windows tests above hold
+// files with share modes, which Unix does not have).
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use crate::unix_fs_compat::lock_file_exclusive;
+
+    // A canonical temp path: pin refuses a symlink in any ancestor.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+            let dir = base.join(format!("loot-unix-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_then_load_round_trips_and_leaves_no_lock_or_staging_files() {
+        let d = Dir::new("roundtrip");
+        let mut settings = load_in(&d.0).unwrap();
+        settings.native.name = "Rune hunt".into();
+        settings.enabled = true;
+        settings.profiles.push(Profile { name: "Spare".into(), ..Default::default() });
+        save_in(&d.0, &settings).unwrap();
+        assert_eq!(d.names(), [FLAGS, PROFILE]);
+
+        let mut loaded = load_in(&d.0).unwrap();
+        assert_eq!(loaded.native.name, "Rune hunt");
+        assert!(loaded.enabled && !loaded.advanced_enabled);
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles[0].name, "Spare");
+
+        // A second save replaces both files and discards the .previous copies.
+        loaded.native.name = "Second".into();
+        loaded.advanced_enabled = true;
+        save_in(&d.0, &loaded).unwrap();
+        assert_eq!(d.names(), [FLAGS, PROFILE]);
+        let again = load_in(&d.0).unwrap();
+        assert_eq!(again.native.name, "Second");
+        assert!(again.advanced_enabled);
+    }
+
+    #[test]
+    fn a_stale_lock_file_is_recovered_and_a_held_one_blocks_save_and_load() {
+        let d = Dir::new("lock");
+        // A crash leaves the lock file behind with no holder: it is stale, not a save in progress.
+        fs::write(d.0.join(LOCK), b"").unwrap();
+        let mut settings = load_in(&d.0).unwrap();
+        settings.native.name = "Recovered".into();
+        save_in(&d.0, &settings).unwrap();
+        assert!(!d.0.join(LOCK).exists(), "the writer unlinks its lock file on release");
+        assert_eq!(load_in(&d.0).unwrap().native.name, "Recovered");
+
+        // A live holder (here another open file description in this process) blocks both operations.
+        let mut next = load_in(&d.0).unwrap();
+        next.native.name = "Blocked".into();
+        let held = lock_file_exclusive(&d.0.join(LOCK)).unwrap().expect("lock");
+        assert!(load_in(&d.0).unwrap_err().contains("Loot save in progress"));
+        assert!(save_in(&d.0, &next).unwrap_err().contains("Loot save in progress"));
+        drop(held);
+        save_in(&d.0, &next).unwrap();
+        assert_eq!(load_in(&d.0).unwrap().native.name, "Blocked");
+    }
+
+    #[test]
+    fn pin_refuses_relative_dotdot_and_symlinked_directories() {
+        let d = Dir::new("pin");
+        let real = d.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = d.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(pin(Path::new("relative/dir"), false).is_err());
+        assert!(pin(&real.join("../real"), false).is_err());
+        assert!(pin(&link, false).is_err(), "a symlink as the last directory");
+        // Creating a descendant never follows the link into `real`.
+        assert!(pin(&link.join("sub"), true).is_err());
+        assert!(!real.join("sub").exists());
+        let mid = pin(&link.join("sub").join("deeper"), true).unwrap_err();
+        assert_ne!(mid.kind(), ErrorKind::NotFound);
+
+        let guards = pin(&real, false).unwrap();
+        assert!(guards.len() >= 2 && guards.iter().all(|g| g.metadata().unwrap().is_dir()));
+        pin(&real.join("a").join("b"), true).unwrap();
+        assert!(real.join("a").join("b").is_dir());
+        assert_eq!(pin(&real.join("missing"), false).unwrap_err().kind(), ErrorKind::NotFound);
+        // The loot store reports an unsafe folder without writing into it.
+        assert!(save_in(&link, &Settings::default()).is_err());
+        assert!(fs::read_dir(&real).unwrap().all(|e| e.unwrap().file_name() != PROFILE));
+    }
+
+    #[test]
+    fn handle_moves_follow_the_file_and_never_replace_a_destination() {
+        let d = Dir::new("handle");
+        let (a, b, c, e) = (d.0.join("a"), d.0.join("b"), d.0.join("c"), d.0.join("e"));
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        let file = File::open(&a).unwrap();
+
+        let refused = handle::move_to(&file, &b).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+        assert_eq!((fs::read(&a).unwrap(), fs::read(&b).unwrap()), (b"A".to_vec(), b"B".to_vec()));
+
+        handle::move_to(&file, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&c).unwrap(), b"A");
+        // The handle names the file at its new place: a second move and the discard follow it.
+        handle::move_to(&file, &e).unwrap();
+        handle::discard(&file).unwrap();
+        assert!(!e.exists() && b.exists());
+        handle::discard(&file).unwrap(); // already gone: nothing to remove
+
+        // A name that now belongs to another file is never unlinked.
+        fs::write(&a, b"first").unwrap();
+        let first = File::open(&a).unwrap();
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, b"other").unwrap();
+        handle::discard(&first).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"other");
+        assert!(handle::move_to(&first, &d.0.join("z")).is_err());
+        assert!(handle::move_to(&File::open(&b).unwrap(), Path::new("relative")).is_err());
+    }
+
+    #[test]
+    fn the_clipboard_exchange_reports_it_is_unavailable() {
+        assert!(clipboard::read().unwrap_err().contains("Windows only"));
+        assert!(clipboard::write("{}").unwrap_err().contains("Windows only"));
+        assert!(paste_profile().is_err());
     }
 }

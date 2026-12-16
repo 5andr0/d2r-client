@@ -48,7 +48,7 @@ impl Saves {
     // The initial classic listing and unchanged peers on a clean return can
     // use verified snapshots. The selected hero still requires a Leave receipt.
     pub(in crate::realm_ui) fn entry(&self) -> (Vec<LocalCharacter>, Vec<super::Look>) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if !crate::ruleset::d2r() {
             let dirs = match self {
                 Self::Nearby => None,
@@ -391,7 +391,7 @@ impl<L: server::Launch> Tcpip<L> {
             character: Some((name, c.row.class)),
         };
         Reply::Joined(JoinedGame { generation, destination: ReturnTo::CharacterSelect, ticket, timing: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             direct_named_join: false,
         })
     }
@@ -1003,7 +1003,7 @@ fn build_classic_starter(new_char: &d2r_ui::frontend::character_create::NewChara
 
 /// The game process of a build without the embedded game (`d2r-client play`) cannot upload the save: only the
 /// embedded game plays an open game.
-const EMBEDDED: bool = cfg!(all(windows, feature = "world"));
+const EMBEDDED: bool = cfg!(d2r_world_host);
 
 fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
     if matches!(&t.saves, Saves::Nearby) {

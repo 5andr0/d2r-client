@@ -706,6 +706,7 @@ dependencies = [
  "d2r-stage-scene",
  "d2r-test-saves",
  "d2r-ui",
+ "libc",
  "png",
  "pollster",
  "rusty_alloc",

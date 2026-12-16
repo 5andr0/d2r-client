@@ -81,6 +81,10 @@ d2r-test-saves = { path = "tools/d2r-test-saves" }
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { workspace = true, features = ["metal", "vulkan"] }
 
+# unix_fs_compat: O_NOFOLLOW / O_DIRECTORY for the open-flag mapping of the Windows file-safety code.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); ownership_check: Win32_System_Registry (ACCOUNT_TS); sorceress: Win32_UI_Input_KeyboardAndMouse
 
