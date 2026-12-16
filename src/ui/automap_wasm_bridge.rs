@@ -1,11 +1,15 @@
-//! Generic Tier 2 WebAssembly host API for automap overlays, world/monster/objective queries,
-//! full-map reveal, and collision-grid A* pathfinding.
+//! Generic Tier 2 WebAssembly host API for automap overlays, full-map reveal, world/monster/
+//! objective queries, and collision-grid A* pathfinding.
+//!
+//! Uses a mandatory compact little-endian binary ABI (`AUTOMAP_BIN_ABI_VERSION = 1`).
+//! JSON payloads are rejected with an explicit ABI/format error.
 //!
 //! No mod-specific logic lives here: any Tier 2 `.wasm` (or native) mod can hook
 //! `"automap.overlay"` and invoke synchronous host query hooks through `d2r_host::dispatch_hook`:
+//! - `"mod:automap.set_reveal_all"` — toggles non-destructive full-level automap reveal
 //! - `"mod:automap.find_path"` — 8-directional A* over the live walkability/collision grid
-//! - `"mod:automap.query_world"` — full live snapshot (level, hero, monsters, exits, waypoints, quest goals)
-//! - `"mod:automap.query_monsters"` — live known monsters with rarity (`normal`..`boss`)
+//! - `"mod:automap.query_world"` — full live binary world snapshot
+//! - `"mod:automap.query_monsters"` — live known monsters with rarity tier byte
 //! - `"mod:automap.query_objectives"` — level exits/warps, waypoints, and DRLG quest goals
 //!
 //! When no mod hooks `"automap.overlay"`, dispatch short-circuits on a single atomic check with
@@ -17,35 +21,52 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use d2_mod::{define_hooks, HookFlow, HookPoint, HookRegistry, Phase};
+use d2_mod::hooks::HookDispatchError;
+use d2_mod::{
+    DispatchReport, HookFlow, HookHandle, HookRegistry, Phase, PluginId, SerializedHookOutcome,
+};
 use d2r_game::walkability::{CollisionGrid, CELL_HD_UNITS};
 use d2r_map::generation::automap::{AutomapGrid, HD_PER_TILE, KIND_OBJECT, WARP_MASK};
 use d2r_map::placement::MapPlan;
-use serde::{Deserialize, Serialize};
 
 use crate::monster_view::ActorSync;
 use crate::monsters::MonsterRank;
 use crate::ui::automap_overlay_draw::{
-    AutomapOverlayCommands, OverlayArrow, OverlayCross, OverlayMarker, OverlayPolyline,
+    AutomapOverlayCommands, MarkerShape, OverlayArrow, OverlayCross, OverlayMarker, OverlayPolyline,
 };
 
-/// Hook ID for per-update automap overlay computation (`AutomapOverlayPayload`).
+/// Canonical little-endian binary ABI version byte written as byte 0 of every automap message.
+pub const AUTOMAP_BIN_ABI_VERSION: u8 = 1;
+/// Hook ID for per-update automap overlay computation (binary LE ABI v1).
 pub const HOOK_AUTOMAP_OVERLAY: &str = "automap.overlay";
-/// Custom host service hook: A* collision-grid pathfinding (`FindPathRequest` / `FindPathResponse`).
+/// Custom host service hook: toggle full-level automap reveal (`[abi_ver=1][enabled: u8]`).
+pub const SERVICE_SET_REVEAL_ALL: &str = "mod:automap.set_reveal_all";
+/// Custom host service hook: A* collision-grid pathfinding (binary LE ABI v1).
 pub const SERVICE_FIND_PATH: &str = "mod:automap.find_path";
-/// Custom host service hook: full world snapshot query.
+/// Custom host service hook: full world snapshot query (binary LE ABI v1).
 pub const SERVICE_QUERY_WORLD: &str = "mod:automap.query_world";
-/// Custom host service hook: live monster list with rarity classification.
+/// Custom host service hook: live monster list with rarity classification (binary LE ABI v1).
 pub const SERVICE_QUERY_MONSTERS: &str = "mod:automap.query_monsters";
-/// Custom host service hook: level exits, waypoints, and DRLG quest goals.
+/// Custom host service hook: level exits, waypoints, and DRLG quest goals (binary LE ABI v1).
 pub const SERVICE_QUERY_OBJECTIVES: &str = "mod:automap.query_objectives";
 
 const HOST_SERVICE_PLUGIN_ID: &str = "d2r-client.automap-host";
 const PATH_BLOCK_MASK: u16 = 0x1 | 0x8 | 0x1000; // Wall | BlockPlayer | NoPath (doors 0x0800 traversable for route planning)
 
+/// Packs `[r, g, b, a]` into a `0xRRGGBBAA` `u32` (written little-endian on the binary wire).
+#[inline]
+pub const fn pack_rgba(rgba: [u8; 4]) -> u32 {
+    u32::from_be_bytes(rgba)
+}
+
+/// Unpacks a `0xRRGGBBAA` `u32` into `[r, g, b, a]`.
+#[inline]
+pub const fn unpack_rgba(packed: u32) -> [u8; 4] {
+    packed.to_be_bytes()
+}
+
 /// Monster rarity tier exposed to Tier 2 Wasm mods.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MonsterRarity {
     #[default]
     Normal,
@@ -56,8 +77,110 @@ pub enum MonsterRarity {
     Boss,
 }
 
+impl MonsterRarity {
+    /// Encodes rarity into the canonical binary ABI byte:
+    /// `0=Normal, 1=Champion, 2=Unique, 3=SuperUnique, 4=Boss, 5=Minion`.
+    #[inline]
+    pub const fn to_bin(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Champion => 1,
+            Self::Unique => 2,
+            Self::SuperUnique => 3,
+            Self::Boss => 4,
+            Self::Minion => 5,
+        }
+    }
+
+    /// Decodes a canonical binary ABI rarity byte.
+    pub fn from_bin(raw: u8) -> Result<Self, String> {
+        match raw {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::Champion),
+            2 => Ok(Self::Unique),
+            3 => Ok(Self::SuperUnique),
+            4 => Ok(Self::Boss),
+            5 => Ok(Self::Minion),
+            other => Err(format!("invalid automap binary monster rarity byte {other}")),
+        }
+    }
+}
+
+/// Objective kind byte carried in `automap.overlay` binary requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ObjectiveKind {
+    Exit = 0,
+    Waypoint = 1,
+    Quest = 2,
+    Shrine = 3,
+    Portal = 4,
+}
+
+impl ObjectiveKind {
+    pub fn from_bin(raw: u8) -> Result<Self, String> {
+        match raw {
+            0 => Ok(Self::Exit),
+            1 => Ok(Self::Waypoint),
+            2 => Ok(Self::Quest),
+            3 => Ok(Self::Shrine),
+            4 => Ok(Self::Portal),
+            other => Err(format!("invalid automap binary objective kind byte {other}")),
+        }
+    }
+}
+
+/// Marker shape byte carried in `automap.overlay` binary responses:
+/// `0=Cross, 1=Diamond, 2=Circle, 3=Square` (plus `4=Star, 5=Dot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BinaryMarkerShape {
+    Cross = 0,
+    Diamond = 1,
+    Circle = 2,
+    Square = 3,
+    Star = 4,
+    Dot = 5,
+}
+
+impl BinaryMarkerShape {
+    pub fn from_bin(raw: u8) -> Result<Self, String> {
+        match raw {
+            0 => Ok(Self::Cross),
+            1 => Ok(Self::Diamond),
+            2 => Ok(Self::Circle),
+            3 => Ok(Self::Square),
+            4 => Ok(Self::Star),
+            5 => Ok(Self::Dot),
+            other => Err(format!("invalid automap binary marker shape byte {other}")),
+        }
+    }
+
+    pub const fn from_marker_shape(shape: MarkerShape) -> Self {
+        match shape {
+            MarkerShape::Cross => Self::Cross,
+            MarkerShape::Diamond => Self::Diamond,
+            MarkerShape::Ring => Self::Circle,
+            MarkerShape::Square => Self::Square,
+            MarkerShape::Star => Self::Star,
+            MarkerShape::Dot => Self::Dot,
+        }
+    }
+
+    pub const fn into_marker_shape(self) -> MarkerShape {
+        match self {
+            Self::Cross => MarkerShape::Cross,
+            Self::Diamond => MarkerShape::Diamond,
+            Self::Circle => MarkerShape::Ring,
+            Self::Square => MarkerShape::Square,
+            Self::Star => MarkerShape::Star,
+            Self::Dot => MarkerShape::Dot,
+        }
+    }
+}
+
 /// One known monster in the current world, projected into plan-local HD coordinates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutomapMonster {
     pub id: u32,
     pub class_id: u16,
@@ -69,7 +192,7 @@ pub struct AutomapMonster {
 }
 
 /// One level exit / warp discovered from the active DRLG plan.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutomapExit {
     pub target_level_id: u32,
     pub name: String,
@@ -78,7 +201,7 @@ pub struct AutomapExit {
 }
 
 /// One waypoint object discovered from the active DRLG plan or live server objects.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutomapWaypoint {
     pub name: String,
     pub world_x: f32,
@@ -86,7 +209,7 @@ pub struct AutomapWaypoint {
 }
 
 /// One DRLG quest objective / preset landmark in the current level.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutomapQuestGoal {
     pub quest: String,
     pub name: String,
@@ -94,32 +217,22 @@ pub struct AutomapQuestGoal {
     pub world_y: f32,
 }
 
-/// Structured input/output payload passed through `"automap.overlay"`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Structured host-side automap overlay snapshot encoded into binary for `"automap.overlay"`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutomapOverlayPayload {
     pub level_id: u32,
     pub level_name: String,
     pub act: u8,
     pub hero_x: f32,
     pub hero_y: f32,
-    #[serde(default)]
     pub monsters: Vec<AutomapMonster>,
-    #[serde(default)]
     pub exits: Vec<AutomapExit>,
-    #[serde(default)]
     pub waypoints: Vec<AutomapWaypoint>,
-    #[serde(default)]
     pub quest_goals: Vec<AutomapQuestGoal>,
-    // Output commands populated by mods:
-    #[serde(default)]
     pub reveal_map: bool,
-    #[serde(default)]
     pub crosses: Vec<OverlayCross>,
-    #[serde(default)]
     pub arrows: Vec<OverlayArrow>,
-    #[serde(default)]
     pub polylines: Vec<OverlayPolyline>,
-    #[serde(default)]
     pub markers: Vec<OverlayMarker>,
 }
 
@@ -135,25 +248,746 @@ impl AutomapOverlayPayload {
     }
 }
 
-define_hooks! {
-    /// Generic client automap overlay hook: supplies live world/monster/objective context and
-    /// collects full-reveal + vector overlay primitives from active Tier 2 Wasm/native mods.
-    pub struct AutomapOverlayHook => "automap.overlay" : AutomapOverlayPayload;
-}
-
-/// Request/response payload for `"mod:automap.find_path"`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Structured pathfinding request/response model for `"mod:automap.find_path"`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FindPathPayload {
     pub from_x: f32,
     pub from_y: f32,
     pub to_x: f32,
     pub to_y: f32,
-    #[serde(default)]
-    pub max_nodes: Option<u32>,
-    #[serde(default)]
+    pub max_points: u16,
     pub ok: bool,
-    #[serde(default)]
     pub points: Vec<[f32; 2]>,
+}
+
+// ---------------------------------------------------------------------------
+// Compact little-endian binary ABI v1 reader / writer & codecs
+// ---------------------------------------------------------------------------
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self { buf: Vec::with_capacity(cap) }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), String> {
+        let len = u16::try_from(s.len())
+            .map_err(|_| format!("automap binary string length {} exceeds u16::MAX", s.len()))?;
+        self.write_u16(len);
+        self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_abi_header(&mut self) -> Result<(), String> {
+        if self.data.is_empty() {
+            return Err(format!(
+                "empty automap binary payload (expected ABI version {AUTOMAP_BIN_ABI_VERSION})"
+            ));
+        }
+        let ver = self.read_u8()?;
+        if ver != AUTOMAP_BIN_ABI_VERSION {
+            if matches!(ver, b'{' | b'[' | b'"' | b' ' | b'\t' | b'\r' | b'\n') {
+                return Err(format!(
+                    "rejected non-binary automap payload (leading byte 0x{ver:02x}): JSON is unsupported; expected binary ABI version {AUTOMAP_BIN_ABI_VERSION}"
+                ));
+            }
+            return Err(format!(
+                "unsupported automap binary ABI version {ver} (expected {AUTOMAP_BIN_ABI_VERSION})"
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos == self.data.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "unexpected {} trailing byte(s) in automap binary payload",
+                self.data.len() - self.pos
+            ))
+        }
+    }
+
+    fn read_raw(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "automap binary cursor overflow".to_owned())?;
+        if end > self.data.len() {
+            return Err(format!(
+                "unexpected EOF reading {len} byte(s) at offset {} (len {})",
+                self.pos,
+                self.data.len()
+            ));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_raw(1)?[0])
+    }
+
+    #[inline]
+    fn read_bool(&mut self) -> Result<bool, String> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!(
+                "invalid automap binary bool byte {other} (expected 0 or 1)"
+            )),
+        }
+    }
+
+    #[inline]
+    fn read_u16(&mut self) -> Result<u16, String> {
+        let b = self.read_raw(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_raw(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn read_f32(&mut self) -> Result<f32, String> {
+        let b = self.read_raw(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_str(&mut self) -> Result<String, String> {
+        let len = self.read_u16()? as usize;
+        let bytes = self.read_raw(len)?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| format!("invalid UTF-8 in automap binary string: {e}"))?;
+        Ok(s.to_owned())
+    }
+
+    fn check_min_bytes(&self, count: usize, min_per_item: usize, label: &str) -> Result<(), String> {
+        let needed = count
+            .checked_mul(min_per_item)
+            .ok_or_else(|| format!("automap binary {label} count overflow ({count})"))?;
+        if needed > self.remaining() {
+            return Err(format!(
+                "truncated automap binary {label} array: count {count} needs at least {needed} bytes, only {} remaining",
+                self.remaining()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Encodes an `automap.overlay` request payload (Host -> Wasm) in little-endian binary ABI v1.
+///
+/// Layout:
+/// - `[abi_ver: u8 = 1][level_id: u32 LE][act: u8][hero_x: f32 LE][hero_y: f32 LE]`
+/// - `[monster_count: u16 LE]` × `[unit_id: u32 LE][class_id: u16 LE][rarity: u8][alive: u8][x: f32 LE][y: f32 LE][name_len: u16 LE][name_utf8]`
+/// - `[objective_count: u16 LE]` × `[kind: u8][target_level: u16 LE][x: f32 LE][y: f32 LE][label_len: u16 LE][label_utf8]`
+pub fn encode_overlay_request(payload: &AutomapOverlayPayload) -> Result<Vec<u8>, String> {
+    let monster_count = u16::try_from(payload.monsters.len()).map_err(|_| {
+        format!(
+            "automap overlay monster count {} exceeds u16::MAX",
+            payload.monsters.len()
+        )
+    })?;
+    let total_objectives = payload.exits.len() + payload.waypoints.len() + payload.quest_goals.len();
+    let objective_count = u16::try_from(total_objectives).map_err(|_| {
+        format!("automap overlay objective count {total_objectives} exceeds u16::MAX")
+    })?;
+
+    let mut w = BinWriter::with_capacity(
+        32 + payload.monsters.len() * 32 + total_objectives * 28,
+    );
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_u32(payload.level_id);
+    w.write_u8(payload.act);
+    w.write_f32(payload.hero_x);
+    w.write_f32(payload.hero_y);
+
+    w.write_u16(monster_count);
+    for m in &payload.monsters {
+        w.write_u32(m.id);
+        w.write_u16(m.class_id);
+        w.write_u8(m.rarity.to_bin());
+        w.write_bool(m.alive);
+        w.write_f32(m.world_x);
+        w.write_f32(m.world_y);
+        w.write_str(&m.name)?;
+    }
+
+    w.write_u16(objective_count);
+    for e in &payload.exits {
+        w.write_u8(ObjectiveKind::Exit as u8);
+        w.write_u16(e.target_level_id.min(u32::from(u16::MAX)) as u16);
+        w.write_f32(e.world_x);
+        w.write_f32(e.world_y);
+        w.write_str(&e.name)?;
+    }
+    for wp in &payload.waypoints {
+        w.write_u8(ObjectiveKind::Waypoint as u8);
+        w.write_u16(0);
+        w.write_f32(wp.world_x);
+        w.write_f32(wp.world_y);
+        w.write_str(&wp.name)?;
+    }
+    for q in &payload.quest_goals {
+        w.write_u8(ObjectiveKind::Quest as u8);
+        w.write_u16(0);
+        w.write_f32(q.world_x);
+        w.write_f32(q.world_y);
+        w.write_str(&q.name)?;
+    }
+
+    Ok(w.into_bytes())
+}
+
+/// Decodes a binary `automap.overlay` request payload (ABI v1) back into [`AutomapOverlayPayload`].
+pub fn decode_overlay_request(bytes: &[u8]) -> Result<AutomapOverlayPayload, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let level_id = r.read_u32()?;
+    let act = r.read_u8()?;
+    let hero_x = r.read_f32()?;
+    let hero_y = r.read_f32()?;
+
+    let monster_count = r.read_u16()? as usize;
+    r.check_min_bytes(monster_count, 18, "monsters")?;
+    let mut monsters = Vec::with_capacity(monster_count);
+    for _ in 0..monster_count {
+        let id = r.read_u32()?;
+        let class_id = r.read_u16()?;
+        let rarity = MonsterRarity::from_bin(r.read_u8()?)?;
+        let alive = r.read_bool()?;
+        let world_x = r.read_f32()?;
+        let world_y = r.read_f32()?;
+        let name = r.read_str()?;
+        monsters.push(AutomapMonster {
+            id,
+            class_id,
+            world_x,
+            world_y,
+            rarity,
+            alive,
+            name,
+        });
+    }
+
+    let objective_count = r.read_u16()? as usize;
+    r.check_min_bytes(objective_count, 13, "objectives")?;
+    let mut exits = Vec::new();
+    let mut waypoints = Vec::new();
+    let mut quest_goals = Vec::new();
+    for _ in 0..objective_count {
+        let kind = ObjectiveKind::from_bin(r.read_u8()?)?;
+        let target_level = u32::from(r.read_u16()?);
+        let world_x = r.read_f32()?;
+        let world_y = r.read_f32()?;
+        let name = r.read_str()?;
+        match kind {
+            ObjectiveKind::Exit | ObjectiveKind::Portal => exits.push(AutomapExit {
+                target_level_id: target_level,
+                name,
+                world_x,
+                world_y,
+            }),
+            ObjectiveKind::Waypoint => waypoints.push(AutomapWaypoint {
+                name,
+                world_x,
+                world_y,
+            }),
+            ObjectiveKind::Quest | ObjectiveKind::Shrine => quest_goals.push(AutomapQuestGoal {
+                quest: String::new(),
+                name,
+                world_x,
+                world_y,
+            }),
+        }
+    }
+
+    r.finish()?;
+    Ok(AutomapOverlayPayload {
+        level_id,
+        level_name: level_name_by_id(level_id).to_owned(),
+        act,
+        hero_x,
+        hero_y,
+        monsters,
+        exits,
+        waypoints,
+        quest_goals,
+        ..AutomapOverlayPayload::default()
+    })
+}
+
+/// Encodes [`AutomapOverlayCommands`] into the canonical `automap.overlay` binary response (ABI v1).
+///
+/// Layout:
+/// - `[abi_ver: u8 = 1][reveal_all: u8 (0|1)]`
+/// - `[marker_count: u16 LE]` × `[shape: u8][x: f32 LE][y: f32 LE][size_px: f32 LE][rgba: u32 LE][label_len: u16 LE][label_utf8]`
+/// - `[arrow_count: u16 LE]` × `[target_x: f32 LE][target_y: f32 LE][rgba: u32 LE][label_len: u16 LE][label_utf8]`
+/// - `[polyline_count: u16 LE]` × `[rgba: u32 LE][width_px: f32 LE][point_count: u16 LE]` × `[x: f32 LE][y: f32 LE]`
+pub fn encode_overlay_response(cmds: &AutomapOverlayCommands) -> Result<Vec<u8>, String> {
+    let total_markers = cmds.crosses.len() + cmds.markers.len();
+    let marker_count = u16::try_from(total_markers)
+        .map_err(|_| format!("automap overlay marker count {total_markers} exceeds u16::MAX"))?;
+    let arrow_count = u16::try_from(cmds.arrows.len())
+        .map_err(|_| format!("automap overlay arrow count {} exceeds u16::MAX", cmds.arrows.len()))?;
+    let polyline_count = u16::try_from(cmds.polylines.len()).map_err(|_| {
+        format!(
+            "automap overlay polyline count {} exceeds u16::MAX",
+            cmds.polylines.len()
+        )
+    })?;
+
+    let mut w = BinWriter::with_capacity(
+        16 + total_markers * 24 + cmds.arrows.len() * 20 + cmds.polylines.len() * 64,
+    );
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_bool(cmds.reveal_map);
+
+    w.write_u16(marker_count);
+    for c in &cmds.crosses {
+        w.write_u8(BinaryMarkerShape::Cross as u8);
+        w.write_f32(c.world_x);
+        w.write_f32(c.world_y);
+        w.write_f32(c.size_px);
+        w.write_u32(pack_rgba(c.rgba));
+        w.write_str("")?;
+    }
+    for m in &cmds.markers {
+        w.write_u8(BinaryMarkerShape::from_marker_shape(m.shape) as u8);
+        w.write_f32(m.world_x);
+        w.write_f32(m.world_y);
+        w.write_f32(10.0);
+        w.write_u32(pack_rgba(m.rgba));
+        w.write_str(m.label.as_deref().unwrap_or(""))?;
+    }
+
+    w.write_u16(arrow_count);
+    for a in &cmds.arrows {
+        w.write_f32(a.to_x);
+        w.write_f32(a.to_y);
+        w.write_u32(pack_rgba(a.rgba));
+        w.write_str(a.label.as_deref().unwrap_or(""))?;
+    }
+
+    w.write_u16(polyline_count);
+    for p in &cmds.polylines {
+        let pt_count = u16::try_from(p.points.len()).map_err(|_| {
+            format!(
+                "automap overlay polyline point count {} exceeds u16::MAX",
+                p.points.len()
+            )
+        })?;
+        w.write_u32(pack_rgba(p.rgba));
+        w.write_f32(p.width_px);
+        w.write_u16(pt_count);
+        for &[x, y] in &p.points {
+            w.write_f32(x);
+            w.write_f32(y);
+        }
+    }
+
+    Ok(w.into_bytes())
+}
+
+/// Decodes a binary `automap.overlay` response payload (Wasm -> Host, ABI v1) into
+/// [`AutomapOverlayCommands`], anchoring directional arrows at `hero`.
+pub fn decode_overlay_response(
+    bytes: &[u8],
+    hero: [f32; 2],
+) -> Result<AutomapOverlayCommands, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let reveal_map = r.read_bool()?;
+
+    let marker_count = r.read_u16()? as usize;
+    r.check_min_bytes(marker_count, 19, "markers")?;
+    let mut crosses = Vec::new();
+    let mut markers = Vec::new();
+    for _ in 0..marker_count {
+        let shape = BinaryMarkerShape::from_bin(r.read_u8()?)?;
+        let world_x = r.read_f32()?;
+        let world_y = r.read_f32()?;
+        let size_px = r.read_f32()?;
+        let rgba = unpack_rgba(r.read_u32()?);
+        let label_raw = r.read_str()?;
+        let label = if label_raw.is_empty() {
+            None
+        } else {
+            Some(label_raw)
+        };
+        if shape == BinaryMarkerShape::Cross && label.is_none() {
+            crosses.push(OverlayCross {
+                world_x,
+                world_y,
+                size_px,
+                rgba,
+            });
+        } else {
+            if shape == BinaryMarkerShape::Cross {
+                crosses.push(OverlayCross {
+                    world_x,
+                    world_y,
+                    size_px,
+                    rgba,
+                });
+            }
+            markers.push(OverlayMarker {
+                world_x,
+                world_y,
+                shape: shape.into_marker_shape(),
+                rgba,
+                label,
+            });
+        }
+    }
+
+    let arrow_count = r.read_u16()? as usize;
+    r.check_min_bytes(arrow_count, 14, "arrows")?;
+    let mut arrows = Vec::with_capacity(arrow_count);
+    for _ in 0..arrow_count {
+        let to_x = r.read_f32()?;
+        let to_y = r.read_f32()?;
+        let rgba = unpack_rgba(r.read_u32()?);
+        let label_raw = r.read_str()?;
+        let label = if label_raw.is_empty() {
+            None
+        } else {
+            Some(label_raw)
+        };
+        arrows.push(OverlayArrow {
+            from_x: hero[0],
+            from_y: hero[1],
+            to_x,
+            to_y,
+            rgba,
+            label,
+        });
+    }
+
+    let polyline_count = r.read_u16()? as usize;
+    r.check_min_bytes(polyline_count, 10, "polylines")?;
+    let mut polylines = Vec::with_capacity(polyline_count);
+    for _ in 0..polyline_count {
+        let rgba = unpack_rgba(r.read_u32()?);
+        let width_px = r.read_f32()?;
+        let pt_count = r.read_u16()? as usize;
+        r.check_min_bytes(pt_count, 8, "polyline points")?;
+        let mut points = Vec::with_capacity(pt_count);
+        for _ in 0..pt_count {
+            let x = r.read_f32()?;
+            let y = r.read_f32()?;
+            points.push([x, y]);
+        }
+        polylines.push(OverlayPolyline {
+            points,
+            rgba,
+            width_px,
+        });
+    }
+
+    r.finish()?;
+    Ok(AutomapOverlayCommands {
+        reveal_map,
+        crosses,
+        arrows,
+        polylines,
+        markers,
+    })
+}
+
+/// Encodes a `mod:automap.set_reveal_all` binary request: `[abi_ver=1][enabled: u8 (0|1)]`.
+pub fn encode_set_reveal_all_request(enabled: bool) -> Vec<u8> {
+    vec![AUTOMAP_BIN_ABI_VERSION, u8::from(enabled)]
+}
+
+/// Decodes a `mod:automap.set_reveal_all` binary request.
+pub fn decode_set_reveal_all_request(bytes: &[u8]) -> Result<bool, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let enabled = r.read_bool()?;
+    r.finish()?;
+    Ok(enabled)
+}
+
+/// Encodes a `mod:automap.set_reveal_all` binary response: `[abi_ver=1][ok: u8 (0|1)]`.
+pub fn encode_set_reveal_all_response(ok: bool) -> Vec<u8> {
+    vec![AUTOMAP_BIN_ABI_VERSION, u8::from(ok)]
+}
+
+/// Decodes a `mod:automap.set_reveal_all` binary response.
+pub fn decode_set_reveal_all_response(bytes: &[u8]) -> Result<bool, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let ok = r.read_bool()?;
+    r.finish()?;
+    Ok(ok)
+}
+
+/// Encodes a `mod:automap.find_path` binary request (19 bytes):
+/// `[abi_ver=1][from_x: f32 LE][from_y: f32 LE][to_x: f32 LE][to_y: f32 LE][max_points: u16 LE]`.
+pub fn encode_find_path_request(
+    from_x: f32,
+    from_y: f32,
+    to_x: f32,
+    to_y: f32,
+    max_points: u16,
+) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(19);
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_f32(from_x);
+    w.write_f32(from_y);
+    w.write_f32(to_x);
+    w.write_f32(to_y);
+    w.write_u16(max_points);
+    w.into_bytes()
+}
+
+/// Decodes a `mod:automap.find_path` binary request.
+pub fn decode_find_path_request(bytes: &[u8]) -> Result<FindPathPayload, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let from_x = r.read_f32()?;
+    let from_y = r.read_f32()?;
+    let to_x = r.read_f32()?;
+    let to_y = r.read_f32()?;
+    let max_points = r.read_u16()?;
+    r.finish()?;
+    Ok(FindPathPayload {
+        from_x,
+        from_y,
+        to_x,
+        to_y,
+        max_points,
+        ok: false,
+        points: Vec::new(),
+    })
+}
+
+/// Encodes a `mod:automap.find_path` binary response:
+/// `[abi_ver=1][found: u8 (0|1)][point_count: u16 LE]` × `[x: f32 LE][y: f32 LE]`.
+pub fn encode_find_path_response(found: bool, points: &[[f32; 2]]) -> Result<Vec<u8>, String> {
+    let count = u16::try_from(points.len())
+        .map_err(|_| format!("find_path response point count {} exceeds u16::MAX", points.len()))?;
+    let mut w = BinWriter::with_capacity(4 + points.len() * 8);
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_bool(found);
+    w.write_u16(count);
+    for &[x, y] in points {
+        w.write_f32(x);
+        w.write_f32(y);
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes a `mod:automap.find_path` binary response.
+pub fn decode_find_path_response(bytes: &[u8]) -> Result<(bool, Vec<[f32; 2]>), String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let found = r.read_bool()?;
+    let count = r.read_u16()? as usize;
+    r.check_min_bytes(count, 8, "path points")?;
+    let mut points = Vec::with_capacity(count);
+    for _ in 0..count {
+        let x = r.read_f32()?;
+        let y = r.read_f32()?;
+        points.push([x, y]);
+    }
+    r.finish()?;
+    Ok((found, points))
+}
+
+/// Decodes a 1-byte ABI v1 empty query request (`[abi_ver=1]`).
+fn decode_empty_query_request(bytes: &[u8]) -> Result<(), String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    r.finish()
+}
+
+/// Encodes a `mod:automap.query_monsters` binary response:
+/// `[abi_ver=1][level_id: u32 LE][monster_count: u16 LE]` × monster record.
+pub fn encode_query_monsters_response(
+    level_id: u32,
+    monsters: &[AutomapMonster],
+) -> Result<Vec<u8>, String> {
+    let count = u16::try_from(monsters.len())
+        .map_err(|_| format!("query_monsters count {} exceeds u16::MAX", monsters.len()))?;
+    let mut w = BinWriter::with_capacity(7 + monsters.len() * 32);
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_u32(level_id);
+    w.write_u16(count);
+    for m in monsters {
+        w.write_u32(m.id);
+        w.write_u16(m.class_id);
+        w.write_u8(m.rarity.to_bin());
+        w.write_bool(m.alive);
+        w.write_f32(m.world_x);
+        w.write_f32(m.world_y);
+        w.write_str(&m.name)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes a `mod:automap.query_monsters` binary response.
+pub fn decode_query_monsters_response(bytes: &[u8]) -> Result<(u32, Vec<AutomapMonster>), String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let level_id = r.read_u32()?;
+    let count = r.read_u16()? as usize;
+    r.check_min_bytes(count, 18, "monsters")?;
+    let mut monsters = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r.read_u32()?;
+        let class_id = r.read_u16()?;
+        let rarity = MonsterRarity::from_bin(r.read_u8()?)?;
+        let alive = r.read_bool()?;
+        let world_x = r.read_f32()?;
+        let world_y = r.read_f32()?;
+        let name = r.read_str()?;
+        monsters.push(AutomapMonster {
+            id,
+            class_id,
+            world_x,
+            world_y,
+            rarity,
+            alive,
+            name,
+        });
+    }
+    r.finish()?;
+    Ok((level_id, monsters))
+}
+
+/// Encodes a `mod:automap.query_objectives` binary response:
+/// `[abi_ver=1][level_id: u32 LE][act: u8][hero_x: f32 LE][hero_y: f32 LE][objective_count: u16 LE]` × objective record.
+pub fn encode_query_objectives_response(payload: &AutomapOverlayPayload) -> Result<Vec<u8>, String> {
+    let total = payload.exits.len() + payload.waypoints.len() + payload.quest_goals.len();
+    let count = u16::try_from(total)
+        .map_err(|_| format!("query_objectives count {total} exceeds u16::MAX"))?;
+    let mut w = BinWriter::with_capacity(16 + total * 28);
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_u32(payload.level_id);
+    w.write_u8(payload.act);
+    w.write_f32(payload.hero_x);
+    w.write_f32(payload.hero_y);
+    w.write_u16(count);
+    for e in &payload.exits {
+        w.write_u8(ObjectiveKind::Exit as u8);
+        w.write_u16(e.target_level_id.min(u32::from(u16::MAX)) as u16);
+        w.write_f32(e.world_x);
+        w.write_f32(e.world_y);
+        w.write_str(&e.name)?;
+    }
+    for wp in &payload.waypoints {
+        w.write_u8(ObjectiveKind::Waypoint as u8);
+        w.write_u16(0);
+        w.write_f32(wp.world_x);
+        w.write_f32(wp.world_y);
+        w.write_str(&wp.name)?;
+    }
+    for q in &payload.quest_goals {
+        w.write_u8(ObjectiveKind::Quest as u8);
+        w.write_u16(0);
+        w.write_f32(q.world_x);
+        w.write_f32(q.world_y);
+        w.write_str(&q.name)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes a `mod:automap.query_objectives` binary response.
+pub fn decode_query_objectives_response(bytes: &[u8]) -> Result<ExtractedObjectives, String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let _level_id = r.read_u32()?;
+    let _act = r.read_u8()?;
+    let _hero_x = r.read_f32()?;
+    let _hero_y = r.read_f32()?;
+    let count = r.read_u16()? as usize;
+    r.check_min_bytes(count, 13, "objectives")?;
+    let mut out = ExtractedObjectives::default();
+    for _ in 0..count {
+        let kind = ObjectiveKind::from_bin(r.read_u8()?)?;
+        let target_level = u32::from(r.read_u16()?);
+        let world_x = r.read_f32()?;
+        let world_y = r.read_f32()?;
+        let name = r.read_str()?;
+        match kind {
+            ObjectiveKind::Exit | ObjectiveKind::Portal => out.exits.push(AutomapExit {
+                target_level_id: target_level,
+                name,
+                world_x,
+                world_y,
+            }),
+            ObjectiveKind::Waypoint => out.waypoints.push(AutomapWaypoint {
+                name,
+                world_x,
+                world_y,
+            }),
+            ObjectiveKind::Quest | ObjectiveKind::Shrine => out.quest_goals.push(AutomapQuestGoal {
+                quest: String::new(),
+                name,
+                world_x,
+                world_y,
+            }),
+        }
+    }
+    r.finish()?;
+    Ok(out)
 }
 
 /// Live monster entry stored in act subtiles by `WorldFeed::sync`.
@@ -1118,20 +1952,36 @@ fn simplify_polyline(points: Vec<[f32; 2]>, min_deviation: f32) -> Vec<[f32; 2]>
     out
 }
 
+fn downsample_path_points(points: Vec<[f32; 2]>, max_points: usize) -> Vec<[f32; 2]> {
+    if max_points < 2 || points.len() <= max_points {
+        return points;
+    }
+    let n = points.len();
+    let interior = max_points - 2;
+    let mut out = Vec::with_capacity(max_points);
+    out.push(points[0]);
+    for k in 1..=interior {
+        out.push(points[(k * (n - 1)) / (interior + 1)]);
+    }
+    out.push(points[n - 1]);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Host service registration & frame dispatch bridge
 // ---------------------------------------------------------------------------
 
-/// Active read-only world context consulted by synchronous `"mod:automap.*"` host calls during
+/// Active world context consulted by synchronous `"mod:automap.*"` host calls during
 /// `"automap.overlay"` dispatch.
 #[derive(Clone, Default)]
 pub struct AutomapHostContext {
     pub snapshot: AutomapOverlayPayload,
     pub collision: Option<Arc<CollisionGrid>>,
     pub rooms_fallback: Option<Arc<AutomapGrid>>,
+    pub reveal_all: bool,
 }
 
-/// Registers the generic `"mod:automap.*"` synchronous query/pathing host services onto `hooks`,
+/// Registers the generic `"mod:automap.*"` synchronous binary host services onto `hooks`,
 /// backed by `context`. Safe to call on an isolated test `HookRegistry` or on `global_hooks()`.
 pub fn register_host_services(
     hooks: &HookRegistry,
@@ -1141,95 +1991,211 @@ pub fn register_host_services(
         return;
     }
 
-    // 1. Collision-grid A* pathfinding: "mod:automap.find_path"
-    let ctx_path = Arc::clone(&context);
-    hooks.register_json(SERVICE_FIND_PATH, HOST_SERVICE_PLUGIN_ID, Phase::Replace, 0, move |val| {
-        let Ok(mut req) = serde_json::from_value::<FindPathPayload>(val.clone()) else {
-            return HookFlow::Continue;
-        };
-        let max_nodes = req.max_nodes.unwrap_or(16_384) as usize;
-        let guard = ctx_path.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pts = if let Some(grid) = guard.collision.as_deref() {
-            find_path_on_grid(grid, [req.from_x, req.from_y], [req.to_x, req.to_y], max_nodes)
-        } else {
-            Vec::new()
-        };
-        if pts.is_empty() {
-            if let Some(map) = guard.rooms_fallback.as_deref() {
-                pts = find_path_on_rooms(
-                    map,
-                    guard.snapshot.level_id as i32,
-                    [req.from_x, req.from_y],
-                    [req.to_x, req.to_y],
-                );
+    // 1. Toggle full-level reveal: "mod:automap.set_reveal_all"
+    //    Req:  [abi_ver=1][enabled: u8 (0|1)]
+    //    Resp: [abi_ver=1][ok: u8 (1)]
+    let ctx_reveal = Arc::clone(&context);
+    hooks.register_serialized(
+        SERVICE_SET_REVEAL_ALL,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            let enabled = decode_set_reveal_all_request(bytes)?;
+            {
+                let mut guard = ctx_reveal.lock().unwrap_or_else(|e| e.into_inner());
+                guard.reveal_all = enabled;
             }
-        }
-        req.ok = pts.len() >= 2;
-        req.points = pts;
-        if let Ok(encoded) = serde_json::to_value(&req) {
-            *val = encoded;
-        }
-        HookFlow::Continue
-    });
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: encode_set_reveal_all_response(true),
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 
-    // 2. Full world snapshot query: "mod:automap.query_world"
+    // 2. Collision-grid A* pathfinding: "mod:automap.find_path"
+    //    Req:  [abi_ver=1][from_x: f32 LE][from_y: f32 LE][to_x: f32 LE][to_y: f32 LE][max_points: u16 LE]
+    //    Resp: [abi_ver=1][found: u8 (0|1)][point_count: u16 LE] × [x: f32 LE][y: f32 LE]
+    let ctx_path = Arc::clone(&context);
+    hooks.register_serialized(
+        SERVICE_FIND_PATH,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            let req = decode_find_path_request(bytes)?;
+            let guard = ctx_path.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pts = if let Some(grid) = guard.collision.as_deref() {
+                find_path_on_grid(grid, [req.from_x, req.from_y], [req.to_x, req.to_y], 16_384)
+            } else {
+                Vec::new()
+            };
+            if pts.is_empty() {
+                if let Some(map) = guard.rooms_fallback.as_deref() {
+                    pts = find_path_on_rooms(
+                        map,
+                        guard.snapshot.level_id as i32,
+                        [req.from_x, req.from_y],
+                        [req.to_x, req.to_y],
+                    );
+                }
+            }
+            drop(guard);
+            if req.max_points >= 2 && pts.len() > usize::from(req.max_points) {
+                pts = downsample_path_points(pts, usize::from(req.max_points));
+            }
+            let found = pts.len() >= 2;
+            let resp = if found {
+                encode_find_path_response(true, &pts)?
+            } else {
+                encode_find_path_response(false, &[])?
+            };
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: resp,
+                flow: HookFlow::Continue,
+            })
+        },
+    );
+
+    // 3. Full binary world snapshot query: "mod:automap.query_world"
     let ctx_world = Arc::clone(&context);
-    hooks.register_json(SERVICE_QUERY_WORLD, HOST_SERVICE_PLUGIN_ID, Phase::Replace, 0, move |val| {
-        let guard = ctx_world.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(encoded) = serde_json::to_value(&guard.snapshot) {
-            *val = encoded;
-        }
-        HookFlow::Continue
-    });
+    hooks.register_serialized(
+        SERVICE_QUERY_WORLD,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            decode_empty_query_request(bytes)?;
+            let guard = ctx_world.lock().unwrap_or_else(|e| e.into_inner());
+            let resp = encode_overlay_request(&guard.snapshot)?;
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: resp,
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 
-    // 3. Monster & rarity query: "mod:automap.query_monsters"
+    // 4. Live monster list query: "mod:automap.query_monsters"
     let ctx_mon = Arc::clone(&context);
-    hooks.register_json(SERVICE_QUERY_MONSTERS, HOST_SERVICE_PLUGIN_ID, Phase::Replace, 0, move |val| {
-        let guard = ctx_mon.lock().unwrap_or_else(|e| e.into_inner());
-        *val = serde_json::json!({
-            "level_id": guard.snapshot.level_id,
-            "monsters": guard.snapshot.monsters,
-        });
-        HookFlow::Continue
-    });
+    hooks.register_serialized(
+        SERVICE_QUERY_MONSTERS,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            decode_empty_query_request(bytes)?;
+            let guard = ctx_mon.lock().unwrap_or_else(|e| e.into_inner());
+            let resp =
+                encode_query_monsters_response(guard.snapshot.level_id, &guard.snapshot.monsters)?;
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: resp,
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 
-    // 4. Exits, waypoints & quest goals query: "mod:automap.query_objectives"
+    // 5. Exits, waypoints & quest goals query: "mod:automap.query_objectives"
     let ctx_obj = Arc::clone(&context);
-    hooks.register_json(SERVICE_QUERY_OBJECTIVES, HOST_SERVICE_PLUGIN_ID, Phase::Replace, 0, move |val| {
-        let guard = ctx_obj.lock().unwrap_or_else(|e| e.into_inner());
-        *val = serde_json::json!({
-            "level_id": guard.snapshot.level_id,
-            "level_name": guard.snapshot.level_name,
-            "act": guard.snapshot.act,
-            "hero_x": guard.snapshot.hero_x,
-            "hero_y": guard.snapshot.hero_y,
-            "exits": guard.snapshot.exits,
-            "waypoints": guard.snapshot.waypoints,
-            "quest_goals": guard.snapshot.quest_goals,
-        });
-        HookFlow::Continue
-    });
+    hooks.register_serialized(
+        SERVICE_QUERY_OBJECTIVES,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            decode_empty_query_request(bytes)?;
+            let guard = ctx_obj.lock().unwrap_or_else(|e| e.into_inner());
+            let resp = encode_query_objectives_response(&guard.snapshot)?;
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: resp,
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 }
 
-/// Dispatches `"automap.overlay"` once against an explicit `HookRegistry` and `AutomapHostContext`.
-pub fn dispatch_overlay_with(
+/// Dispatches `"automap.overlay"` once over the mandatory LE binary ABI against an explicit
+/// `HookRegistry` and `AutomapHostContext`, returning both the decoded overlay commands and the
+/// full [`DispatchReport`] (including any binary ABI/version errors).
+pub fn dispatch_overlay_report_with(
     hooks: &HookRegistry,
     context: Arc<Mutex<AutomapHostContext>>,
-    mut payload: AutomapOverlayPayload,
-) -> AutomapOverlayCommands {
-    if !hooks.has_hooks(AutomapOverlayHook::ID) {
-        return AutomapOverlayCommands::default();
+    payload: &AutomapOverlayPayload,
+) -> (AutomapOverlayCommands, DispatchReport) {
+    if !hooks.has_hooks(HOOK_AUTOMAP_OVERLAY) {
+        if let Ok(mut guard) = context.lock() {
+            guard.reveal_all = false;
+        }
+        return (AutomapOverlayCommands::default(), DispatchReport::unchanged());
     }
     register_host_services(hooks, Arc::clone(&context));
     {
         let mut guard = context.lock().unwrap_or_else(|e| e.into_inner());
         guard.snapshot = payload.clone();
     }
-    let report = hooks.dispatch::<AutomapOverlayHook>(&mut payload);
+    let request_bytes = match encode_overlay_request(payload) {
+        Ok(b) => b,
+        Err(err) => {
+            let mut report = DispatchReport::default();
+            report.errors.push(HookDispatchError {
+                hook_id: HOOK_AUTOMAP_OVERLAY.to_owned(),
+                plugin_id: PluginId::from(HOST_SERVICE_PLUGIN_ID),
+                handle: HookHandle::from_raw(1).unwrap(),
+                message: err,
+            });
+            return (AutomapOverlayCommands::default(), report);
+        }
+    };
+    let mut wire_bytes = request_bytes.clone();
+    let mut report = hooks.dispatch_serialized(HOOK_AUTOMAP_OVERLAY, &mut wire_bytes);
+    let reveal_override = context
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reveal_all;
+
+    if wire_bytes == request_bytes {
+        return (
+            AutomapOverlayCommands {
+                reveal_map: reveal_override,
+                ..AutomapOverlayCommands::default()
+            },
+            report,
+        );
+    }
+
+    match decode_overlay_response(&wire_bytes, [payload.hero_x, payload.hero_y]) {
+        Ok(mut cmds) => {
+            cmds.reveal_map |= reveal_override;
+            (cmds, report)
+        }
+        Err(err) => {
+            report.errors.push(HookDispatchError {
+                hook_id: HOOK_AUTOMAP_OVERLAY.to_owned(),
+                plugin_id: PluginId::from(HOST_SERVICE_PLUGIN_ID),
+                handle: HookHandle::from_raw(1).unwrap(),
+                message: format!("invalid automap.overlay binary response: {err}"),
+            });
+            (
+                AutomapOverlayCommands {
+                    reveal_map: reveal_override,
+                    ..AutomapOverlayCommands::default()
+                },
+                report,
+            )
+        }
+    }
+}
+
+/// Dispatches `"automap.overlay"` once against an explicit `HookRegistry` and `AutomapHostContext`.
+pub fn dispatch_overlay_with(
+    hooks: &HookRegistry,
+    context: Arc<Mutex<AutomapHostContext>>,
+    payload: AutomapOverlayPayload,
+) -> AutomapOverlayCommands {
+    let (cmds, report) = dispatch_overlay_report_with(hooks, context, &payload);
     if !report.errors.is_empty() {
         crate::mods::record_dispatch_errors(&report);
     }
-    payload.into_commands()
+    cmds
 }
 
 /// Per-automap-session bridge caching the latest Wasm overlay output and re-dispatching only when
@@ -1288,7 +2254,10 @@ impl AutomapWasmBridge {
             return &self.cached_commands;
         }
         let hooks = d2_mod::global_hooks();
-        if !hooks.has_hooks(AutomapOverlayHook::ID) {
+        if !hooks.has_hooks(HOOK_AUTOMAP_OVERLAY) {
+            if let Ok(mut guard) = self.context.lock() {
+                guard.reveal_all = false;
+            }
             if self.cached_commands.reveal_map || !self.cached_commands.is_empty() {
                 self.cached_commands = AutomapOverlayCommands::default();
             }
@@ -1455,7 +2424,7 @@ mod tests {
     }
 
     #[test]
-    fn host_services_answer_path_and_world_queries_over_hook_registry() {
+    fn host_services_answer_binary_queries_and_reject_json_or_malformed_payloads() {
         let hooks = HookRegistry::new();
         let ctx = Arc::new(Mutex::new(AutomapHostContext {
             snapshot: AutomapOverlayPayload {
@@ -1490,31 +2459,196 @@ mod tests {
             },
             collision: Some(Arc::new(synthetic_collision_with_wall())),
             rooms_fallback: None,
+            reveal_all: false,
         }));
-        register_host_services(&hooks, ctx);
+        register_host_services(&hooks, Arc::clone(&ctx));
 
-        // 1. Pathfinding query through serialized hook dispatch (exact Wasm `dispatch_hook` path).
-        let mut req_bytes = br#"{"from_x":10.0,"from_y":10.0,"to_x":60.0,"to_y":10.0}"#.to_vec();
+        // 1. Binary set_reveal_all toggle ON and OFF.
+        let mut rev_on = encode_set_reveal_all_request(true);
+        let rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut rev_on);
+        assert!(rep.errors.is_empty() && rep.invoked == 1);
+        assert_eq!(decode_set_reveal_all_response(&rev_on).unwrap(), true);
+        assert!(ctx.lock().unwrap().reveal_all);
+
+        let mut rev_off = encode_set_reveal_all_request(false);
+        let rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut rev_off);
+        assert!(rep.errors.is_empty() && rep.invoked == 1);
+        assert_eq!(decode_set_reveal_all_response(&rev_off).unwrap(), true);
+        assert!(!ctx.lock().unwrap().reveal_all);
+
+        // 2. Binary A* pathfinding query with max_points cap.
+        let mut req_bytes = encode_find_path_request(10.0, 10.0, 60.0, 10.0, 40);
+        assert_eq!(req_bytes.len(), 19);
         let rep = hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut req_bytes);
         assert!(rep.errors.is_empty() && rep.invoked == 1);
-        let resp: FindPathPayload = serde_json::from_slice(&req_bytes).unwrap();
-        assert!(resp.ok && resp.points.len() >= 3);
+        let (found, pts) = decode_find_path_response(&req_bytes).unwrap();
+        assert!(found && pts.len() >= 3 && pts.len() <= 40);
 
-        // 2. Monster query.
-        let mut mon_bytes = b"{}".to_vec();
+        // 3. Binary monster query.
+        let mut mon_bytes = vec![AUTOMAP_BIN_ABI_VERSION];
         let rep = hooks.dispatch_serialized(SERVICE_QUERY_MONSTERS, &mut mon_bytes);
         assert!(rep.errors.is_empty() && rep.invoked == 1);
-        let mon_json: serde_json::Value = serde_json::from_slice(&mon_bytes).unwrap();
-        assert_eq!(mon_json["monsters"][0]["rarity"], "unique");
-        assert_eq!(mon_json["monsters"][0]["name"], "Corpsefire");
+        let (lvl_id, monsters) = decode_query_monsters_response(&mon_bytes).unwrap();
+        assert_eq!(lvl_id, 2);
+        assert_eq!(monsters.len(), 1);
+        assert_eq!(monsters[0].rarity, MonsterRarity::Unique);
+        assert_eq!(monsters[0].name, "Corpsefire");
 
-        // 3. Objectives query.
-        let mut obj_bytes = b"{}".to_vec();
+        // 4. Binary objectives query.
+        let mut obj_bytes = vec![AUTOMAP_BIN_ABI_VERSION];
         let rep = hooks.dispatch_serialized(SERVICE_QUERY_OBJECTIVES, &mut obj_bytes);
         assert!(rep.errors.is_empty() && rep.invoked == 1);
-        let obj_json: serde_json::Value = serde_json::from_slice(&obj_bytes).unwrap();
-        assert_eq!(obj_json["quest_goals"][0]["name"], "Den of Evil Entrance");
-        assert_eq!(obj_json["exits"][0]["target_level_id"], 8);
+        let objs = decode_query_objectives_response(&obj_bytes).unwrap();
+        assert_eq!(objs.quest_goals[0].name, "Den of Evil Entrance");
+        assert_eq!(objs.exits[0].target_level_id, 8);
+
+        // 5. Mandatory binary rule: JSON payloads and wrong ABI versions are strictly rejected.
+        let mut json_path = br#"{"from_x":10.0,"from_y":10.0,"to_x":60.0,"to_y":10.0}"#.to_vec();
+        let rep = hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut json_path);
+        assert_eq!(rep.errors.len(), 1, "JSON find_path must be rejected");
+        assert!(
+            rep.errors[0].message.contains("JSON") || rep.errors[0].message.contains("ABI"),
+            "unexpected error: {}",
+            rep.errors[0].message
+        );
+
+        let mut json_reveal = br#"{"enabled":true}"#.to_vec();
+        let rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut json_reveal);
+        assert_eq!(rep.errors.len(), 1, "JSON set_reveal_all must be rejected");
+
+        let mut bad_ver = vec![2u8, 1u8];
+        let rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut bad_ver);
+        assert_eq!(rep.errors.len(), 1, "unsupported ABI version must be rejected");
+
+        let mut bad_bool = vec![AUTOMAP_BIN_ABI_VERSION, 9u8];
+        let rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut bad_bool);
+        assert_eq!(rep.errors.len(), 1, "invalid bool byte must be rejected");
+
+        let mut truncated_path = vec![AUTOMAP_BIN_ABI_VERSION, 0, 0, 0];
+        let rep = hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut truncated_path);
+        assert_eq!(rep.errors.len(), 1, "truncated find_path must be rejected");
+
+        // 6. Overlay binary response decoder rejects JSON, bad version, bad shape, and trailing bytes.
+        assert!(decode_overlay_response(br#"{"reveal_map":true}"#, [0.0, 0.0]).is_err());
+        assert!(decode_overlay_response(&[99, 1, 0, 0, 0, 0, 0, 0], [0.0, 0.0]).is_err());
+        assert!(decode_overlay_response(&[1, 1, 0, 0, 0, 0, 0, 0, 0xFF], [0.0, 0.0]).is_err());
+
+        // 7. A broken callback returning JSON from automap.overlay surfaces a dispatch error.
+        let bad_hooks = HookRegistry::new();
+        bad_hooks.register_serialized(HOOK_AUTOMAP_OVERLAY, "broken-json-mod", Phase::After, 0, |_| {
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: br#"{"reveal_map":true}"#.to_vec(),
+                flow: HookFlow::Continue,
+            })
+        });
+        let (cmds, rep) = dispatch_overlay_report_with(&bad_hooks, ctx, &AutomapOverlayPayload::default());
+        assert!(!cmds.reveal_map && cmds.is_empty());
+        assert_eq!(rep.errors.len(), 1);
+        assert!(rep.errors[0].message.contains("JSON"));
+    }
+
+    #[test]
+    fn binary_overlay_request_and_response_round_trip() {
+        let req = AutomapOverlayPayload {
+            level_id: 4,
+            level_name: "Stony Field".into(),
+            act: 0,
+            hero_x: 123.5,
+            hero_y: 456.25,
+            monsters: vec![
+                AutomapMonster {
+                    id: 42,
+                    class_id: 19,
+                    world_x: 10.5,
+                    world_y: 20.25,
+                    rarity: MonsterRarity::SuperUnique,
+                    alive: true,
+                    name: "Rakanishu".into(),
+                },
+                AutomapMonster {
+                    id: 43,
+                    class_id: 19,
+                    world_x: 11.0,
+                    world_y: 21.0,
+                    rarity: MonsterRarity::Minion,
+                    alive: false,
+                    name: "Carver".into(),
+                },
+            ],
+            exits: vec![AutomapExit {
+                target_level_id: 10,
+                name: "Underground Passage Level 1".into(),
+                world_x: 800.0,
+                world_y: 600.0,
+            }],
+            waypoints: vec![AutomapWaypoint {
+                name: "Stony Field Waypoint".into(),
+                world_x: 300.0,
+                world_y: 250.0,
+            }],
+            quest_goals: vec![AutomapQuestGoal {
+                quest: "search_for_cain".into(),
+                name: "Cairn Stones".into(),
+                world_x: 410.0,
+                world_y: 420.0,
+            }],
+            ..Default::default()
+        };
+        let encoded_req = encode_overlay_request(&req).unwrap();
+        assert_eq!(encoded_req[0], AUTOMAP_BIN_ABI_VERSION);
+        let decoded_req = decode_overlay_request(&encoded_req).unwrap();
+        assert_eq!(decoded_req.level_id, 4);
+        assert_eq!(decoded_req.act, 0);
+        assert_eq!(decoded_req.hero_x, 123.5);
+        assert_eq!(decoded_req.hero_y, 456.25);
+        assert_eq!(decoded_req.monsters, req.monsters);
+        assert_eq!(decoded_req.exits, req.exits);
+        assert_eq!(decoded_req.waypoints, req.waypoints);
+        assert_eq!(decoded_req.quest_goals.len(), 1);
+        assert_eq!(decoded_req.quest_goals[0].name, "Cairn Stones");
+
+        let resp_in = AutomapOverlayCommands {
+            reveal_map: true,
+            crosses: vec![OverlayCross {
+                world_x: 10.5,
+                world_y: 20.25,
+                size_px: 12.5,
+                rgba: [235, 85, 255, 255],
+            }],
+            arrows: vec![OverlayArrow {
+                from_x: 123.5,
+                from_y: 456.25,
+                to_x: 410.0,
+                to_y: 420.0,
+                rgba: [255, 210, 35, 250],
+                label: Some("Cairn Stones".into()),
+            }],
+            polylines: vec![OverlayPolyline {
+                points: vec![[123.5, 456.25], [250.0, 440.0], [410.0, 420.0]],
+                rgba: [255, 210, 35, 220],
+                width_px: 3.2,
+            }],
+            markers: vec![
+                OverlayMarker {
+                    world_x: 410.0,
+                    world_y: 420.0,
+                    shape: MarkerShape::Diamond,
+                    rgba: [255, 210, 35, 250],
+                    label: Some("Cairn Stones".into()),
+                },
+                OverlayMarker {
+                    world_x: 300.0,
+                    world_y: 250.0,
+                    shape: MarkerShape::Ring,
+                    rgba: [70, 240, 120, 235],
+                    label: Some("Stony Field Waypoint".into()),
+                },
+            ],
+        };
+        let encoded_resp = encode_overlay_response(&resp_in).unwrap();
+        assert_eq!(encoded_resp[0], AUTOMAP_BIN_ABI_VERSION);
+        let decoded_resp = decode_overlay_response(&encoded_resp, [123.5, 456.25]).unwrap();
+        assert_eq!(decoded_resp, resp_in);
     }
 
     #[test]
@@ -1557,12 +2691,13 @@ mod tests {
         assert!(!mgr.is_enabled("maphack"));
         mgr.enable_mod("maphack").expect("enable compiled maphack.wasm");
         assert!(mgr.is_enabled("maphack"));
-        assert!(hooks.has_hooks(AutomapOverlayHook::ID));
+        assert!(hooks.has_hooks(HOOK_AUTOMAP_OVERLAY));
 
         let ctx = Arc::new(Mutex::new(AutomapHostContext {
             snapshot: AutomapOverlayPayload::default(),
             collision: Some(Arc::new(synthetic_collision_with_wall())),
             rooms_fallback: None,
+            reveal_all: false,
         }));
 
         let payload = AutomapOverlayPayload {
@@ -1600,7 +2735,8 @@ mod tests {
             ..Default::default()
         };
 
-        let cmds = dispatch_overlay_with(&hooks, Arc::clone(&ctx), payload.clone());
+        let (cmds, report) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &payload);
+        assert!(report.errors.is_empty(), "expected 0 dispatch errors, got {:?}", report.errors);
 
         // Full map reveal active while enabled.
         assert!(cmds.reveal_map, "maphack.wasm must request full map reveal");
@@ -1632,7 +2768,7 @@ mod tests {
 
         // 3. Disabling maphack in Mods panel immediately stops reveal and clears custom overlays.
         mgr.disable_mod("maphack").expect("disable maphack");
-        assert!(!hooks.has_hooks(AutomapOverlayHook::ID));
+        assert!(!hooks.has_hooks(HOOK_AUTOMAP_OVERLAY));
         let after_disable = dispatch_overlay_with(&hooks, ctx, payload);
         assert!(!after_disable.reveal_map);
         assert!(after_disable.is_empty());

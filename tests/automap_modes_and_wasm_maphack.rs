@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use d2_mod::{HookFlow, HookPoint, HookRegistry, ModManager, ModManifest, Phase};
+use d2_mod::{
+    HookFlow, HookRegistry, ModManager, ModManifest, Phase, PluginMetadata, SerializedHookOutcome,
+    WasmLimits, WasmPlugin,
+};
 use d2r_client_core::monsters::MonsterRank;
 use d2r_client_core::ui::automap::{map_key, next_size, Automap, MapKey, Rows};
 use d2r_client_core::ui::automap_overlay_draw::{
@@ -15,10 +18,14 @@ use d2r_client_core::ui::automap_overlay_draw::{
     OverlayCross, OverlayMarker, OverlayPolyline,
 };
 use d2r_client_core::ui::automap_wasm_bridge::{
-    classify_monster_rarity, dispatch_overlay_with, extract_objectives, find_path_on_grid,
-    register_host_services, AutomapExit, AutomapHostContext, AutomapMonster, AutomapOverlayHook,
-    AutomapOverlayPayload, AutomapQuestGoal, AutomapWaypoint, FindPathPayload, MonsterRarity,
-    SERVICE_FIND_PATH, SERVICE_QUERY_MONSTERS, SERVICE_QUERY_OBJECTIVES,
+    classify_monster_rarity, decode_find_path_request, decode_find_path_response,
+    decode_overlay_response, decode_query_monsters_response, decode_query_objectives_response,
+    decode_set_reveal_all_response, dispatch_overlay_report_with, dispatch_overlay_with,
+    encode_find_path_request, encode_find_path_response, encode_set_reveal_all_request,
+    extract_objectives, find_path_on_grid, register_host_services, AutomapExit, AutomapHostContext,
+    AutomapMonster, AutomapOverlayPayload, AutomapQuestGoal, AutomapWaypoint, MonsterRarity,
+    AUTOMAP_BIN_ABI_VERSION, HOOK_AUTOMAP_OVERLAY, SERVICE_FIND_PATH, SERVICE_QUERY_MONSTERS,
+    SERVICE_QUERY_OBJECTIVES, SERVICE_SET_REVEAL_ALL,
 };
 use d2r_client_core::ui::support;
 use d2r_game::walkability::CollisionGrid;
@@ -269,12 +276,13 @@ fn real_compiled_maphack_wasm_full_end_to_end_verification() {
     assert!(!mgr.is_enabled("maphack"));
 
     mgr.enable_mod("maphack").expect("enable compiled client.wasm");
-    assert!(hooks.has_hooks(AutomapOverlayHook::ID));
+    assert!(hooks.has_hooks(HOOK_AUTOMAP_OVERLAY));
 
     let ctx = Arc::new(Mutex::new(AutomapHostContext {
         snapshot: AutomapOverlayPayload::default(),
         collision: Some(Arc::new(synthetic_collision_with_wall())),
         rooms_fallback: None,
+        reveal_all: false,
     }));
 
     let payload = AutomapOverlayPayload {
@@ -298,10 +306,11 @@ fn real_compiled_maphack_wasm_full_end_to_end_verification() {
         ..Default::default()
     };
 
-    let cmds = dispatch_overlay_with(&hooks, Arc::clone(&ctx), payload.clone());
+    let (cmds, rep) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &payload);
+    assert!(rep.errors.is_empty(), "expected 0 dispatch errors, got {:?}", rep.errors);
 
     // Prove real Wasm binary requested full map reveal, 6 distinct monster rarity crosses,
-    // directional arrows, and real A* detoured polylines via `d2r_host::dispatch_hook("mod:automap.find_path", ...)`.
+    // directional arrows, and real A* detoured polylines via binary `mod:automap.find_path`.
     assert!(cmds.reveal_map);
     assert_eq!(cmds.crosses.len(), 6);
     let colors: HashSet<[u8; 4]> = cmds.crosses.iter().map(|c| c.rgba).collect();
@@ -312,25 +321,90 @@ fn real_compiled_maphack_wasm_full_end_to_end_verification() {
     assert!(cmds.polylines[0].points.iter().map(|p| p[1]).fold(0.0f32, f32::max) >= 58.0);
     assert!(cmds.markers.iter().any(|m| m.shape == MarkerShape::Star && m.label.as_deref() == Some("Andariel")));
 
-    // Verify synchronous host service hooks respond cleanly too.
+    // Verify synchronous binary host service hooks respond cleanly and reject JSON.
     register_host_services(&hooks, Arc::clone(&ctx));
-    let mut path_req = br#"{"from_x":10.0,"from_y":10.0,"to_x":60.0,"to_y":10.0}"#.to_vec();
-    hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut path_req);
-    let path_resp: FindPathPayload = serde_json::from_slice(&path_req).unwrap();
-    assert!(path_resp.ok && path_resp.points.len() >= 3);
-    let mut mon_req = b"{}".to_vec();
-    hooks.dispatch_serialized(SERVICE_QUERY_MONSTERS, &mut mon_req);
-    assert!(String::from_utf8_lossy(&mon_req).contains("Corpsefire"));
-    let mut obj_req = b"{}".to_vec();
-    hooks.dispatch_serialized(SERVICE_QUERY_OBJECTIVES, &mut obj_req);
-    assert!(String::from_utf8_lossy(&obj_req).contains("Den of Evil Entrance"));
+    let mut reveal_req = encode_set_reveal_all_request(true);
+    let rev_rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut reveal_req);
+    assert!(rev_rep.errors.is_empty() && decode_set_reveal_all_response(&reveal_req).unwrap());
+    assert!(ctx.lock().unwrap().reveal_all);
+    let mut reveal_off = encode_set_reveal_all_request(false);
+    let rev_off_rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut reveal_off);
+    assert!(rev_off_rep.errors.is_empty() && decode_set_reveal_all_response(&reveal_off).unwrap());
+    assert!(!ctx.lock().unwrap().reveal_all);
+
+    let mut path_req = encode_find_path_request(10.0, 10.0, 60.0, 10.0, 40);
+    let path_rep = hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut path_req);
+    assert!(path_rep.errors.is_empty());
+    let (found, pts) = decode_find_path_response(&path_req).unwrap();
+    assert!(found && pts.len() >= 3 && pts.len() <= 40);
+
+    let mut mon_req = vec![AUTOMAP_BIN_ABI_VERSION];
+    let mon_rep = hooks.dispatch_serialized(SERVICE_QUERY_MONSTERS, &mut mon_req);
+    assert!(mon_rep.errors.is_empty());
+    let (lvl_id, mons) = decode_query_monsters_response(&mon_req).unwrap();
+    assert_eq!(lvl_id, 2);
+    assert!(mons.iter().any(|m| m.name == "Corpsefire"));
+
+    let mut obj_req = vec![AUTOMAP_BIN_ABI_VERSION];
+    let obj_rep = hooks.dispatch_serialized(SERVICE_QUERY_OBJECTIVES, &mut obj_req);
+    assert!(obj_rep.errors.is_empty());
+    let objs = decode_query_objectives_response(&obj_req).unwrap();
+    assert!(objs.quest_goals.iter().any(|q| q.name == "Den of Evil Entrance"));
+
+    // Mandatory binary rejection: feeding JSON directly into maphack Wasm or host services fails cleanly.
+    let mut json_overlay = br#"{"level_id":2,"act":0,"hero_x":10.0,"hero_y":10.0}"#.to_vec();
+    let bad_wasm_rep = hooks.dispatch_serialized(HOOK_AUTOMAP_OVERLAY, &mut json_overlay);
+    assert_eq!(bad_wasm_rep.errors.len(), 1, "maphack Wasm must reject JSON overlay input");
+
+    let mut json_path = br#"{"from_x":10.0,"from_y":10.0,"to_x":60.0,"to_y":10.0}"#.to_vec();
+    let bad_path_rep = hooks.dispatch_serialized(SERVICE_FIND_PATH, &mut json_path);
+    assert_eq!(bad_path_rep.errors.len(), 1, "find_path must reject JSON input");
+
+    let mut json_reveal = br#"{"enabled":true}"#.to_vec();
+    let bad_reveal_rep = hooks.dispatch_serialized(SERVICE_SET_REVEAL_ALL, &mut json_reveal);
+    assert_eq!(bad_reveal_rep.errors.len(), 1, "set_reveal_all must reject JSON input");
+
+    assert!(decode_overlay_response(br#"{"reveal_map":true}"#, [10.0, 10.0]).is_err());
 
     // 4. Toggling maphack OFF immediately stops reveal and clears custom overlays.
     mgr.disable_mod("maphack").expect("disable maphack");
-    assert!(!hooks.has_hooks(AutomapOverlayHook::ID));
+    assert!(!hooks.has_hooks(HOOK_AUTOMAP_OVERLAY));
     let cleared = dispatch_overlay_with(&hooks, ctx, payload);
     assert!(!cleared.reveal_map && cleared.is_empty());
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+fn register_stress_binary_path_responder(hooks: &HookRegistry, path_calls: Arc<AtomicUsize>) {
+    hooks.register_serialized(
+        SERVICE_FIND_PATH,
+        "test-stress-path",
+        Phase::Replace,
+        0,
+        move |bytes| {
+            let req = decode_find_path_request(bytes)?;
+            path_calls.fetch_add(1, Ordering::Relaxed);
+            // Intentionally emit 200 raw vertices to stress the Wasm guest's binary parser
+            // and <= 40 vertex downsampler.
+            let mut pts = Vec::with_capacity(200);
+            for i in 0..200 {
+                let t = i as f32 / 199.0;
+                let wobble = if i > 0 && i < 199 {
+                    ((i % 7) as f32 - 3.0) * 4.5
+                } else {
+                    0.0
+                };
+                pts.push([
+                    req.from_x + (req.to_x - req.from_x) * t + wobble,
+                    req.from_y + (req.to_y - req.from_y) * t - wobble * 0.5,
+                ]);
+            }
+            let resp = encode_find_path_response(true, &pts)?;
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: resp,
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 }
 
 #[test]
@@ -351,38 +425,11 @@ fn maphack_wasm_dense_stress_stays_within_fuel_budget_and_deduplicates_quest_clu
     mgr.discover_dir(&temp_root).expect("discover mods/maphack");
     mgr.enable_mod("maphack").expect("enable compiled client.wasm");
 
-    // Register a stress `mod:automap.find_path` responder returning 200-point polylines.
+    // Register a binary stress `mod:automap.find_path` responder returning 200-point polylines.
     let path_calls = Arc::new(AtomicUsize::new(0));
-    let path_calls_cb = Arc::clone(&path_calls);
-    hooks.register_json(SERVICE_FIND_PATH, "test-stress-path", Phase::Replace, 0, move |val| {
-        path_calls_cb.fetch_add(1, Ordering::Relaxed);
-        let from_x = val.get("from_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let from_y = val.get("from_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let to_x = val.get("to_x").and_then(|v| v.as_f64()).unwrap_or(100.0);
-        let to_y = val.get("to_y").and_then(|v| v.as_f64()).unwrap_or(100.0);
-        let mut pts = Vec::with_capacity(200);
-        for i in 0..200 {
-            let t = i as f64 / 199.0;
-            let wobble = if i > 0 && i < 199 {
-                ((i % 7) as f64 - 3.0) * 4.5
-            } else {
-                0.0
-            };
-            pts.push([
-                from_x + (to_x - from_x) * t + wobble,
-                from_y + (to_y - from_y) * t - wobble * 0.5,
-            ]);
-        }
-        *val = serde_json::json!({
-            "from_x": from_x,
-            "from_y": from_y,
-            "to_x": to_x,
-            "to_y": to_y,
-            "ok": true,
-            "points": pts,
-        });
-        HookFlow::Continue
-    });
+    register_stress_binary_path_responder(&hooks, Arc::clone(&path_calls));
+
+    let ctx = Arc::new(Mutex::new(AutomapHostContext::default()));
 
     let rarities = [
         MonsterRarity::Normal,
@@ -453,14 +500,13 @@ fn maphack_wasm_dense_stress_stays_within_fuel_budget_and_deduplicates_quest_clu
 
     // Ticks 1..3: warm up all 12 cached paths under the default 5,000,000 Wasm fuel budget.
     for tick in 0..3 {
-        let mut payload = make_payload(4, 200.0, 200.0, tick as f32 * 0.5);
-        let report = hooks.dispatch::<AutomapOverlayHook>(&mut payload);
+        let payload = make_payload(4, 200.0, 200.0, tick as f32 * 0.5);
+        let (cmds, report) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &payload);
         assert!(
             report.errors.is_empty(),
             "tick {tick}: expected 0 Wasm fuel errors, got {:?}",
             report.errors
         );
-        let cmds = payload.into_commands();
         assert!(cmds.reveal_map);
         assert_eq!(cmds.crosses.len(), 64);
         assert_eq!(cmds.arrows.len(), 12, "4 deduplicated quests + 6 exits + 2 waypoints");
@@ -488,20 +534,20 @@ fn maphack_wasm_dense_stress_stays_within_fuel_budget_and_deduplicates_quest_clu
 
     // Tick 4: steady-state (hero moved < 4 tiles, all 64 monsters shifted) -> 0 host path queries!
     let calls_before_steady = path_calls.load(Ordering::Relaxed);
-    let mut steady = make_payload(4, 210.0, 205.0, 3.0);
-    let steady_rep = hooks.dispatch::<AutomapOverlayHook>(&mut steady);
+    let steady = make_payload(4, 210.0, 205.0, 3.0);
+    let (steady_cmds, steady_rep) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &steady);
     assert!(steady_rep.errors.is_empty(), "steady-state tick errored: {:?}", steady_rep.errors);
     assert_eq!(
         path_calls.load(Ordering::Relaxed),
         calls_before_steady,
         "steady-state tick should hit cached paths with 0 find_path host calls"
     );
-    assert_eq!(steady.polylines.len(), 12);
+    assert_eq!(steady_cmds.polylines.len(), 12);
 
     // Tick 5: hero teleports 8 tiles (80 HD >= 40 HD) -> incremental refresh capped at <= 2 queries.
     let calls_before_move = path_calls.load(Ordering::Relaxed);
-    let mut moved = make_payload(4, 280.0, 260.0, 4.0);
-    let moved_rep = hooks.dispatch::<AutomapOverlayHook>(&mut moved);
+    let moved = make_payload(4, 280.0, 260.0, 4.0);
+    let (_moved_cmds, moved_rep) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &moved);
     assert!(moved_rep.errors.is_empty(), "post-move tick errored: {:?}", moved_rep.errors);
     let move_delta = path_calls.load(Ordering::Relaxed) - calls_before_move;
     assert!(
@@ -511,11 +557,123 @@ fn maphack_wasm_dense_stress_stays_within_fuel_budget_and_deduplicates_quest_clu
 
     // Tick 6: level transition resets cache cleanly with 0 fuel errors.
     let calls_before_lvl = path_calls.load(Ordering::Relaxed);
-    let mut next_lvl = make_payload(2, 100.0, 100.0, 0.0);
-    let lvl_rep = hooks.dispatch::<AutomapOverlayHook>(&mut next_lvl);
+    let next_lvl = make_payload(2, 100.0, 100.0, 0.0);
+    let (_lvl_cmds, lvl_rep) = dispatch_overlay_report_with(&hooks, Arc::clone(&ctx), &next_lvl);
     assert!(lvl_rep.errors.is_empty(), "level-change tick errored: {:?}", lvl_rep.errors);
     assert!(path_calls.load(Ordering::Relaxed) > calls_before_lvl);
 
     mgr.disable_mod("maphack").expect("disable maphack");
     let _ = std::fs::remove_dir_all(&temp_root);
+
+    // Measure exact `wasmi` fuel on the 64-monster + 12-objective + 200-pt-path stress fixture
+    // via binary search over `WasmLimits::with_fuel_per_call`.
+    let cold_fuel = {
+        let mut lo = 1u64;
+        let mut hi = 1_000_000u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probe_hooks = Arc::new(HookRegistry::new());
+            let mut probe_mgr = ModManager::new(Arc::clone(&probe_hooks));
+            let plugin = WasmPlugin::from_bytes(
+                PluginMetadata::new("maphack", "Maphack", "0.1.0"),
+                MAPHACK_WASM.to_vec(),
+                WasmLimits { fuel_per_call: mid, ..WasmLimits::default() },
+            );
+            probe_mgr.register_plugin(Box::new(plugin)).unwrap();
+            probe_mgr.enable_mod("maphack").unwrap();
+            register_stress_binary_path_responder(&probe_hooks, Arc::new(AtomicUsize::new(0)));
+            let probe_ctx = Arc::new(Mutex::new(AutomapHostContext::default()));
+            let p = make_payload(4, 200.0, 200.0, 0.0);
+            if dispatch_overlay_report_with(&probe_hooks, probe_ctx, &p).1.errors.is_empty() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    // Measure exact steady-state fuel (64 living monsters + 8 dead + 12 objectives hitting 12 cached
+    // 40-point polylines with 0 host path queries): warm the 12 path cache entries on 0-monster ticks
+    // with 40-pt paths (well below steady-state monster+polyline cost), then run the full steady tick.
+    let steady_fuel = {
+        let mut lo = 1u64;
+        let mut hi = cold_fuel.max(1);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probe_hooks = Arc::new(HookRegistry::new());
+            let mut probe_mgr = ModManager::new(Arc::clone(&probe_hooks));
+            let plugin = WasmPlugin::from_bytes(
+                PluginMetadata::new("maphack", "Maphack", "0.1.0"),
+                MAPHACK_WASM.to_vec(),
+                WasmLimits { fuel_per_call: mid, ..WasmLimits::default() },
+            );
+            probe_mgr.register_plugin(Box::new(plugin)).unwrap();
+            probe_mgr.enable_mod("maphack").unwrap();
+            probe_hooks.register_serialized(
+                SERVICE_FIND_PATH,
+                "test-warm-40pt-path",
+                Phase::Replace,
+                0,
+                move |bytes| {
+                    let req = decode_find_path_request(bytes)?;
+                    let mut pts = Vec::with_capacity(40);
+                    for i in 0..40 {
+                        let t = i as f32 / 39.0;
+                        pts.push([
+                            req.from_x + (req.to_x - req.from_x) * t,
+                            req.from_y + (req.to_y - req.from_y) * t,
+                        ]);
+                    }
+                    Ok(SerializedHookOutcome::Mutated {
+                        payload_json: encode_find_path_response(true, &pts)?,
+                        flow: HookFlow::Continue,
+                    })
+                },
+            );
+            let probe_ctx = Arc::new(Mutex::new(AutomapHostContext::default()));
+            let mut warm = make_payload(4, 200.0, 200.0, 0.0);
+            warm.monsters.clear();
+            let mut ok = true;
+            for _ in 0..3 {
+                if !dispatch_overlay_report_with(&probe_hooks, Arc::clone(&probe_ctx), &warm)
+                    .1
+                    .errors
+                    .is_empty()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let p_steady = make_payload(4, 210.0, 205.0, 3.0);
+                let (cmds, rep) = dispatch_overlay_report_with(&probe_hooks, probe_ctx, &p_steady);
+                ok = rep.errors.is_empty()
+                    && cmds.crosses.len() == 64
+                    && cmds.polylines.len() == 12
+                    && cmds.polylines.iter().all(|pl| pl.points.len() == 40);
+            }
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    eprintln!(
+        "maphack binary ABI fuel (wasm={} bytes): cold_tick0={} fuel, steady_tick={} fuel (budget=5_000_000)",
+        MAPHACK_WASM.len(),
+        cold_fuel,
+        steady_fuel
+    );
+    assert!(
+        cold_fuel < 500_000,
+        "binary ABI cold tick fuel should stay well below 500k (was 2.59M with JSON), got {cold_fuel}"
+    );
+    assert!(
+        steady_fuel < 250_000,
+        "binary ABI steady-state fuel should stay well below 250k (was 864k with JSON), got {steady_fuel}"
+    );
 }

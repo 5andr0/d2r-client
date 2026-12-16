@@ -628,7 +628,7 @@ mod engine_bridge {
     }
 }
 
-/// Native Tier 3 `d2-mod` plugin for Clean-Room Ragdoll & World Physics.
+/// Native Tier 3 `d2-mod` plugin for Ragdoll & World Physics.
 pub struct RagdollPhysicsPlugin {
     intensity: f32,
 }
@@ -655,7 +655,7 @@ impl RagdollPhysicsPlugin {
 impl ModPlugin for RagdollPhysicsPlugin {
     fn metadata(&self) -> PluginMetadata {
         let mut meta = PluginMetadata::new(MOD_ID, "Ragdoll & World Physics", "0.1.0");
-        meta.description = "Clean-room articulated skeleton death ragdolls, directional hit-lean recoil, spell blast/vortex force fields, and reactive world scenery. Inspired by 4Spartah's original D2R Ragdoll Physics Mod (https://www.nexusmods.com/diablo2resurrected/mods/1402).".to_owned();
+        meta.description = "Articulated skeleton death ragdolls, directional hit-lean recoil, spell blast and vortex physics, and reactive world scenery. Inspired by 4Spartah's D2R Ragdoll Physics Mod (https://www.nexusmods.com/diablo2resurrected/mods/1402).".to_owned();
         meta.load_order = 50;
         meta
     }
@@ -757,6 +757,15 @@ mod tests {
         let manifest = bundled_manifest().expect("bundled mod.toml parses");
         assert_eq!(manifest.id, MOD_ID);
         assert_eq!(manifest.version, "0.1.0");
+        assert!(
+            !manifest.description.to_ascii_lowercase().contains("clean-room"),
+            "player-facing description must not contain clean-room jargon: {}",
+            manifest.description
+        );
+        assert!(manifest.description.contains("4Spartah"));
+        assert!(manifest.description.contains("https://www.nexusmods.com/diablo2resurrected/mods/1402"));
+        let plugin_meta = RagdollPhysicsPlugin::default().metadata();
+        assert_eq!(plugin_meta.description, manifest.description);
         assert!(!manifest.enabled, "showcase mod defaults to off for zero-overhead unmodded runs");
         assert!(
             manifest.builtin_plugin.is_none(),
