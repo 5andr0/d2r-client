@@ -72,7 +72,7 @@ READER = "casc-reader-rs"
 # or registry texts. When dependencies change, review each program's rows
 # against its lock and the combined licence blocks against their union.
 CLIENT_DEPENDENCIES = {
-    "crates/d2r-client.exe.txt": "95b5aa5ef6b7280678cd816f17a54312f08817547a71f17b12705da1463a4cf8",
+    "crates/d2r-client.exe.txt": "98cc268a5745fa6f3dd18c9f26636dfc5f4770c437ad08090416fbde1365ae87",
     "crates/d2r-realm.exe.txt": "fa918b2783e98feb2b1f5436ac58f79997a36fe6643cc1bc62bce3677c57746d",
     "crates/dxbc-shader-translator.exe.txt": "c5d3082bae467f22c9c74f70f5e9bd00545980a11c251c947f5711414541044e",
     "crate-licences.txt": "025d72322f9175cd611a7536c5e8259eda191a8511ab229f4c41ee7d6bb5bc64",

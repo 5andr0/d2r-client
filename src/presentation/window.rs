@@ -228,6 +228,7 @@ mod trace; // Redraw split for the present trace, measurement exit (timing only)
 pub(super) mod attached;
 #[cfg(feature = "world")]
 mod world_host;
+mod legacy;
 #[cfg(feature = "world")]
 use super::npc_body_frame as diag;
 #[cfg(feature = "world")]
@@ -1188,6 +1189,8 @@ struct UiState {
     globe_values_pinned: bool,
     /// `/fps` and `/framerate` top-left corner `FPS: <N>` / `Ping: <N>` overlay toggle.
     fps_overlay: bool,
+    /// Optional timestamped live `G` toggle schedule (`D2R_LEGACY_TOGGLE_AT`).
+    legacy_schedule: legacy::LegacyToggleSchedule,
     /// Edge-trigger guard so `wire.session_end` disconnect cleanup runs once per disconnect.
     disconnect_cleaned: bool,
     /// Records the `ground_down_edge` of a `Shift+LMB` Stand-Still press so releasing `Shift`
@@ -3605,6 +3608,7 @@ impl App {
             auto_gold_epoch: Instant::now(),
             globe_values_pinned: false,
             fps_overlay: false,
+            legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
             disconnect_cleaned: false,
             shift_stand_left_edge: None,
             last_over_panel: false,
@@ -3957,6 +3961,14 @@ impl App {
                 ui.snapshot.hero_level,
                 crate::server_caps::terror_game().as_deref(),
             );
+            if ui.legacy_schedule.poll(g.attached_world_ready(), Instant::now()) {
+                legacy::toggle_legacy_mode_live(&ui.overlay.options.store, true);
+            }
+            let legacy_opts = legacy::read_legacy_options(&ui.overlay.options.store);
+            let win_sz = g.window.inner_size();
+            let frame_cursor_px = (ui.cursor[0] >= 0.0 && ui.cursor[1] >= 0.0).then(|| {
+                super::world_view::frame_cursor(ui.cursor, [win_sz.width, win_sz.height], [w, h])
+            });
             let world = g.world_frame(
                 ui.snapshot.world_identity,
                 &ui.snapshot.object_input,
@@ -3979,6 +3991,9 @@ impl App {
                 terrorized,
                 #[cfg(windows)]
                 self.entry_timing.as_ref().is_some_and(|(_, timing)| timing.observing_world()),
+                &legacy_opts,
+                ui.snapshot.world_level,
+                frame_cursor_px,
             );
             if let Some(feed) = &self.config.world_casts {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
@@ -12043,6 +12058,27 @@ impl App {
                 }
                 // Unified layout-aware VK resolution (logical -> unmodified -> physical W3C code).
                 let Some(vk) = key_vk(&event) else { return };
+                // Classic `G` key instant 3D HD <-> Legacy 2D graphics toggle (guarded by focus/chat/modal checks).
+                if !event.repeat && !ui.shift && !ui.ctrl && !ui.alt && vk == u16::from(b'G') {
+                    let text_focused = (chat_key_repeat_on() && text_input_owns_keys(ui))
+                        || ui.chat_box.is_open()
+                        || ui.chat_window.wants_keys();
+                    let modal_open = ui.gold.is_open()
+                        || ui.trade.gold_open()
+                        || ui.assign_all.is_open()
+                        || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
+                        || ui.npc_menu.is_open();
+                    let allowed = crate::display::legacy_toggle_allowed(
+                        ui.overlay.screen != Screen::Closed,
+                        text_focused,
+                        ui.overlay.options.capturing(),
+                        modal_open,
+                    );
+                    if legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed).is_some() {
+                        self.redraw();
+                        return;
+                    }
+                }
                 #[cfg(all(windows, feature = "world"))]
                 if let Some(action) = loot_key {
                     if loot_ready && !_synthetic_key && !event.repeat
