@@ -135,14 +135,14 @@ fn single_file(file: &File) -> io::Result<()> {
 // Unix: an advisory exclusive lock on a lock file keyed by the same physical directory, held for the life of the
 // reservation (the kernel drops it with the process). The lock file stays; only its lock means "in use".
 #[cfg(unix)]
-fn lock_path(dir: &FileId, edition: u8, hardcore: bool) -> PathBuf {
+fn lock_path(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<PathBuf> {
     let key = u128::from_le_bytes(dir.index);
-    crate::unix_fs_compat::lock_dir().join(format!("D2R-OpenStash-{:016x}-{key:032x}-e{edition}-{hardcore}.lock", dir.volume))
+    Ok(crate::unix_fs_compat::lock_dir()?.join(format!("D2R-OpenStash-{:016x}-{key:032x}-e{edition}-{hardcore}.lock", dir.volume)))
 }
 
 #[cfg(unix)]
 fn reserve(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<Reservation> {
-    crate::unix_fs_compat::lock_file_exclusive(&lock_path(dir, edition, hardcore))?
+    crate::unix_fs_compat::lock_file_exclusive(&lock_path(dir, edition, hardcore)?)?
         .ok_or_else(|| invalid("This shared stash is already in use. Close the other game and retry."))
 }
 
@@ -310,7 +310,9 @@ mod tests {
             #[cfg(unix)]
             if let Some(id) = File::open(&self.0).ok().and_then(|dir| file_id(&dir).ok()) {
                 for (edition, hardcore) in (0..=4).flat_map(|edition| [(edition, false), (edition, true)]) {
-                    let _ = fs::remove_file(lock_path(&id, edition, hardcore));
+                    if let Ok(path) = lock_path(&id, edition, hardcore) {
+                        let _ = fs::remove_file(path);
+                    }
                 }
             }
             fs::remove_dir_all(&self.0).unwrap();

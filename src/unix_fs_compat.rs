@@ -129,18 +129,34 @@ pub fn is_plain_absolute(path: &std::path::Path) -> bool {
 
 /// The folder for the per-user lock files of the open games: an environment-independent per-UID directory under `/tmp`
 /// (mode `0700`, owned by the current effective UID, never a symlink) so clients launched with different
-/// `XDG_RUNTIME_DIR` or `TMPDIR` values always contend on the exact same lock file.
-pub fn lock_dir() -> std::path::PathBuf {
+/// `XDG_RUNTIME_DIR` or `TMPDIR` values always contend on the exact same lock file. Fails closed rather than falling
+/// back to shared `/tmp` if creation, ownership, or permission checks fail.
+pub fn lock_dir() -> io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt as Unix};
+    use std::os::unix::io::FromRawFd;
     let uid = unsafe { libc::geteuid() };
     let path = std::path::PathBuf::from(format!("/tmp/d2r-client-locks-{uid}"));
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(&path);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_dir() && Unix::uid(&meta) == uid {
-            return path;
-        }
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
-    std::path::PathBuf::from("/tmp")
+    let cpath = c_name(path.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = unsafe { File::from_raw_fd(fd) };
+    let meta = dir.metadata()?;
+    if !meta.file_type().is_dir() || Unix::uid(&meta) != uid || (Unix::mode(&meta) & 0o077) != 0 {
+        return Err(io::Error::other("Unsafe lock directory permissions or ownership"));
+    }
+    Ok(path)
 }
 
 /// `(device, inode)` of an open file, the identity that survives renames.

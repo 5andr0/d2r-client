@@ -1184,7 +1184,7 @@ fn native_slot_lock(path: &Path) -> io::Result<PathBuf> {
     };
     let slot = std::fs::canonicalize(parent)?.join(leaf);
     let key = d2r_assets::pool::hex(&d2r_assets::pool::md5(slot.as_os_str().as_bytes()));
-    Ok(crate::unix_fs_compat::lock_dir().join(format!("D2R-OpenSave-{key}.lock")))
+    Ok(crate::unix_fs_compat::lock_dir()?.join(format!("D2R-OpenSave-{key}.lock")))
 }
 
 #[cfg(all(unix, d2r_world_host))]

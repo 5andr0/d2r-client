@@ -328,7 +328,7 @@ fn recovery_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.previous"))
 }
 
-fn check_recovery(dir: &Path) -> Result<(), String> {
+fn check_recovery(dir: &Path, display_dir: &Path) -> Result<(), String> {
     let marker = dir.join(FIRST_SAVE);
     if !absent(&marker)? {
         // Never interpret an unknown record as permission to delete or repair.
@@ -336,12 +336,12 @@ fn check_recovery(dir: &Path) -> Result<(), String> {
             Ok(Some(bytes)) if bytes == FIRST_RECORD => "Interrupted first loot save",
             _ => "Invalid or inaccessible loot recovery marker",
         };
-        return Err(format!("{status}. Review files before continuing: {}", marker.display()));
+        return Err(format!("{status}. Review files before continuing: {}", display_dir.join(FIRST_SAVE).display()));
     }
     for name in [PROFILE, FLAGS] {
         let path = recovery_path(dir, name);
         if !absent(&path)? {
-            return Err(format!("Review interrupted loot save before continuing: {}", path.display()));
+            return Err(format!("Review interrupted loot save before continuing: {}", recovery_path(display_dir, name).display()));
         }
     }
     Ok(())
@@ -423,6 +423,7 @@ fn save_in_progress_at(dir_fd: &File) -> Result<bool, String> {
 }
 
 fn load_in(dir: &Path) -> Result<Settings, String> {
+    let display_dir = dir;
     let guards = match pin(dir, false) {
         // Successfully observed an empty store. None is reserved for a
         // fallback that never established a trustworthy disk baseline.
@@ -432,6 +433,10 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
         }),
         result => result.map_err(|e| e.to_string())?,
     };
+    #[cfg(target_os = "linux")]
+    let pinned_dir = PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(guards.last().unwrap())));
+    #[cfg(target_os = "linux")]
+    let dir = pinned_dir.as_path();
     // Loading remains read-only. Pin both existing files simultaneously against
     // writes and replacement. Recheck absent names and the writer marker while
     // the handles are live, including a first save into an empty directory.
@@ -443,7 +448,7 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
         if busy {
             return Err("Loot save in progress. Retry Reload.".to_owned());
         }
-        check_recovery(dir)
+        check_recovery(dir, display_dir)
     };
     idle()?;
     let profile = open_input(&dir.join(PROFILE), false).map_err(|e| e.to_string())?;
@@ -474,12 +479,17 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
 fn save_in(dir: &Path, settings: &Settings) -> Result<(), String> {
     let profile = settings.native.encode()?;
     validate_alternates(&settings.profiles)?;
+    let display_dir = dir;
     let guards = pin(dir, true).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    let pinned_dir = PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(guards.last().unwrap())));
+    #[cfg(target_os = "linux")]
+    let dir = pinned_dir.as_path();
     #[cfg(windows)]
     let _writer = writer(dir)?;
     #[cfg(unix)]
     let _writer = writer_at(guards.last().unwrap())?;
-    check_recovery(dir)?;
+    check_recovery(dir, display_dir)?;
     let switches = read_destination(&dir.join(FLAGS))?;
     let mut saved = switches.as_deref().map(flags).transpose()?.unwrap_or_default();
     let original = read_destination(&dir.join(PROFILE))?;
@@ -629,11 +639,47 @@ mod handle {
         }
     }
 
+    // If `path` is `/proc/self/fd/<dir_fd>/<leaf>`, extract `(dir_fd, leaf)` so renameat2 runs strictly relative to
+    // the pinned directory descriptor without traversing any ancestor of the store path.
+    fn pinned_fd_target(path: &Path) -> Option<(libc::c_int, &std::ffi::OsStr)> {
+        let leaf = path.file_name()?;
+        let parent = path.parent()?.to_str()?;
+        let fd_str = parent.strip_prefix("/proc/self/fd/")?;
+        let dir_fd: libc::c_int = fd_str.parse().ok()?;
+        Some((dir_fd, leaf))
+    }
+
     pub(super) fn move_to(file: &File, path: &Path) -> io::Result<()> {
         if !path.is_absolute() {
             return Err(io::Error::other("Invalid loot settings path"));
         }
         let old = name_of(file)?;
+        if let Some((dir_fd, dst_leaf)) = pinned_fd_target(path) {
+            let src_leaf = old.file_name().ok_or_else(|| io::Error::other("Invalid loot settings path"))?;
+            let src_str = src_leaf.to_str().ok_or_else(|| io::Error::other("Invalid loot settings path"))?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let csrc = std::ffi::CString::new(src_leaf.as_bytes()).map_err(io::Error::other)?;
+            if unsafe { libc::fstatat(dir_fd, csrc.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+                || (st.st_dev as u64, st.st_ino as u64) != identity(&file.metadata()?)
+            {
+                return Err(io::Error::other(format!("The loot file changed under {src_str}")));
+            }
+            let cdst = std::ffi::CString::new(dst_leaf.as_bytes())
+                .map_err(|_| io::Error::other("Invalid loot settings path"))?;
+            let moved = unsafe {
+                libc::renameat2(dir_fd, csrc.as_ptr(), dir_fd, cdst.as_ptr(), libc::RENAME_NOREPLACE)
+            };
+            if moved != 0 {
+                let error = io::Error::last_os_error();
+                return Err(match error.raw_os_error() {
+                    Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => io::Error::other(
+                        "The loot settings folder's filesystem cannot rename without replacing",
+                    ),
+                    _ => error,
+                });
+            }
+            return Ok(());
+        }
         if !is_same(file, &old)? {
             return Err(io::Error::other("The loot file changed under its name"));
         }
