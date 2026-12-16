@@ -9391,7 +9391,23 @@ impl Network {
         self.monster_sounds.tick(&mut self.sounds, self.world.position, now);
         self.andariel_death.tick(&mut self.sounds, self.world.position, now); // Andariel death control sounds
         self.boss_deaths.tick(&mut self.sounds, self.world.position, now); // Boss death control sounds
+        let setpiece_taunt_chat = taunt_chat::on();
+        if setpiece_taunt_chat {
+            let _ = taunt_chat::take_started();
+        }
         self.quest_setpieces.tick(&mut self.sounds, self.world.position, now); // Quest setpiece cues & bounded loops
+        if setpiece_taunt_chat
+            && let Some(key) = taunt_chat::take_started()
+        {
+            match quest_setpieces::diablo_taunt_subtitle(&key) {
+                Some(line) => {
+                    eprintln!("diablo spawn taunt chat: {line} ({key}) at {now} ms");
+                    self.wire.log.push_local_speech(line, crate::hero_speech::SPEECH_COLOR, now);
+                    self.wire.bump_for_notice();
+                }
+                None => eprintln!("diablo spawn taunt chat: no line for {key}"),
+            }
+        }
         if let Some(vo_key) = self.quest_setpieces.tick_cain_gibbet_cry(
             crate::casts::hero_level(&self.world),
             self.world.position,
