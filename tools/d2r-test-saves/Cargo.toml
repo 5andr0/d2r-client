@@ -7,6 +7,6 @@ publish = false
 description = "Deterministic level-99 offline skill-testing save generator for 1.14d (v96) and D2R 3.4 (v105)"
 
 [dependencies]
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "d77a43bd9fea134439381f796da2eb91be091c14" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
