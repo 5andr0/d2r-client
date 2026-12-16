@@ -1,6 +1,7 @@
 id = "maphack"
 name = "Maphack"
 version = "0.1.0"
+author = "Dr0"
 description = "Tier 2 WebAssembly automap showcase: full level reveal, color-coded monster rarity crosses, directional quest/exit/waypoint arrows, and walkable A* path lines."
 side = "client"
 client_only = true

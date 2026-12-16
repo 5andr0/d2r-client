@@ -1336,10 +1336,9 @@ dependencies = ["nonexistent-core"]
         assert_eq!(entry.version, "0.1.0");
         assert!(!entry.enabled);
         assert!(entry.kinds.rust);
-        assert_eq!(
-            entry.author.as_deref(),
-            Some("Clean-room port (original concept by 4Spartah: https://www.nexusmods.com/diablo2resurrected/mods/1402)")
-        );
+        assert_eq!(entry.author.as_deref(), Some("4Spartah"));
+        assert!(entry.description.contains("4Spartah"));
+        assert!(entry.description.contains("https://www.nexusmods.com/diablo2resurrected/mods/1402"));
         assert!(!hooks.has_any_hooks());
 
         let msg_on = toggle_mod_in_manager(&mut manager, mods::ragdoll_physics::MOD_ID, true).unwrap();

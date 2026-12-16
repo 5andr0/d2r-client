@@ -337,17 +337,21 @@ pub fn build_overlay_geometry(cmds: &AutomapOverlayCommands, xf: &AutomapTransfo
         push_segment(&mut out.vertices, xf.target, tail, base, shaft_w, color);
         push_tri(&mut out.vertices, xf.target, tip, left, right, color);
 
-        if let Some(label) = arrow.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let label_at = [
-                (tip[0] + dir[0] * (10.0 * px_scale)).clamp(xf.clip[0] + 24.0, (xf.clip[0] + xf.clip[2] - 24.0).max(xf.clip[0] + 24.0)),
-                (tip[1] + dir[1] * (10.0 * px_scale)).clamp(xf.clip[1] + 20.0, (xf.clip[1] + xf.clip[3] - 20.0).max(xf.clip[1] + 20.0)),
-            ];
-            out.labels.push(OverlayLabelAnchor {
-                text: label.to_owned(),
-                rgba: color,
-                at: label_at,
-                scale: xf.scale * 0.85,
-            });
+        // Skip the arrow's label when the destination marker itself is already inside the player's
+        // indicator ring so the same objective name is not duplicated right next to the marker.
+        if dist > max_r + 24.0 * px_scale {
+            if let Some(label) = arrow.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let label_at = [
+                    (tip[0] + dir[0] * (10.0 * px_scale)).clamp(xf.clip[0] + 24.0, (xf.clip[0] + xf.clip[2] - 24.0).max(xf.clip[0] + 24.0)),
+                    (tip[1] + dir[1] * (10.0 * px_scale)).clamp(xf.clip[1] + 20.0, (xf.clip[1] + xf.clip[3] - 20.0).max(xf.clip[1] + 20.0)),
+                ];
+                out.labels.push(OverlayLabelAnchor {
+                    text: label.to_owned(),
+                    rgba: color,
+                    at: label_at,
+                    scale: xf.scale * 0.85,
+                });
+            }
         }
     }
 
@@ -420,7 +424,104 @@ pub fn build_overlay_geometry(cmds: &AutomapOverlayCommands, xf: &AutomapTransfo
         }
     }
 
+    deoverlap_labels(&mut out.labels, xf.clip);
+
     out
+}
+
+fn estimate_label_box(label: &OverlayLabelAnchor, at_y: f32) -> [f32; 4] {
+    let s = label.scale.max(0.1);
+    let w = (label.text.chars().count().max(2) as f32 * 22.0 + 16.0) * s;
+    let h = 46.0 * s;
+    let pad_x = 6.0 * s;
+    let pad_y = 4.0 * s;
+    let cx = label.at[0];
+    let cy = at_y - 100.0 * s;
+    [
+        cx - w * 0.5 - pad_x,
+        cy - h * 0.5 - pad_y,
+        cx + w * 0.5 + pad_x,
+        cy + h * 0.5 + pad_y,
+    ]
+}
+
+fn boxes_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn box_overlap_area(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ox = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let oy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    ox * oy
+}
+
+/// Vertically staggers colliding overlay text labels in screen space while keeping every anchor
+/// inside `clip` and preserving deterministic frame-to-frame ordering.
+fn deoverlap_labels(labels: &mut [OverlayLabelAnchor], clip: [f32; 4]) {
+    if labels.len() <= 1 {
+        return;
+    }
+    let min_y = clip[1] + 4.0;
+    let max_y = (clip[1] + clip[3] - 4.0).max(min_y);
+
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_by(|&a, &b| {
+        labels[a].at[1]
+            .total_cmp(&labels[b].at[1])
+            .then_with(|| labels[a].at[0].total_cmp(&labels[b].at[0]))
+            .then_with(|| labels[a].text.cmp(&labels[b].text))
+    });
+
+    let mut placed: Vec<[f32; 4]> = Vec::with_capacity(labels.len());
+    for idx in order {
+        let base_y = labels[idx].at[1].clamp(min_y, max_y);
+        let s = labels[idx].scale.max(0.1);
+        let step = 52.0 * s;
+        let offsets = [
+            0.0,
+            -step,
+            step,
+            -2.0 * step,
+            2.0 * step,
+            -3.0 * step,
+            3.0 * step,
+            -4.0 * step,
+            4.0 * step,
+            -5.0 * step,
+            5.0 * step,
+        ];
+
+        let mut best_y = base_y;
+        let mut best_box = estimate_label_box(&labels[idx], base_y);
+        let mut best_cost = f32::INFINITY;
+
+        for dy in offsets {
+            let cand_y = (base_y + dy).clamp(min_y, max_y);
+            let cand_box = estimate_label_box(&labels[idx], cand_y);
+            let mut total_overlap = 0.0f32;
+            let mut collided = false;
+            for other in &placed {
+                if boxes_overlap(cand_box, *other) {
+                    collided = true;
+                    total_overlap += box_overlap_area(cand_box, *other);
+                }
+            }
+            if !collided {
+                best_y = cand_y;
+                best_box = cand_box;
+                break;
+            }
+            let cost = total_overlap + (cand_y - base_y).abs() * 0.01;
+            if cost < best_cost {
+                best_cost = cost;
+                best_y = cand_y;
+                best_box = cand_box;
+            }
+        }
+
+        labels[idx].at[1] = best_y;
+        placed.push(best_box);
+    }
 }
 
 #[cfg(feature = "world")]
@@ -606,5 +707,45 @@ mod tests {
         // Zero opacity produces zero geometry (completely transparent).
         let zero = build_overlay_geometry(&cmds, &test_xf([0.0, 0.0, 1920.0, 1080.0], false, 0.0));
         assert!(zero.vertices.is_empty() && zero.labels.is_empty());
+    }
+
+    #[test]
+    fn colliding_exit_labels_stagger_vertically_without_overlap() {
+        let cmds = AutomapOverlayCommands {
+            reveal_map: true,
+            arrows: vec![
+                OverlayArrow {
+                    from_x: 100.0,
+                    from_y: 100.0,
+                    to_x: 260.0,
+                    to_y: 40.0,
+                    rgba: [60, 235, 245, 235],
+                    label: Some("Rogue Encampment".into()),
+                },
+                OverlayArrow {
+                    from_x: 100.0,
+                    from_y: 100.0,
+                    to_x: 264.0,
+                    to_y: 38.0,
+                    rgba: [60, 235, 245, 235],
+                    label: Some("Cold Plains".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        let xf = test_xf([0.0, 0.0, 1920.0, 1080.0], false, 1.0);
+        let geom = build_overlay_geometry(&cmds, &xf);
+        assert_eq!(geom.labels.len(), 2);
+        let b0 = estimate_label_box(&geom.labels[0], geom.labels[0].at[1]);
+        let b1 = estimate_label_box(&geom.labels[1], geom.labels[1].at[1]);
+        assert!(
+            !boxes_overlap(b0, b1),
+            "colliding exit labels should stagger apart: {:?} vs {:?}",
+            geom.labels[0],
+            geom.labels[1]
+        );
+        for l in &geom.labels {
+            assert!(l.at[1] >= xf.clip[1] && l.at[1] <= xf.clip[1] + xf.clip[3]);
+        }
     }
 }

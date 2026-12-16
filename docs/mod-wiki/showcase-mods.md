@@ -13,6 +13,7 @@ three tiers of the modding system.
 Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):
 
 - **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)
+- **Author:** `4Spartah`
 
 - **Manifest ID:** `ragdoll-physics` (`version = "0.1.0"`, `target = "client"`, `enabled = false`)
 - **Environment override:** `D2R_RAGDOLL_PHYSICS` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)
@@ -37,6 +38,7 @@ config overrides through `d2r_host.dispatch_hook`:
 Bundled Tier 2 WebAssembly automap showcase (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):
 
 - **Manifest ID:** `maphack` (`version = "0.1.0"`, `side = "client"`, `client_only = true`, `enabled = false`)
+- **Author:** `Dr0`
 - **Wasm binary:** `client.wasm` (zero external crate dependencies)
 
 ### Features Implemented Inside WebAssembly

@@ -4,9 +4,10 @@
 #![cfg(feature = "world")]
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use d2_mod::{HookPoint, HookRegistry, ModManager, ModManifest};
+use d2_mod::{HookFlow, HookPoint, HookRegistry, ModManager, ModManifest, Phase};
 use d2r_client_core::monsters::MonsterRank;
 use d2r_client_core::ui::automap::{map_key, next_size, Automap, MapKey, Rows};
 use d2r_client_core::ui::automap_overlay_draw::{
@@ -329,5 +330,192 @@ fn real_compiled_maphack_wasm_full_end_to_end_verification() {
     assert!(!hooks.has_hooks(AutomapOverlayHook::ID));
     let cleared = dispatch_overlay_with(&hooks, ctx, payload);
     assert!(!cleared.reveal_map && cleared.is_empty());
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn maphack_wasm_dense_stress_stays_within_fuel_budget_and_deduplicates_quest_clusters() {
+    const MAPHACK_TOML: &str = include_str!("../mods/maphack/mod.toml");
+    const MAPHACK_WASM: &[u8] = include_bytes!("../mods/maphack/client.wasm");
+    assert!(MAPHACK_TOML.contains(r#"author = "Dr0""#));
+
+    let temp_root = std::env::temp_dir().join(format!("d2r-stress-maphack-{}", std::process::id()));
+    let mod_dir = temp_root.join("maphack");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(mod_dir.join("mod.toml"), MAPHACK_TOML).unwrap();
+    std::fs::write(mod_dir.join("client.wasm"), MAPHACK_WASM).unwrap();
+
+    let hooks = Arc::new(HookRegistry::new());
+    let mut mgr = ModManager::new(Arc::clone(&hooks));
+    mgr.discover_dir(&temp_root).expect("discover mods/maphack");
+    mgr.enable_mod("maphack").expect("enable compiled client.wasm");
+
+    // Register a stress `mod:automap.find_path` responder returning 200-point polylines.
+    let path_calls = Arc::new(AtomicUsize::new(0));
+    let path_calls_cb = Arc::clone(&path_calls);
+    hooks.register_json(SERVICE_FIND_PATH, "test-stress-path", Phase::Replace, 0, move |val| {
+        path_calls_cb.fetch_add(1, Ordering::Relaxed);
+        let from_x = val.get("from_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let from_y = val.get("from_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let to_x = val.get("to_x").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let to_y = val.get("to_y").and_then(|v| v.as_f64()).unwrap_or(100.0);
+        let mut pts = Vec::with_capacity(200);
+        for i in 0..200 {
+            let t = i as f64 / 199.0;
+            let wobble = if i > 0 && i < 199 {
+                ((i % 7) as f64 - 3.0) * 4.5
+            } else {
+                0.0
+            };
+            pts.push([
+                from_x + (to_x - from_x) * t + wobble,
+                from_y + (to_y - from_y) * t - wobble * 0.5,
+            ]);
+        }
+        *val = serde_json::json!({
+            "from_x": from_x,
+            "from_y": from_y,
+            "to_x": to_x,
+            "to_y": to_y,
+            "ok": true,
+            "points": pts,
+        });
+        HookFlow::Continue
+    });
+
+    let rarities = [
+        MonsterRarity::Normal,
+        MonsterRarity::Minion,
+        MonsterRarity::Champion,
+        MonsterRarity::Unique,
+        MonsterRarity::SuperUnique,
+        MonsterRarity::Boss,
+    ];
+    let make_payload = |level_id: u32, hero_x: f32, hero_y: f32, shift: f32| {
+        let mut monsters = Vec::with_capacity(72);
+        for i in 0..64u32 {
+            monsters.push(AutomapMonster {
+                id: i + 1,
+                class_id: 19,
+                world_x: hero_x + (i % 16) as f32 * 8.5 + shift,
+                world_y: hero_y + (i / 16) as f32 * 11.25 - shift,
+                rarity: rarities[(i as usize) % rarities.len()],
+                alive: true,
+                name: format!("Carver Monster {i}"),
+            });
+        }
+        for i in 64..72u32 {
+            monsters.push(AutomapMonster {
+                id: i + 1,
+                class_id: 19,
+                world_x: hero_x + i as f32,
+                world_y: hero_y,
+                rarity: MonsterRarity::Normal,
+                alive: false,
+                name: "Dead Carver".into(),
+            });
+        }
+        AutomapOverlayPayload {
+            level_id,
+            level_name: "Stony Field".into(),
+            act: 0,
+            hero_x,
+            hero_y,
+            monsters,
+            // 5 Cairn Stones clustered within 10 tiles -> must collapse into 1 centroid objective,
+            // plus 3 distinct quest goals = 4 total quest objectives.
+            quest_goals: vec![
+                AutomapQuestGoal { quest: "search_for_cain".into(), name: "Cairn Stones".into(), world_x: 410.0, world_y: 420.0 },
+                AutomapQuestGoal { quest: "search_for_cain".into(), name: "Cairn Stones".into(), world_x: 430.0, world_y: 410.0 },
+                AutomapQuestGoal { quest: "search_for_cain".into(), name: "Cairn Stones".into(), world_x: 445.0, world_y: 435.0 },
+                AutomapQuestGoal { quest: "search_for_cain".into(), name: "Cairn Stones".into(), world_x: 425.0, world_y: 455.0 },
+                AutomapQuestGoal { quest: "search_for_cain".into(), name: "Cairn Stones".into(), world_x: 400.0, world_y: 445.0 },
+                AutomapQuestGoal { quest: "alt_q1".into(), name: "Quest Shrine A".into(), world_x: 820.0, world_y: 210.0 },
+                AutomapQuestGoal { quest: "alt_q2".into(), name: "Quest Shrine B".into(), world_x: 150.0, world_y: 910.0 },
+                AutomapQuestGoal { quest: "alt_q3".into(), name: "Quest Shrine C".into(), world_x: 920.0, world_y: 880.0 },
+            ],
+            exits: vec![
+                AutomapExit { target_level_id: 3, name: "Cold Plains".into(), world_x: 120.0, world_y: 110.0 },
+                AutomapExit { target_level_id: 10, name: "Underground Passage Level 1".into(), world_x: 860.0, world_y: 620.0 },
+                AutomapExit { target_level_id: 38, name: "Tristram".into(), world_x: 422.0, world_y: 433.0 },
+                AutomapExit { target_level_id: 5, name: "Dark Wood".into(), world_x: 960.0, world_y: 120.0 },
+                AutomapExit { target_level_id: 6, name: "Black Marsh".into(), world_x: 180.0, world_y: 740.0 },
+                AutomapExit { target_level_id: 11, name: "Hole Level 1".into(), world_x: 740.0, world_y: 940.0 },
+            ],
+            waypoints: vec![
+                AutomapWaypoint { name: "Stony Field Waypoint".into(), world_x: 540.0, world_y: 300.0 },
+                AutomapWaypoint { name: "Secondary Waypoint".into(), world_x: 310.0, world_y: 780.0 },
+            ],
+            ..Default::default()
+        }
+    };
+
+    // Ticks 1..3: warm up all 12 cached paths under the default 5,000,000 Wasm fuel budget.
+    for tick in 0..3 {
+        let mut payload = make_payload(4, 200.0, 200.0, tick as f32 * 0.5);
+        let report = hooks.dispatch::<AutomapOverlayHook>(&mut payload);
+        assert!(
+            report.errors.is_empty(),
+            "tick {tick}: expected 0 Wasm fuel errors, got {:?}",
+            report.errors
+        );
+        let cmds = payload.into_commands();
+        assert!(cmds.reveal_map);
+        assert_eq!(cmds.crosses.len(), 64);
+        assert_eq!(cmds.arrows.len(), 12, "4 deduplicated quests + 6 exits + 2 waypoints");
+        assert_eq!(cmds.polylines.len(), 12);
+        let cairn_markers = cmds
+            .markers
+            .iter()
+            .filter(|m| m.label.as_deref() == Some("Cairn Stones"))
+            .count();
+        let cairn_arrows = cmds
+            .arrows
+            .iter()
+            .filter(|a| a.label.as_deref() == Some("Cairn Stones"))
+            .count();
+        assert_eq!(cairn_markers, 1, "5 Cairn Stones must deduplicate to 1 marker");
+        assert_eq!(cairn_arrows, 1, "5 Cairn Stones must deduplicate to 1 arrow");
+        for poly in &cmds.polylines {
+            assert!(
+                poly.points.len() >= 2 && poly.points.len() <= 40,
+                "polyline must be downsampled cleanly, got {} points",
+                poly.points.len()
+            );
+        }
+    }
+
+    // Tick 4: steady-state (hero moved < 4 tiles, all 64 monsters shifted) -> 0 host path queries!
+    let calls_before_steady = path_calls.load(Ordering::Relaxed);
+    let mut steady = make_payload(4, 210.0, 205.0, 3.0);
+    let steady_rep = hooks.dispatch::<AutomapOverlayHook>(&mut steady);
+    assert!(steady_rep.errors.is_empty(), "steady-state tick errored: {:?}", steady_rep.errors);
+    assert_eq!(
+        path_calls.load(Ordering::Relaxed),
+        calls_before_steady,
+        "steady-state tick should hit cached paths with 0 find_path host calls"
+    );
+    assert_eq!(steady.polylines.len(), 12);
+
+    // Tick 5: hero teleports 8 tiles (80 HD >= 40 HD) -> incremental refresh capped at <= 2 queries.
+    let calls_before_move = path_calls.load(Ordering::Relaxed);
+    let mut moved = make_payload(4, 280.0, 260.0, 4.0);
+    let moved_rep = hooks.dispatch::<AutomapOverlayHook>(&mut moved);
+    assert!(moved_rep.errors.is_empty(), "post-move tick errored: {:?}", moved_rep.errors);
+    let move_delta = path_calls.load(Ordering::Relaxed) - calls_before_move;
+    assert!(
+        (1..=2).contains(&move_delta),
+        "hero move should refresh incrementally (1..=2 queries), got {move_delta}"
+    );
+
+    // Tick 6: level transition resets cache cleanly with 0 fuel errors.
+    let calls_before_lvl = path_calls.load(Ordering::Relaxed);
+    let mut next_lvl = make_payload(2, 100.0, 100.0, 0.0);
+    let lvl_rep = hooks.dispatch::<AutomapOverlayHook>(&mut next_lvl);
+    assert!(lvl_rep.errors.is_empty(), "level-change tick errored: {:?}", lvl_rep.errors);
+    assert!(path_calls.load(Ordering::Relaxed) > calls_before_lvl);
+
+    mgr.disable_mod("maphack").expect("disable maphack");
     let _ = std::fs::remove_dir_all(&temp_root);
 }

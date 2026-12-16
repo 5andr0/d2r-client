@@ -639,17 +639,26 @@ def _parse_maphack_colors(maphack_rs: str) -> tuple[tuple[str, str, str, str], .
     m = re.search(r"fn monster_style\(.*?\)\s*->.*?\{(.*?)\n\}", maphack_rs, re.S)
     if not m:
         raise ValueError("monster_style not found in mods/maphack/src/lib.rs")
+    variant_names = {
+        "Boss": "boss",
+        "SuperUnique": "super_unique",
+        "Unique": "unique",
+        "Champion": "champion",
+        "Minion": "minion",
+        "Normal": "normal",
+    }
     rows: list[tuple[str, str, str, str]] = []
     for line in m.group(1).splitlines():
         cm = re.search(
-            r'(?:"([^"]+)"|_)\s*=>\s*\(\[(\d+,\s*\d+,\s*\d+,\s*\d+)\],\s*([\d.]+),\s*(Some\("([^"]+)"\)|None)\)',
+            r'(?:"([^"]+)"|Rarity::([A-Za-z]+)|_)\s*=>\s*\(\[(\d+,\s*\d+,\s*\d+,\s*\d+)\],\s*([\d.]+),\s*(Some\("([^"]+)"\)|None)\)',
             line,
         )
         if cm:
-            rarity = cm.group(1) or "normal"
-            rgba = f"[{cm.group(2)}]"
-            size_px = f"{cm.group(3)} px"
-            badge = cm.group(5) or "-"
+            rarity = cm.group(1) or variant_names.get(cm.group(2) or "", "normal")
+            rgba = f"[{cm.group(3)}]"
+            raw_size = cm.group(4)
+            size_px = f"{raw_size} px" if "." in raw_size else f"{int(raw_size) / 10.0:.1f} px"
+            badge = cm.group(6) or "-"
             rows.append((rarity, rgba, size_px, badge))
     return tuple(rows)
 
@@ -2287,6 +2296,7 @@ def render_showcase_mods_md(model: WikiModel) -> str:
         "Bundled Tier 3 client presentation showcase (`mods/ragdoll-physics/`, implementation in `src/mods/ragdoll_physics.rs`):",
         "",
         "- **Original Mod Credit:** **4Spartah** — [D2R Ragdoll Physics Mod (Nexus Mods #1402)](https://www.nexusmods.com/diablo2resurrected/mods/1402)",
+        f"- **Author:** `{rg.get('author', '4Spartah')}`",
         "",
         f"- **Manifest ID:** `{rg['id']}` (`version = \"{rg['version']}\"`, `target = \"{rg.get('target', 'client')}\"`, `enabled = {str(rg.get('enabled', False)).lower()}`)",
         f"- **Environment override:** `{rh['ENV_VAR']}` (`1`/`true`/`yes`, `0`/`false`/`no`, or float scale `0.1..=3.0`)",
@@ -2311,6 +2321,7 @@ def render_showcase_mods_md(model: WikiModel) -> str:
         "Bundled Tier 2 WebAssembly automap showcase (`mods/maphack/mod.toml`, `mods/maphack/src/lib.rs`, `mods/maphack/client.wasm`):",
         "",
         f"- **Manifest ID:** `{mh['id']}` (`version = \"{mh['version']}\"`, `side = \"{mh.get('side', 'client')}\"`, `client_only = {str(mh.get('client_only', True)).lower()}`, `enabled = {str(mh.get('enabled', False)).lower()}`)",
+        f"- **Author:** `{mh.get('author', 'Dr0')}`",
         f"- **Wasm binary:** `{mh['wasm_module']}` (zero external crate dependencies)",
         "",
         "### Features Implemented Inside WebAssembly",
