@@ -1179,12 +1179,12 @@ impl NpcPress {
                 press.key, now.saturating_duration_since(press.sent_at).as_millis());
             return Ok(());
         }
-        let Some(level) = crate::npc_pick::interaction_town_level(world) else {
-            eprintln!("npc menu: press on {key:?} not written: the town level is not identified yet");
+        let Some(level) = crate::npc_pick::interaction_level(world) else {
+            eprintln!("npc menu: press on {key:?} not written: the area level is not identified yet");
             return Ok(());
         };
         let Some(npc) = crate::npc_pick::interact_target(world, key) else {
-            eprintln!("npc menu: press on {key:?} not written: not a confirmed town NPC in level {level}");
+            eprintln!("npc menu: press on {key:?} not written: not a confirmed NPC in level {level}");
             return Ok(());
         };
         write(NpcCommand::Interact { npc })?;
@@ -1230,13 +1230,13 @@ impl NpcPress {
             eprintln!("npc menu: 0x27 for {:?} ignored: an interaction is held ({held:?})", press.key);
             return None;
         }
-        let level = crate::npc_pick::interaction_town_level(world);
+        let level = crate::npc_pick::interaction_level(world);
         if press.level.is_none() || press.level != level {
             eprintln!("npc menu: 0x27 for {:?} ignored: pressed in level {:?}, now {level:?}", press.key, press.level);
             return None;
         }
         let Some(npc) = crate::npc_pick::town_npc(world, press.key) else {
-            eprintln!("npc menu: 0x27 for {:?} ignored: no longer a confirmed town NPC", press.key);
+            eprintln!("npc menu: 0x27 for {:?} ignored: no longer a confirmed NPC", press.key);
             return None;
         };
         let opened = menu.on_npc_info(info, |_| Some(npc.class));

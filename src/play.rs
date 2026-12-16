@@ -8770,7 +8770,7 @@ impl Network {
         if self.world.position != previous_position
             || matches!(event, WorldEvent::Room(_) | WorldEvent::ActLoaded { .. } | WorldEvent::UnloadComplete)
         {
-            self.npc_press.observe_level(crate::npc_pick::interaction_town_level(&self.world));
+            self.npc_press.observe_level(crate::npc_pick::interaction_level(&self.world));
         }
         let retired_npc = self.npc_binding.revalidate(&mut self.world, &mut self.npc_menu);
         if matches!(event, WorldEvent::ActLoaded { .. } | WorldEvent::UnloadComplete) {

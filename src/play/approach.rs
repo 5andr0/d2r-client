@@ -1228,7 +1228,7 @@ impl Network {
                 if state.sends >= super::npc_approach::SENDS && facts.confirmed.is_some_and(|(c, _)| server_range(c, at, size) <= super::npc_approach::SERVER_BEGIN) {
                     // Report unanswered 0x13 attempts when the confirmed hero is in range and no 0x27 arrived.
                     eprintln!("approach: npc SERVER REPORT: {} 0x13 to {unit:?} at {at:?} with the server's hero on {:?} ({:?} server range) got no 0x27 (level {:?}, game seed in the join log)",
-                        state.sends, facts.confirmed, facts.confirmed.map(|(c, _)| server_range(c, at, size)), crate::npc_pick::interaction_town_level(&self.world));
+                        state.sends, facts.confirmed, facts.confirmed.map(|(c, _)| server_range(c, at, size)), crate::npc_pick::interaction_level(&self.world));
                 }
             }
             NpcStep::Ask => {

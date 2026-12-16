@@ -23,15 +23,17 @@
 //!   - An act load (`WorldEvent::ActLoaded` -> `MonsterRegistry::reset_act`) drops every unit and keeps the spawn
 //!     counters, so a GUID the next act assigns again is a new key.
 //! - **Alive.** `MonsterUnit::alive` (not DEATH / DEAD).
-//! - **In town.** The server's revealed rooms (0x07 / 0x08) and the installed town table identify the town.
-//!   If the near-room set includes wilderness rooms, the existing room-origin resolver uses the confirmed player
-//!   and NPC positions. Both must resolve to the current act's town. An unresolved room still offers no interaction.
-//! - **NPC class with a menu.** The class from `0xAC` must have a `d2_gs::npc_menu::menu_of` record.
+//! - **In town or confirmed non-town quest NPC.** Town NPCs require the player and NPC to resolve to the current
+//!   act's town via the server's revealed rooms (0x07 / 0x08) and the installed town table. Friendly non-town
+//!   quest/side NPCs (`crate::wire::greeting::SIDE_NPCS`, such as Worldstone Chamber Tyrael, Tal Rasha's Chamber
+//!   Tyrael, Tristram Deckard Cain, Izual's Spirit, Hadriel, Frozen River Anya, and Arreat Summit Ancient Statues)
+//!   are eligible in any confirmed area level while alive, never hostile monsters.
+//! - **NPC class with a menu.** The class from `0xAC` must have a `d2_gs::npc_menu::menu_of` record (and when the
+//!   installed monster catalog resolved the class, both `npc` and `interact` flags must be set).
 //!   `NpcMenuSession::on_npc_info` uses the same table when the server sends 0x27.
 //!
 //! The server checks life, the monstats `interact` flag and distance on 0x13. The client leaves
-//! distance to the server. Outside town it excludes even menu classes such as `cain1` (146) in
-//! Tristram, while the same row is eligible in the Rogue Encampment.
+//! distance to the server. Town-only classes remain excluded outside town.
 //!
 //! In the installed monstats.txt, town NPCs in all five acts have `npc`, `interact` and `inTown` set.
 //! The 47 distinct classes in `npc_menu::NPC_MENUS` (48 entries, class 257 twice) match the 47 rows
@@ -111,41 +113,92 @@ impl NpcTown {
     }
 }
 
-/// The player's town for ordinary NPC requests and reply lifetime checks.
+/// The player's town for ordinary town-NPC checks (`None` outside town).
 pub fn interaction_town_level(world: &ClientWorld) -> Option<u16> {
     NpcTown::from_world(world).map(|town| town.level)
 }
 
-fn confirmed_town_unit<'a>(world: &'a ClientWorld, town: &NpcTown, key: ActorKey) -> Option<(&'a MonsterUnit, &'static [MenuEntry])> {
-    let unit = world.monsters.get(key.id).filter(|u| u.spawn == key.spawn && u.alive())?;
-    let menu = menu_of(unit.class.class.0)?;
-    town.contains(unit).then_some((unit, menu))
+/// The player's confirmed area level for NPC requests and reply lifetime checks (town or non-town).
+pub fn interaction_level(world: &ClientWorld) -> Option<u16> {
+    if let Some(town) = NpcTown::from_world(world) {
+        return Some(town.level);
+    }
+    if let Some(level) = world.current_level() {
+        return Some(level);
+    }
+    let position = world.position?;
+    let rooms = world.room_set();
+    (!rooms.is_empty()).then(|| crate::portal_pick::level_at(&rooms, (position.x, position.y))).flatten()
 }
 
-fn town_npc_in(world: &ClientWorld, town: &NpcTown, key: ActorKey) -> Option<TownNpc> {
-    let (unit, menu) = confirmed_town_unit(world, town, key)?;
+/// True for friendly non-town quest/side NPC classes (`SIDE_NPCS`: Worldstone Chamber Tyrael,
+/// Tal Rasha's Chamber Tyrael, Tristram Deckard Cain, Izual's Spirit, Hadriel, Frozen River Anya,
+/// Arreat Summit Ancient Statues, Flavie, Act II guards).
+fn is_side_npc(class: u16) -> bool {
+    crate::wire::greeting::SIDE_NPCS.contains(&class)
+}
+
+fn confirmed_npc_unit<'a>(
+    world: &'a ClientWorld,
+    town: Option<&NpcTown>,
+    area_level: Option<u16>,
+    key: ActorKey,
+) -> Option<(&'a MonsterUnit, &'static [MenuEntry])> {
+    let unit = world.monsters.get(key.id).filter(|u| u.spawn == key.spawn && u.alive())?;
+    // When a monster catalog resolved this class, require both `npc` and `interact` flags
+    // so hostile monsters can never become interactable.
+    if unit.class.id.is_some() && !(unit.class.npc && unit.class.interact) {
+        return None;
+    }
+    let class = unit.class.class.0;
+    let menu = menu_of(class)?;
+    if town.is_some_and(|t| t.contains(unit)) {
+        return Some((unit, menu));
+    }
+    if is_side_npc(class) && area_level.is_some() {
+        return Some((unit, menu));
+    }
+    None
+}
+
+fn npc_in(
+    world: &ClientWorld,
+    town: Option<&NpcTown>,
+    area_level: Option<u16>,
+    key: ActorKey,
+) -> Option<TownNpc> {
+    let (unit, menu) = confirmed_npc_unit(world, town, area_level, key)?;
     Some(TownNpc { key, guid: key.id.0, class: unit.class.class.0, title: unit.class.name.clone(), menu })
 }
 
-/// The identified town NPC of `key` in `world` now, else `None` (module rules).
+/// The identified interactable NPC of `key` in `world` now, else `None` (module rules).
 pub fn town_npc(world: &ClientWorld, key: ActorKey) -> Option<TownNpc> {
-    town_npc_in(world, &NpcTown::from_world(world)?, key)
+    let town = NpcTown::from_world(world);
+    let area_level = town.as_ref().map(|t| t.level).or_else(|| interaction_level(world));
+    npc_in(world, town.as_ref(), area_level, key)
 }
 
-/// Every identified town NPC of `world` now, ascending by key.
+/// Every identified interactable NPC of `world` now (town NPCs in town, plus confirmed non-town
+/// quest/side NPCs in non-town areas), ascending by key.
 pub fn town_npcs(world: &ClientWorld) -> Vec<TownNpc> {
-    let Some(town) = NpcTown::from_world(world) else { return Vec::new() };
+    let town = NpcTown::from_world(world);
+    let area_level = town.as_ref().map(|t| t.level).or_else(|| interaction_level(world));
+    if town.is_none() && area_level.is_none() {
+        return Vec::new();
+    }
     let mut npcs: Vec<TownNpc> = world.monsters.units().filter_map(|unit| {
-        town_npc_in(world, &town, ActorKey { id: unit.id, spawn: unit.spawn })
+        npc_in(world, town.as_ref(), area_level, ActorKey { id: unit.id, spawn: unit.spawn })
     }).collect();
     npcs.sort_by_key(|npc| npc.key);
     npcs
 }
 
 /// The window asked to interact with `key`: the GUID for `NpcMenuSession::interact` only if `key` is still an
-/// identified town NPC (module rules), else `None` and nothing is sent.
+/// identified interactable NPC (module rules), else `None` and nothing is sent.
 pub fn interact_target(world: &ClientWorld, key: ActorKey) -> Option<u32> {
-    confirmed_town_unit(world, &NpcTown::from_world(world)?, key).map(|_| key.id.0)
+    let town = NpcTown::from_world(world);
+    let area_level = town.as_ref().map(|t| t.level).or_else(|| interaction_level(world));
+    confirmed_npc_unit(world, town.as_ref(), area_level, key).map(|_| key.id.0)
 }
 
 /// The spawn behind the current menu, including later quest offers from that same interaction.
@@ -204,7 +257,7 @@ impl TownNpcMenu {
         if press.on_info(world, &mut next_menu, info, held).is_none() {
             return false;
         }
-        let (Some(level), Some(unit)) = (interaction_town_level(world), world.monsters.get(ServerUnitId(info.guid))) else {
+        let (Some(level), Some(unit)) = (interaction_level(world), world.monsters.get(ServerUnitId(info.guid))) else {
             return false;
         };
         let key = ActorKey { id: unit.id, spawn: unit.spawn };
@@ -240,15 +293,16 @@ impl TownNpcMenu {
         Ok(Some(npc))
     }
 
-    /// The exact accepted NPC behind this open menu, if it is still live in the same town.
+    /// The exact accepted NPC behind this open menu, if it is still live in the same area.
     pub fn confirmed_key(&self, world: &ClientWorld, menu: &NpcMenuSession) -> Option<ActorKey> {
         let open = menu.open()?;
         let (key, level) = self.open?;
-        let town = NpcTown::from_world(world)?;
-        if key.id.0 != open.npc || town.level != level {
+        let town = NpcTown::from_world(world);
+        let area_level = town.as_ref().map(|t| t.level).or_else(|| interaction_level(world))?;
+        if key.id.0 != open.npc || area_level != level {
             return None;
         }
-        let (unit, _) = confirmed_town_unit(world, &town, key)?;
+        let (unit, _) = confirmed_npc_unit(world, town.as_ref(), Some(area_level), key)?;
         (unit.class.class.0 == open.class).then_some(key)
     }
 
@@ -325,9 +379,9 @@ impl TownNpcMenu {
     }
 
     fn is_current(world: &ClientWorld, key: ActorKey, level: u16) -> bool {
-        NpcTown::from_world(world).is_some_and(|town| {
-            town.level == level && confirmed_town_unit(world, &town, key).is_some()
-        })
+        let town = NpcTown::from_world(world);
+        let area_level = town.as_ref().map(|t| t.level).or_else(|| interaction_level(world));
+        area_level == Some(level) && confirmed_npc_unit(world, town.as_ref(), area_level, key).is_some()
     }
 
     fn revalidate_close(&mut self, world: &ClientWorld) {
@@ -911,5 +965,102 @@ mod tests {
         assert!(binding.confirmed_key(&w, &menu).is_none());
         assert!(menu.open().is_none());
         assert!(w.quest_texts.offer().is_none());
+    }
+
+    #[test]
+    fn non_town_quest_npcs_are_selectable_and_interactable_while_hostiles_are_refused() {
+        use crate::world_pointer::{HeldInteraction, NpcPress, PointerSnapshot, PointerUnit};
+
+        const TYRAEL_WORLDSTONE: u16 = 521; // tyrael3 (Worldstone Chamber, level 132)
+        const TYRAEL_TAL_RASHA: u16 = 251;  // tyrael1 (Tal Rasha's Chamber, level 73)
+        const IZUAL_SPIRIT: u16 = 406;      // izualghost (Plains of Despair, level 105)
+        const CAIN_TRISTRAM: u16 = 146;     // cain1 (Tristram, level 38)
+        const HADRIEL: u16 = 408;           // malachai (River of Flame, level 107)
+        const ANYA_FROZEN: u16 = 527;       // drehyaiced (Frozen River, level 114)
+        const BAAL: u16 = 544;              // hostile boss
+        const FALLEN: u16 = 19;             // hostile monster
+        const JAMELLA: u16 = 405;           // town-only vendor
+
+        for (act, level, npc_class, hostile_class) in [
+            (4u8, 132u8, TYRAEL_WORLDSTONE, BAAL),
+            (1, 73, TYRAEL_TAL_RASHA, FALLEN),
+            (3, 105, IZUAL_SPIRIT, FALLEN),
+            (0, 38, CAIN_TRISTRAM, FALLEN),
+            (3, 107, HADRIEL, FALLEN),
+            (4, 114, ANYA_FROZEN, FALLEN),
+        ] {
+            let mut w = world();
+            let mut views = TownNpcViews::default();
+            w.apply(&WorldEvent::ActLoaded { act, area: u16::from(level), seed: 100 });
+            w.apply(&assign(7, npc_class, mode::NEUTRAL));
+            w.apply(&assign(8, hostile_class, mode::NEUTRAL));
+            w.apply(&assign(9, JAMELLA, mode::NEUTRAL));
+
+            // Before any room is revealed, nothing is interactable.
+            assert_eq!(interaction_level(&w), None);
+            assert!(views.publish(&w).npcs.is_empty());
+            assert_eq!(interact_target(&w, key(7, 1)), None);
+
+            // Reveal the non-town level room.
+            w.apply(&room(0x07, 10, level));
+            assert_eq!(interaction_town_level(&w), None, "non-town level {level} is not a town");
+            assert_eq!(interaction_level(&w), Some(u16::from(level)));
+
+            // Only the quest NPC is published and interactable; hostile monster and town-only vendor are refused.
+            assert_eq!(listed(&mut views, &w), [(7, 1, npc_class)], "level {level} class {npc_class}");
+            assert_eq!(interact_target(&w, key(7, 1)), Some(7));
+            assert_eq!(interact_target(&w, key(8, 1)), None, "hostile class {hostile_class} must never be interactable");
+            assert_eq!(interact_target(&w, key(9, 1)), None, "town-only vendor outside town must stay refused");
+
+            // Pointer gating keeps interact on the quest NPC and strips it from the hostile monster.
+            let unit = |guid: u32, spawn: u32| PointerUnit {
+                key: key(guid, spawn), depth: 0., hoverable: true, corpse: false,
+                allied_pet: false, owned_pet_assignment: None, pet: false, interact: true, title: None,
+            };
+            let snap = gate_pointer(
+                PointerSnapshot { player: None, units: vec![unit(7, 1), unit(8, 1)], objects: Vec::new(), ..Default::default() },
+                &w,
+            );
+            assert_eq!(snap.units.iter().map(|u| (u.key.id.0, u.interact)).collect::<Vec<_>>(), [(7, true), (8, false)]);
+
+            // Full 0x13 -> 0x27 -> 0x2F -> 0x30 (NPC_DEACTIVATE) handshake succeeds outside town.
+            let held = HeldInteraction::default();
+            let mut press = NpcPress::default();
+            let mut binding = TownNpcMenu::default();
+            let mut menu = NpcMenuSession::new();
+            let mut sent_interact = false;
+            press.send(&w, key(7, 1), held, std::time::Instant::now(), |command| {
+                assert_eq!(command, NpcCommand::Interact { npc: 7 });
+                sent_interact = true;
+                Ok(())
+            }).unwrap();
+            assert!(sent_interact, "0x13 must be written for quest NPC class {npc_class} in level {level}");
+
+            let mut messages = [(0, 0); 8];
+            messages[0] = (0, 0x4ECF);
+            let info = NpcInfo { unit_type: UNIT_MONSTER, guid: 7, count: 1, messages };
+            assert!(binding.on_info(&mut press, &mut w, &menu, &info, held));
+            assert_eq!(binding.flush_init(&mut w, &mut menu, held, |_| Ok(true)).unwrap(), Some(7));
+            assert_eq!(binding.confirmed_key(&w, &menu), Some(key(7, 1)));
+            assert_eq!(binding.revalidate(&mut w, &mut menu), None);
+
+            // Clean deactivation writes C2S 0x30 and retires the open menu.
+            assert!(binding.begin_close(&mut w, &mut menu, 7));
+            assert_eq!(
+                binding.flush_close_commit(&mut w, &mut menu, |id| {
+                    assert_eq!(NpcCommand::Cancel { npc: id }.encode(), [0x30, 1, 0, 0, 0, 7, 0, 0, 0]);
+                    Ok(true)
+                }).unwrap(),
+                Some(7)
+            );
+            assert!(binding.confirmed_key(&w, &menu).is_none());
+            assert!(menu.open().is_none());
+
+            // Removing the quest NPC or reusing its GUID with a hostile invalidates interaction.
+            w.apply(&removed(UNIT_MONSTER, 7));
+            assert_eq!(interact_target(&w, key(7, 1)), None);
+            w.apply(&assign(7, hostile_class, mode::NEUTRAL));
+            assert_eq!(interact_target(&w, key(7, 2)), None);
+        }
     }
 }
