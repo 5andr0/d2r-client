@@ -127,19 +127,154 @@ pub fn is_plain_absolute(path: &std::path::Path) -> bool {
     parts.next() == Some(Component::RootDir) && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// The folder for the per-user lock files of the open games: `$XDG_RUNTIME_DIR` (private to the user, cleared at
-/// logout) when it names an existing absolute directory, else the temp dir.
+/// The folder for the per-user lock files of the open games: an environment-independent per-UID directory under `/tmp`
+/// (mode `0700`, owned by the current effective UID, never a symlink) so clients launched with different
+/// `XDG_RUNTIME_DIR` or `TMPDIR` values always contend on the exact same lock file.
 pub fn lock_dir() -> std::path::PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) {
-        Some(dir) if dir.is_absolute() && dir.is_dir() => dir,
-        _ => std::env::temp_dir(),
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt as Unix};
+    let uid = unsafe { libc::geteuid() };
+    let path = std::path::PathBuf::from(format!("/tmp/d2r-client-locks-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&path);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_dir() && Unix::uid(&meta) == uid {
+            return path;
+        }
     }
+    std::path::PathBuf::from("/tmp")
 }
 
 /// `(device, inode)` of an open file, the identity that survives renames.
 pub fn identity(meta: &Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt as Unix;
     (Unix::dev(meta), Unix::ino(meta))
+}
+
+fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in filename"))
+}
+
+/// Walks `dir` from `/` using descriptor-relative `openat` / `mkdirat` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
+/// so an ancestor cannot be swapped for a symlink between components.
+pub fn pin_dir_unix(dir: &std::path::Path, create: bool, err_msg: &str) -> io::Result<Vec<File>> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Component;
+    if !is_plain_absolute(dir) {
+        return Err(io::Error::other(err_msg));
+    }
+    let root_c = std::ffi::CString::new("/").unwrap();
+    let root_fd = unsafe {
+        libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if root_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut guards = vec![unsafe { File::from_raw_fd(root_fd) }];
+    for part in dir.components().skip(1) {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other(err_msg));
+        };
+        let cname = c_name(name)?;
+        let parent_fd = guards.last().unwrap().as_raw_fd();
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut fd = unsafe { libc::openat(parent_fd, cname.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if create && err.kind() == io::ErrorKind::NotFound {
+                let mk = unsafe { libc::mkdirat(parent_fd, cname.as_ptr(), 0o700) };
+                if mk < 0 {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                fd = unsafe { libc::openat(parent_fd, cname.as_ptr(), flags) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::other(err_msg));
+        }
+        guards.push(file);
+    }
+    Ok(guards)
+}
+
+/// Opens a regular file `name` relative to the pinned directory `dir` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+pub fn openat_file(dir: &File, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let cname = c_name(std::ffi::OsStr::new(name))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Unlinks `name` relative to the pinned directory `dir`.
+pub fn unlinkat_file(dir: &File, name: &str) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let cname = c_name(std::ffi::OsStr::new(name))?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically renames `from` to `to` within the pinned directory `dir`.
+pub fn renameat_file(dir: &File, from: &str, to: &str) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let cfrom = c_name(std::ffi::OsStr::new(from))?;
+    let cto = c_name(std::ffi::OsStr::new(to))?;
+    if unsafe { libc::renameat(dir.as_raw_fd(), cfrom.as_ptr(), dir.as_raw_fd(), cto.as_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Descriptor-relative `fstatat(dir_fd, name, AT_SYMLINK_NOFOLLOW)` identity check for regular files.
+pub fn stat_at_identity(dir: &File, name: &str) -> io::Result<(u64, u64)> {
+    use std::os::unix::io::AsRawFd;
+    let cname = c_name(std::ffi::OsStr::new(name))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+/// Opens (creating it, mode 0600) the lock file `name` inside pinned directory `dir` and takes its exclusive
+/// advisory lock without waiting. Refuses non-regular files (such as FIFOs) without blocking.
+pub fn lock_file_exclusive_at(dir: &File, name: &str) -> io::Result<Option<File>> {
+    for _ in 0..8 {
+        let file = openat_file(dir, name, libc::O_RDWR | libc::O_CREAT, 0o600)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::other("Unsafe lock file"));
+        }
+        if !try_lock(&file)? {
+            return Ok(None);
+        }
+        match stat_at_identity(dir, name) {
+            Ok(now) if now == identity(&file.metadata()?) => return Ok(Some(file)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("The lock file kept changing while it was being locked"))
 }
 
 /// Opens (creating it, mode 0600) the lock file `path` and takes its exclusive advisory lock without waiting.
@@ -152,8 +287,11 @@ pub fn lock_file_exclusive(path: &std::path::Path) -> io::Result<Option<File>> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         Std::mode(&mut options, 0o600);
-        Std::custom_flags(&mut options, libc::O_NOFOLLOW);
+        Std::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::other("Unsafe lock file"));
+        }
         if !try_lock(&file)? {
             return Ok(None);
         }

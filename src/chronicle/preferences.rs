@@ -95,19 +95,19 @@ pub(crate) fn writer(dir: &Path) -> io::Result<File> {
     unreachable!()
 }
 
-// Unix: the same stable sibling, held by an advisory exclusive lock for the life of the returned file (the kernel
-// drops it with the process). The lock file is never unlinked. A holder is waited out for the same bounded 20 ms.
+// Unix: the same stable sibling, opened relative to the pinned directory fd (never following symlinks or blocking on
+// FIFOs) and held by an advisory exclusive lock for the life of the returned file.
 #[cfg(unix)]
-pub(crate) fn writer(dir: &Path) -> io::Result<File> {
-    let path = dir.join("chronicle-preferences.lock");
+fn writer_at(dir_fd: &File) -> io::Result<File> {
     for attempt in 0..=10 {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.custom_flags(OPEN_REPARSE_POINT);
-        let file = options.open(&path)?;
+        let file = crate::unix_fs_compat::openat_file(
+            dir_fd,
+            "chronicle-preferences.lock",
+            libc::O_RDWR | libc::O_CREAT,
+            0o600,
+        )?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+        if !meta.file_type().is_file() {
             return Err(io::Error::other("Unsafe Chronicle preferences lock"));
         }
         match file.try_lock() {
@@ -125,17 +125,53 @@ pub(crate) fn writer(dir: &Path) -> io::Result<File> {
     unreachable!()
 }
 
+#[cfg(unix)]
+pub(crate) fn writer(dir: &Path) -> io::Result<File> {
+    let guards = pin(dir, true)?;
+    writer_at(guards.last().unwrap())
+}
+
 pub(crate) fn update_in(dir: &Path, index: usize, enabled: bool) -> io::Result<[bool; 3]> {
-    let _guards = pin(dir, true)?;
+    let guards = pin(dir, true)?;
+    #[cfg(unix)]
+    let dir_fd = guards.last().unwrap();
+    #[cfg(windows)]
     let _writer = writer(dir)?;
-    let path = dir.join(NAME);
-    let mut fields = load(&path)?;
+    #[cfg(unix)]
+    let _writer = writer_at(dir_fd)?;
+    #[cfg(windows)]
+    let mut fields = load(&dir.join(NAME))?;
+    #[cfg(unix)]
+    let mut fields = load_at(dir_fd)?;
     fields.insert(KEYS[index].into(), Value::Bool(enabled));
-    discard_stale_staging(dir)?;
-    save(dir, &path, &fields)?;
+    #[cfg(windows)]
+    {
+        discard_stale_staging(dir)?;
+        save(dir, &dir.join(NAME), &fields)?;
+    }
+    #[cfg(unix)]
+    {
+        discard_stale_staging_at(dir_fd)?;
+        save_at(dir_fd, &fields)?;
+    }
+    let _ = guards;
     Ok(switches(&fields))
 }
 
+#[cfg(unix)]
+fn staging_name() -> String {
+    format!("{NAME}.{}.tmp", std::process::id())
+}
+
+#[cfg(unix)]
+fn discard_stale_staging_at(dir_fd: &File) -> io::Result<()> {
+    match crate::unix_fs_compat::unlinkat_file(dir_fd, &staging_name()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(any(windows, test))]
 fn staging(dir: &Path) -> PathBuf {
     dir.join(format!("{NAME}.{}.tmp", std::process::id()))
 }
@@ -144,6 +180,7 @@ fn staging(dir: &Path) -> PathBuf {
 // staging name then, so an existing file is left by a process that crashed or
 // lost power before its rename under a now reused process ID. Remove the entry
 // itself (never a link target); exclusive creation still refuses anything else.
+#[cfg(windows)]
 fn discard_stale_staging(dir: &Path) -> io::Result<()> {
     match fs::remove_file(staging(dir)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -153,11 +190,13 @@ fn discard_stale_staging(dir: &Path) -> io::Result<()> {
 
 // Walk from the root, holding each component against replacement until the
 // operation completes. Never create a missing directory on a read.
+#[cfg(unix)]
 fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
-    #[cfg(unix)]
-    if !crate::unix_fs_compat::is_plain_absolute(dir) {
-        return Err(io::Error::other("Unsafe Chronicle preferences directory"));
-    }
+    crate::unix_fs_compat::pin_dir_unix(dir, create, "Unsafe Chronicle preferences directory")
+}
+
+#[cfg(windows)]
+fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
     let mut guards = Vec::new();
     for path in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let open = || {
@@ -185,6 +224,24 @@ fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
     Ok(guards)
 }
 
+#[cfg(unix)]
+fn load_at(dir_fd: &File) -> io::Result<Map<String, Value>> {
+    let file = match crate::unix_fs_compat::openat_file(dir_fd, NAME, libc::O_RDONLY, 0) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        result => result?,
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other("Unsafe Chronicle preferences file"));
+    }
+    match serde_json::from_reader(io::BufReader::new(file)) {
+        Ok(Value::Object(fields)) => Ok(fields),
+        Ok(_) => Err(io::Error::new(ErrorKind::InvalidData, "Expected a preferences object")),
+        Err(e) => Err(io::Error::new(ErrorKind::InvalidData, e)),
+    }
+}
+
+#[cfg(any(windows, test))]
 fn load(path: &Path) -> io::Result<Map<String, Value>> {
     let file = match OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
@@ -203,8 +260,12 @@ fn load(path: &Path) -> io::Result<Map<String, Value>> {
 }
 
 pub(crate) fn read_in(dir: &Path) -> io::Result<[bool; 3]> {
-    let _guards = pin(dir, false)?;
+    let guards = pin(dir, false)?;
+    #[cfg(windows)]
     let fields = load(&dir.join(NAME))?;
+    #[cfg(unix)]
+    let fields = load_at(guards.last().unwrap())?;
+    let _ = guards;
     Ok(switches(&fields))
 }
 
@@ -214,16 +275,46 @@ fn switches(fields: &Map<String, Value>) -> [bool; 3] {
 
 #[cfg(test)]
 fn write_in(dir: &Path, enabled: [bool; 3]) -> io::Result<()> {
-    let _guards = pin(dir, true)?;
-    let path = dir.join(NAME);
-    let mut fields = load(&path)?;
+    let guards = pin(dir, true)?;
+    #[cfg(windows)]
+    let mut fields = load(&dir.join(NAME))?;
+    #[cfg(unix)]
+    let mut fields = load_at(guards.last().unwrap())?;
     for (key, value) in KEYS.into_iter().zip(enabled) {
         fields.insert(key.into(), Value::Bool(value));
     }
 
-    save(dir, &path, &fields)
+    #[cfg(windows)]
+    let res = save(dir, &dir.join(NAME), &fields);
+    #[cfg(unix)]
+    let res = save_at(guards.last().unwrap(), &fields);
+    let _ = guards;
+    res
 }
 
+#[cfg(unix)]
+fn save_at(dir_fd: &File, fields: &Map<String, Value>) -> io::Result<()> {
+    let tmp = staging_name();
+    let mut file = crate::unix_fs_compat::openat_file(
+        dir_fd,
+        &tmp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec_pretty(fields)?)?;
+        file.sync_all()?;
+        drop(file);
+        crate::unix_fs_compat::renameat_file(dir_fd, &tmp, NAME)?;
+        dir_fd.sync_all()
+    })();
+    if result.is_err() {
+        let _ = crate::unix_fs_compat::unlinkat_file(dir_fd, &tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
 fn save(dir: &Path, path: &Path, fields: &Map<String, Value>) -> io::Result<()> {
     // Exclusive creation avoids following or truncating an existing staging file.
     let tmp = staging(dir);
@@ -242,7 +333,7 @@ fn save(dir: &Path, path: &Path, fields: &Map<String, Value>) -> io::Result<()> 
 
 // Unix: rename(2) replaces the destination atomically; syncing the parent directory then makes the swap durable,
 // so power loss cannot revert it (the counterpart of MOVEFILE_WRITE_THROUGH).
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn move_through(source: &Path, path: &Path) -> io::Result<()> {
     fs::rename(source, path)?;
     let parent = path.parent().ok_or_else(|| io::Error::other("Chronicle preferences path has no folder"))?;

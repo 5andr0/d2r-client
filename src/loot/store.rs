@@ -125,8 +125,17 @@ fn safe_path(dir: &Path) -> bool {
     crate::unix_fs_compat::is_plain_absolute(dir)
 }
 
-// Pin every directory against replacement, starting at a local drive root (Unix: the filesystem root).
-// In particular, never follow a junction (Unix: a symlink) when creating a missing descendant.
+// Pin every directory against replacement, starting at a local drive root (Unix: the filesystem root via
+// descriptor-relative openat/mkdirat with O_NOFOLLOW).
+#[cfg(unix)]
+pub(super) fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
+    if !safe_path(dir) {
+        return Err(io::Error::other("Unsafe loot settings path"));
+    }
+    crate::unix_fs_compat::pin_dir_unix(dir, create, "Unsafe loot settings directory")
+}
+
+#[cfg(windows)]
 pub(super) fn pin(dir: &Path, create: bool) -> io::Result<Vec<File>> {
     if !safe_path(dir) {
         return Err(io::Error::other("Unsafe loot settings path"));
@@ -358,51 +367,63 @@ fn writer(dir: &Path) -> Result<Writer, String> {
 #[cfg(unix)]
 struct Writer {
     file: File,
-    path: PathBuf,
+    dir: File,
 }
 
 #[cfg(unix)]
 impl Drop for Writer {
     fn drop(&mut self) {
-        // Unlink while the lock is still held, and only the file this writer locked (never a newer one).
-        let ours = |meta: &fs::Metadata| crate::unix_fs_compat::identity(meta);
-        if let (Ok(held), Ok(named)) = (self.file.metadata(), fs::symlink_metadata(&self.path)) {
-            if ours(&held) == ours(&named) {
-                let _ = fs::remove_file(&self.path);
+        // Unlink relative to the pinned directory fd while the lock is still held, and only our locked inode.
+        if let (Ok(held), Ok(named)) = (
+            self.file.metadata(),
+            crate::unix_fs_compat::stat_at_identity(&self.dir, LOCK),
+        ) {
+            if crate::unix_fs_compat::identity(&held) == named {
+                let _ = crate::unix_fs_compat::unlinkat_file(&self.dir, LOCK);
             }
         }
     }
 }
 
 #[cfg(unix)]
-fn writer(dir: &Path) -> Result<Writer, String> {
-    let path = dir.join(LOCK);
-    match crate::unix_fs_compat::lock_file_exclusive(&path) {
-        Ok(Some(file)) => Ok(Writer { file, path }),
+fn writer_at(dir_fd: &File) -> Result<Writer, String> {
+    let dir = dir_fd.try_clone().map_err(|e| e.to_string())?;
+    match crate::unix_fs_compat::lock_file_exclusive_at(&dir, LOCK) {
+        Ok(Some(file)) => Ok(Writer { file, dir }),
         Ok(None) => Err("Loot save in progress. Retry.".into()),
         Err(e) => Err(e.to_string()),
     }
 }
 
-// Is a writer inside its save? Windows: the lock file exists. Unix: it exists and its exclusive lock is held (a
-// leftover file with no holder is stale, not a save in progress).
+#[cfg(all(unix, test))]
+fn writer(dir: &Path) -> Result<Writer, String> {
+    let guards = pin(dir, true).map_err(|e| e.to_string())?;
+    writer_at(guards.last().unwrap())
+}
+
+// Is a writer inside its save? Windows: the lock file exists. Unix: it exists as a regular file and its exclusive
+// lock is held (a leftover file with no holder is stale, not a save in progress). Opened relative to the pinned
+// directory fd with O_NOFOLLOW | O_NONBLOCK so a FIFO cannot block.
 #[cfg(windows)]
 fn save_in_progress(dir: &Path) -> Result<bool, String> {
     Ok(!absent(&dir.join(LOCK))?)
 }
 
 #[cfg(unix)]
-fn save_in_progress(dir: &Path) -> Result<bool, String> {
-    let file = match OpenOptions::new().read(true).custom_flags(OPEN_REPARSE_POINT).open(dir.join(LOCK)) {
+fn save_in_progress_at(dir_fd: &File) -> Result<bool, String> {
+    let file = match crate::unix_fs_compat::openat_file(dir_fd, LOCK, libc::O_RDONLY, 0) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         result => result.map_err(|e| e.to_string())?,
     };
+    if !file.metadata().map_err(|e| e.to_string())?.file_type().is_file() {
+        return Err("Unsafe loot lock file".into());
+    }
     // A shared lock is granted unless a writer holds the exclusive one; it is released as `file` drops.
     Ok(!crate::unix_fs_compat::try_lock_shared(&file).map_err(|e| e.to_string())?)
 }
 
 fn load_in(dir: &Path) -> Result<Settings, String> {
-    let _guards = match pin(dir, false) {
+    let guards = match pin(dir, false) {
         // Successfully observed an empty store. None is reserved for a
         // fallback that never established a trustworthy disk baseline.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings {
@@ -415,7 +436,11 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
     // writes and replacement. Recheck absent names and the writer marker while
     // the handles are live, including a first save into an empty directory.
     let idle = || {
-        if save_in_progress(dir)? {
+        #[cfg(windows)]
+        let busy = save_in_progress(dir)?;
+        #[cfg(unix)]
+        let busy = save_in_progress_at(guards.last().unwrap())?;
+        if busy {
             return Err("Loot save in progress. Retry Reload.".to_owned());
         }
         check_recovery(dir)
@@ -449,8 +474,11 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
 fn save_in(dir: &Path, settings: &Settings) -> Result<(), String> {
     let profile = settings.native.encode()?;
     validate_alternates(&settings.profiles)?;
-    let _guards = pin(dir, true).map_err(|e| e.to_string())?;
+    let guards = pin(dir, true).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
     let _writer = writer(dir)?;
+    #[cfg(unix)]
+    let _writer = writer_at(guards.last().unwrap())?;
     check_recovery(dir)?;
     let switches = read_destination(&dir.join(FLAGS))?;
     let mut saved = switches.as_deref().map(flags).transpose()?.unwrap_or_default();
