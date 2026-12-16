@@ -157,6 +157,32 @@ impl Network {
                     None => miss(format!("no ground item {}", code.as_str())),
                 }
             }
+            ItemOp::BagToCursor(code) => {
+                let found = self.parity_bag_item(code).and_then(|(id, ..)| {
+                    let player = self.world.player_id?;
+                    let item = self.world.items.get(id)?;
+                    let birth = crate::inventory_actions::BagBirth::read(player, item)?;
+                    Some((id, birth))
+                });
+                match found {
+                    Some((id, birth)) => Start::Send(
+                        Action::PickBagItem(birth),
+                        Expect::At { id, place: PlaceClass::Cursor },
+                        format!("lift bag {} id {id} to cursor", code.as_str()),
+                    ),
+                    None => miss(format!("no bag item {} to lift to cursor", code.as_str())),
+                }
+            }
+            ItemOp::SlotClick => Start::Send(
+                Action::Wire(crate::wire::commands::WireCommand::SlotClick),
+                Expect::SlotState { placed: true },
+                "place cursor item into orifice slot".into(),
+            ),
+            ItemOp::SlotAccept => Start::Send(
+                Action::Wire(crate::wire::commands::WireCommand::SlotAccept),
+                Expect::SlotState { placed: false },
+                "accept orifice item slot".into(),
+            ),
             ItemOp::UseBag(code) => match self.parity_bag_item(code) {
                 Some((id, ..)) => Start::Send(
                     Action::UseItem(id),
@@ -455,6 +481,16 @@ impl Network {
                 let title = view.items.iter().find(|v| v.id == id).map(|v| (v.label.clone(), v.art.clone()));
                 let line = format!("{code} id {id} identified={identified} row={row:?} view={title:?}");
                 if identified { Ok(line) } else { Err(line) }
+            }
+            Expect::SlotState { placed } => {
+                let view = &self.wire.item_slot.view;
+                let line = format!("slot state={:?} object={:?} item={:?}", view.state, view.object, view.item);
+                let ok = if placed {
+                    view.state == crate::wire::item_slot::SlotState::Placed && view.item.is_some()
+                } else {
+                    view.state == crate::wire::item_slot::SlotState::Closed
+                };
+                if ok { Ok(line) } else { Err(line) }
             }
         }
     }

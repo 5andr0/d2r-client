@@ -63,6 +63,9 @@ pub enum ItemOp {
     PickCursor,
     PickBag,
     PickGround(Code),
+    BagToCursor(Code),
+    SlotClick,
+    SlotAccept,
     UseBag(Code),
     Identify(Code),
     CursorEquip(u8),
@@ -99,6 +102,9 @@ impl ItemOp {
             "PickCursor" => { want(0)?; Self::PickCursor }
             "PickBag" => { want(0)?; Self::PickBag }
             "PickGround" => { want(1)?; Self::PickGround(code(0)?) }
+            "BagToCursor" => { want(1)?; Self::BagToCursor(code(0)?) }
+            "SlotClick" => { want(0)?; Self::SlotClick }
+            "SlotAccept" => { want(0)?; Self::SlotAccept }
             "UseBag" => { want(1)?; Self::UseBag(code(0)?) }
             "Identify" => { want(1)?; Self::Identify(code(0)?) }
             "CursorEquip" => { want(1)?; Self::CursorEquip(loc(0)?) }
@@ -148,6 +154,8 @@ pub enum Expect {
     Targeting(u32),
     /// The bag item `id` is confirmed identified.
     Identified(u32),
+    /// The Horadric Orifice item slot holds an item (`placed == true`) or closed after submit (`placed == false`).
+    SlotState { placed: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

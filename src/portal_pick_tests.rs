@@ -1400,3 +1400,25 @@ fn act4_and_act5_quest_and_endgame_portal_state_audio_matches_casc_modes() {
         assert_eq!(t.objects[&rec].mode_audio[2].as_deref(), Some("object_xportal"), "portal {rec} mode 2");
     }
 }
+
+#[test]
+fn duriel_portal_spawn_in_operating_mode_plays_opening_sound_once() {
+    let mut t = tables();
+    let def = t.objects.remove(&2).unwrap();
+    t.objects.insert(100, ObjectDef { record: 100, kind: ObjectKind::QuestObject, ..def });
+    let mut b = PortalBinding::new(t);
+    b.on_event(&assign(90, 100, 1200, 1300, 1, 0), Some(66));
+    let sounds = b.take_sounds();
+    assert_eq!(sounds.len(), 1);
+    assert_eq!(sounds[0].sound, "object_door_duriel");
+
+    // Redundant 0x0E mode 1 arriving alongside spawn must not double-play the sound.
+    let mut pkt = [0u8; 12];
+    pkt[0] = 0x0E;
+    pkt[1] = UNIT_OBJECT;
+    pkt[2..6].copy_from_slice(&90u32.to_le_bytes());
+    pkt[6] = 3;
+    pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(b.on_frame(&pkt));
+    assert!(b.take_sounds().is_empty(), "duplicate mode 1 must not replay object_door_duriel");
+}

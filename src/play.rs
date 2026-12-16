@@ -7728,11 +7728,19 @@ impl Network {
                         let (offered, live): (Vec<crate::stash_pick::ObjectKey>, Vec<(crate::stash_pick::ObjectKey, u16, u8, [f32; 2], bool)>) = if by_record {
                             // Mode is not exposed by the portal binding; the 0x0E/0x51 log lines carry it (logged as 0 here).
                             let picks = self.pointer.portals().pickables();
-                            let rows = picks.iter().filter_map(|p| {
+                            let mut offered: Vec<_> = picks.iter().map(|p| p.key).collect();
+                            let mut rows: Vec<_> = picks.iter().filter_map(|p| {
                                 let rec = self.approach.object_record(p.key.guid)?;
                                 Some((p.key, rec, 0u8, p.subtile, false))
                             }).collect();
-                            (picks.iter().map(|p| p.key).collect(), rows)
+                            // Also include operated objects owned by `door_pick` (e.g. Horadric Orifice rec 152).
+                            if !rows.iter().any(|r| r.1 == target) {
+                                let door_picks: Vec<_> = self.pointer.doors_mut().pickables().map(|p| p.key).collect();
+                                let door_live = self.pointer.doors_mut().live();
+                                offered.extend(door_picks);
+                                rows.extend(door_live);
+                            }
+                            (offered, rows)
                         } else {
                             (self.pointer.doors_mut().pickables().map(|p| p.key).collect(), self.pointer.doors_mut().live())
                         };

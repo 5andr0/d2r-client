@@ -62,9 +62,16 @@ const CAIN_GIBBET_SPEAKER_KEY: &str = "DeckardCain";
 pub const CAIN_GIBBET_CRY_RANGE_SUBTILES: f32 = 20.0;
 /// Natural repeat interval while lingering near the closed gibbet in Tristram.
 pub const CAIN_GIBBET_CRY_COOLDOWN_MS: u64 = 12_000;
-/// Horadric Staff orifice camera shake delay: client frame 150 at 25 Hz (6000 ms).
+/// Horadric Staff orifice camera shake delay: `missiles.txt` 338 `horadricstaff` Range 440 counts down
+/// to client frame 150 (`(440 - 150) * 40 ms = 11600 ms`), shaking through the tomb wall opening (~14.4-15.2 s).
 #[cfg(feature = "world")]
-const HORADRIC_STAFF_SHAKE_DELAY_MS: u32 = 150 * 40;
+const HORADRIC_STAFF_SHAKE_DELAY_MS: u32 = (440 - 150) * 40;
+/// `horadriclight` (`missiles.txt` 340, Range 225) onset: `(440 - 225) * 40 ms = 8600 ms`.
+const HORADRIC_STAFF_LIGHT_DELAY_MS: u64 = (440 - 225) * 40;
+/// `horadriclightning` (`missiles.txt` 339) onset: classic frame 165 remaining (`(440 - 165) * 40 ms = 11000 ms`).
+const HORADRIC_STAFF_LIGHTNING_DELAY_MS: u64 = (440 - 165) * 40;
+/// Bounded `quest_horadric_staff_spin` loop span until the tomb wall cracks open.
+const HORADRIC_STAFF_SPIN_DURATION_MS: u64 = 15_200;
 /// Cairn Stones lightning storm opening delay (`missiles.txt` 288 `Param1`/`CltParam1` = 40 frames at 25 Hz = 1600 ms):
 /// `cairn_success` rings over the glowing stones first; at 1600 ms the lightning storm begins and stone loops fade out.
 const CAIRN_STORM_OPEN_DELAY_MS: u64 = 40 * 40;
@@ -266,12 +273,25 @@ impl QuestSetpieces {
                     sound: "quest_horadric_staff_spin",
                     pos,
                     from_ms: now_ms,
-                    until_ms: now_ms + 9600,
+                    until_ms: now_ms + HORADRIC_STAFF_SPIN_DURATION_MS,
                     voice: None,
                     done: false,
                 });
-                self.cues.push(ScheduledCue { at_ms: now_ms + 3500, sound: "monster_lightning_1", pos });
-                self.cues.push(ScheduledCue { at_ms: now_ms + 4000, sound: "quest_horadric_staff_light", pos });
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + HORADRIC_STAFF_LIGHT_DELAY_MS,
+                    sound: "quest_horadric_staff_light",
+                    pos,
+                });
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + HORADRIC_STAFF_LIGHTNING_DELAY_MS,
+                    sound: "monster_lightning_1",
+                    pos,
+                });
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + 13_500,
+                    sound: "monster_lightning_1",
+                    pos,
+                });
             }
             QuestEvent::RestoreTaintedSun => {
                 self.set_tainted_sun_vis(false, false);
@@ -642,7 +662,10 @@ mod tests {
         assert_eq!(stingers, vec!["horadric"]);
         assert_eq!(qs.loops.len(), 1);
         assert_eq!(qs.loops[0].sound, "quest_horadric_staff_spin");
-        assert_eq!(qs.cues.len(), 2);
+        assert_eq!(qs.loops[0].until_ms, 1000 + HORADRIC_STAFF_SPIN_DURATION_MS);
+        assert_eq!(qs.cues.len(), 3);
+        assert!(qs.cues.iter().any(|c| c.sound == "quest_horadric_staff_light" && c.at_ms == 1000 + HORADRIC_STAFF_LIGHT_DELAY_MS));
+        assert!(qs.cues.iter().any(|c| c.sound == "monster_lightning_1" && c.at_ms == 1000 + HORADRIC_STAFF_LIGHTNING_DELAY_MS));
 
         // Act IV Hellforge: stinger + bounded holybolt loop + flash/soul cues.
         qs.on_quest_event(Some((2, QuestEvent::HoradricForge)), &mut sounds, 2000);

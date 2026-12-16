@@ -1471,6 +1471,12 @@ impl PortalBinding {
                 }
                 if a.mode == PORTAL_OPEN_MODE && PORTAL_SOUND_CLASSES.contains(&a.class) {
                     self.sounds.push(PortalSound { sound: PORTAL_OPEN_SOUND, emitter: subtile, player: None });
+                } else if a.class == 100 && a.mode == 1
+                    && let Some(sound) = crate::door_state::mode_sound(a.class, a.mode)
+                {
+                    // Tal Rasha's Tomb Wall (`DurielPortal`, rec 100) spawns directly in Operating mode (1)
+                    // when the Horadric Staff ritual completes; play its crumbling stone sound on spawn.
+                    self.sounds.push(PortalSound { sound, emitter: subtile, player: None });
                 }
                 let opens_at = self.opens_at(a.class, a.mode);
                 // One line per portal object the server assigns.
