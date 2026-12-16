@@ -1365,3 +1365,38 @@ fn chronicle_portal_clears_when_owner_mapping_is_absent_or_ineligible() {
     b.sync_chronicle_portals_by_owner(|_| 7);
     assert!(!source.chronicle_portal(key));
 }
+
+#[test]
+fn act4_and_act5_quest_and_endgame_portal_state_audio_matches_casc_modes() {
+    let mut t = Tables::default();
+    let template = |record: u16| ObjectDef {
+        record,
+        kind: ObjectKind::QuestObject,
+        path: None,
+        selectable: [false; 8],
+        name_offset: 0,
+        collision_box: None,
+        operate_ms: None,
+        name_key: String::new(),
+        open_warp: false,
+        mode_audio: Default::default(),
+        automap: 0,
+    };
+    for rec in [376u16, 392, 393, 394, 395, 396, 563, 565, 566, 569] {
+        t.objects.insert(rec, template(rec));
+    }
+    t.load_state_audio(&|_| Err("unused".into()));
+
+    // Hellforge Neutral fire loop.
+    assert_eq!(t.objects[&376].mode_audio[0].as_deref(), Some("object_fire_loop_torch_hd"));
+    // Chaos Sanctuary 5 Seals hum only in Opened (mode 2), matching diablo_seal_1..5_state_machine.json.
+    for rec in 392..=396 {
+        assert_eq!(t.objects[&rec].mode_audio[0], None, "seal {rec} Neutral must be silent");
+        assert_eq!(t.objects[&rec].mode_audio[2].as_deref(), Some("object_diabloseal_active_hd"), "seal {rec} Opened loop");
+    }
+    // Worldstone Chamber / Destruction's End portals manage Loop=1 open/idle cues via mode_audio[1]/[2].
+    for rec in [563u16, 565, 566, 569] {
+        assert_eq!(t.objects[&rec].mode_audio[1].as_deref(), Some("object_xportalopen"), "portal {rec} mode 1");
+        assert_eq!(t.objects[&rec].mode_audio[2].as_deref(), Some("object_xportal"), "portal {rec} mode 2");
+    }
+}

@@ -50,6 +50,7 @@ const LEVEL_CHAOS_SANCTUARY: u16 = 108;
 const DEN_QUEST_INDEX: u8 = 1;
 const OBJECT_CAIN_GIBBET: u16 = 26;
 const OBJECT_COMPELLING_ORB: u16 = 404;
+const OBJECT_ANCIENTS_ALTAR: u16 = 546;
 const SKILL_BAAL_MONSTER_SPAWN: u32 = 286;
 /// Installed `sounds.txt` row (`*Index` 3671 -> `cain_act1_help_hd`, `act1\cain\cain_help3.flac`).
 pub const CAIN_GIBBET_CRY_SOUND: &str = "cain_act1_help";
@@ -309,7 +310,15 @@ impl QuestSetpieces {
                 let _ = d2r_audio::music::quest_fx(14);
                 let pos = self.object_positions.get(&376).copied();
                 sounds.play_resolved("quest_hellforge_smash");
-                sounds.play_resolved("quest_radament_holybolt_1");
+                // `quest_radament_holybolt_1` is `Loop=1` in `sounds.txt`; play it as a bounded loop so it never leaks.
+                self.loops.push(BoundedLoop {
+                    sound: "quest_radament_holybolt_1",
+                    pos,
+                    from_ms: now_ms,
+                    until_ms: now_ms + 3000,
+                    voice: None,
+                    done: false,
+                });
                 for offset_ms in [400u64, 1000, 1600] {
                     self.cues.push(ScheduledCue { at_ms: now_ms + offset_ms, sound: "quest_hellforge_flash_1", pos });
                 }
@@ -326,8 +335,16 @@ impl QuestSetpieces {
                 }
                 let pos = self.object_positions.get(&558).copied();
                 sounds.play_resolved("quest_anyasteam");
+                // `sorceress_glacialspike_1` is `Loop=1` in `sounds.txt`; bound each burst so it stops cleanly.
                 for offset_ms in [400u64, 1200] {
-                    self.cues.push(ScheduledCue { at_ms: now_ms + offset_ms, sound: "sorceress_glacialspike_1", pos });
+                    self.loops.push(BoundedLoop {
+                        sound: "sorceress_glacialspike_1",
+                        pos,
+                        from_ms: now_ms + offset_ms,
+                        until_ms: now_ms + offset_ms + 600,
+                        voice: None,
+                        done: false,
+                    });
                 }
                 self.loops.push(BoundedLoop {
                     sound: "quest_anyaicevent",
@@ -342,22 +359,42 @@ impl QuestSetpieces {
                 sounds.play_resolved("quest_nihlathakdeath");
             }
             QuestEvent::WorldstoneShake => {
+                // `S2C 0x89` event 19 fires on Baal's death in Worldstone Chamber as well as Worldstone quakes.
+                // Always arm the WORLDSTONE camera shake, but only emit Arreat Summit Ancients VFX/audio when
+                // `ancients_altar` (rec 546) is actually present in the current area.
                 #[cfg(feature = "world")]
                 {
-                    d2r_render::world_host::object_fx::trigger_worldstone_shake();
                     d2r_render::camera::shake::viewer::world_shown();
                     d2r_render::camera::shake::viewer::arm(d2r_render::camera::shake::WORLDSTONE, 0);
                 }
-                let pos = self.object_positions.get(&546).copied();
-                sounds.play_resolved("quest_ancients_statue");
-                self.loops.push(BoundedLoop {
-                    sound: "quest_ancients_cloud",
-                    pos,
-                    from_ms: now_ms + 400,
-                    until_ms: now_ms + 6000,
-                    voice: None,
-                    done: false,
-                });
+                if let Some(&pos) = self.object_positions.get(&OBJECT_ANCIENTS_ALTAR) {
+                    #[cfg(feature = "world")]
+                    d2r_render::world_host::object_fx::trigger_worldstone_shake();
+                    sounds.play_resolved("quest_ancients_statue");
+                    self.loops.push(BoundedLoop {
+                        sound: "quest_ancients_cloud",
+                        pos: Some(pos),
+                        from_ms: now_ms + 400,
+                        until_ms: now_ms + 6000,
+                        voice: None,
+                        done: false,
+                    });
+                }
+            }
+            QuestEvent::NoHandler(18) => {
+                // `S2C 0x89` event 18 fires when an Ancient is defeated on Arreat Summit.
+                if let Some(&pos) = self.object_positions.get(&OBJECT_ANCIENTS_ALTAR) {
+                    #[cfg(feature = "world")]
+                    d2r_render::world_host::object_fx::trigger_worldstone_shake();
+                    self.loops.push(BoundedLoop {
+                        sound: "quest_ancients_cloud",
+                        pos: Some(pos),
+                        from_ms: now_ms,
+                        until_ms: now_ms + 4000,
+                        voice: None,
+                        done: false,
+                    });
+                }
             }
             QuestEvent::GameEndCountdown | QuestEvent::NoHandler(_) | QuestEvent::Unknown(_) => {}
         }
@@ -607,18 +644,42 @@ mod tests {
         assert_eq!(qs.loops[0].sound, "quest_horadric_staff_spin");
         assert_eq!(qs.cues.len(), 2);
 
-        // Act IV Hellforge: stinger + flash/soul cues.
+        // Act IV Hellforge: stinger + bounded holybolt loop + flash/soul cues.
         qs.on_quest_event(Some((2, QuestEvent::HoradricForge)), &mut sounds, 2000);
         let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
         assert_eq!(stingers, vec!["forge"]);
+        assert!(qs.loops.iter().any(|l| l.sound == "quest_radament_holybolt_1" && l.until_ms == 5000));
         assert!(qs.cues.iter().any(|c| c.sound == "quest_hellforge_flash_1"));
         assert!(qs.cues.iter().any(|c| c.sound == "quest_hellforge_soul_1"));
 
-        // Act V FreeAnya & WorldstoneShake: bounded loops + staggered cues.
+        // Act V FreeAnya: bounded icevent + bounded glacialspike loops (never untracked Loop=1 one-shots).
         qs.on_quest_event(Some((3, QuestEvent::FreeAnya)), &mut sounds, 3000);
         assert!(qs.loops.iter().any(|l| l.sound == "quest_anyaicevent"));
+        assert_eq!(qs.loops.iter().filter(|l| l.sound == "sorceress_glacialspike_1").count(), 2);
+        assert!(!qs.cues.iter().any(|c| c.sound == "sorceress_glacialspike_1"));
+
+        // Act V WorldstoneShake without Ancients Altar (Worldstone Chamber Baal death) must not play Ancients cloud.
         qs.on_quest_event(Some((4, QuestEvent::WorldstoneShake)), &mut sounds, 4000);
-        assert!(qs.loops.iter().any(|l| l.sound == "quest_ancients_cloud"));
+        assert!(!qs.loops.iter().any(|l| l.sound == "quest_ancients_cloud"));
+
+        // With Ancients Altar (rec 546) present on Arreat Summit, WorldstoneShake and event 18 schedule Ancients cloud.
+        let monsters = MonsterRegistry::new(None);
+        qs.on_world_event(
+            &WorldEvent::Object(d2_gs::world_objects::ObjectAssign {
+                guid: 546,
+                class: OBJECT_ANCIENTS_ALTAR,
+                position: Position { x: 200, y: 200 },
+                mode: 0,
+                interact_type: 0,
+            }),
+            &monsters,
+            &mut sounds,
+            4100,
+        );
+        qs.on_quest_event(Some((5, QuestEvent::WorldstoneShake)), &mut sounds, 4200);
+        assert!(qs.loops.iter().any(|l| l.sound == "quest_ancients_cloud" && l.from_ms == 4600));
+        qs.on_quest_event(Some((6, QuestEvent::NoHandler(18))), &mut sounds, 5000);
+        assert!(qs.loops.iter().any(|l| l.sound == "quest_ancients_cloud" && l.from_ms == 5000 && l.until_ms == 9000));
     }
 
     #[test]

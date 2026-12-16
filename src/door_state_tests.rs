@@ -158,4 +158,10 @@ fn well_fountain4_stash_and_trapped_soul_mode_sounds_resolve() {
     assert_eq!(mode_sound(381, 1), Some("object_jack_in_the_box_hd"));
     assert_eq!(mode_sound(383, 1), Some("object_damned_v1_hd"));
     assert_eq!(mode_sound(384, 1), Some("object_damned_v2_hd"));
+    // Worldstone Chamber / Destruction's End portals use Loop=1 mode_audio in portal_pick, never one-shot mode_sound.
+    for rec in [563u16, 565, 566, 569] {
+        assert_eq!(mode_sound(rec, 1), None, "portal {rec} mode 1 must not play Loop=1 as one-shot");
+        assert_eq!(mode_sound(rec, 2), None, "portal {rec} mode 2 must not play Loop=1 as one-shot");
+    }
+    assert_eq!(mode_sound(558, 1), Some("quest_anyasteam"));
 }

@@ -80,7 +80,8 @@ pub fn mode_sound(record: u16, mode: u8) -> Option<&'static str> {
         508 => [None, Some("object_pendoor"), None, None, None, None, None, None],
         547 => [None, Some("object_ancientsdoor"), None, None, None, None, None, None],
         564 => [None, Some("object_summitdoor"), None, None, None, None, None, None],
-        563 | 565 | 566 | 569 => [None, Some("object_xportalopen"), Some("object_xportal"), None, None, None, None, None],
+        // Worldstone Chamber / Destruction's End portals (563, 565, 566, 569) use Loop=1 `object_xportalopen` /
+        // `object_xportal` managed as mode-bound ambient loops in `portal_pick::load_state_audio`.
         // Quest objects (`sounds.txt` verified HD rows)
         252 => [None, Some("object_gidbinn_decoy"), None, None, None, None, None, None],
         // The statues awaken in mode 3 (sound 30). The altar (546) is silent.

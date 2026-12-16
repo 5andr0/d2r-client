@@ -141,6 +141,10 @@ impl BossDeaths {
         let Some(unit) = monsters.get(id) else { return };
         let pos = [f32::from(unit.position.x), f32::from(unit.position.y)];
 
+        if kind == BossEventKind::Shenk {
+            // Request the Act V Shenk quest completion music stinger (`music_quest_shenk`, SuperUnique id 42).
+            let _ = d2r_audio::music::superunique_killed(42);
+        }
         if kind == BossEventKind::Izual {
             // HD death particles already play from `izual/death` `combined.timelines`; schedule bounded mist loop.
             self.runs.push(Run {
@@ -266,5 +270,24 @@ mod tests {
         assert_eq!(classify_boss("overseer1", Some("Eldritch")), None);
         assert_eq!(classify_boss("andariel", None), None);
         assert_eq!(classify_boss("diablo", None), None);
+    }
+
+    #[test]
+    fn shenk_death_requests_music_stinger() {
+        use d2_gs::monsters::{Life128, MonsterAssign, MonsterClassId, MonsterPacket};
+        let mut reg = MonsterRegistry::new(None);
+        let id = ServerUnitId(901);
+        reg.apply(&MonsterPacket::Assign(MonsterAssign {
+            id,
+            class: MonsterClassId(479),
+            position: Position { x: 120, y: 120 },
+            life: Life128(128),
+            bits: Vec::new(),
+        }));
+        let _ = d2r_audio::music::take_stinger_requests();
+        let mut bd = BossDeaths::default();
+        bd.start(&reg, id, BossEventKind::Shenk, 1000);
+        let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
+        assert_eq!(stingers, vec!["shenk"]);
     }
 }

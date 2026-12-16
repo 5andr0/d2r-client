@@ -5190,7 +5190,9 @@ mod tests {
         }
         assert_eq!(qdefs[&17].mode_audio[2].as_deref(), Some("cairn_stone_1"));
         assert_eq!(qdefs[&21].mode_audio[2].as_deref(), Some("cairn_stone_5"));
-        assert_eq!(qdefs[&392].mode_audio[0].as_deref(), Some("object_diabloseal_active_hd"));
+        assert_eq!(qdefs[&376].mode_audio[0].as_deref(), Some("object_fire_loop_torch_hd"));
+        assert_eq!(qdefs[&392].mode_audio[0], None);
+        assert_eq!(qdefs[&392].mode_audio[2].as_deref(), Some("object_diabloseal_active_hd"));
         assert_eq!(qdefs[&404].mode_audio[0].as_deref(), Some("compellingorb_loop"));
         assert_eq!(
             crate::play::monster_sounds::quest_event_sounds(crate::wire::quest_events::QuestEvent::DiabloSpawn),

@@ -163,7 +163,7 @@ pub fn container_operate_sound(operate_fn: i32, sub_class: i32, class: &str, nam
         53 => return Some("compellingorb_death"),    // Compelling Orb 404 smash
         // The Ancients Altar (546) is silent. The statues play the awakening sound in mode 3.
         65 => return None,
-        67 => return Some("quest_anyaicevent"),      // Frozen Anya 558
+        67 => return Some("quest_anyasteam"),        // Frozen Anya 558 (non-looping operate cue)
         _ => {}
     }
     if (sub_class & 8) == 0 {
@@ -332,8 +332,9 @@ pub fn operated_definitions(objects: &str, index: &str) -> Result<BTreeMap<u16, 
 }
 
 /// Major Acts I–V quest objects ([`QUEST_OBJECT_RECORDS`]) with their HD definitions and authentic CASC
-/// mode-bound ambient loops (Cairn Stones `cairn_stone_1..5` while lit in mode 2, Chaos Seals
-/// `object_diabloseal_active_hd` while sealed in mode 0, Compelling Orb `compellingorb_loop` while intact in mode 0).
+/// mode-bound ambient loops (Cairn Stones `cairn_stone_1..5` while lit in mode 2, Hellforge
+/// `object_fire_loop_torch_hd` in mode 0, Chaos Seals `object_diabloseal_active_hd` while opened in mode 2
+/// per `diablo_seal_1..5_state_machine.json`, Compelling Orb `compellingorb_loop` while intact in mode 0).
 pub fn quest_object_definitions(objects: &str, index: &str) -> Result<BTreeMap<u16, DoorDefinition>, String> {
     let mut defs: BTreeMap<u16, DoorDefinition> = definitions_where(objects, index, false, |r, _| {
         u16::try_from(r).is_ok_and(|rec| QUEST_OBJECT_RECORDS.contains(&rec))
@@ -347,7 +348,8 @@ pub fn quest_object_definitions(objects: &str, index: &str) -> Result<BTreeMap<u
             19 => def.mode_audio[2] = Some("cairn_stone_3".to_owned()),
             20 => def.mode_audio[2] = Some("cairn_stone_4".to_owned()),
             21 => def.mode_audio[2] = Some("cairn_stone_5".to_owned()),
-            392..=396 => def.mode_audio[0] = Some("object_diabloseal_active_hd".to_owned()),
+            376 => def.mode_audio[0] = Some("object_fire_loop_torch_hd".to_owned()),
+            392..=396 => def.mode_audio[2] = Some("object_diabloseal_active_hd".to_owned()),
             404 => def.mode_audio[0] = Some("compellingorb_loop".to_owned()),
             _ => {}
         }
@@ -1270,5 +1272,16 @@ mod tests {
         // Well stayed in mode 1 even long after.
         assert!(!b.advance_at(t0 + Duration::from_secs(10)));
         assert_eq!(b.live().iter().find(|x| x.0.guid == 11).unwrap().2, 1);
+    }
+
+    #[test]
+    fn act4_and_act5_quest_object_operate_sounds_are_non_looping() {
+        // Frozen Anya (OperateFn 67) plays non-looping `quest_anyasteam` rather than Loop=1 `quest_anyaicevent`.
+        assert_eq!(container_operate_sound(67, 0, "Anya", "Anya", ""), Some("quest_anyasteam"));
+        assert_eq!(container_operate_sound(49, 0, "HellForge", "HellForge", ""), Some("quest_hellforge_place"));
+        for op in [52, 54, 55, 56] {
+            assert_eq!(container_operate_sound(op, 0, "DiabloSeal", "Seal", ""), Some("object_diabloseal"));
+        }
+        assert_eq!(container_operate_sound(65, 0, "AncientsAltar", "Heavens' Altar", ""), None);
     }
 }

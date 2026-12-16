@@ -1260,12 +1260,19 @@ impl MonsterSounds {
                             .filter(|s| is_oneshot_init(s))
                             .or_else(|| summon_init_fallback(mid));
                         if let Some(init) = init {
-                            let burst_ok = if matches!(init, "skeleton_raise_1" | "diablo_boneprison_rise") {
+                            let burst_window = match init {
+                                "skeleton_raise_1" | "diablo_boneprison_rise" => Some(120),
+                                // `izual` death emits `izual_spirit_appear` via `boss_death_followup_for` and the server
+                                // spawns `izualghost` (`Init = izual_spirit_appear`) 3 ticks later; suppress the duplicate.
+                                "izual_spirit_appear" => Some(3000),
+                                _ => None,
+                            };
+                            let burst_ok = if let Some(window_ms) = burst_window {
                                 let key_row = init.to_owned();
                                 let allow = self
                                     .last_init_burst_ms
                                     .get(&key_row)
-                                    .is_none_or(|&prev| now_ms.saturating_sub(prev) >= 120);
+                                    .is_none_or(|&prev| now_ms.saturating_sub(prev) >= window_ms);
                                 if allow {
                                     self.last_init_burst_ms.insert(key_row, now_ms);
                                 }
@@ -1394,6 +1401,9 @@ impl MonsterSounds {
                 if entered == mode::DEATH && !matches!(prev, Some(mode::DEATH | mode::DEAD)) {
                     if let Some((sound, delay_ticks)) = boss_death_followup_for(monstats_id, unit.superunique_key) {
                         if self.allow_play(key, sound, now_ms) {
+                            if sound == "izual_spirit_appear" {
+                                self.last_init_burst_ms.insert(sound.to_owned(), now_ms);
+                            }
                             out.push(SoundDecision { sound: sound.to_owned(), delay_ticks, emitter });
                         }
                     }
@@ -2556,5 +2566,69 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
             let inferno = cues.iter().find(|c| c.sound == "sorceress_inferno").expect("sorceress_inferno cue");
             assert_eq!(inferno.delay_ticks, 7, "Iron Wolf Inferno cue must align to IWSC1HS frame 7");
         }
+    }
+
+    #[test]
+    fn izual_death_and_izualghost_spawn_deduplicates_spirit_appear_cue() {
+        let monstats = b"Id\tCode\tMonSound\tUMonSound\nizual\tIZ\tizual\tizual\nizualghost\tIG\tizualghost\tizualghost\n";
+        let monsounds = b"Id\tHitSound\tHitDelay\tDeathSound\tDeaDelay\tInit\nizual\t\t0\tizual_death\t0\t\nizualghost\t\t0\t\t0\tizual_spirit_appear\n";
+        let tables = MonsterSoundTables::parse(monstats, monsounds, None, None, None).unwrap();
+        let mut tracker = MonsterSounds::default();
+
+        // Izual dies -> emits izual_death + izual_spirit_appear followup.
+        let izual_death = WorldEvent::Monster(MonsterPacket::Action {
+            id: ServerUnitId(401),
+            action: 8,
+            position: Position { x: 100, y: 100 },
+            mode_data: 0,
+            hit_class: 0,
+        });
+        let lookup = |id: ServerUnitId| match id.0 {
+            401 => Some(UnitSoundInfo {
+                spawn: 1,
+                mode: mode::DEATH,
+                position: Position { x: 100, y: 100 },
+                monstats_id: Some("izual"),
+                is_unique: false,
+                superunique_key: None,
+                umods: &[],
+                necromage_elem: None,
+                hireling_anim_rates: None,
+            }),
+            402 => Some(UnitSoundInfo {
+                spawn: 1,
+                mode: mode::NEUTRAL,
+                position: Position { x: 100, y: 100 },
+                monstats_id: Some("izualghost"),
+                is_unique: false,
+                superunique_key: None,
+                umods: &[],
+                necromage_elem: None,
+                hireling_anim_rates: None,
+            }),
+            _ => None,
+        };
+        let death_cues = tracker.decide_with(&tables, 1000, &izual_death, lookup);
+        assert!(death_cues.iter().any(|c| c.sound == "izual_death"));
+        assert_eq!(death_cues.iter().filter(|c| c.sound == "izual_spirit_appear").count(), 1);
+
+        // Server spawns izualghost 3 ticks (120 ms) later -> Init must not duplicate izual_spirit_appear.
+        let ghost_assign = WorldEvent::Monster(MonsterPacket::Assign(d2_gs::monsters::MonsterAssign {
+            id: ServerUnitId(402),
+            class: d2_gs::monsters::MonsterClassId(406),
+            position: Position { x: 100, y: 100 },
+            life: d2_gs::monsters::Life128(128),
+            bits: Vec::new(),
+        }));
+        let ghost_cues = tracker.decide_with(&tables, 1120, &ghost_assign, lookup);
+        assert!(
+            !ghost_cues.iter().any(|c| c.sound == "izual_spirit_appear"),
+            "duplicate izual_spirit_appear on immediate izualghost spawn: {ghost_cues:?}"
+        );
+
+        // Standalone izualghost spawn in a fresh area still emits izual_spirit_appear.
+        let mut fresh = MonsterSounds::default();
+        let fresh_cues = fresh.decide_with(&tables, 5000, &ghost_assign, lookup);
+        assert_eq!(fresh_cues.iter().filter(|c| c.sound == "izual_spirit_appear").count(), 1);
     }
 }

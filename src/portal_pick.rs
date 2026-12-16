@@ -438,9 +438,11 @@ impl Tables {
                 Err(e) => eprintln!("portal: record {} state audio not read ({e})", def.record),
             }
         }
-        // Use mode-specific ambient loops for quest objects in Acts I through V
-        // (Cairn Stones `cairn_stone_1..5` while lit in mode 2, Chaos Seals `object_diabloseal_active_hd` in mode 0,
-        // Compelling Orb `compellingorb_loop` in mode 0).
+        // Use mode-specific ambient loops for quest objects and endgame portals in Acts I through V:
+        // Cairn Stones (`cairn_stone_1..5` while lit in mode 2), Hellforge (`object_fire_loop_torch_hd` in mode 0),
+        // Chaos Seals (`object_diabloseal_active_hd` while opened in mode 2 per `diablo_seal_1..5_state_machine.json`),
+        // Compelling Orb (`compellingorb_loop` in mode 0), and Worldstone / Destruction's End portals
+        // (`object_xportalopen` in mode 1, `object_xportal` in mode 2; both `Loop=1` in `sounds.txt`).
         for (&rec, def) in &mut self.objects {
             match rec {
                 17 => def.mode_audio[2] = Some("cairn_stone_1".to_owned()),
@@ -448,8 +450,13 @@ impl Tables {
                 19 => def.mode_audio[2] = Some("cairn_stone_3".to_owned()),
                 20 => def.mode_audio[2] = Some("cairn_stone_4".to_owned()),
                 21 => def.mode_audio[2] = Some("cairn_stone_5".to_owned()),
-                392..=396 => def.mode_audio[0] = Some("object_diabloseal_active_hd".to_owned()),
+                376 => def.mode_audio[0] = Some("object_fire_loop_torch_hd".to_owned()),
+                392..=396 => def.mode_audio[2] = Some("object_diabloseal_active_hd".to_owned()),
                 404 => def.mode_audio[0] = Some("compellingorb_loop".to_owned()),
+                563 | 565 | 566 | 569 => {
+                    def.mode_audio[1] = Some("object_xportalopen".to_owned());
+                    def.mode_audio[2] = Some("object_xportal".to_owned());
+                }
                 _ => {}
             }
         }
