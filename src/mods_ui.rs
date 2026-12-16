@@ -1336,7 +1336,7 @@ dependencies = ["nonexistent-core"]
         assert_eq!(entry.version, "0.1.0");
         assert!(!entry.enabled);
         assert!(entry.kinds.rust);
-        assert_eq!(entry.author.as_deref(), Some("4Spartah"));
+        assert_eq!(entry.author.as_deref(), Some("Idea by 4Spartah"));
         assert!(entry.description.contains("4Spartah"));
         assert!(entry.description.contains("https://www.nexusmods.com/diablo2resurrected/mods/1402"));
         assert!(!hooks.has_any_hooks());

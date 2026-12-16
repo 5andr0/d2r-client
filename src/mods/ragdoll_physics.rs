@@ -352,7 +352,7 @@ pub fn bundled_display_meta(id: &str) -> Option<BundledModDisplayMeta> {
     }
     let manifest = bundled_manifest().ok()?;
     Some(BundledModDisplayMeta {
-        author: "4Spartah".to_owned(),
+        author: "Idea by 4Spartah".to_owned(),
         description: manifest.description,
         source_label: "Bundled (mods/ragdoll-physics/mod.toml)".to_owned(),
         layer_summary: "client:ragdoll-physics".to_owned(),
