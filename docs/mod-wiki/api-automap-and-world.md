@@ -144,7 +144,7 @@ adaptive stride 1/2/3 and corner-cut prevention) and falls back to room-graph BF
 | `from_y` | `f32` | `number` | Request (start Y in HD units) |
 | `to_x` | `f32` | `number` | Request (goal X in HD units) |
 | `to_y` | `f32` | `number` | Request (goal Y in HD units) |
-| `max_nodes` | `Option<u32>` | `number` | Request (optional A* expansion budget; default `16_384`, clamped `256..=65_536`) |
+| `max_points` | `u16` | `number` | - |
 | `ok` | `bool` | `boolean` | Response (`true` when `points.len() >= 2`) |
 | `points` | `Vec<[f32; 2]>` | `[number, number][]` | Response (simplified walkable polyline `[[x, y], ...]` in HD units) |
 
