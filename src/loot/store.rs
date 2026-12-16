@@ -188,13 +188,30 @@ fn open_input(path: &Path, moving: bool) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
+#[cfg(target_os = "linux")]
+fn display_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if parent.to_str().is_some_and(|p| p.starts_with("/proc/self/fd/")) {
+            if let Ok(real_dir) = fs::read_link(parent) {
+                return real_dir.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn display_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 // Inspect both destinations before staging anything. Repeat the check on
 // the DELETE-capable handle in open_input in case attributes changed.
 fn read_destination(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = open_input(path, false).map_err(|e| e.to_string())?;
     if let Some(file) = &file {
         if file.metadata().map_err(|e| e.to_string())?.permissions().readonly() {
-            return Err(format!("Read-only loot file: {}", path.display()));
+            return Err(format!("Read-only loot file: {}", display_path(path).display()));
         }
     }
     contents(file.as_ref()).map_err(|e| e.to_string())
@@ -607,6 +624,10 @@ mod handle {
         }
         Ok(())
     }
+
+    pub(super) fn discard_in(file: &File, _dir: &Path) -> io::Result<()> {
+        discard(file)
+    }
 }
 
 // Unix: the name of an open file comes from /proc/self/fd/N. A rename moves the file's own directory entry, so that
@@ -702,6 +723,41 @@ mod handle {
         Ok(())
     }
 
+    fn pinned_dir_fd(dir: &Path) -> Option<libc::c_int> {
+        let fd_str = dir.to_str()?.strip_prefix("/proc/self/fd/")?;
+        fd_str.parse().ok()
+    }
+
+    // Remove the file's name relative to `dir` when `dir` is a pinned `/proc/self/fd/<N>` handle, verifying the entry
+    // under `dir_fd` still refers to this inode before calling unlinkat.
+    pub(super) fn discard_in(file: &File, dir: &Path) -> io::Result<()> {
+        if let Some(dir_fd) = pinned_dir_fd(dir) {
+            let name = match name_of(file) {
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let Some(leaf) = name.file_name() else {
+                return Ok(());
+            };
+            let cleaf = std::ffi::CString::new(leaf.as_bytes()).map_err(io::Error::other)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, cleaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                let err = io::Error::last_os_error();
+                return if err.kind() == ErrorKind::NotFound { Ok(()) } else { Err(err) };
+            }
+            if (st.st_dev as u64, st.st_ino as u64) != identity(&file.metadata()?) {
+                return Ok(());
+            }
+            if unsafe { libc::unlinkat(dir_fd, cleaf.as_ptr(), 0) } != 0 {
+                let err = io::Error::last_os_error();
+                return if err.kind() == ErrorKind::NotFound { Ok(()) } else { Err(err) };
+            }
+            return Ok(());
+        }
+        discard(file)
+    }
+
     // Remove the file's name, only while that name still is this inode.
     pub(super) fn discard(file: &File) -> io::Result<()> {
         match name_of(file) {
@@ -715,13 +771,14 @@ mod handle {
 
 struct Staged {
     file: File,
+    dir: PathBuf,
     keep: bool,
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = handle::discard(&self.file);
+            let _ = handle::discard_in(&self.file, &self.dir);
         }
     }
 }
@@ -731,7 +788,7 @@ fn stage(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Staged> {
     let file = OpenOptions::new().write(true).create_new(true)
         .access_mode(0xc000_0000 | DELETE).share_mode(0)
         .custom_flags(OPEN_REPARSE_POINT).open(path)?;
-    let mut staged = Staged { file, keep: false };
+    let mut staged = Staged { file, dir: dir.to_path_buf(), keep: false };
     staged.file.write_all(bytes)?;
     staged.file.sync_all()?;
     Ok(staged)
@@ -748,7 +805,7 @@ fn checked(path: &Path, expected: Option<&[u8]>, moving: bool) -> Result<Option<
 fn restore(dir: &Path, name: &str, old: Option<&File>, error: String) -> String {
     if let Some(file) = old {
         if let Err(e) = handle::move_to(file, &dir.join(name)) {
-            return format!("{error}. Restore failed: {e}. Original at {}", recovery_path(dir, name).display());
+            return format!("{error}. Restore failed: {e}. Original at {}", display_path(&recovery_path(dir, name)).display());
         }
     }
     error
@@ -773,9 +830,9 @@ fn begin_first_save(dir: &Path) -> io::Result<File> {
     Ok(marker)
 }
 
-fn finish_first_save(marker: Option<File>) -> Result<(), String> {
+fn finish_first_save(dir: &Path, marker: Option<File>) -> Result<(), String> {
     if let Some(file) = marker {
-        handle::discard(&file).map_err(|e| format!("Review {FIRST_SAVE}: {e}"))?;
+        handle::discard_in(&file, dir).map_err(|e| format!("Review {FIRST_SAVE}: {e}"))?;
     }
     Ok(())
 }
@@ -792,7 +849,7 @@ fn publish_pair(
     };
     if let Some(stage) = &native {
         if let Err(error) = publish_one(dir, PROFILE, active.as_ref(), stage) {
-            finish_first_save(first)?;
+            finish_first_save(dir, first)?;
             return Err(error);
         }
     }
@@ -810,14 +867,14 @@ fn publish_pair(
             // Remove only our unpublished handle. Report a failed cleanup
             // even when the previous profile was absent.
             pending.keep = true;
-            if let Err(e) = handle::discard(&pending.file) {
+            if let Err(e) = handle::discard_in(&pending.file, dir) {
                 return Err(format!("{error}. Cannot undo profile save: {e}. Review loot.fltr and any .previous file."));
             }
             drop(pending);
             // The new profile is gone. Keep the marker if flags recovery
             // also failed, so both pieces of recovery evidence survive.
             if first.is_some() && absent(&recovery_path(dir, FLAGS))? {
-                finish_first_save(first)?;
+                finish_first_save(dir, first)?;
             }
             return Err(restore(dir, PROFILE, active.as_ref(), error));
         }
@@ -831,9 +888,9 @@ fn publish_pair(
     for file in [active.as_ref().filter(|_| native.is_some()), old_flags.as_ref()]
         .into_iter().flatten()
     {
-        handle::discard(file).map_err(|e| format!("Saved, but review .previous files: {e}"))?;
+        handle::discard_in(file, dir).map_err(|e| format!("Saved, but review .previous files: {e}"))?;
     }
-    finish_first_save(first)
+    finish_first_save(dir, first)
 }
 
 /// Called only by the explicit Paste action.

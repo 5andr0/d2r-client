@@ -145,7 +145,7 @@ fn stop(dir: &Path, s: &Settings, cut: Cut) {
         handle::discard(&file).unwrap();
     }
     if cut == PriorDiscarded { return; }
-    finish_first_save(Some(marker)).unwrap();
+    finish_first_save(dir, Some(marker)).unwrap();
 }
 
 #[test]
