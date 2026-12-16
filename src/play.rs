@@ -9384,6 +9384,18 @@ impl Network {
         self.andariel_death.tick(&mut self.sounds, self.world.position, now); // Andariel death control sounds
         self.boss_deaths.tick(&mut self.sounds, self.world.position, now); // Boss death control sounds
         self.quest_setpieces.tick(&mut self.sounds, self.world.position, now); // Quest setpiece cues & bounded loops
+        if let Some(vo_key) = self.quest_setpieces.tick_cain_gibbet_cry(
+            crate::casts::hero_level(&self.world),
+            self.world.position,
+            &mut self.sounds,
+            crate::item_sounds::npc_talk::npc_speech_audio(),
+            now,
+        ) && crate::item_sounds::npc_talk::npc_speech_text()
+            && let Some(line) = quest_setpieces::cain_gibbet_subtitle(vo_key)
+        {
+            self.wire.log.push_local_speech(line, crate::hero_speech::SPEECH_COLOR, now);
+            self.wire.bump_for_notice();
+        }
         // Starting an NPC Talk speech cancels any still-playing greeting voice so they never overlap.
         if matches!(
             self.npc_menu.talk_open().map(|t| t.state),

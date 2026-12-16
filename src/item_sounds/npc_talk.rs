@@ -116,6 +116,12 @@ pub fn npc_speech_audio() -> bool {
     npc_speech().audio()
 }
 
+/// Whether the Options `NPC Speech` toggle allows NPC subtitles/text
+/// (`TextOnly` or `AudioAndText`; false under `AudioOnly`).
+pub fn npc_speech_text() -> bool {
+    npc_speech().text()
+}
+
 /// The subtitle the presenter draws for a said line's installed text (`SpeechView::text`) under `mode`: None under
 /// Audio Only, or without an installed text. A line without a shown subtitle is ended by its voice (module note).
 pub fn shown_subtitle(text: Option<&str>, mode: NpcSpeech) -> Option<&str> {

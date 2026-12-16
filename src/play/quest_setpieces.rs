@@ -5,7 +5,10 @@
 //! `0x53`, `0x89`, `0x28`/`0x29`/`0x5E`, monster death/cast events):
 //! - Act I: Cairn Stones lightning storm (`0x89` event 1, single `cairn_success` + storm thunder),
 //!   Den of Evil darkness (`VisEvent::DenOfEvil`) and clear light shaft (`0x89` event 0,
-//!   `FX_light_beams_missiles.particles` + `quest_raiders_light_shaft`).
+//!   `FX_light_beams_missiles.particles` + `quest_raiders_light_shaft`), Burning Tristram
+//!   (level 38) Deckard Cain gibbet (`objects.txt` 26, `mode == 0`) proximity cry
+//!   (`cain_act1_help` -> `cain_act1_help_hd`, `act1\cain\cain_help3.flac`, localized subtitle
+//!   `DeckardCain` / `cain_help3`).
 //! - Act II: Tainted Sun solar eclipse lighting (`0x53` `eclipse` -> `VisEvent::TaintedSun`),
 //!   Claw Viper Altar burst (`0x89` event 6, `quest_tainted_sun_flash_1` + bounded
 //!   `quest_tainted_sun_ball_1`), Horadric Staff orifice beam (`0x89` event 3, `music_quest_horadric`
@@ -42,10 +45,22 @@ pub fn on() -> bool {
 }
 
 const LEVEL_DEN_OF_EVIL: u16 = 8;
+const LEVEL_TRISTRAM: u16 = 38;
 const LEVEL_CHAOS_SANCTUARY: u16 = 108;
 const DEN_QUEST_INDEX: u8 = 1;
+const OBJECT_CAIN_GIBBET: u16 = 26;
 const OBJECT_COMPELLING_ORB: u16 = 404;
 const SKILL_BAAL_MONSTER_SPAWN: u32 = 286;
+/// Installed `sounds.txt` row (`*Index` 3671 -> `cain_act1_help_hd`, `act1\cain\cain_help3.flac`).
+pub const CAIN_GIBBET_CRY_SOUND: &str = "cain_act1_help";
+/// Installed `vo.json` subtitle key (`cain_help3` -> "Help!").
+pub const CAIN_GIBBET_CRY_VO_KEY: &str = "cain_help3";
+/// Installed `npcs.json` speaker key (`DeckardCain` -> "Deckard Cain").
+const CAIN_GIBBET_SPEAKER_KEY: &str = "DeckardCain";
+/// Classic 1.14d client proximity distance for object 26 (Gibbet): `0x14` = 20 subtiles.
+pub const CAIN_GIBBET_CRY_RANGE_SUBTILES: f32 = 20.0;
+/// Natural repeat interval while lingering near the closed gibbet in Tristram.
+pub const CAIN_GIBBET_CRY_COOLDOWN_MS: u64 = 12_000;
 /// Horadric Staff orifice camera shake delay: client frame 150 at 25 Hz (6000 ms).
 #[cfg(feature = "world")]
 const HORADRIC_STAFF_SHAKE_DELAY_MS: u32 = 150 * 40;
@@ -68,6 +83,14 @@ struct BoundedLoop {
     done: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CainGibbetState {
+    guid: u32,
+    pos: [f32; 2],
+    mode: u32,
+    last_cry_ms: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct QuestSetpieces {
     last_event_serial: u64,
@@ -75,6 +98,8 @@ pub struct QuestSetpieces {
     loops: Vec<BoundedLoop>,
     /// Tracked `CompellingOrb` (objects.txt 404) GUIDs in the current act.
     compelling_orb_guids: HashSet<u32>,
+    /// Tracked Burning Tristram `Gibbet` (objects.txt 26) for Cain's proximity help cry.
+    cain_gibbet: Option<CainGibbetState>,
     /// Last known server subtile positions of quest objects keyed by objects.txt class id.
     object_positions: HashMap<u16, [f32; 2]>,
     compelling_stinger_fired: bool,
@@ -98,6 +123,7 @@ impl QuestSetpieces {
         self.loops.clear();
         self.cues.clear();
         self.compelling_orb_guids.clear();
+        self.cain_gibbet = None;
         self.object_positions.clear();
         self.eclipse_seen = false;
         self.tainted_sun_vis = false;
@@ -128,11 +154,27 @@ impl QuestSetpieces {
                 self.object_positions.insert(assign.class, pos);
                 if assign.class == OBJECT_COMPELLING_ORB {
                     self.compelling_orb_guids.insert(assign.guid);
+                } else if assign.class == OBJECT_CAIN_GIBBET {
+                    let prev_cry = self
+                        .cain_gibbet
+                        .filter(|g| g.guid == assign.guid)
+                        .and_then(|g| g.last_cry_ms);
+                    self.cain_gibbet = Some(CainGibbetState {
+                        guid: assign.guid,
+                        pos,
+                        mode: u32::from(assign.mode),
+                        last_cry_ms: prev_cry,
+                    });
                 }
             }
             WorldEvent::Cast(CastPacket::ObjectState { unit_type: 2, unit_id, anim_mode, .. }) => {
                 if self.compelling_orb_guids.contains(unit_id) && matches!(anim_mode, 1 | 2) {
                     self.trigger_compelling_stinger();
+                }
+                if let Some(gibbet) = self.cain_gibbet.as_mut()
+                    && gibbet.guid == *unit_id
+                {
+                    gibbet.mode = *anim_mode;
                 }
             }
             WorldEvent::Cast(CastPacket::AtPoint { unit_type: 1, skill, x, y, .. }) if *skill == SKILL_BAAL_MONSTER_SPAWN => {
@@ -412,6 +454,47 @@ impl QuestSetpieces {
         self.loops.retain(|lp| !lp.done);
     }
 
+    /// Check Deckard Cain's proximity cry in Burning Tristram (level 38) while his gibbet
+    /// (`objects.txt` 26) is still closed (`mode == 0`).
+    ///
+    /// Plays positioned `cain_act1_help` (`sounds.txt` 3671 -> `cain_act1_help_hd`,
+    /// `act1\cain\cain_help3.flac`) when `play_audio` is enabled and returns the `vo.json`
+    /// subtitle key (`cain_help3`) whenever a cry fires.
+    pub fn tick_cain_gibbet_cry(
+        &mut self,
+        level: Option<u16>,
+        listener: Option<Position>,
+        sounds: &mut crate::item_sounds::ItemSounds,
+        play_audio: bool,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        if !on() || level != Some(LEVEL_TRISTRAM) {
+            return None;
+        }
+        let gibbet = self.cain_gibbet.as_mut()?;
+        if gibbet.mode != 0 {
+            return None;
+        }
+        let listener = listener?;
+        let here = [f32::from(listener.x), f32::from(listener.y)];
+        let dx = gibbet.pos[0] - here[0];
+        let dy = gibbet.pos[1] - here[1];
+        if dx * dx + dy * dy > CAIN_GIBBET_CRY_RANGE_SUBTILES * CAIN_GIBBET_CRY_RANGE_SUBTILES {
+            return None;
+        }
+        if gibbet
+            .last_cry_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < CAIN_GIBBET_CRY_COOLDOWN_MS)
+        {
+            return None;
+        }
+        gibbet.last_cry_ms = Some(now_ms);
+        if play_audio {
+            sounds.play_at(CAIN_GIBBET_CRY_SOUND, gibbet.pos, here);
+        }
+        Some(CAIN_GIBBET_CRY_VO_KEY)
+    }
+
     fn trigger_compelling_stinger(&mut self) {
         if !self.compelling_stinger_fired {
             self.compelling_stinger_fired = true;
@@ -468,6 +551,15 @@ impl QuestSetpieces {
             }
         }
     }
+}
+
+/// Format Deckard Cain's localized gibbet help subtitle ("Deckard Cain says: Help!") from
+/// installed `ui.json`, `npcs.json`, and `vo.json` tables.
+pub fn cain_gibbet_subtitle(vo_key: &str) -> Option<String> {
+    let strings = crate::wire::strings::ClassicStrings::installed();
+    let format = strings.key("DialogSpeakerFormatString");
+    let speaker = strings.key(CAIN_GIBBET_SPEAKER_KEY)?;
+    crate::hero_speech::speech_line(format, speaker, crate::hero_speech::vo_strings().key(vo_key))
 }
 
 /// Whether the Den of Evil (quest index 1) is still uncleared in this game.
@@ -596,5 +688,74 @@ mod tests {
         assert!(!qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS - 1));
         assert!(qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS));
         assert!(!qs.take_cairn_stones_silence(5000 + CAIRN_STORM_OPEN_DELAY_MS + 100));
+    }
+
+    #[test]
+    fn cain_gibbet_cry_gates_on_tristram_proximity_cooldown_and_closed_mode() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+        let monsters = MonsterRegistry::new(None);
+
+        let assign = WorldEvent::Object(d2_gs::world_objects::ObjectAssign {
+            guid: 42,
+            class: OBJECT_CAIN_GIBBET,
+            position: Position { x: 25130, y: 5140 },
+            mode: 0,
+            interact_type: 0,
+        });
+        qs.on_world_event(&assign, &monsters, &mut sounds, 100);
+
+        // Wrong level (Rogue Encampment) or too far (> 20 subtiles) stays silent.
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(1), Some(Position { x: 25130, y: 5140 }), &mut sounds, true, 1000), None);
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), Some(Position { x: 25155, y: 5140 }), &mut sounds, true, 1000), None);
+        assert!(sounds.resolved_sounds().is_empty());
+
+        // Entering range in Burning Tristram (level 38) triggers immediately.
+        let near = Some(Position { x: 25140, y: 5145 });
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), near, &mut sounds, true, 2000), Some(CAIN_GIBBET_CRY_VO_KEY));
+        assert_eq!(sounds.resolved_sounds(), &[CAIN_GIBBET_CRY_SOUND]);
+
+        // Cooldown prevents frame spam until CAIN_GIBBET_CRY_COOLDOWN_MS elapses.
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), near, &mut sounds, true, 2000 + CAIN_GIBBET_CRY_COOLDOWN_MS - 1), None);
+        assert_eq!(sounds.resolved_sounds().len(), 1);
+
+        // Text-only mode (`play_audio = false`) still emits the subtitle key without starting voice audio.
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), near, &mut sounds, false, 2000 + CAIN_GIBBET_CRY_COOLDOWN_MS), Some(CAIN_GIBBET_CRY_VO_KEY));
+        assert_eq!(sounds.resolved_sounds().len(), 1);
+
+        // Opening the gibbet (`0x0E` mode != 0) stops cries permanently.
+        let open = WorldEvent::Cast(CastPacket::ObjectState {
+            unit_type: 2,
+            unit_id: 42,
+            message: 3,
+            targetable: false,
+            anim_mode: 1,
+        });
+        qs.on_world_event(&open, &monsters, &mut sounds, 20_000);
+        assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), near, &mut sounds, true, 50_000), None);
+        assert_eq!(sounds.resolved_sounds().len(), 1);
+    }
+
+    #[test]
+    fn cain_gibbet_cry_installed_assets_resolve_audio_and_subtitle() {
+        let files = d2r_assets::gamefiles::require();
+        let bank = d2r_audio::tables::Bank::load(&|p| files.read(p).map_err(|e| e.to_string())).expect("sounds bank");
+        let resolved = bank.resolve(CAIN_GIBBET_CRY_SOUND).expect("cain_act1_help row");
+        let row = &bank.rows[resolved.base];
+        assert_eq!(row.sound, "cain_act1_help_hd");
+        assert!(row.paths().iter().any(|p| files.read(p).is_ok()), "installed FLAC missing for {:?}", row.paths());
+
+        let mut strings = crate::wire::strings::ClassicStrings::default();
+        for f in ["data/local/lng/strings/ui.json", "data/local/lng/strings/npcs.json"] {
+            strings.add_table(&files.read(f).expect(f), crate::wire::strings::LANGUAGE).unwrap();
+        }
+        let mut vo = crate::wire::strings::ClassicStrings::default();
+        vo.add_table(&files.read(crate::hero_speech::VO_STRINGS).expect("vo.json"), crate::wire::strings::LANGUAGE).unwrap();
+        let line = crate::hero_speech::speech_line(
+            strings.key("DialogSpeakerFormatString"),
+            strings.key(CAIN_GIBBET_SPEAKER_KEY).expect("DeckardCain"),
+            vo.key(CAIN_GIBBET_CRY_VO_KEY),
+        );
+        assert_eq!(line.as_deref(), Some("Deckard Cain says: Help!"));
     }
 }
