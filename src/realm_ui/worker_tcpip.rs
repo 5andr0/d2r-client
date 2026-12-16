@@ -853,15 +853,18 @@ fn build_classic_starter(new_char: &d2r_ui::frontend::character_create::NewChara
                     let q = if spawn > 0 { spawn } else if min_s > 0 { min_s } else { max_s.max(1) };
                     q.clamp(1, i64::from(u32::MAX)) as u32
                 });
-                let lists = if idx == 1 && start_skill != 0 {
-                    vec![vec![Stat {
+                // A complete item always carries its base stat list; 1.14d writes it even when empty (only the 0x1FF
+                // terminator). D2R's weapons.txt leaves compactsave blank on the starter weapons, so they are complete
+                // items for every class, and only the first item of a class with a StartSkill has a stat in it.
+                let mut base = Vec::new();
+                if idx == 1 && start_skill != 0 {
+                    base.push(Stat {
                         id: SINGLE_SKILL,
                         param: u32::from(start_skill),
                         value: 1,
-                    }]]
-                } else {
-                    Vec::new()
-                };
+                    });
+                }
+                let lists = vec![base];
                 Some(Extended {
                     n_socketed: 0,
                     seed,
@@ -1108,6 +1111,57 @@ mod tests {
 
     fn character(name: &str, path: PathBuf, progression: u8) -> LocalCharacter {
         LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
+    }
+
+    /// Every class's 1.14d starter encodes and decodes back on the installed tables: the starter weapons are complete
+    /// items (D2R's weapons.txt leaves compactsave blank) and each carries exactly one base stat list, empty unless
+    /// it is the first item of a class with a StartSkill (Sorceress, Necromancer).
+    #[test]
+    #[ignore = "reads the installed charstats.txt and item tables (D2R_GAME_FILES)"]
+    fn classic_starters_of_every_class_encode_and_decode() {
+        use d2_tables::{TxtSaveTables, table::Table};
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| {
+            let raw = files.read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            Table::parse(path, raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+        };
+        let isc = match d2_tables::classic114::prepare() {
+            d2_tables::classic114::Outcome::Set { path, .. } => {
+                let raw = std::fs::read(&path).unwrap();
+                Table::parse("itemstatcost", raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+            }
+            _ => read("data/global/excel/itemstatcost.txt"),
+        };
+        let (types, weapons, armor, misc) = (
+            read("data/global/excel/itemtypes.txt"),
+            read("data/global/excel/weapons.txt"),
+            read("data/global/excel/armor.txt"),
+            read("data/global/excel/misc.txt"),
+        );
+        let tables = TxtSaveTables::from_tables(&isc, &types, [&weapons, &armor, &misc]);
+        let mut built = 0;
+        for class in 0..=6u8 {
+            for expansion in [false, true] {
+                if matches!(class, 5 | 6) && !expansion {
+                    continue;
+                }
+                let name = format!("Starter{}{}", ["Ama", "Sor", "Nec", "Pal", "Bar", "Dru", "Asn"][usize::from(class)], if expansion { "X" } else { "C" });
+                let new_char = d2r_ui::frontend::character_create::NewCharacter { name: name.clone(), class, hardcore: false, ladder: false, expansion };
+                let bytes = build_classic_starter(&new_char).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let save = d2_save::character::read(&bytes, &tables).unwrap_or_else(|e| panic!("{name}: decode: {e}"));
+                assert_eq!((save.name(), save.header.class, save.header.expansion), (name.clone(), class, expansion));
+                assert!(!save.items.player.is_empty(), "{name}: no starter items");
+                let complete: Vec<_> = save.items.player.iter().filter_map(|s| s.item.ext.as_ref().map(|e| (s.item.code_str(), e))).collect();
+                assert!(!complete.is_empty(), "{name}: no complete starter item");
+                for (code, ext) in &complete {
+                    assert_eq!(ext.lists.len(), 1, "{name} {code}: stat lists {:?}", ext.lists);
+                }
+                let skill_stats = complete.iter().flat_map(|(_, e)| &e.lists[0]).filter(|s| s.id == 107).count();
+                assert_eq!(skill_stats, usize::from(matches!(class, 1 | 2)), "{name}: StartSkill stats");
+                built += 1;
+            }
+        }
+        assert_eq!(built, 12);
     }
 
     #[test]
