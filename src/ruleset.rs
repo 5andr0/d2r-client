@@ -76,12 +76,33 @@ pub fn realm_terror_zones() -> bool {
 /// options before doing any early setup or launching a child.
 pub fn startup_args() -> Result<Vec<String>, &'static str> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
-    let rules = select(&mut args)?;
+    apply_startup_args(&mut args)?;
+    Ok(args)
+}
+
+/// Consume the rules switches from an already-collected startup argument list.
+pub fn apply_startup_args(args: &mut Vec<String>) -> Result<(), &'static str> {
+    let rules = select(args)?;
     RULES
         .set(rules)
         .map_err(|_| "client rules already selected")?;
     set_negotiated_caps(0);
-    Ok(args)
+    Ok(())
+}
+
+fn first_command(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--no-mods" || arg.starts_with("--mods-dir=") {
+            i += 1;
+        } else if arg == "--mods-dir" {
+            i += 2;
+        } else {
+            return Some(arg);
+        }
+    }
+    None
 }
 
 fn select(args: &mut Vec<String>) -> Result<Ruleset, &'static str> {
@@ -105,7 +126,7 @@ fn select(args: &mut Vec<String>) -> Result<Ruleset, &'static str> {
     if realm_terror_zones && !(native && gateway) {
         return Err("--realm-terror-zones requires --rust-gateway and --d2r");
     }
-    if (native || gateway) && args.first().map(String::as_str) != Some("realm") {
+    if (native || gateway) && first_command(args) != Some("realm") {
         return Err("--rust-gateway and --d2r are available only with realm");
     }
     if !native {
@@ -574,6 +595,49 @@ mod tests {
         assert_eq!(negotiated_caps(), 0);
         set_negotiated_caps(u32::MAX);
         assert_eq!(negotiated_caps(), 0);
+    }
+
+    #[test]
+    fn mod_flags_work_before_or_after_realm_with_ruleset_switches() {
+        use std::path::PathBuf;
+
+        // Combined startup order (mods::take_startup_flags before ruleset::select), matching main.rs.
+        for (words, expected_dir, expected_disabled) in [
+            (&["--d2r", "--mods-dir", "foo", "realm"][..], Some(PathBuf::from("foo")), false),
+            (&["--d2r", "--mods-dir=foo", "realm"][..], Some(PathBuf::from("foo")), false),
+            (&["--mods-dir", "foo", "--d2r", "realm"][..], Some(PathBuf::from("foo")), false),
+            (&["--d2r", "--no-mods", "realm"][..], None, true),
+            (&["--no-mods", "--d2r", "realm"][..], None, true),
+            (&["realm", "--d2r", "--mods-dir", "foo"][..], Some(PathBuf::from("foo")), false),
+            (&["realm", "--d2r", "--no-mods"][..], None, true),
+        ] {
+            let mut argv = args(words);
+            let cfg = crate::mods::take_startup_flags(&mut argv).unwrap();
+            assert_eq!(cfg.dir, expected_dir, "{words:?}");
+            assert_eq!(cfg.disabled, expected_disabled, "{words:?}");
+            let rules = select(&mut argv).unwrap();
+            assert!(matches!(rules, Ruleset::D2r { gateway: false, .. }), "{words:?}");
+            assert_eq!(argv, args(&["realm"]), "{words:?}");
+        }
+
+        // ruleset::select alone also skips leading mod flags before realm and rejects non-realm.
+        for words in [
+            &["--d2r", "--mods-dir", "foo", "realm"][..],
+            &["--d2r", "--mods-dir=foo", "realm"][..],
+            &["--d2r", "--no-mods", "realm"][..],
+            &["realm", "--d2r", "--mods-dir", "foo"][..],
+        ] {
+            let mut argv = args(words);
+            let rules = select(&mut argv).unwrap();
+            assert!(matches!(rules, Ruleset::D2r { gateway: false, .. }), "{words:?}");
+        }
+        for bad in [
+            &["--d2r", "--mods-dir", "foo", "play"][..],
+            &["--d2r", "--no-mods", "play"][..],
+            &["--d2r", "--mods-dir", "realm"][..],
+        ] {
+            assert!(select(&mut args(bad)).is_err(), "{bad:?}");
+        }
     }
 }
 

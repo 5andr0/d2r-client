@@ -946,6 +946,34 @@ mod tests {
 
         let mut blank_eq = vec!["--mods-dir=   ".to_owned()];
         assert!(take_startup_flags(&mut blank_eq).is_err());
+
+        // Mod flags before or after `realm` leave ruleset switches intact for ruleset parsing.
+        for (input, expected_dir, expected_disabled, expected_rest) in [
+            (
+                vec!["--d2r", "--mods-dir", "foo", "realm"],
+                Some(PathBuf::from("foo")),
+                false,
+                vec!["--d2r", "realm"],
+            ),
+            (
+                vec!["--d2r", "--no-mods", "realm"],
+                None,
+                true,
+                vec!["--d2r", "realm"],
+            ),
+            (
+                vec!["realm", "--d2r", "--mods-dir", "foo"],
+                Some(PathBuf::from("foo")),
+                false,
+                vec!["realm", "--d2r"],
+            ),
+        ] {
+            let mut argv: Vec<String> = input.iter().map(|s| (*s).to_owned()).collect();
+            let parsed = take_startup_flags(&mut argv).expect("parse ordered flags");
+            assert_eq!(parsed.dir, expected_dir, "{input:?}");
+            assert_eq!(parsed.disabled, expected_disabled, "{input:?}");
+            assert_eq!(argv, expected_rest, "{input:?}");
+        }
     }
 
     #[test]

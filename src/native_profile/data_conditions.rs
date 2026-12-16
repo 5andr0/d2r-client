@@ -2,7 +2,8 @@
 //! build before checking the packet fixture's row-to-stat assignments.
 
 use super::{
-    ALL_CAPABILITIES, CatalogFiles, CheckedTables, Profile, ServerColumns, check_tables, gamefiles, installed_profile, md5,
+    ALL_CAPABILITIES, CatalogFiles, CheckedTables, Profile, RawGameFiles, ServerColumns, check_tables, gamefiles,
+    installed_profile, md5, mod_hooks,
 };
 use crate::server_stats::tests::native_files;
 use d2_tables::table::Table;
@@ -83,9 +84,11 @@ fn matching_keys_and_counts_do_not_mask_wrong_compiled_rows() {
 fn installed_sunder_rows(build: u32) {
     let files = gamefiles::require();
     assert_eq!(installed_profile().unwrap(), Profile::new(build, ALL_CAPABILITIES));
+    let raw = RawGameFiles(files);
     let checked = CheckedTables {
-        files,
+        base: &raw,
         key: &|path| files.content_key_bytes(path),
+        apply_hooks: &|path, bytes| mod_hooks::apply_global_asset_hooks(path, bytes).0,
     };
     let table = |path| {
         let bytes = checked.read(path).unwrap_or_else(|why| panic!("{path}: {why}"));

@@ -5,7 +5,7 @@
 
 use crate::server_stats::ServerColumns;
 use d2_gs::d2r::{ALL_CAPABILITIES, Profile};
-use d2r_assets::{gamefiles, item_catalog::CatalogFiles, pool::md5};
+use d2r_assets::{gamefiles, item_catalog::CatalogFiles, mod_hooks, pool::md5};
 
 const BUILD_MARKER: &str = "data/global/dataversionbuild.txt";
 
@@ -14,41 +14,77 @@ const BUILD_MARKER: &str = "data/global/dataversionbuild.txt";
 pub fn installed_profile() -> Result<Profile, String> {
     let files = gamefiles::active().ok_or("The 3.4 profile requires active game files")?;
     let profile = from_catalog(files.content_key_bytes(BUILD_MARKER), || {
-        files.read(BUILD_MARKER).map_err(|e| e.to_string())
+        files.read_io_unhooked(BUILD_MARKER).map_err(|e| e.to_string())
     })?;
-    check_tables(profile, files, &|path| files.content_key_bytes(path))?;
+    let raw = RawGameFiles(files);
+    check_tables_with_hooks(
+        profile,
+        &raw,
+        &|path| files.content_key_bytes(path),
+        &|path, bytes| mod_hooks::apply_global_asset_hooks(path, bytes).0,
+    )?;
     Ok(profile)
+}
+
+/// Direct unhooked view of [`gamefiles::GameFiles`] so integrity checks verify the
+/// installed CASC bytes before active mod hooks patch the returned tables.
+struct RawGameFiles<'a>(&'a gamefiles::GameFiles);
+
+impl CatalogFiles for RawGameFiles<'_> {
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read_io_unhooked(path).map_err(|e| e.to_string())
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.0.contains(path)
+    }
 }
 
 // Roster discovery treats a failed per-character validation as a hidden row.
 // Reject a bad store once at startup, before that filter can hide every character.
 // Use the direct reader: from_env() depends on the profile currently being bound.
-fn check_tables(profile: Profile, files: &dyn CatalogFiles, key: &dyn Fn(&str) -> Option<[u8; 16]>) -> Result<(), String> {
-    let source = CheckedTables { files, key };
+fn check_tables_with_hooks(
+    profile: Profile,
+    base: &dyn CatalogFiles,
+    key: &dyn Fn(&str) -> Option<[u8; 16]>,
+    apply_hooks: &dyn Fn(&str, Vec<u8>) -> Vec<u8>,
+) -> Result<(), String> {
+    let source = CheckedTables {
+        base,
+        key,
+        apply_hooks,
+    };
     ServerColumns::read_d2r(&source)
         .map(|_| ())
         .map_err(|why| format!("D2R build {} v{}: {why}", profile.build, profile.save_version))
 }
 
+#[cfg(test)]
+fn check_tables(profile: Profile, files: &dyn CatalogFiles, key: &dyn Fn(&str) -> Option<[u8; 16]>) -> Result<(), String> {
+    check_tables_with_hooks(profile, files, key, &|_, bytes| bytes)
+}
+
 struct CheckedTables<'a> {
-    files: &'a dyn CatalogFiles,
+    base: &'a dyn CatalogFiles,
     key: &'a dyn Fn(&str) -> Option<[u8; 16]>,
+    apply_hooks: &'a dyn Fn(&str, Vec<u8>) -> Vec<u8>,
 }
 
 impl CatalogFiles for CheckedTables<'_> {
     fn read(&self, path: &str) -> Result<Vec<u8>, String> {
-        // Offline manifests provide content keys but no sizes. Check the original bytes
-        // before stripping a BOM or interpreting any table fields.
+        // Offline manifests provide content keys but no sizes. Verify the unmodified base
+        // bytes against the CASC content key before stripping a BOM, applying active mod
+        // hooks, or interpreting any table fields.
         let key = (self.key)(path).filter(|k| *k != [0; 16]).ok_or("missing D2R content key")?;
-        let bytes = self.files.read(path)?;
-        if md5(&bytes) != key {
+        let base_bytes = self.base.read(path)?;
+        if md5(&base_bytes) != key {
             return Err("D2R data integrity check failed: content key mismatch".into());
         }
-        Ok(bytes)
+        Ok((self.apply_hooks)(path, base_bytes))
     }
 
     fn contains(&self, path: &str) -> bool {
-        self.files.contains(path)
+        self.base.contains(path)
     }
 }
 
@@ -220,6 +256,90 @@ mod tests {
         let err = check_tables(profile, &Broken, &|path| Broken.read(path).ok().map(|bytes| md5(&bytes))).unwrap_err();
         assert_eq!(err, format!("D2R build 93847 v105: {why}"));
         assert!(err.contains(ITEMSTATCOST) && err.contains("implicit D2R stat ids"));
+    }
+
+    #[test]
+    fn active_table_patch_mod_verifies_base_casc_bytes_then_returns_patched_table() {
+        use d2r_assets::item_catalog::WEAPONS;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "d2r_native_profile_mod_test_{}_{nonce}",
+            std::process::id()
+        ));
+        let mod_dir = tmp.join("weapons-stack-patch");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let manifest = r#"
+id = "weapons-stack-patch"
+name = "Weapons Stack Patch"
+version = "1.0.0"
+load_order = 10
+
+[[data_patches.tables]]
+table = "weapons"
+key_column = "code"
+row_key = "hax"
+column = "stackable"
+op = "set"
+value = "1"
+"#;
+        std::fs::write(mod_dir.join("mod.toml"), manifest).unwrap();
+        let manager = crate::mods::load_isolated(&tmp).expect("load isolated table-patch mod");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let apply_hooks =
+            |path: &str, bytes: Vec<u8>| mod_hooks::apply_asset_hooks_with(manager.hooks(), path, bytes).0;
+
+        let base = crate::server_stats::tests::native_files();
+        let base_keys = |path: &str| base.read(path).ok().map(|bytes| md5(&bytes));
+        let profile = marker(b"95032").unwrap();
+
+        // Valid base CASC file patched by an active [[data_patches.tables]] mod passes
+        // integrity verification and returns the patched table bytes.
+        let checked = CheckedTables {
+            base: &base,
+            key: &base_keys,
+            apply_hooks: &apply_hooks,
+        };
+        let raw_weapons = base.read(WEAPONS).unwrap();
+        let patched_weapons = checked.read(WEAPONS).unwrap();
+        assert_ne!(md5(&patched_weapons), md5(&raw_weapons));
+        let patched_text = String::from_utf8(patched_weapons).unwrap();
+        assert!(
+            patched_text.contains("hax\tweap\t\t1\t0\t0\t0"),
+            "expected patched stackable value in weapons.txt, got:\n{patched_text}"
+        );
+        check_tables_with_hooks(profile, &base, &base_keys, &apply_hooks).unwrap();
+
+        // A tampered base CASC file must still fail integrity verification even when the mod is active.
+        struct TamperedWeapons<'a>(&'a dyn CatalogFiles);
+        impl CatalogFiles for TamperedWeapons<'_> {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                let mut bytes = self.0.read(path)?;
+                if path == WEAPONS {
+                    bytes.extend_from_slice(b"\n");
+                }
+                Ok(bytes)
+            }
+            fn contains(&self, path: &str) -> bool {
+                self.0.contains(path)
+            }
+        }
+        let tampered = TamperedWeapons(&base);
+        let tampered_checked = CheckedTables {
+            base: &tampered,
+            key: &base_keys,
+            apply_hooks: &apply_hooks,
+        };
+        let err = tampered_checked.read(WEAPONS).unwrap_err();
+        assert!(err.contains("content key mismatch"), "{err}");
+        let table_err = check_tables_with_hooks(profile, &tampered, &base_keys, &apply_hooks).unwrap_err();
+        assert!(
+            table_err.contains(WEAPONS) && table_err.contains("content key mismatch"),
+            "{table_err}"
+        );
     }
 
     #[test]

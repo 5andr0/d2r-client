@@ -135,8 +135,9 @@ mod direct_prompt_tests {
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     hang_report::install_from_env();
-    let mut args = ruleset::startup_args()?;
+    let mut args: Vec<_> = env::args().skip(1).collect();
     let mods_config = mods::take_startup_flags(&mut args)?;
+    ruleset::apply_startup_args(&mut args)?;
     let test_drivers = args.first().is_some_and(|arg| arg == "play" || arg == "realm")
         && args.last().is_some_and(|arg| arg == "--test-drivers");
     if test_drivers {
