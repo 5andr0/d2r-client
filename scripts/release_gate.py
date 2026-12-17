@@ -752,7 +752,7 @@ def analyze_log(log_text: str, route_text: str | None = None, registry: dict | N
                 fail("drop-no-server-ground-or-no-drop-clip", i, line)
         if detail.startswith("gate chest:"):
             exercised = "no container was pressed" not in detail
-            ok = "server operate response:" in detail
+            ok = detail.startswith("gate chest: server operate response:")
             checks["chest"].append({"scenario": sc, "ok": ok, "exercised": exercised, "line": i + 1})
             if exercised and not ok:
                 fail("chest-no-server-operate", i, line)
