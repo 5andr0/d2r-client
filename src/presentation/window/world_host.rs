@@ -2114,6 +2114,7 @@ impl Gfx {
                 frame_dump::record(device, &mut enc, swap);
                 queue.submit(Some(enc.finish()));
                 frame_dump::finish();
+                d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
                     copied_scene: None,
