@@ -235,7 +235,8 @@ pub fn negotiated_caps() -> u32 {
 /// until it does, the installed RotW content stays available.
 static ROTW_AVAILABLE: AtomicBool = AtomicBool::new(true);
 
-#[cfg(test)]
+// Compiled outside test builds too: the bin tests link d2r_client_core without cfg(test)
+// (cfg(test) is per crate). Nothing but a test sets it, so it stays None in the client.
 thread_local! {
     /// Each test thread can force the flag without changing what parallel tests read.
     static ROTW_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -245,7 +246,6 @@ thread_local! {
 pub const ROTW_UNAVAILABLE: &str = "Reign of the Warlock is not available. Only Classic and Expansion characters can be created and played.";
 
 pub fn rotw_available() -> bool {
-    #[cfg(test)]
     if let Some(forced) = ROTW_OVERRIDE.with(std::cell::Cell::get) {
         return forced;
     }
@@ -258,8 +258,8 @@ pub fn set_rotw_available(available: bool) {
     ROTW_AVAILABLE.store(available, Ordering::Release);
 }
 
-/// Force the flag for the calling test thread only; `None` restores the process value.
-#[cfg(test)]
+/// Tests only: force the flag for the calling thread; `None` restores the process value.
+#[doc(hidden)]
 pub fn override_rotw_for_thread(available: Option<bool>) {
     ROTW_OVERRIDE.with(|cell| cell.set(available));
 }
