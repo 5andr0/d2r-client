@@ -5,15 +5,32 @@
 ![Status](https://img.shields.io/badge/status-work%20in%20progress-yellow)
 ![Development](https://img.shields.io/badge/development-alpha-orange)
 
-## Game installation and ownership check
+## Battle.net login check
 
 `d2r-client` ships no game data and requires an installed copy of **Diablo II: Resurrected**.
-At normal startup the client checks the signature in Blizzard's `cookie.bin` locally.
-Windows finds the file automatically. Linux and macOS require `--cookie-path PATH`.
+At startup the client checks your Battle.net ClientSdk `cookie.bin` locally to verify your session
+and entitlements (including Reign of the Warlock).
 
-The optional realm proof requires a compatible server and an explicitly configured TLS trust
-anchor. It sends a session-bound proof instead of the cookie or its signature. Standard
-connections use the local startup check without this exchange.
+- **Windows:** `cookie.bin`, `MachineGuid`, and the volume serial of the drive holding your
+  Diablo II: Resurrected installation are read automatically.
+- **Linux and macOS:** pass `--cookie-path <PATH>`, `--machine-guid <GUID>`, and
+  `--volume-serial <DECIMAL>` from the Windows machine that owns your Battle.net install.
+
+Run this PowerShell snippet on that Windows machine (pass `-DriveRoot "D:\"` if D2R is installed
+on another drive) to print the two device flags:
+
+```powershell
+param([string]$DriveRoot = "C:\")
+$machineGuid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+$letter = $DriveRoot.Substring(0,2)
+$hex    = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$letter'").VolumeSerialNumber
+$serialDec = ([Convert]::ToUInt32($hex, 16)).ToString()
+"--machine-guid $machineGuid --volume-serial $serialDec"
+```
+
+When connecting to a realm or host that uses the TLS login proof (`--realm-proof-ca`), only a
+session-bound **zero-knowledge proof** is sent to the server, so the cookie signature (the actual
+credential) never leaves your machine; `MachineGuid` and the volume serial are sent only as a hash.
 
 ## Windows x64 package
 
