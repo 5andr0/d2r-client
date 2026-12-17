@@ -119,23 +119,57 @@ pub fn validate_machine_guid(guid: &str) -> Result<(), String> {
     }
 }
 
-/// Validate a volume serial string using the exact format rules enforced by `bnet-crypt-vm`:
-/// a canonical unsigned 32-bit decimal integer (`0..=4294967295`) with no leading zeros, sign,
-/// hex prefix, or whitespace.
+const VOLUME_SERIAL_ERROR: &str = "invalid --volume-serial: expected an 8-digit hex volume serial, \
+    as shown by `vol` (XXXX-XXXX) or Win32_LogicalDisk (XXXXXXXX), with an optional 0x prefix";
+
+/// Parse a Windows volume serial in hex to a `u32`.
+///
+/// Accepts exactly 8 ASCII hex digits (case-insensitive), optionally split by a single hyphen
+/// after the 4th digit (`XXXX-XXXX`), and optionally prefixed with `0x` or `0X` on either form
+/// (`9A2EC938`, `0x9A2EC938`, `9A2E-C938`, `0x9A2E-C938`). Rejects everything else, including
+/// decimal strings, shorter or longer inputs, whitespace, signs, non-hex characters, and hyphens
+/// in any other position.
+pub fn parse_volume_serial(serial: &str) -> Result<u32, String> {
+    let body = serial
+        .strip_prefix("0x")
+        .or_else(|| serial.strip_prefix("0X"))
+        .unwrap_or(serial);
+    let bytes = body.as_bytes();
+    let hex_buf: [u8; 8] = match bytes.len() {
+        8 => {
+            if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(VOLUME_SERIAL_ERROR.to_owned());
+            }
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(bytes);
+            buf
+        }
+        9 if bytes[4] == b'-' => {
+            if !bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
+                || !bytes[5..].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(VOLUME_SERIAL_ERROR.to_owned());
+            }
+            let mut buf = [0u8; 8];
+            buf[..4].copy_from_slice(&bytes[..4]);
+            buf[4..].copy_from_slice(&bytes[5..]);
+            buf
+        }
+        _ => return Err(VOLUME_SERIAL_ERROR.to_owned()),
+    };
+    let hex = std::str::from_utf8(&hex_buf).expect("ASCII hex digits");
+    u32::from_str_radix(hex, 16).map_err(|_| VOLUME_SERIAL_ERROR.to_owned())
+}
+
+/// Format a parsed volume serial as the normalized 8-digit uppercase hex form without hyphen
+/// (`XXXXXXXX`), used when forwarding `--volume-serial` to child processes.
+pub fn format_volume_serial_hex(serial: u32) -> String {
+    format!("{serial:08X}")
+}
+
+/// Validate a `--volume-serial` CLI value using [`parse_volume_serial`].
 pub fn validate_volume_serial(serial: &str) -> Result<(), String> {
-    let valid = (1..=10).contains(&serial.len())
-        && (serial.len() == 1 || !serial.starts_with('0'))
-        && serial.bytes().all(|b| b.is_ascii_digit())
-        && serial.parse::<u32>().is_ok();
-    if valid {
-        Ok(())
-    } else {
-        Err(
-            "invalid --volume-serial: expected a canonical unsigned 32-bit decimal integer \
-             without leading zeros (0..=4294967295)"
-                .to_owned(),
-        )
-    }
+    parse_volume_serial(serial).map(|_| ())
 }
 
 /// Explicit login credential/device overrides forwarded to spawned child game processes.
@@ -165,7 +199,10 @@ impl LoginDeviceArgs {
         }
         if let Some(ref serial) = self.volume_serial {
             out.push("--volume-serial".to_owned());
-            out.push(serial.clone());
+            let forwarded = parse_volume_serial(serial)
+                .map(format_volume_serial_hex)
+                .unwrap_or_else(|_| serial.clone());
+            out.push(forwarded);
         }
         out
     }
@@ -360,8 +397,8 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<RealmProofCliOptions
                     opts.login.machine_guid = Some(val);
                 }
                 "--volume-serial" => {
-                    validate_volume_serial(&val)?;
-                    opts.login.volume_serial = Some(val);
+                    let parsed = parse_volume_serial(&val)?;
+                    opts.login.volume_serial = Some(format_volume_serial_hex(parsed));
                 }
                 _ => unreachable!(),
             }
@@ -531,17 +568,19 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
     if let Some(ref guid) = cli.login.machine_guid {
         validate_machine_guid(guid)?;
     }
+    let mut normalized_cli = cli.clone();
     if let Some(ref serial) = cli.login.volume_serial {
-        validate_volume_serial(serial)?;
+        let parsed = parse_volume_serial(serial)?;
+        normalized_cli.login.volume_serial = Some(format_volume_serial_hex(parsed));
     }
-    PROOF_DISABLED.store(cli.disabled, Ordering::SeqCst);
+    PROOF_DISABLED.store(normalized_cli.disabled, Ordering::SeqCst);
     {
         let mut login_guard = LOGIN_ARGS
             .write()
             .map_err(|_| "login device args lock poisoned".to_owned())?;
-        *login_guard = cli.login.clone();
+        *login_guard = normalized_cli.login.clone();
     }
-    let loaded = RealmProofClientConfig::from_cli_and_env(cli)?.map(Arc::new);
+    let loaded = RealmProofClientConfig::from_cli_and_env(&normalized_cli)?.map(Arc::new);
     let enabled = loaded.is_some();
     let mut guard = ACTIVE_CONFIG
         .write()
@@ -1645,14 +1684,15 @@ mod tests {
     use std::path::Path;
 
     const SAMPLE_GUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-    const SAMPLE_SERIAL: &str = "2586757432";
+    const SAMPLE_SERIAL: &str = "9A2EC938";
+    const SAMPLE_SERIAL_U32: u32 = 0x9A2E_C938;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
-    fn validates_machine_guid_and_volume_serial_like_vm() {
+    fn validates_machine_guid_and_volume_serial_hex() {
         // Valid GUIDs: lowercase and uppercase hex, exact 36-char hyphenated layout.
         assert!(validate_machine_guid(SAMPLE_GUID).is_ok());
         assert!(validate_machine_guid("01234567-89AB-CDEF-0123-456789ABCDEF").is_ok());
@@ -1671,25 +1711,73 @@ mod tests {
             assert!(validate_machine_guid(bad).is_err(), "expected GUID rejection: {bad:?}");
         }
 
-        // Valid serials: canonical unsigned u32 decimal.
-        for ok in ["0", "1", "42", SAMPLE_SERIAL, "4294967295"] {
-            assert!(validate_volume_serial(ok).is_ok(), "expected serial ok: {ok:?}");
+        // Valid serials: 8 hex digits (case-insensitive), optional hyphen after 4th digit,
+        // optional 0x/0X prefix on either form.
+        for (input, expected_u32, expected_hex, expected_dec) in [
+            ("9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9a2ec938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9A2E-C938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9a2e-c938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0x9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0X9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0x9A2E-C938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0X9a2e-c938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("00000000", 0, "00000000", "0"),
+            ("0000-0000", 0, "00000000", "0"),
+            ("0000002a", 42, "0000002A", "42"),
+            ("FFFFFFFF", u32::MAX, "FFFFFFFF", "4294967295"),
+            ("0xffff-ffff", u32::MAX, "FFFFFFFF", "4294967295"),
+        ] {
+            let parsed = parse_volume_serial(input)
+                .unwrap_or_else(|e| panic!("expected serial ok for {input:?}, got {e}"));
+            assert_eq!(parsed, expected_u32, "u32 mismatch for {input:?}");
+            assert_eq!(format_volume_serial_hex(parsed), expected_hex, "hex mismatch for {input:?}");
+            assert_eq!(parsed.to_string(), expected_dec, "decimal mismatch for {input:?}");
+            assert!(validate_volume_serial(input).is_ok(), "expected validate ok: {input:?}");
         }
-        // Invalid serials: leading zero, overflow, hex, sign, whitespace, empty.
+
+        // Invalid serials: empty, short/long, 10-digit decimal, whitespace, signs, non-hex,
+        // misplaced/extra hyphens, bare or repeated prefixes.
         for bad in [
             "",
-            "00",
-            "01",
-            "0123456",
+            "0",
+            "0123",
+            "0x",
+            "0X",
+            "9A2EC93",
+            "9A2EC9380",
+            "0x9A2EC93",
+            "0x9A2EC9380",
+            "2586721080",
+            "2586757432",
+            "4294967295",
             "4294967296",
-            "99999999999",
-            "-1",
-            "+1",
-            "0x9a2c5bf8",
-            "9a2c5bf8",
-            " 42",
-            "42 ",
+            " 9A2EC938",
+            "9A2EC938 ",
+            " 9A2E-C938",
+            "9A2E-C938 ",
+            "9A2E C938",
+            "+9A2EC938",
+            "-9A2EC938",
+            "+0x9A2EC938",
+            "-0x9A2EC938",
+            "0x+9A2EC938",
+            "0x-9A2EC938",
+            "9A2EC93G",
+            "9A2E-C93Z",
+            "9A2E_C938",
+            "9A2-EC938",
+            "9A2EC-938",
+            "9A2EC938-",
+            "9A2E--C938",
+            "9A-2E-C938",
+            "0x0x9A2EC938",
         ] {
+            let err = parse_volume_serial(bad).expect_err(&format!("expected serial rejection: {bad:?}"));
+            assert!(
+                err.contains("8-digit hex volume serial") && err.contains("XXXX-XXXX"),
+                "error should name expected hex format: {err}"
+            );
             assert!(validate_volume_serial(bad).is_err(), "expected serial rejection: {bad:?}");
         }
     }
@@ -1707,7 +1795,7 @@ mod tests {
             "/synthetic/cookie.bin",
             "--machine-guid",
             SAMPLE_GUID,
-            "--volume-serial=2586757432",
+            "--volume-serial=0x9a2e-c938",
         ]);
         let opts = take_startup_flags(&mut argv).unwrap();
         assert_eq!(opts.ca_path.as_deref(), Some(Path::new("ca.pem")));
@@ -1738,7 +1826,8 @@ mod tests {
         assert!(take_startup_flags(&mut args(&["--machine-guid", "{01234567-89ab-cdef-0123-456789abcdef}"])).is_err());
         assert!(take_startup_flags(&mut args(&["--volume-serial"])).is_err());
         assert!(take_startup_flags(&mut args(&["--volume-serial", "0123"])).is_err());
-        assert!(take_startup_flags(&mut args(&["--volume-serial=4294967296"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial=2586757432"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial=9A2-EC938"])).is_err());
         assert!(take_startup_flags(&mut args(&["--cookie-path", "   "])).is_err());
     }
 
@@ -1813,6 +1902,19 @@ mod tests {
         let parsed_login = take_startup_flags(&mut login_only).unwrap();
         assert_eq!(parsed_login.login, login);
         assert!(login_only.is_empty());
+
+        // Non-canonical accepted inputs normalize to 8-digit uppercase hex without hyphen on forwarding.
+        for raw in ["9a2ec938", "9A2E-C938", "0x9a2ec938", "0x9a2e-c938"] {
+            let raw_login = LoginDeviceArgs {
+                volume_serial: Some(raw.to_owned()),
+                ..Default::default()
+            };
+            let mut forwarded = raw_login.to_cli_args();
+            assert_eq!(forwarded, vec!["--volume-serial".to_owned(), SAMPLE_SERIAL.to_owned()]);
+            let parsed = take_startup_flags(&mut forwarded).unwrap();
+            assert_eq!(parsed.login.volume_serial.as_deref(), Some(SAMPLE_SERIAL));
+            assert!(forwarded.is_empty());
+        }
     }
 
     #[test]

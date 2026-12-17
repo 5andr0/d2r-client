@@ -230,10 +230,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("                 (explicit opt-in TLS 1.3 + session-bound realm eligibility proof on D2GS game joins)");
         println!("       Player entries verify the Battle.net Diablo II: Resurrected ClientSdk cookie (login check).");
         println!("                 Windows: reads cookie.bin, MachineGuid and the game drive volume serial automatically.");
-        println!("                 Linux/macOS: pass --cookie-path PATH, --machine-guid GUID and --volume-serial DECIMAL.");
+        println!("                 Linux/macOS: pass --cookie-path PATH, --machine-guid GUID and --volume-serial HEX.");
         println!("       Optional: --cookie-path PATH (override the cookie location on any platform)");
         println!("                 --machine-guid GUID (36-char hyphenated hex GUID without braces; override on any platform)");
-        println!("                 --volume-serial DECIMAL (canonical unsigned 32-bit decimal; override on any platform)");
+        println!("                 --volume-serial HEX (8-digit hex volume serial: XXXXXXXX or XXXX-XXXX, optional 0x prefix; override on any platform)");
         println!("       Legacy (metadata only, not the gate): --realm-proof-test-profile, --ownership-path PATH");
         println!("                 (ACCOUNT_TS / Wine user.reg / Steam appmanifest_2536520.acf; superseded by the cookie signature check)");
         println!("Enter the decimal game ticket returned by MCP_JOINGAME.");

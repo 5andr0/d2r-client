@@ -25,7 +25,7 @@ use d2_gs::d2r::SESSION_EXPIRED_MESSAGE;
 
 use crate::ownership_check::CookiePathPlatform;
 use crate::realm_proof::{
-    embedded_vm, set_prepared_login, validate_machine_guid, validate_volume_serial,
+    embedded_vm, parse_volume_serial, set_prepared_login, validate_machine_guid,
 };
 
 /// The largest cookie file this reader will load. Genuine cookies are a few hundred bytes; this cap
@@ -70,7 +70,7 @@ fn resolve_cookie_path(
         CookiePathPlatform::Windows => default_windows_cookie_path(local_app_data),
         CookiePathPlatform::NonWindows => Err(
             "On Linux and macOS, pass --cookie-path <PATH>, --machine-guid <GUID>, and \
-             --volume-serial <DECIMAL> from the Windows machine that owns your Battle.net \
+             --volume-serial <HEX> from the Windows machine that owns your Battle.net \
              Diablo II: Resurrected install."
                 .to_owned(),
         ),
@@ -157,29 +157,40 @@ fn resolve_machine_guid(
     }
 }
 
-/// Resolve the drive volume serial (explicit override on any platform; `GetVolumeInformationW` on
-/// the D2R install drive root on Windows; required on Linux/macOS).
+/// Resolve the drive volume serial as a `u32` (explicit hex CLI override on any platform;
+/// `GetVolumeInformationW` on the D2R install drive root on Windows; required on Linux/macOS).
 fn resolve_volume_serial(
     explicit: Option<&str>,
     platform: CookiePathPlatform,
-    read_windows: impl FnOnce() -> Result<(String, VolumeRootSource), String>,
-) -> Result<(String, Option<VolumeRootSource>), String> {
+    read_windows: impl FnOnce() -> Result<(u32, VolumeRootSource), String>,
+) -> Result<(u32, Option<VolumeRootSource>), String> {
     if let Some(serial) = explicit {
-        validate_volume_serial(serial)?;
-        return Ok((serial.to_owned(), None));
+        return Ok((parse_volume_serial(serial)?, None));
     }
     match platform {
         CookiePathPlatform::Windows => {
             let (serial, root) = read_windows()?;
-            validate_volume_serial(&serial)?;
             Ok((serial, Some(root)))
         }
         CookiePathPlatform::NonWindows => Err(
-            "On Linux and macOS, pass --volume-serial <DECIMAL> (unsigned decimal volume serial \
-             of the drive holding your Battle.net Diablo II: Resurrected install)."
+            "On Linux and macOS, pass --volume-serial <HEX> (8-digit hex volume serial of the \
+             drive holding your Battle.net Diablo II: Resurrected install, as shown by `vol` or \
+             Win32_LogicalDisk, with an optional 0x prefix)."
                 .to_owned(),
         ),
     }
+}
+
+/// Convert the resolved `u32` volume serial to the canonical decimal string required by
+/// `bnet-crypt-vm::Vm::prepare_cookie` immediately before handing it to the VM.
+fn prepare_cookie_with_serial<T>(
+    bytes: &[u8],
+    machine_guid: &str,
+    volume_serial: u32,
+    prepare: impl FnOnce(&[u8], &str, &str) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let volume_serial_decimal = volume_serial.to_string();
+    prepare(bytes, machine_guid, &volume_serial_decimal)
 }
 
 /// Read the cookie file, enforcing the regular-file and size constraints.
@@ -337,7 +348,9 @@ pub(crate) fn require(
         }
     };
 
-    let prepared = vm.prepare_cookie(&bytes, &machine_guid, &volume_serial);
+    let prepared = prepare_cookie_with_serial(&bytes, &machine_guid, volume_serial, |b, g, s| {
+        vm.prepare_cookie(b, g, s)
+    });
     // Wipe our heap copy of the credential file immediately on both success and failure.
     bytes.iter_mut().for_each(|b| *b = 0);
     black_box(&bytes);
@@ -382,7 +395,7 @@ fn read_windows_guid() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn read_windows_volume_serial() -> Result<(String, VolumeRootSource), String> {
+fn read_windows_volume_serial() -> Result<(u32, VolumeRootSource), String> {
     let mut candidates: Vec<Option<PathBuf>> = Vec::new();
     if let Some(env_game) = std::env::var_os("D2R_GAME").filter(|v| !v.is_empty()) {
         candidates.push(Some(PathBuf::from(env_game)));
@@ -400,16 +413,16 @@ fn read_windows_volume_serial() -> Result<(String, VolumeRootSource), String> {
     let root = resolve_windows_volume_root(&candidates, sys_drive.as_deref());
     let serial = win::read_volume_serial(root.root()).ok_or_else(|| {
         format!(
-            "Could not read the volume serial for drive root `{}`. Pass --volume-serial <DECIMAL> \
+            "Could not read the volume serial for drive root `{}`. Pass --volume-serial <HEX> \
              to supply it explicitly.",
             root.root()
         )
     })?;
-    Ok((serial.to_string(), root))
+    Ok((serial, root))
 }
 
 #[cfg(not(windows))]
-fn read_windows_volume_serial() -> Result<(String, VolumeRootSource), String> {
+fn read_windows_volume_serial() -> Result<(u32, VolumeRootSource), String> {
     Err("Automatic volume serial lookup is only available on Windows.".to_owned())
 }
 
@@ -538,7 +551,9 @@ mod tests {
     use super::*;
 
     const SAMPLE_GUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-    const SAMPLE_SERIAL: &str = "2586757432";
+    const SAMPLE_SERIAL: &str = "9A2EC938";
+    const SAMPLE_SERIAL_U32: u32 = 0x9A2E_C938;
+    const SAMPLE_SERIAL_DEC: &str = "2586757432";
 
     #[test]
     fn windows_default_path_is_the_clientsdk_cookie() {
@@ -601,7 +616,7 @@ mod tests {
                 unreachable!("override must skip OS lookup")
             })
             .unwrap();
-            assert_eq!(serial, SAMPLE_SERIAL);
+            assert_eq!(serial, SAMPLE_SERIAL_U32);
             assert!(root.is_none());
 
             // Bad formats fail closed even with explicit flags.
@@ -609,10 +624,58 @@ mod tests {
                 resolve_machine_guid(Some("{01234567-89ab-cdef-0123-456789abcdef}"), platform, || unreachable!())
                     .is_err()
             );
-            assert!(
-                resolve_volume_serial(Some("0123"), platform, || unreachable!()).is_err()
-            );
+            for bad in ["", "0123", "2586721080", "9A2-EC938", "9A2EC93G"] {
+                assert!(
+                    resolve_volume_serial(Some(bad), platform, || unreachable!()).is_err(),
+                    "expected rejection for {bad:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn volume_serial_hex_and_windows_u32_convert_to_canonical_decimal_for_vm() {
+        for (input, expected_dec) in [
+            ("9A2EC938", SAMPLE_SERIAL_DEC),
+            ("9a2ec938", SAMPLE_SERIAL_DEC),
+            ("9A2E-C938", SAMPLE_SERIAL_DEC),
+            ("0x9A2EC938", SAMPLE_SERIAL_DEC),
+            ("0x9A2E-C938", SAMPLE_SERIAL_DEC),
+            ("00000000", "0"),
+            ("FFFFFFFF", "4294967295"),
+        ] {
+            let (serial, root) =
+                resolve_volume_serial(Some(input), CookiePathPlatform::NonWindows, || {
+                    unreachable!("explicit serial must skip OS lookup")
+                })
+                .unwrap();
+            assert!(root.is_none());
+
+            let mut vm_seen = String::new();
+            let res: Result<(), u32> =
+                prepare_cookie_with_serial(b"synthetic", SAMPLE_GUID, serial, |_b, guid, dec| {
+                    assert_eq!(guid, SAMPLE_GUID);
+                    vm_seen = dec.to_owned();
+                    Ok(())
+                });
+            assert!(res.is_ok());
+            assert_eq!(vm_seen, expected_dec, "VM decimal mismatch for {input:?}");
+        }
+
+        // Windows automatic path reads u32 directly and passes the exact same canonical decimal.
+        let expected_root = VolumeRootSource::GameInstall("D:\\".to_owned());
+        let (win_serial, root) = resolve_volume_serial(None, CookiePathPlatform::Windows, || {
+            Ok((SAMPLE_SERIAL_U32, expected_root.clone()))
+        })
+        .unwrap();
+        assert_eq!(win_serial, SAMPLE_SERIAL_U32);
+        assert_eq!(root, Some(expected_root));
+        let mut vm_seen = String::new();
+        let _ = prepare_cookie_with_serial(b"synthetic", SAMPLE_GUID, win_serial, |_b, _g, dec| {
+            vm_seen = dec.to_owned();
+            Ok::<(), u32>(())
+        });
+        assert_eq!(vm_seen, SAMPLE_SERIAL_DEC);
     }
 
     #[test]
@@ -682,8 +745,24 @@ mod tests {
     #[test]
     fn embedded_vm_prepare_cookie_rejects_garbage_without_panicking() {
         let vm = embedded_vm().expect("bundled bnet-crypt-vm image must load");
-        assert!(vm.prepare_cookie(&[], SAMPLE_GUID, SAMPLE_SERIAL).is_err());
-        assert!(vm.prepare_cookie(b"not a cookie", SAMPLE_GUID, SAMPLE_SERIAL).is_err());
-        assert!(vm.prepare_cookie(&[0u8; 512], SAMPLE_GUID, SAMPLE_SERIAL).is_err());
+        let serial_u32 = parse_volume_serial(SAMPLE_SERIAL).unwrap();
+        assert!(
+            prepare_cookie_with_serial(&[], SAMPLE_GUID, serial_u32, |b, g, s| {
+                vm.prepare_cookie(b, g, s)
+            })
+            .is_err()
+        );
+        assert!(
+            prepare_cookie_with_serial(b"not a cookie", SAMPLE_GUID, serial_u32, |b, g, s| {
+                vm.prepare_cookie(b, g, s)
+            })
+            .is_err()
+        );
+        assert!(
+            prepare_cookie_with_serial(&[0u8; 512], SAMPLE_GUID, serial_u32, |b, g, s| {
+                vm.prepare_cookie(b, g, s)
+            })
+            .is_err()
+        );
     }
 }

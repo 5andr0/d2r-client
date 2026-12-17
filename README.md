@@ -14,19 +14,15 @@ and entitlements (including Reign of the Warlock).
 - **Windows:** `cookie.bin`, `MachineGuid`, and the volume serial of the drive holding your
   Diablo II: Resurrected installation are read automatically.
 - **Linux and macOS:** pass `--cookie-path <PATH>`, `--machine-guid <GUID>`, and
-  `--volume-serial <DECIMAL>` from the Windows machine that owns your Battle.net install.
+  `--volume-serial <HEX>` from the Windows machine or Wine prefix that owns your Battle.net
+  install. `--volume-serial` accepts an 8-digit hex serial (`XXXXXXXX` or `vol` output
+  `XXXX-XXXX`), with an optional `0x` prefix.
 
-Run this PowerShell snippet on that Windows machine (pass `-DriveRoot "D:\"` if D2R is installed
-on another drive) to print the two device flags:
+To print `--machine-guid` and `--volume-serial`, run `ids.cmd` (shipped in the Windows package
+and at the repository root):
 
-```powershell
-param([string]$DriveRoot = "C:\")
-$machineGuid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
-$letter = $DriveRoot.Substring(0,2)
-$hex    = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$letter'").VolumeSerialNumber
-$serialDec = ([Convert]::ToUInt32($hex, 16)).ToString()
-"--machine-guid $machineGuid --volume-serial $serialDec"
-```
+- **Windows:** run `ids.cmd` (or pass a path on the D2R drive, e.g. `ids.cmd "D:\Games\Diablo II Resurrected"`).
+- **Wine:** run `wine cmd /c ids.cmd` (optionally with a path on the D2R drive).
 
 When connecting to a realm or host that uses the TLS login proof (`--realm-proof-ca`), only a
 session-bound **zero-knowledge proof** is sent to the server, so the cookie signature (the actual
