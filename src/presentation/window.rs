@@ -251,8 +251,8 @@ const KEY_COMMANDS: [G; 28] = [
     G::Skill(9), G::Skill(10), G::Skill(11), G::Skill(12), G::Skill(13), G::Skill(14), G::Skill(15), G::Skill(16),
 ];
 
-/// Shift the 3D world camera focus by `Â±200` classic pixels
-/// (`Â±h/3` output px = `Â±6.25` subtiles along screen-right `(1, -1)`) when exactly one side panel is open; recenter
+/// Shift the 3D world camera focus by `±200` classic pixels
+/// (`±h/3` output px = `±6.25` subtiles along screen-right `(1, -1)`) when exactly one side panel is open; recenter
 /// when both are open or both are closed. `D2R_PANEL_VIEWPORT_SHIFT=0`: off.
 fn panel_viewport_shift_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -590,7 +590,7 @@ fn gameplay_key_press_blocked(
     overlay_open || text_focused || capturing || vendor_modal
 }
 
-/// Authentic Diablo II `/nopickup` gate â€” suppress accidental ground-item clicks
+/// Authentic Diablo II `/nopickup` gate — suppress accidental ground-item clicks
 /// when `/nopickup` is active unless `Show Items` (`Alt` hold or toggle) is currently showing labels.
 fn ground_target_with_nopickup<T>(target: Option<T>, nopickup: bool, show_all: bool) -> Option<T> {
     if nopickup && !show_all { None } else { target }
@@ -689,7 +689,7 @@ fn write_store_players_scaling(
     }
 }
 
-/// Match retail D2/D2R `HUDWarningsPanel` (`duroicon`) layout â€” hide the top-right
+/// Match retail D2/D2R `HUDWarningsPanel` (`duroicon`) layout — hide the top-right
 /// durability silhouette while a right-side panel (Inventory or Skill Tree) covers that corner so its tip never
 /// pokes out behind the Inventory close button; keep it visible on clear HUD and left-panel-only views.
 pub(crate) fn show_durability_warning(right_panel_open: bool) -> bool {
@@ -1176,7 +1176,7 @@ struct UiState {
     /// ([`held_run_bridge`]).
     #[cfg(feature = "world")]
     run_bridge: RunBridge,
-    /// `/nopickup` slash command toggle â€” blocks ground-item clicks unless Show Items is active.
+    /// `/nopickup` slash command toggle — blocks ground-item clicks unless Show Items is active.
     nopickup: bool,
     /// Last monster difficulty scaling synced between Options UI, `/players` chat, and the play session.
     last_difficulty_scaling: Option<crate::wire::chat_input::PlayersScaling>,
@@ -9269,7 +9269,7 @@ impl App {
                                 }))?;
                                 ctrl_quick_move_trade(Some(it.id), None, Some(iv), trade_ours)
                             }),
-                            // 5: Safety cursor clear â€” place any held cursor item back into the first free Inventory bag cell.
+                            // 5: Safety cursor clear — place any held cursor item back into the first free Inventory bag cell.
                             5 => ui.snapshot.cursor_item.as_ref().and_then(|cur| {
                                 let iv = inv?;
                                 let bag_items: Vec<(u32, [u8; 2], [u8; 2])> = iv.items.iter().filter_map(|i| match i.location {
@@ -12471,7 +12471,7 @@ fn style_ground_loot<'a>(
     text: &mut String,
     look: impl FnOnce() -> &'a d2r_ui::item_tooltip::Look,
 ) {
-    if !text.contains(['\n', 'Ã¿', '|']) {
+    if !text.contains(['\n', 'ÿ', '|']) {
         loot.style_label(key, text);
         return;
     }
@@ -12521,10 +12521,10 @@ fn installed_95032_plain_tint_overrides_embedded_ground_colors() {
     let mut loot = Runtime::default();
     loot.settings.advanced_enabled = true;
     for (rule, input, expected) in [
-        (r#""show":true"#, "Ã¿c5Breast Plate\nStealth", "Ã¿c5Breast Plate\nStealth"),
-        (r#""color":"green""#, "Ã¿c5Breast Plate\nSteÃ¿c1alth", "Ã¿c2Breast Plate\nÃ¿c2Stealth"),
-        (r#""color":"green""#, "12500 Ã¿c4Gold", "Ã¿c212500 Gold"),
-        (r#""color":"green","name":"%red%name %blue[2]""#, "Ã¿c5Breast Plate\nStealth", "Ã¿c2Ã¿c1Stealth Ã¿c3[2]"),
+        (r#""show":true"#, "ÿc5Breast Plate\nStealth", "ÿc5Breast Plate\nStealth"),
+        (r#""color":"green""#, "ÿc5Breast Plate\nSteÿc1alth", "ÿc2Breast Plate\nÿc2Stealth"),
+        (r#""color":"green""#, "12500 ÿc4Gold", "ÿc212500 Gold"),
+        (r#""color":"green","name":"%red%name %blue[2]""#, "ÿc5Breast Plate\nStealth", "ÿc2ÿc1Stealth ÿc3[2]"),
     ] {
         let json = format!(r#"{{"rules":[{{"when":{{}},{rule}}}]}}"#);
         loot.settings.advanced = Script::parse(json.as_bytes()).unwrap();
@@ -12987,7 +12987,7 @@ fn first_free_grid_cell(
 }
 
 /// Resolves a `Ctrl+Left Click` over Inventory, Stash, or Horadric Cube into an
-/// instant `MoveStashItem`, `MoveCubeItem`, or (only when `allow_ground_drop` is true â€” no container/vendor/trade
+/// instant `MoveStashItem`, `MoveCubeItem`, or (only when `allow_ground_drop` is true — no container/vendor/trade
 /// panel is open) `DropCarriedItem` action without lifting onto the cursor first.
 fn ctrl_quick_move_action(
     inv_hovered: Option<u32>,
@@ -15613,7 +15613,7 @@ mod slot_tests {
         assert_eq!(title.name, "The Countess (96 livello)");
         assert_eq!(title.descriptor, base.descriptor);
         let badges = d2r_ui::monster_target::monster_immunities_on();
-        assert_eq!(line.as_deref(), badges.then_some("Ã¿c3strScaryMonDesc2"));
+        assert_eq!(line.as_deref(), badges.then_some("ÿc3strScaryMonDesc2"));
         let target = model::monster_target_with_additional(Some(&title), line.as_deref()).unwrap();
         assert_eq!(target.name, title.name.as_str());
         assert_eq!(target.unique_line, base.descriptor.as_deref());
@@ -15621,10 +15621,10 @@ mod slot_tests {
 
         let (classic, line) = draw(Some(&wire), Some(key), None);
         assert_eq!(classic, base);
-        assert_eq!(line.as_deref(), badges.then_some("Ã¿c1strScaryMonDesc1  Ã¿c3strScaryMonDesc2"));
+        assert_eq!(line.as_deref(), badges.then_some("ÿc1strScaryMonDesc1  ÿc3strScaryMonDesc2"));
         for (bit, text) in [
-            "Ã¿c4strScaryMonDesc5", "Ã¿c8strScaryMonDesc6", "Ã¿c1strScaryMonDesc1",
-            "Ã¿c9strScaryMonDesc3", "Ã¿c3strScaryMonDesc2", "Ã¿c2strScaryMonDesc4",
+            "ÿc4strScaryMonDesc5", "ÿc8strScaryMonDesc6", "ÿc1strScaryMonDesc1",
+            "ÿc9strScaryMonDesc3", "ÿc3strScaryMonDesc2", "ÿc2strScaryMonDesc4",
         ].into_iter().enumerate() {
             wire.native.monster_status.insert(17, MonsterStatus { immunities: 1 << bit, ..status });
             assert_eq!(draw(Some(&wire), Some(key), native).1.as_deref(), badges.then_some(text));
