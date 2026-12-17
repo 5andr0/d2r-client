@@ -271,8 +271,8 @@ dependencies = [
 
 [[package]]
 name = "bnet-crypt-vm"
-version = "0.2.0"
-source = "git+https://github.com/5andr0/bnet-crypt-vm?rev=075dce453347a745caef406bec2c5cbf452f1692#075dce453347a745caef406bec2c5cbf452f1692"
+version = "0.5.0"
+source = "git+https://github.com/5andr0/bnet-crypt-vm?rev=004dd3cc656eb7e7b421259ad8cac32f2fffe2a9#004dd3cc656eb7e7b421259ad8cac32f2fffe2a9"
 dependencies = [
  "getrandom 0.4.3",
  "zeroize",
