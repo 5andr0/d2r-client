@@ -6455,17 +6455,15 @@ impl Network {
                 }
                 None => ("gate drop: no item was dropped (no bag item)".into(), Ok(true)),
             },
-            Move::ChestCheck => match self.movement_script.as_ref().and_then(|m| m.container) {
-                Some(key) => {
-                    let live = self.pointer.doors_mut().live().into_iter().find(|x| x.0 == key);
-                    match live {
-                        Some((_, rec, mode, pt, _)) if mode != 0 => (format!("gate chest: server operate response: container rec={rec} guid={} at {pt:?} mode {mode}", key.guid), Ok(true)),
-                        Some((_, rec, mode, pt, _)) => (format!("gate chest: no server operate response: container rec={rec} guid={} at {pt:?} still mode {mode}", key.guid), Ok(true)),
-                        None => (format!("gate chest: no server operate response: container guid={} is no longer live", key.guid), Ok(true)),
-                    }
-                }
-                None => ("gate chest: no container was pressed (none in AOI)".into(), Ok(true)),
-            },
+            Move::ChestCheck => {
+                let pressed = self.movement_script.as_mut().and_then(crate::move_script::MoveScript::take_chest_press);
+                let live = pressed.and_then(|key| {
+                    self.pointer.doors_mut().live().into_iter()
+                        .find(|x| x.0 == key)
+                        .map(|(_, rec, mode, pt, _)| (rec, mode, pt))
+                });
+                (chest_check_detail(pressed, live), Ok(true))
+            }
             Move::WalkTo { x, y } => match position {
                 Some(here) => match self.approach(name, here, (x, y), 2, feed) {
                     Ok(Ok(d)) => (format!("gate at [{x}, {y}] (hero {here:?}, d {d}, level {:?})", self.world.current_level()), Ok(true)),
@@ -6650,8 +6648,7 @@ impl Network {
                                 Some((text, sent)) => (format!("gate container hunt: toward live container rec={rec} guid={} at {dest:?}: {text}", key.guid), sent),
                                 None => {
                                     if let Some(m) = self.movement_script.as_mut() {
-                                        m.container = Some(key); // `ChestCheck` reports the answer
-                                        m.chest_plan = None;
+                                        m.record_chest_press(key); // `ChestCheck` reports the answer
                                     }
                                     (format!("gate container hunt: open container rec={rec} guid={} at {pt:?} (d={d:.1}, level {lvl:?})", key.guid),
                                         self.on_action(Action::OperateStash { object: key }))
@@ -7664,7 +7661,7 @@ impl Network {
                                 let d = dist(pt);
                                 if d <= 6.0 || tries >= 22 {
                                     if let Some(m) = self.movement_script.as_mut() {
-                                        m.container = Some(key); // gate: `ChestCheck` reports the answer
+                                        m.record_chest_press(key); // gate: `ChestCheck` reports the answer
                                     }
                                     (format!("BossNav open container rec={rec} guid={} mode={mode} at {pt:?} (d={d:.1})", key.guid),
                                         self.on_action(Action::OperateStash { object: key }))
@@ -10682,6 +10679,17 @@ pub(crate) fn hireling_alive_for_potion(
     }
 }
 
+fn chest_check_detail(pressed: Option<crate::stash_pick::ObjectKey>, live: Option<(u16, u8, [f32; 2])>) -> String {
+    match pressed {
+        Some(key) => match live {
+            Some((rec, mode, pt)) if mode != 0 => format!("gate chest: server operate response: container rec={rec} guid={} at {pt:?} mode {mode}", key.guid),
+            Some((rec, mode, pt)) => format!("gate chest: no server operate response: container rec={rec} guid={} at {pt:?} still mode {mode}", key.guid),
+            None => format!("gate chest: no server operate response: container guid={} is no longer live", key.guid),
+        },
+        None => "gate chest: no container was pressed (none in AOI)".into(),
+    }
+}
+
 #[cfg(test)]
 mod player_state_tests {
     use super::*;
@@ -10814,6 +10822,27 @@ mod player_state_tests {
         let unconfirmed_despawned = HirelingView { unit: 42, life: [None, None], life_percent: None, ..Default::default() };
         assert!(!hireling_alive_for_potion(Some(&unconfirmed_despawned), None), "despawned with unknown life -> refused");
         assert!(hireling_alive_for_potion(Some(&unconfirmed_despawned), Some(true)), "alive monster unit -> allowed");
+    }
+
+    #[test]
+    fn chest_check_detail_reports_actual_presses_and_skips_unpressed_attempts() {
+        let key = crate::stash_pick::ObjectKey { guid: 67, generation: 1 };
+        assert_eq!(
+            chest_check_detail(Some(key), Some((430, 2, [3685.0, 5085.0]))),
+            "gate chest: server operate response: container rec=430 guid=67 at [3685.0, 5085.0] mode 2",
+        );
+        assert_eq!(
+            chest_check_detail(Some(key), Some((430, 0, [3685.0, 5085.0]))),
+            "gate chest: no server operate response: container rec=430 guid=67 at [3685.0, 5085.0] still mode 0",
+        );
+        assert_eq!(
+            chest_check_detail(Some(key), None),
+            "gate chest: no server operate response: container guid=67 is no longer live",
+        );
+        assert_eq!(
+            chest_check_detail(None, None),
+            "gate chest: no container was pressed (none in AOI)",
+        );
     }
 }
 
