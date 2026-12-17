@@ -443,14 +443,16 @@ impl<L: server::Launch> Tcpip<L> {
         };
         let address = std::net::SocketAddr::V4(resolved);
         let d2r = crate::ruleset::d2r();
+        let proof_cfg = crate::realm_proof::active_config();
         // This is a separate socket. Only the subsequent game logon can publish capabilities.
         if d2r {
             let installed_mods = crate::mods::installed_mod_entries();
-            match crate::wire::mod_protocol::probe_open_d2r_with_mods(
+            match crate::realm_proof::probe_open_d2r_with_mods(
                 address,
                 PROBE_TIMEOUT,
                 crate::ruleset::game_profile(),
                 &installed_mods,
+                proof_cfg.as_deref(),
             ) {
                 Ok(_) => {}
                 Err(d2_gs::d2r::ModNegotiationError::Rejected(reject)) => {
@@ -463,7 +465,9 @@ impl<L: server::Launch> Tcpip<L> {
                     return failure(connection_notice(true, &e.to_string()));
                 }
             }
-        } else if let Err(e) = d2_gs::d2gs::probe_open(address, PROBE_TIMEOUT) {
+        } else if let Err(e) =
+            crate::realm_proof::probe_open_classic(address, PROBE_TIMEOUT, proof_cfg.as_deref())
+        {
             eprintln!("tcpip-ui: probe of {resolved} failed: {e}");
             let detail = format!("No game server answered at {resolved}: {e}");
             return failure(connection_notice(false, &detail));

@@ -7,6 +7,7 @@
 //! window.rs re-export them under their old paths.
 
 pub mod ruleset;
+pub mod realm_proof;
 pub mod mods;
 pub mod mods_ui;
 pub mod worker_stack;

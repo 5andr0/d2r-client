@@ -1285,8 +1285,10 @@ impl GameProcess {
             return Err("--d2r cannot launch a separate realm ticket client".into());
         }
         let args = game.ticket.client_args(false).ok_or("no character chosen")?;
+        let proof_args = crate::realm_proof::child_process_args();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&proof_args)
             .args(&args)
             .stdout(Stdio::piped())
             .stdin(Stdio::piped()) // The game link (`crate::realm_link`)
@@ -2904,8 +2906,10 @@ impl GameClient {
             return Err("--d2r cannot launch a realm check client".into());
         }
         let args = ticket.client_args(true).ok_or("no character chosen")?;
+        let proof_args = crate::realm_proof::child_process_args();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&proof_args)
             .args(&args)
             .env("D2R_WIRE_CONSOLE", "1") // The wire console (`say` sends 0x15, `W log` shows 0x26)
             .stdin(Stdio::piped())

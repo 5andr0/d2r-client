@@ -1,5 +1,12 @@
 //! Local licence signal before the player screens open (Windows, Linux and macOS).
 //!
+//! Deprecated as the startup gate (user, 2026-12-16): the default player-entry gate is now the real
+//! Battle.net cookie signature check in [`crate::cookie_check`], which verifies a Blizzard-signed
+//! Diablo II: Resurrected ownership cookie instead of the spoofable `ACCOUNT_TS` timestamp. This
+//! module is retained (not removed) and still runs only for the explicit isolated opt-in test
+//! profile (`--realm-proof-test-profile`); `ACCOUNT_TS` / Wine `user.reg` / Steam manifest code is
+//! kept for reference but is no longer consulted on a normal start.
+//!
 //! The client ships no game data and reads the player's installed Diablo II: Resurrected. This check adds a local
 //! sign that the installed copy belongs to an account that owns the game, using non-credential local metadata only:
 //! - On Windows, the Battle.net app writes `HKCU\Software\Blizzard Entertainment\Battle.net\Launch Options\OSI`
@@ -13,9 +20,21 @@
 //!   Resurrected AppID `2536520`) describing the installed depots, build ID, on-disk size, state flags and owner ID.
 //!
 //! Privacy and security boundary: this module reads ONLY `ACCOUNT_TS` (from the Windows registry or Wine `user.reg`)
-//! and Steam install metadata (`appmanifest_2536520.acf` and `libraryfolders.vdf`). It NEVER reads, parses or decrypts
-//! Battle.net authentication tokens or session cookies (`cookie.bin`, `WEB_TOKEN`, `ACCOUNT`, `ACCOUNT_STATE`,
-//! `UnifiedAuth`, `EncryptionKey`), never contacts Blizzard or Valve, and never touches the game process.
+//! and Steam install metadata (`appmanifest_2536520.acf` and `libraryfolders.vdf`). It NEVER reads, opens, parses,
+//! decrypts, validates, transmits, or repurposes Battle.net authentication tokens or session cookies (`cookie.bin`,
+//! `WEB_TOKEN`, `ACCOUNT`, `ACCOUNT_STATE`, `UnifiedAuth`, `EncryptionKey`), never contacts Blizzard or Valve, and
+//! never touches the game process.
+//!
+//! Isolated opt-in test profile (`--realm-proof-test-profile` / `D2R_REALM_PROOF_TEST_PROFILE=1`):
+//! - Retires `ACCOUNT_TS` inside the isolated test profile ONLY while leaving default production ownership
+//!   enforcement (`ACCOUNT_TS` / Wine `user.reg` / Steam `appmanifest_2536520.acf`) 100% intact.
+//! - Uses filesystem metadata ONLY (`std::fs::metadata` / `is_file()`) on the configured path (`--cookie-path` /
+//!   `D2R_COOKIE_PATH`, or the conventional `%LOCALAPPDATA%\Blizzard Entertainment\ClientSdk\cookie.bin` default on
+//!   Windows). It NEVER opens or reads file bytes.
+//! - Verifies path plumbing and fail-closed missing-file startup ONLY. Presence at the configured path is NOT
+//!   validation of game ownership, licenses, entitlements, or Battle.net credentials.
+//! - Remaining limitations: no real Battle.net credentials are read or verified; production ownership enforcement
+//!   remains intact by default until a supported independent signed entitlement and reviewed deployment exist.
 //!
 //! This local check cannot prove ownership. A modified build, registry entry or manifest file can pass it.
 //!
@@ -36,6 +55,13 @@ pub(crate) const KEY: &str = r"Software\Blizzard Entertainment\Battle.net\Launch
 pub(crate) const VALUE: &str = "ACCOUNT_TS";
 /// Environment variable overriding or supplying the ownership file or directory path.
 pub(crate) const OWNERSHIP_PATH_ENV: &str = "D2R_OWNERSHIP_PATH";
+/// Environment variable enabling the isolated opt-in metadata-only presence test profile.
+///
+/// Retires `ACCOUNT_TS` inside the isolated test profile only; default production enforcement
+/// stays intact whenever this test profile is not opted into.
+pub(crate) const REALM_PROOF_TEST_PROFILE_ENV: &str = "D2R_REALM_PROOF_TEST_PROFILE";
+/// Environment variable supplying an explicit file path for the isolated opt-in test profile.
+pub(crate) const COOKIE_PATH_ENV: &str = "D2R_COOKIE_PATH";
 /// Steam AppID for Diablo II: Resurrected.
 pub(crate) const STEAM_APP_ID: &str = "2536520";
 /// Steam app manifest filename for Diablo II: Resurrected.
@@ -52,19 +78,81 @@ const MAX_VDF_DEPTH: usize = 32;
 /// Maximum number of discovered Wine/Steam directories shown in a refusal suggestion.
 const MAX_SUGGESTED_DIRS: usize = 8;
 
-/// Startup configuration parsed from `--ownership-path` and [`OWNERSHIP_PATH_ENV`].
+/// Startup configuration parsed from `--ownership-path`, `--realm-proof-test-profile`,
+/// `--cookie-path`, and their environment variable counterparts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StartupConfig {
     pub path: Option<PathBuf>,
+    pub realm_proof_test_profile: bool,
+    pub cookie_path: Option<PathBuf>,
+}
+
+/// Target platform selector for deterministic isolated test-profile path resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CookiePathPlatform {
+    Windows,
+    NonWindows,
+}
+
+impl CookiePathPlatform {
+    pub(crate) const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::NonWindows
+        }
+    }
+}
+
+/// Resolved startup enforcement mode.
+///
+/// Production startup keeps `ACCOUNT_TS` / Wine `user.reg` / Steam manifest enforcement intact
+/// (`retire_account_ts: false`). Only the explicit isolated opt-in test profile retires
+/// `ACCOUNT_TS` (`retire_account_ts: true`) to exercise metadata-only cookie path plumbing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupMode {
+    Production {
+        explicit_ownership_path: Option<PathBuf>,
+        retire_account_ts: bool,
+    },
+    IsolatedTestProfile {
+        explicit_cookie_path: Option<PathBuf>,
+        retire_account_ts: bool,
+    },
+}
+
+impl StartupMode {
+    /// Returns `true` only inside the isolated opt-in test profile where `ACCOUNT_TS` is retired.
+    pub(crate) const fn retires_account_ts(&self) -> bool {
+        match self {
+            Self::Production { retire_account_ts, .. }
+            | Self::IsolatedTestProfile { retire_account_ts, .. } => *retire_account_ts,
+        }
+    }
+}
+
+/// Outcome of the startup ownership or isolated test-profile check.
+///
+/// Explicitly distinguishes production enforcement from the isolated metadata-only presence check
+/// so filesystem presence is never confused with ownership or credential validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupCheckOutcome {
+    /// Default production ownership enforcement passed (`ACCOUNT_TS` / Wine / Steam).
+    ProductionOwnershipEnforced,
+    /// Isolated opt-in test profile (`--realm-proof-test-profile`) verified filesystem metadata
+    /// presence (`fs::metadata().is_file()`) at `path` with `ACCOUNT_TS` retired inside the test
+    /// profile only.
+    ///
+    /// Verifies path plumbing and fail-closed missing-file startup ONLY — NEVER reads file bytes
+    /// and does NOT validate ownership, licenses, entitlements, or Battle.net credentials.
+    TestProfilePresenceOnly {
+        path: PathBuf,
+        account_ts_retired: bool,
+        diagnostic: String,
+    },
 }
 
 impl StartupConfig {
-    /// Resolves the effective ownership path: explicit CLI `--ownership-path`, else `D2R_OWNERSHIP_PATH`.
-    pub(crate) fn effective_path(&self) -> Option<PathBuf> {
-        let env_val = std::env::var(OWNERSHIP_PATH_ENV).ok();
-        self.effective_path_with(env_val.as_deref())
-    }
-
     fn effective_path_with(&self, env_val: Option<&str>) -> Option<PathBuf> {
         if let Some(path) = &self.path {
             return Some(path.clone());
@@ -74,10 +162,87 @@ impl StartupConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     }
+
+    pub(crate) fn is_test_profile_with(&self, env_val: Option<&str>) -> bool {
+        if self.realm_proof_test_profile {
+            return true;
+        }
+        env_val.is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+    }
+
+    /// Whether the isolated opt-in metadata-only test profile is selected (flag or environment).
+    ///
+    /// The default startup gate is the real cookie signature check in [`crate::cookie_check`]; this
+    /// legacy metadata-only presence profile runs only when explicitly opted into.
+    pub(crate) fn is_test_profile(&self) -> bool {
+        self.is_test_profile_with(std::env::var(REALM_PROOF_TEST_PROFILE_ENV).ok().as_deref())
+    }
+
+    pub(crate) fn effective_cookie_path_with(&self, env_val: Option<&str>) -> Option<PathBuf> {
+        if let Some(path) = &self.cookie_path {
+            return Some(path.clone());
+        }
+        env_val
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Validates startup flags and resolves whether default production enforcement or the isolated
+    /// opt-in test profile applies.
+    ///
+    /// Fails closed whenever `--cookie-path` (or `D2R_COOKIE_PATH`) is set without explicitly
+    /// opting into `--realm-proof-test-profile` (or `D2R_REALM_PROOF_TEST_PROFILE=1`).
+    pub(crate) fn resolve_mode(&self) -> Result<StartupMode, String> {
+        let ownership_env = std::env::var(OWNERSHIP_PATH_ENV).ok();
+        let test_profile_env = std::env::var(REALM_PROOF_TEST_PROFILE_ENV).ok();
+        let cookie_env = std::env::var(COOKIE_PATH_ENV).ok();
+        self.resolve_mode_with(
+            ownership_env.as_deref(),
+            test_profile_env.as_deref(),
+            cookie_env.as_deref(),
+        )
+    }
+
+    pub(crate) fn resolve_mode_with(
+        &self,
+        ownership_env: Option<&str>,
+        test_profile_env: Option<&str>,
+        cookie_env: Option<&str>,
+    ) -> Result<StartupMode, String> {
+        let test_profile = self.is_test_profile_with(test_profile_env);
+        let explicit_cookie_path = self.effective_cookie_path_with(cookie_env);
+
+        if !test_profile {
+            if self.cookie_path.is_some() || explicit_cookie_path.is_some() {
+                return Err(format!(
+                    "`--cookie-path` / `{COOKIE_PATH_ENV}` is restricted to the isolated opt-in test \
+                     profile (`--realm-proof-test-profile` / `{REALM_PROOF_TEST_PROFILE_ENV}=1`). \
+                     Refusing startup (fail-closed): production ownership enforcement (`ACCOUNT_TS` / \
+                     Wine `user.reg` / Steam `{STEAM_MANIFEST_NAME}`) remains active until a supported \
+                     independent signed entitlement and reviewed deployment are available. File \
+                     presence in the isolated test profile verifies path plumbing only and does NOT \
+                     validate ownership, entitlements, or Battle.net credentials."
+                ));
+            }
+            return Ok(StartupMode::Production {
+                explicit_ownership_path: self.effective_path_with(ownership_env),
+                retire_account_ts: false,
+            });
+        }
+
+        Ok(StartupMode::IsolatedTestProfile {
+            explicit_cookie_path,
+            retire_account_ts: true,
+        })
+    }
 }
 
-/// Extracts `--ownership-path <PATH>` and `--ownership-path=<PATH>` from startup arguments
-/// without altering any other command-line switches.
+/// Extracts `--ownership-path`, `--realm-proof-test-profile`, and `--cookie-path` from startup
+/// arguments without altering any other command-line switches.
 pub(crate) fn take_startup_flags(args: &mut Vec<String>) -> Result<StartupConfig, String> {
     let mut cfg = StartupConfig::default();
     let mut i = 0;
@@ -99,6 +264,31 @@ pub(crate) fn take_startup_flags(args: &mut Vec<String>) -> Result<StartupConfig
                 return Err("--ownership-path= requires a non-empty file or directory path".to_owned());
             }
             cfg.path = Some(PathBuf::from(rest));
+            args.remove(i);
+            continue;
+        }
+        if args[i] == "--realm-proof-test-profile" {
+            cfg.realm_proof_test_profile = true;
+            args.remove(i);
+            continue;
+        }
+        if args[i] == "--cookie-path" {
+            if i + 1 >= args.len() {
+                return Err("--cookie-path requires a file path".to_owned());
+            }
+            let path = args.remove(i + 1);
+            args.remove(i);
+            if path.trim().is_empty() {
+                return Err("--cookie-path requires a non-empty file path".to_owned());
+            }
+            cfg.cookie_path = Some(PathBuf::from(path));
+            continue;
+        }
+        if let Some(rest) = args[i].strip_prefix("--cookie-path=") {
+            if rest.trim().is_empty() {
+                return Err("--cookie-path= requires a non-empty file path".to_owned());
+            }
+            cfg.cookie_path = Some(PathBuf::from(rest));
             args.remove(i);
             continue;
         }
@@ -1088,34 +1278,290 @@ fn platform_discovery_env() -> DiscoveryEnv {
     }
 }
 
-/// Runs the check for a player entry.
+// ---------------------------------------------------------------------------
+// Isolated opt-in test profile: cookie path plumbing & metadata-only presence
+// ---------------------------------------------------------------------------
+
+/// Resolves the conventional Windows local appdata path
+/// (`%LOCALAPPDATA%\Blizzard Entertainment\ClientSdk\cookie.bin`) inside the isolated opt-in test
+/// profile from an injectable `local_app_data` root.
 ///
-/// When `explicit_path` is provided (via `--ownership-path` or `D2R_OWNERSHIP_PATH`), only that
-/// path is validated. Otherwise, Windows checks `HKCU\...\OSI\ACCOUNT_TS` followed by auto-discovered
-/// Steam installations, and Linux/macOS probe standard Wine, Proton, CrossOver, Whisky and Steam paths.
-pub(crate) fn require(explicit_path: Option<&Path>) -> Result<(), String> {
+/// Path assembly ONLY: the isolated test profile never opens, reads, parses, decrypts, or
+/// validates file bytes, and presence at this path is NOT ownership or credential validation.
+pub(crate) fn default_windows_test_profile_cookie_path(
+    local_app_data: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let base = local_app_data
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| p.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .ok_or_else(|| {
+            format!(
+                "Isolated test profile (--realm-proof-test-profile) could not resolve the default \
+                 Windows local appdata path because LOCALAPPDATA is unset or empty. Pass \
+                 --cookie-path <PATH> (or set {COOKIE_PATH_ENV}) to test path plumbing. Note: this \
+                 isolated test profile checks filesystem metadata presence only and does NOT \
+                 validate ownership, entitlements, or Battle.net credentials."
+            )
+        })?;
+    Ok(base
+        .join("Blizzard Entertainment")
+        .join("ClientSdk")
+        .join("cookie.bin"))
+}
+
+/// Resolves the target file path for the isolated opt-in test profile (`--realm-proof-test-profile`).
+///
+/// - Windows: uses explicit `--cookie-path` / `D2R_COOKIE_PATH` if supplied, else falls back to
+///   [`default_windows_test_profile_cookie_path`].
+/// - Linux / non-Windows: requires an explicit `--cookie-path <PATH>` (or `D2R_COOKIE_PATH`) and
+///   fails closed when omitted.
+pub(crate) fn resolve_test_profile_cookie_path(
+    explicit_cookie_path: Option<&Path>,
+    platform: CookiePathPlatform,
+    local_app_data: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit_cookie_path {
+        if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err(format!(
+                "Isolated test profile (--realm-proof-test-profile) rejected an empty \
+                 --cookie-path / {COOKIE_PATH_ENV} value. Pass a non-empty file path. Note: this \
+                 isolated test profile checks filesystem metadata presence only and does NOT \
+                 validate ownership, entitlements, or Battle.net credentials."
+            ));
+        }
+        return Ok(path.to_path_buf());
+    }
+
+    match platform {
+        CookiePathPlatform::Windows => default_windows_test_profile_cookie_path(local_app_data),
+        CookiePathPlatform::NonWindows => Err(format!(
+            "Isolated test profile (--realm-proof-test-profile) on Linux/non-Windows requires an \
+             explicit --cookie-path <PATH> (or {COOKIE_PATH_ENV}); refusing startup (fail-closed) \
+             without a configured path. Note: this isolated test profile checks filesystem metadata \
+             presence only and does NOT validate ownership, entitlements, or Battle.net credentials."
+        )),
+    }
+}
+
+/// Checks regular-file presence at `path` using filesystem metadata ONLY (`fs::metadata` / `is_file()`).
+///
+/// Security and integrity boundary:
+/// - NEVER opens, reads, parses, decrypts, validates, transmits, or repurposes file bytes.
+/// - Verifies path plumbing and fail-closed missing-file startup ONLY inside the explicit isolated
+///   opt-in test profile (`--realm-proof-test-profile`).
+/// - Does NOT validate ownership, licenses, entitlements, or Battle.net credentials.
+/// - Remaining limitations: no real Battle.net credentials are read or verified; production
+///   ownership enforcement (`ACCOUNT_TS` / Wine `user.reg` / Steam manifest) stays intact outside
+///   the isolated test profile until a supported independent signed entitlement and reviewed
+///   deployment are available.
+pub(crate) fn check_test_profile_cookie_presence(path: &Path) -> Result<StartupCheckOutcome, String> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(
+            "Isolated test profile (--realm-proof-test-profile) metadata-only presence check failed: \
+             path is empty. Startup refused (fail-closed). Note: this isolated test profile checks \
+             filesystem metadata presence only and does NOT validate ownership, entitlements, or \
+             Battle.net credentials."
+                .to_owned(),
+        );
+    }
+
+    let meta = fs::metadata(path).map_err(|err| {
+        format!(
+            "Isolated test profile (--realm-proof-test-profile) metadata-only presence check failed \
+             for `{}`: {err}. Startup refused (fail-closed). Note: this isolated test profile verifies \
+             path plumbing and missing-file refusal via filesystem metadata only; no file bytes were \
+             read, and this does NOT validate ownership, entitlements, or Battle.net credentials.",
+            path.display()
+        )
+    })?;
+
+    if meta.is_dir() {
+        return Err(format!(
+            "Isolated test profile (--realm-proof-test-profile) metadata-only presence check failed \
+             for `{}`: path is a directory, expected a regular file. Startup refused (fail-closed). \
+             Note: this isolated test profile verifies path plumbing only via filesystem metadata \
+             and does NOT validate ownership, entitlements, or Battle.net credentials.",
+            path.display()
+        ));
+    }
+
+    if !meta.is_file() {
+        return Err(format!(
+            "Isolated test profile (--realm-proof-test-profile) metadata-only presence check failed \
+             for `{}`: path is not a regular file. Startup refused (fail-closed). Note: this isolated \
+             test profile verifies path plumbing only via filesystem metadata and does NOT validate \
+             ownership, entitlements, or Battle.net credentials.",
+            path.display()
+        ));
+    }
+
+    let diagnostic = format!(
+        "Isolated test profile (--realm-proof-test-profile): metadata-only file presence verified at \
+         `{}` (ACCOUNT_TS retired in isolated test profile only). Path plumbing check only — NO file \
+         bytes were read, and this does NOT validate ownership, licenses, entitlements, or Battle.net \
+         credentials. Remaining limitations: no real Battle.net credentials are read or verified; \
+         production ownership enforcement remains intact by default until a supported independent \
+         signed entitlement and reviewed deployment are available.",
+        path.display()
+    );
+
+    Ok(StartupCheckOutcome::TestProfilePresenceOnly {
+        path: path.to_path_buf(),
+        account_ts_retired: true,
+        diagnostic,
+    })
+}
+
+/// Evaluates either default production ownership enforcement (`ACCOUNT_TS` / Wine / Steam) or the
+/// isolated opt-in metadata-only presence test profile using injectable inputs for deterministic
+/// unit testing without touching host files or registry state.
+pub(crate) fn evaluate_startup_check<F>(
+    mode: &StartupMode,
+    platform: CookiePathPlatform,
+    local_app_data: Option<&Path>,
+    now: u64,
+    read_native_account_ts: F,
+    discovered: &DiscoveredPaths,
+) -> Result<StartupCheckOutcome, String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    match mode {
+        StartupMode::IsolatedTestProfile {
+            explicit_cookie_path,
+            retire_account_ts: true,
+        } => {
+            // `ACCOUNT_TS` is intentionally retired inside the isolated opt-in test profile only;
+            // neither `read_native_account_ts` nor Wine/Steam records are consulted here.
+            let target = resolve_test_profile_cookie_path(
+                explicit_cookie_path.as_deref(),
+                platform,
+                local_app_data,
+            )?;
+            check_test_profile_cookie_presence(&target)
+        }
+        StartupMode::IsolatedTestProfile {
+            retire_account_ts: false,
+            ..
+        } => Err(
+            "Refusing startup: invalid isolated test-profile configuration (retire_account_ts must \
+             be enabled inside --realm-proof-test-profile)."
+                .to_owned(),
+        ),
+        StartupMode::Production {
+            explicit_ownership_path,
+            retire_account_ts: false,
+        } => {
+            if let Some(path) = explicit_ownership_path.as_deref() {
+                check_explicit_path(path, now)?;
+            } else {
+                let native_verdict = match platform {
+                    CookiePathPlatform::Windows => Some(judge(read_native_account_ts().as_deref(), now)),
+                    CookiePathPlatform::NonWindows => None,
+                };
+                check_auto_discovered(native_verdict, discovered, now)?;
+            }
+            Ok(StartupCheckOutcome::ProductionOwnershipEnforced)
+        }
+        StartupMode::Production {
+            retire_account_ts: true,
+            ..
+        } => Err(
+            "Refusing startup: ACCOUNT_TS cannot be retired outside the isolated opt-in test \
+             profile (--realm-proof-test-profile). Production ownership enforcement remains intact \
+             until a supported independent signed entitlement and reviewed deployment are available."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Runs the startup check for a player entry according to `config`.
+///
+/// - Default (production): runs `ACCOUNT_TS` (Windows registry / Wine `user.reg`) and Steam
+///   `appmanifest_2536520.acf` enforcement unchanged.
+/// - Isolated opt-in test profile (`--realm-proof-test-profile` / `D2R_REALM_PROOF_TEST_PROFILE=1`):
+///   retires `ACCOUNT_TS` inside that test profile only and runs metadata-only cookie path
+///   plumbing (`fs::metadata().is_file()`). Never reads file bytes and does NOT validate ownership
+///   or Battle.net credentials.
+pub(crate) fn require_with_config(config: &StartupConfig) -> Result<StartupCheckOutcome, String> {
+    let mode = config.resolve_mode()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let platform = CookiePathPlatform::current();
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let suppress_dialog = mode.retires_account_ts();
 
-    let result = if let Some(path) = explicit_path {
-        check_explicit_path(path, now)
-    } else {
-        #[cfg(windows)]
-        let native_verdict = Some(judge(win::account_ts().as_deref(), now));
-        #[cfg(not(windows))]
-        let native_verdict = None;
-
-        let discovered = discover_paths(&platform_discovery_env());
-        check_auto_discovered(native_verdict, &discovered, now)
+    let result = match &mode {
+        StartupMode::IsolatedTestProfile { .. } => evaluate_startup_check(
+            &mode,
+            platform,
+            local_app_data.as_deref(),
+            now,
+            || None,
+            &DiscoveredPaths::default(),
+        ),
+        StartupMode::Production {
+            explicit_ownership_path,
+            ..
+        } => {
+            let discovered = if explicit_ownership_path.is_some() {
+                DiscoveredPaths::default()
+            } else {
+                discover_paths(&platform_discovery_env())
+            };
+            evaluate_startup_check(
+                &mode,
+                platform,
+                local_app_data.as_deref(),
+                now,
+                || {
+                    #[cfg(windows)]
+                    {
+                        win::account_ts()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        None
+                    }
+                },
+                &discovered,
+            )
+        }
     };
 
-    if let Err(ref text) = result {
-        #[cfg(windows)]
-        win::message_box("Diablo II: Resurrected licence", text);
-        let _ = text;
+    match &result {
+        Ok(StartupCheckOutcome::TestProfilePresenceOnly {
+            path,
+            account_ts_retired,
+            diagnostic,
+        }) => {
+            eprintln!(
+                "d2r-client: {diagnostic} [path={}, account_ts_retired={account_ts_retired}]",
+                path.display()
+            );
+        }
+        Ok(StartupCheckOutcome::ProductionOwnershipEnforced) => {}
+        Err(text) => {
+            #[cfg(windows)]
+            if !suppress_dialog {
+                win::message_box("Diablo II: Resurrected licence", text);
+            }
+            let _ = (suppress_dialog, text);
+        }
     }
     result
+}
+
+/// Show a Diablo II: Resurrected licence/ownership refusal to the player in a message box.
+///
+/// Shared with [`crate::cookie_check`] so both the (default) cookie signature gate and this legacy
+/// `ACCOUNT_TS`/Steam profile surface refusals through one Win32 `MessageBox` site.
+#[cfg(windows)]
+pub(crate) fn show_licence_dialog(text: &str) {
+    win::message_box("Diablo II: Resurrected licence", text);
 }
 
 #[cfg(windows)]
@@ -1669,5 +2115,440 @@ mod tests {
         assert_eq!(own.path, Some(PathBuf::from("foo")));
         assert_eq!(combined, args(&["--d2r", "play"]));
         assert!(crate::ruleset::apply_startup_args(&mut combined).is_err());
+    }
+
+    #[test]
+    fn test_profile_cli_and_env_flags_parse_and_fail_closed_without_opt_in() {
+        fn args(words: &[&str]) -> Vec<String> {
+            words.iter().map(|s| (*s).to_owned()).collect()
+        }
+
+        // Explicit opt-in flag + --cookie-path before and after subcommands.
+        let mut before = args(&[
+            "--realm-proof-test-profile",
+            "--cookie-path",
+            "/synthetic/cookie.bin",
+            "realm",
+            "--server",
+            "127.0.0.1",
+        ]);
+        let cfg = take_startup_flags(&mut before).unwrap();
+        assert!(cfg.realm_proof_test_profile);
+        assert_eq!(cfg.cookie_path, Some(PathBuf::from("/synthetic/cookie.bin")));
+        assert_eq!(before, args(&["realm", "--server", "127.0.0.1"]));
+        assert_eq!(
+            cfg.resolve_mode_with(None, None, None).unwrap(),
+            StartupMode::IsolatedTestProfile {
+                explicit_cookie_path: Some(PathBuf::from("/synthetic/cookie.bin")),
+                retire_account_ts: true,
+            }
+        );
+
+        // Order-independent: --cookie-path=<PATH> before --realm-proof-test-profile.
+        let mut eq_order = args(&[
+            "cinema",
+            "--cookie-path=/synthetic/other.bin",
+            "--realm-proof-test-profile",
+        ]);
+        let cfg_eq = take_startup_flags(&mut eq_order).unwrap();
+        assert!(cfg_eq.realm_proof_test_profile);
+        assert_eq!(cfg_eq.cookie_path, Some(PathBuf::from("/synthetic/other.bin")));
+        assert_eq!(eq_order, args(&["cinema"]));
+
+        // Missing or blank --cookie-path values fail closed during flag parsing.
+        assert!(take_startup_flags(&mut args(&["--realm-proof-test-profile", "--cookie-path"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--realm-proof-test-profile", "--cookie-path", "   "])).is_err());
+        assert!(take_startup_flags(&mut args(&["--realm-proof-test-profile", "--cookie-path=   "])).is_err());
+
+        // Env opt-in and env cookie path fallback.
+        let empty = StartupConfig::default();
+        assert!(!empty.is_test_profile_with(None));
+        assert!(!empty.is_test_profile_with(Some("")));
+        assert!(!empty.is_test_profile_with(Some("0")));
+        assert!(!empty.is_test_profile_with(Some("false")));
+        assert!(empty.is_test_profile_with(Some("1")));
+        assert!(empty.is_test_profile_with(Some("true")));
+        assert_eq!(
+            empty.resolve_mode_with(None, Some("1"), Some("  /env/synthetic.bin  ")).unwrap(),
+            StartupMode::IsolatedTestProfile {
+                explicit_cookie_path: Some(PathBuf::from("/env/synthetic.bin")),
+                retire_account_ts: true,
+            }
+        );
+        // CLI --cookie-path takes precedence over D2R_COOKIE_PATH.
+        assert_eq!(
+            cfg.resolve_mode_with(None, None, Some("/env/ignored.bin")).unwrap(),
+            StartupMode::IsolatedTestProfile {
+                explicit_cookie_path: Some(PathBuf::from("/synthetic/cookie.bin")),
+                retire_account_ts: true,
+            }
+        );
+
+        // --cookie-path WITHOUT --realm-proof-test-profile MUST fail closed and never weaken production.
+        let mut no_opt_in = args(&["--cookie-path", "/synthetic/cookie.bin", "realm"]);
+        let no_opt_in_cfg = take_startup_flags(&mut no_opt_in).unwrap();
+        let err = no_opt_in_cfg.resolve_mode_with(None, None, None).unwrap_err();
+        assert!(err.contains("--realm-proof-test-profile"), "{err}");
+        assert!(err.contains("production ownership enforcement"), "{err}");
+        assert!(err.contains("does NOT validate ownership"), "{err}");
+
+        // D2R_COOKIE_PATH WITHOUT test profile opt-in also fails closed.
+        let env_err = empty
+            .resolve_mode_with(None, Some("0"), Some("/synthetic/cookie.bin"))
+            .unwrap_err();
+        assert!(env_err.contains("--realm-proof-test-profile"), "{env_err}");
+
+        // Default startup (no test profile, no cookie path) keeps production mode with ACCOUNT_TS active.
+        let prod_mode = empty.resolve_mode_with(Some("/wine/user.reg"), None, None).unwrap();
+        assert_eq!(
+            prod_mode,
+            StartupMode::Production {
+                explicit_ownership_path: Some(PathBuf::from("/wine/user.reg")),
+                retire_account_ts: false,
+            }
+        );
+        assert!(!prod_mode.retires_account_ts());
+
+        // Combined startup pipeline strips test-profile flags before ruleset validation.
+        let mut combined = args(&[
+            "--realm-proof-test-profile",
+            "--cookie-path=/synthetic/cookie.bin",
+            "--d2r",
+            "play",
+        ]);
+        let _ = crate::mods::take_startup_flags(&mut combined).unwrap();
+        let own = take_startup_flags(&mut combined).unwrap();
+        assert!(own.realm_proof_test_profile);
+        assert_eq!(own.cookie_path, Some(PathBuf::from("/synthetic/cookie.bin")));
+        assert_eq!(combined, args(&["--d2r", "play"]));
+        assert!(crate::ruleset::apply_startup_args(&mut combined).is_err());
+    }
+
+    #[test]
+    fn test_profile_windows_default_path_resolves_and_checks_metadata_only() {
+        let tmp = TempDir::new("win-cookie-default");
+        let expected = tmp
+            .path
+            .join("Blizzard Entertainment")
+            .join("ClientSdk")
+            .join("cookie.bin");
+
+        // Pure default path resolution from synthetic LOCALAPPDATA (never touches real user files).
+        assert_eq!(
+            default_windows_test_profile_cookie_path(Some(&tmp.path)).unwrap(),
+            expected
+        );
+        assert!(default_windows_test_profile_cookie_path(None).is_err());
+        assert!(default_windows_test_profile_cookie_path(Some(Path::new(""))).is_err());
+        assert!(default_windows_test_profile_cookie_path(Some(Path::new("   "))).is_err());
+
+        let mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: None,
+            retire_account_ts: true,
+        };
+
+        // Missing file at Windows default path fails closed.
+        let missing_err = evaluate_startup_check(
+            &mode,
+            CookiePathPlatform::Windows,
+            Some(&tmp.path),
+            NOW,
+            || panic!("ACCOUNT_TS must not be consulted in isolated test profile"),
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("fail-closed"), "{missing_err}");
+        assert!(missing_err.contains("does NOT validate ownership"), "{missing_err}");
+
+        // Directory at Windows default path fails closed.
+        fs::create_dir_all(&expected).unwrap();
+        let dir_err = evaluate_startup_check(
+            &mode,
+            CookiePathPlatform::Windows,
+            Some(&tmp.path),
+            NOW,
+            || panic!("ACCOUNT_TS must not be consulted in isolated test profile"),
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("directory"), "{dir_err}");
+        assert!(dir_err.contains("does NOT validate ownership"), "{dir_err}");
+        fs::remove_dir(&expected).unwrap();
+
+        // Synthetic 0-byte regular file passes metadata-only presence check with explicit non-validation verdict.
+        tmp.write_file("Blizzard Entertainment/ClientSdk/cookie.bin", b"");
+        let outcome = evaluate_startup_check(
+            &mode,
+            CookiePathPlatform::Windows,
+            Some(&tmp.path),
+            NOW,
+            || panic!("ACCOUNT_TS must not be consulted in isolated test profile"),
+            &DiscoveredPaths::default(),
+        )
+        .unwrap();
+        match outcome {
+            StartupCheckOutcome::TestProfilePresenceOnly {
+                path,
+                account_ts_retired,
+                diagnostic,
+            } => {
+                assert_eq!(path, expected);
+                assert!(account_ts_retired);
+                assert!(diagnostic.contains("metadata-only"), "{diagnostic}");
+                assert!(diagnostic.contains("NO file bytes were read"), "{diagnostic}");
+                assert!(diagnostic.contains("does NOT validate ownership"), "{diagnostic}");
+                assert!(diagnostic.contains("Remaining limitations"), "{diagnostic}");
+            }
+            other => panic!("expected TestProfilePresenceOnly, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_profile_linux_requires_explicit_cookie_path_and_fails_closed_on_invalid_paths() {
+        let tmp = TempDir::new("linux-cookie-plumbing");
+
+        // Omitting --cookie-path / D2R_COOKIE_PATH on Linux/non-Windows fails closed.
+        let omitted_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: None,
+            retire_account_ts: true,
+        };
+        let omitted_err = evaluate_startup_check(
+            &omitted_mode,
+            CookiePathPlatform::NonWindows,
+            Some(&tmp.path),
+            NOW,
+            || panic!("ACCOUNT_TS must not be consulted in isolated test profile"),
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(omitted_err.contains("--cookie-path"), "{omitted_err}");
+        assert!(omitted_err.contains(COOKIE_PATH_ENV), "{omitted_err}");
+        assert!(omitted_err.contains("fail-closed"), "{omitted_err}");
+        assert!(omitted_err.contains("does NOT validate ownership"), "{omitted_err}");
+
+        // Empty path fails closed.
+        let empty_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(PathBuf::from("   ")),
+            retire_account_ts: true,
+        };
+        let empty_err = evaluate_startup_check(
+            &empty_mode,
+            CookiePathPlatform::NonWindows,
+            None,
+            NOW,
+            || None,
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("empty"), "{empty_err}");
+
+        // Missing synthetic file fails closed.
+        let missing_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(tmp.path.join("missing-cookie.bin")),
+            retire_account_ts: true,
+        };
+        let missing_err = evaluate_startup_check(
+            &missing_mode,
+            CookiePathPlatform::NonWindows,
+            None,
+            NOW,
+            || None,
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("fail-closed"), "{missing_err}");
+
+        // Directory path fails closed.
+        let dir_path = tmp.path.join("not-a-file");
+        fs::create_dir_all(&dir_path).unwrap();
+        let dir_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(dir_path),
+            retire_account_ts: true,
+        };
+        let dir_err = evaluate_startup_check(
+            &dir_mode,
+            CookiePathPlatform::NonWindows,
+            None,
+            NOW,
+            || None,
+            &DiscoveredPaths::default(),
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("directory"), "{dir_err}");
+
+        // Existing synthetic regular file passes metadata-only presence check.
+        let synthetic_cookie = tmp.write_file("synthetic/cookie.bin", b"");
+        let ok_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(synthetic_cookie.clone()),
+            retire_account_ts: true,
+        };
+        let outcome = evaluate_startup_check(
+            &ok_mode,
+            CookiePathPlatform::NonWindows,
+            None,
+            NOW,
+            || panic!("ACCOUNT_TS must not be consulted in isolated test profile"),
+            &DiscoveredPaths::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            StartupCheckOutcome::TestProfilePresenceOnly {
+                ref path,
+                account_ts_retired: true,
+                ..
+            } if path == &synthetic_cookie
+        ));
+    }
+
+    #[test]
+    fn test_profile_retires_account_ts_while_production_keeps_account_ts_and_wine_steam_active() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = TempDir::new("retire-account-ts-boundary");
+        let synthetic_cookie = tmp.write_file("cookie.bin", b"");
+        let wine_reg = tmp.write_file("wine/user.reg", valid_wine_reg(&NOW.to_string()).as_bytes());
+        let discovered_with_wine = DiscoveredPaths {
+            user_reg_files: vec![wine_reg],
+            steam_manifests: Vec::new(),
+            candidate_dirs: Vec::new(),
+        };
+
+        // 1. Inside --realm-proof-test-profile, ACCOUNT_TS callback is NEVER invoked.
+        let called_in_test_profile = AtomicBool::new(false);
+        let test_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(synthetic_cookie),
+            retire_account_ts: true,
+        };
+        assert!(test_mode.retires_account_ts());
+        let outcome = evaluate_startup_check(
+            &test_mode,
+            CookiePathPlatform::Windows,
+            None,
+            NOW,
+            || {
+                called_in_test_profile.store(true, Ordering::SeqCst);
+                None
+            },
+            &DiscoveredPaths::default(),
+        )
+        .unwrap();
+        assert!(!called_in_test_profile.load(Ordering::SeqCst));
+        assert!(matches!(
+            outcome,
+            StartupCheckOutcome::TestProfilePresenceOnly {
+                account_ts_retired: true,
+                ..
+            }
+        ));
+
+        // Missing cookie file still fails closed in isolated test profile even if valid Wine user.reg exists.
+        let missing_test_mode = StartupMode::IsolatedTestProfile {
+            explicit_cookie_path: Some(tmp.path.join("absent.bin")),
+            retire_account_ts: true,
+        };
+        assert!(
+            evaluate_startup_check(
+                &missing_test_mode,
+                CookiePathPlatform::Windows,
+                None,
+                NOW,
+                || Some(NOW.to_string()),
+                &discovered_with_wine,
+            )
+            .is_err()
+        );
+
+        // 2. Default production mode keeps ACCOUNT_TS active on Windows.
+        let prod_mode = StartupConfig::default().resolve_mode_with(None, None, None).unwrap();
+        assert!(!prod_mode.retires_account_ts());
+        let called_in_prod = AtomicBool::new(false);
+        let prod_ok = evaluate_startup_check(
+            &prod_mode,
+            CookiePathPlatform::Windows,
+            None,
+            NOW,
+            || {
+                called_in_prod.store(true, Ordering::SeqCst);
+                Some(NOW.to_string())
+            },
+            &DiscoveredPaths::default(),
+        )
+        .unwrap();
+        assert!(called_in_prod.load(Ordering::SeqCst));
+        assert_eq!(prod_ok, StartupCheckOutcome::ProductionOwnershipEnforced);
+
+        // Production mode on Windows refuses when ACCOUNT_TS is missing and no Steam manifest exists.
+        assert!(
+            evaluate_startup_check(
+                &prod_mode,
+                CookiePathPlatform::Windows,
+                None,
+                NOW,
+                || None,
+                &DiscoveredPaths::default(),
+            )
+            .is_err()
+        );
+
+        // Production mode on Linux/non-Windows still accepts valid Wine user.reg.
+        assert_eq!(
+            evaluate_startup_check(
+                &prod_mode,
+                CookiePathPlatform::NonWindows,
+                None,
+                NOW,
+                || None,
+                &discovered_with_wine,
+            )
+            .unwrap(),
+            StartupCheckOutcome::ProductionOwnershipEnforced
+        );
+
+        // Defense in depth: retiring ACCOUNT_TS under Production mode is refused fail-closed.
+        let invalid_prod = StartupMode::Production {
+            explicit_ownership_path: None,
+            retire_account_ts: true,
+        };
+        assert!(
+            evaluate_startup_check(
+                &invalid_prod,
+                CookiePathPlatform::Windows,
+                None,
+                NOW,
+                || Some(NOW.to_string()),
+                &discovered_with_wine,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn metadata_only_presence_check_accepts_zero_byte_and_opaque_synthetic_files_without_reading() {
+        let tmp = TempDir::new("metadata-only-presence");
+        let zero_byte = tmp.write_file("zero.bin", b"");
+        let opaque_bytes = tmp.write_file("opaque.bin", &[0x00, 0xFF, 0xFE, 0x7F, 0x01]);
+
+        for synthetic in [&zero_byte, &opaque_bytes] {
+            let outcome = check_test_profile_cookie_presence(synthetic).unwrap();
+            match outcome {
+                StartupCheckOutcome::TestProfilePresenceOnly {
+                    path,
+                    account_ts_retired,
+                    diagnostic,
+                } => {
+                    assert_eq!(&path, synthetic);
+                    assert!(account_ts_retired);
+                    assert!(diagnostic.contains("metadata-only"), "{diagnostic}");
+                    assert!(diagnostic.contains("does NOT validate ownership"), "{diagnostic}");
+                }
+                other => panic!("expected TestProfilePresenceOnly, got {other:?}"),
+            }
+        }
+
+        assert!(check_test_profile_cookie_presence(Path::new("")).is_err());
+        assert!(check_test_profile_cookie_presence(Path::new("   ")).is_err());
+        assert!(check_test_profile_cookie_presence(&tmp.path.join("missing.bin")).is_err());
+        assert!(check_test_profile_cookie_presence(&tmp.path).is_err());
     }
 }
