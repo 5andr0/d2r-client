@@ -72,10 +72,10 @@ READER = "casc-reader-rs"
 # or registry texts. When dependencies change, review each program's rows
 # against its lock and the combined licence blocks against their union.
 CLIENT_DEPENDENCIES = {
-    "crates/d2r-client.exe.txt": "5aa51e0051700720df0a4a3a6990fba0b4ea3ecc77928fa76d0b6542c98eeb44",
+    "crates/d2r-client.exe.txt": "5551556215b644781f576409126acea1c13ff854e237a97a9b9b476fad608f41",
     "crates/d2r-realm.exe.txt": "fa918b2783e98feb2b1f5436ac58f79997a36fe6643cc1bc62bce3677c57746d",
-    "crates/dxbc-shader-translator.exe.txt": "c5d3082bae467f22c9c74f70f5e9bd00545980a11c251c947f5711414541044e",
-    "crate-licences.txt": "be65c91da91c56ffce2fae172a9daa631e4737a0fa863fea99cab56a5d0c05b4",
+    "crates/dxbc-shader-translator.exe.txt": "c067402d84cb7fc9d24baf455324e90f433c50fedb8c0ac65ee130adcf9b3894",
+    "crate-licences.txt": "a3644fe6e1bad26e5ea8b2a4410aeedb72385ae58e2d0db4090eaf0aff12ceff",
 }
 # The fixed first paragraph identifies d2r-client.exe as the sole MPL user.
 MPL_PREAMBLE_SHA256 = "8585828681d6a8bffd3bef22899c5083ab6c036d362203ae7de82b24c490304a"
@@ -98,8 +98,8 @@ SERVER_NOTICES = {
     "notices/d2-server/NOTICE.md": "3e91f97b4ab299aef142240d8eabcdafad727b42daf22e08dfac09d18e5ea9e4",
     "notices/d2-proto/NOTICE.md": "6cd79cd289b2347b374aebae55046228133ab519cf40cb4d25cd9cd7ac69cd3b",
     "notices/casc-reader-rs/NOTICE.md": "1d71464e2db2f82225aca92cbc32824a596e195564d3c816894d046b56527409",
-    "crates.txt": "6cd63540566095de2d341a1ae1434a8e08bb156822e3d2e021d03251e40b2750",
-    "crate-licences.txt": "babc5fc6ba0b9fd9c3316a2b654180f0e1c9a32db9cc56d89938df6d59b9b45e",
+    "crates.txt": "7901e13cc9dce18a607de51f5d23f56bb297e29d5fd74446fb261190cac82582",
+    "crate-licences.txt": "ce0f6c55253d263de8f7cb7fd151da3563f568c0c034990d0a8d589372f8b3fe",
 }
 
 
