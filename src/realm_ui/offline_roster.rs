@@ -120,15 +120,15 @@ pub(super) fn nearby_duplicate_paths(name: &str) -> Vec<PathBuf> {
     duplicate_paths_in(roster.nearby_dirs(nearby_roots()), name)
 }
 
-/// Lowercase character names and editions of unambiguous convertible v105 saves
-/// (edition 1 Classic -> Expansion, edition 2 Expansion -> RotW) in nearby `d2r-saves/` directories.
-pub(super) fn nearby_convertible_editions() -> std::collections::HashMap<String, u8> {
+/// Lowercase character names and editions (`1` Classic, `2` Expansion, `3` Reign of the Warlock)
+/// of unambiguous v105 saves in nearby `d2r-saves/` directories.
+pub(super) fn nearby_native_editions() -> std::collections::HashMap<String, u8> {
     use d2_save::d2r::game_version;
     use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
 
     let mut seen_dirs = std::collections::BTreeSet::new();
     let mut seen_files = std::collections::BTreeSet::new();
-    // None means duplicated name (never offer Convert on ambiguous duplicates).
+    // None means duplicated name (ambiguous duplicates are omitted).
     let mut by_name: BTreeMap<String, Option<u8>> = BTreeMap::new();
     for dir in nearby_roots().map(|root| root.join(NATIVE_DIR)) {
         if !plain_directory(&dir) || !seen_dirs.insert(canonical_path_key(&dir)) {
@@ -175,6 +175,7 @@ pub(super) fn nearby_convertible_editions() -> std::collections::HashMap<String,
             let edition = match ladder.game_version {
                 game_version::CLASSIC if h.class <= 4 => Some(game_version::CLASSIC),
                 game_version::EXPANSION if h.class <= 6 => Some(game_version::EXPANSION),
+                game_version::WARLOCK if h.class <= 7 => Some(game_version::WARLOCK),
                 _ => None,
             };
             by_name
@@ -186,6 +187,16 @@ pub(super) fn nearby_convertible_editions() -> std::collections::HashMap<String,
     by_name
         .into_iter()
         .filter_map(|(name, ed)| ed.map(|e| (name, e)))
+        .collect()
+}
+
+/// Lowercase character names and editions of unambiguous convertible v105 saves
+/// (edition 1 Classic -> Expansion, edition 2 Expansion -> RotW) in nearby `d2r-saves/` directories.
+pub(super) fn nearby_convertible_editions() -> std::collections::HashMap<String, u8> {
+    use d2_save::d2r::game_version;
+    nearby_native_editions()
+        .into_iter()
+        .filter(|&(_, ed)| matches!(ed, game_version::CLASSIC | game_version::EXPANSION))
         .collect()
 }
 
