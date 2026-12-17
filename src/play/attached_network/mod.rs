@@ -290,8 +290,9 @@ fn logon_route(mode: AdmissionMode, class: u8, save: Option<&[u8]>) -> io::Resul
         (Classic, Some(bytes)) => Ok(LogonRoute::ClassicOpen(bytes)),
         (NativeTcpip, Some(bytes)) => Ok(LogonRoute::NativeOpen(bytes)),
         (NativeTcpip, None) => Err(io::Error::new(io::ErrorKind::InvalidInput, "3.4 TCP/IP requires a matching local character save")),
-        // Every native realm game is edition 3. The realm worker refuses earlier; this is the backstop.
-        (NativeRealm, None) if !crate::ruleset::rotw_available() => {
+        // Without ROTW_DLC, Warlock (class 7) cannot enter a native realm game; Classic (edition 1)
+        // and Expansion (edition 2) characters remain playable while the worker and gateway refuse edition 3.
+        (NativeRealm, None) if !crate::ruleset::rotw_available() && class == 7 => {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, crate::ruleset::ROTW_UNAVAILABLE))
         }
         (NativeRealm, None) if class <= 7 => Ok(LogonRoute::NativeRealm),

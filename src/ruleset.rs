@@ -270,6 +270,31 @@ pub fn edition_available(edition: u8) -> bool {
     edition != d2_save::d2r::game_version::WARLOCK || rotw_available()
 }
 
+/// `CHARLIST2` `CharacterSummary.flags` bit 13 (`0x2000`) marks Reign of the Warlock (edition 3)
+/// on native 3.4 realms (`Profile::Native34`); legacy 1.14d realms never set it.
+pub const NATIVE_FLAG_ROTW: u16 = 0x2000;
+
+/// Decode the native 3.4 character edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock)
+/// from a `CHARLIST2` `CharacterSummary` (`flags` + `class`):
+/// - `!expansion` (`flags & 0x20 == 0`) -> edition 1 (Classic);
+/// - expansion without `0x2000` (and not Warlock class 7) -> edition 2 (Expansion);
+/// - expansion with `0x2000`, or Warlock class 7 -> edition 3 (Reign of the Warlock).
+pub const fn native_summary_edition(flags: u16, class: u8) -> u8 {
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+    const FLAG_EXPANSION: u16 = 0x20;
+    if class == 7 {
+        return WARLOCK;
+    }
+    if flags & FLAG_EXPANSION == 0 {
+        return CLASSIC;
+    }
+    if flags & NATIVE_FLAG_ROTW != 0 {
+        WARLOCK
+    } else {
+        EXPANSION
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +312,23 @@ mod tests {
         assert!(edition_available(WARLOCK));
         override_rotw_for_thread(None);
         assert!(rotw_available());
+    }
+
+    #[test]
+    fn native_summary_edition_decodes_classic_expansion_and_rotw_flag() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        // Classic: bit 0x20 clear (even if bit 0x2000 were ever stray-set on non-expansion).
+        assert_eq!(native_summary_edition(0x0000, 1), CLASSIC);
+        assert_eq!(native_summary_edition(0x0004 | (4 << 8), 4), CLASSIC);
+        assert_eq!(native_summary_edition(NATIVE_FLAG_ROTW, 1), CLASSIC);
+        // Expansion: bit 0x20 set, bit 0x2000 clear.
+        assert_eq!(native_summary_edition(0x0020, 1), EXPANSION);
+        assert_eq!(native_summary_edition(0x0020 | 0x0040 | (10 << 8), 6), EXPANSION);
+        // Reign of the Warlock: expansion + bit 0x2000, or any Warlock (class 7).
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW, 1), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW | (15 << 8), 3), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020, 7), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW, 7), WARLOCK);
     }
 
     fn args(words: &[&str]) -> Vec<String> {

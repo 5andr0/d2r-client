@@ -638,7 +638,7 @@ impl<L: server::Launch> Tcpip<L> {
         if let Ok((restored, rows)) = game.restored(Ok::<_, ()>(Some(rows(scan.saves())))) {
             let (saves, looks) = scan.resolve(&self.listed);
             self.listed = saves;
-            let _ = tx.send(Reply::GameReturned(ReturnedGame { restored, looks, rows }));
+            let _ = tx.send(Reply::GameReturned(ReturnedGame { restored, looks, online_editions: Vec::new(), rows }));
         }
         for n in notices {
             let _ = tx.send(Reply::Error(n));

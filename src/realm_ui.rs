@@ -152,6 +152,8 @@ pub struct Frontend {
     pub screen: Screen,
     pub status: String,
     pub rows: Vec<(CharacterRow, u8)>,
+    /// Per-character native 3.4 edition (`1` Classic, `2` Expansion, `3` RotW) parallel to `rows` (empty on legacy realms).
+    pub(super) online_editions: Vec<Option<u8>>,
     offline_rows: Vec<CharacterRow>,
     /// Native v105 edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock) parallel to `offline_rows`.
     pub(super) offline_editions: Vec<Option<u8>>,
@@ -227,6 +229,7 @@ impl Default for Frontend {
             screen: Screen::Connecting,
             status: "@strConnecting".into(),
             rows: Vec::new(),
+            online_editions: Vec::new(),
             offline_rows: Vec::new(),
             offline_editions: Vec::new(),
             nearby_looks: Vec::new(),
@@ -349,7 +352,9 @@ impl Frontend {
             }
             RosterTab::Online => {
                 let row = self.rows.get(index).map(|(r, _)| r);
-                crate::ruleset::native_realm() || row.is_some_and(|r| r.class == 7)
+                let edition = self.online_editions.get(index).copied().flatten();
+                edition == Some(d2_save::d2r::game_version::WARLOCK)
+                    || row.is_some_and(|r| r.class == 7)
             }
         }
     }
@@ -554,7 +559,8 @@ impl Frontend {
             Reply::WarlockRefreshed { generation, next, result } => self.warlock_refreshed(generation, next, result),
             Reply::WarlockReady { generation, profile } => self.warlock_ready(generation, profile),
             Reply::WarlockCreated { generation, result } => self.warlock_created(generation, result),
-            Reply::Looks(_) | Reply::Characters(_) if self.warlock.waiting() => {}
+            Reply::Looks(_) | Reply::OnlineEditions(_) | Reply::Characters(_) if self.warlock.waiting() => {}
+            Reply::OnlineEditions(editions) => self.online_editions = editions,
             Reply::RealmTerrorZones(rows) => self.receive_realm_zones(rows),
             Reply::Characters(rows) => {
                 self.clear_realm_zones();
@@ -732,9 +738,10 @@ impl Frontend {
     fn finish_worker_batch(&mut self) -> Option<CommittedReturn> {
         let returned = self.return_fence.take_acknowledgement()?;
         let zones = self.realm_zones.after_return.take();
-        let committed = returned.commit(|looks, rows| {
+        let committed = returned.commit(|looks, online_editions, rows| {
             self.apply_reply(Reply::Looks(looks));
             if let Some(rows) = rows {
+                self.online_editions = online_editions;
                 // A named return can refresh and reorder CHARLIST2. The worker has
                 // already verified the logged-on hero by name and class.
                 if self.screen == Screen::Lobby {
@@ -938,10 +945,13 @@ impl Frontend {
             SelectEvent::Delete(_) => {}
             SelectEvent::Convert(i) if !self.busy && self.private_play.is_none() && !self.warlock.waiting() => {
                 if self.is_row_rotw_locked(i)
-                    || (tcpip
-                        && crate::ruleset::d2r()
-                        && !crate::ruleset::rotw_available()
-                        && self.offline_rows.get(i).is_some_and(|r| r.expansion))
+                    || (!crate::ruleset::rotw_available()
+                        && ((tcpip
+                            && crate::ruleset::d2r()
+                            && self.offline_rows.get(i).is_some_and(|r| r.expansion))
+                            || (!tcpip
+                                && crate::ruleset::native_realm()
+                                && self.rows.get(i).is_some_and(|(r, _)| r.expansion))))
                 {
                     self.refuse_rotw();
                     return;
@@ -3236,6 +3246,7 @@ fn describe_reply(r: &Reply) -> String {
         Reply::RealmTerrorZones(rows) => format!("RealmTerrorZones ({} rows)", rows.len()),
         Reply::Characters(rows) => format!("Characters ({} rows)", rows.len()),
         Reply::Looks(l) => format!("Looks ({})", l.len()),
+        Reply::OnlineEditions(e) => format!("OnlineEditions ({})", e.len()),
         Reply::Games(g) => format!("Games ({} rows: {:?})", g.len(), g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()),
         Reply::Joined(g) => format!("Joined {:?}", g.destination),
         Reply::GameReturned(returned) => format!("GameReturned {:?}", returned.key().1),
@@ -4248,6 +4259,38 @@ mod tests {
         f.notice = None;
         f.on_select(SelectEvent::Join(0));
         assert!(f.tcpip_join.is_some());
+
+        // Realm online roster: with RotW off, only edition-3 rows (bit 0x2000 or class 7) are locked;
+        // Classic (1) and Expansion (2) rows remain selectable and playable.
+        let mut online = Frontend::default();
+        online.apply_reply(Reply::OnlineEditions(vec![Some(CLASSIC), Some(EXPANSION), Some(WARLOCK), Some(WARLOCK)]));
+        online.apply_reply(Reply::Characters(vec![
+            (CharacterRow { name: "RealmClassic".into(), class: 4, level: 25, expansion: false, ..Default::default() }, 0),
+            (CharacterRow { name: "RealmExp".into(), class: 1, level: 80, expansion: true, ..Default::default() }, 2),
+            (CharacterRow { name: "RealmRotwSorc".into(), class: 1, level: 70, expansion: true, ..Default::default() }, 2),
+            (CharacterRow { name: "RealmWarlock".into(), class: 7, level: 60, expansion: true, ..Default::default() }, 1),
+        ]));
+        online.busy = false;
+        assert!(!online.is_row_rotw_locked(0));
+        assert!(!online.is_row_rotw_locked(1));
+        assert!(online.is_row_rotw_locked(2));
+        assert!(online.is_row_rotw_locked(3));
+        assert_eq!(online.first_unlocked_row(4), Some(0));
+
+        // Clicking or launching a locked native-realm edition-3 row refuses with ROTW_UNAVAILABLE.
+        for ev in [SelectEvent::Select(2), SelectEvent::Play(2), SelectEvent::Lobby(3), SelectEvent::Convert(2)] {
+            online.notice = None;
+            online.outbox.clear();
+            online.private_play = None;
+            online.on_select(ev);
+            assert!(online.notice.is_some(), "locked online RotW action must surface ROTW_UNAVAILABLE");
+            assert!(online.outbox.is_empty());
+        }
+        // Selecting/lobby-entering an Expansion row on the native realm works with RotW off.
+        online.notice = None;
+        online.on_select(SelectEvent::Lobby(1));
+        assert!(online.notice.is_none());
+        assert!(matches!(online.outbox.as_slice(), [Cmd::ChooseCharacter(n)] if n == "RealmExp"));
 
         // Realm creator refuses Warlock (class 7) when RotW is off, but permits Expansion/Classic classes.
         let mut realm = Frontend::default();
