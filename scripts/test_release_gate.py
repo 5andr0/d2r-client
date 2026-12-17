@@ -234,6 +234,7 @@ def main():
     check("sidestep that does not move the hero: move-loop at the 10th send", loops(verdict(*stuck)), [15])
 
     hand_drift_tests()
+    route_tests()
     generated_producer_tests()
     output_root_tests()
     check_diagnostic_tests()
@@ -281,6 +282,39 @@ def hand_drift_tests():
     v = analyze("release_gate leg a start", record, START, late, "release_gate leg b start", late, up, late, legs=("a", "b"))
     check("new leg resets input and still needs its own move script",
           (drift(v), v["legs_started"], any(c.startswith("leg b:") for c in v["coverage_failures"])), ([4, 8], ["a"], True))
+
+
+def route_tests():
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+
+    route = rg.build_route()
+    embedded = rg.EMBEDDED_ROUTE.read_text(encoding="utf-8").replace("\r\n", "\n")
+    check("route parity: embedded gate_route.txt matches build_route()", embedded, route)
+
+    out = io.StringIO()
+    with patch.object(sys, "argv", ["release_gate.py", "route", "--check"]), redirect_stdout(out):
+        rc = rg.main()
+    check("route parity: route --check passes", (rc, "matches build_route()" in out.getvalue()), (0, True))
+
+    leg_a = [line for line in rg.route_leg(route, "a").splitlines() if line and not line.startswith("#")]
+    leg_b = [line for line in rg.route_leg(route, "b").splitlines() if line and not line.startswith("#")]
+    tp_step = "rogue.tp 100 SelectRight 54"
+    roof1_step = "rogue.roof1 200 Roof 700"
+    panel_close_step = "rogue.panel-close 300 Panel 4"
+    check("route ordering: leg a contains explicit Teleport selection before rogue.roof1",
+          (leg_a.count(tp_step), leg_b.count(tp_step)), (1, 0))
+    idx_close = leg_a.index(panel_close_step)
+    idx_tp = leg_a.index(tp_step)
+    idx_roof1 = leg_a.index(roof1_step)
+    check("route ordering: rogue.tp runs after rogue.panel-close and immediately before rogue.roof1",
+          (idx_close < idx_tp, idx_tp + 1 == idx_roof1), (True, True))
+    select_right_steps = [line for line in leg_a if " SelectRight " in line]
+    check("route ordering: SelectRight steps in leg a",
+          select_right_steps, ["rogue.tp 100 SelectRight 54", "chaos.tp 100 SelectRight 54"])
+    check("route ordering: chaos.tp still immediately precedes chaos.enter",
+          leg_a.index("chaos.tp 100 SelectRight 54") + 1 == leg_a.index("chaos.enter 200 BossNav 108 5"), True)
 
 
 def generated_producer_tests():
