@@ -218,7 +218,7 @@ mod tests {
     fn windows_default_path_is_the_clientsdk_cookie() {
         let base = PathBuf::from("C:\\Users\\tester\\AppData\\Local");
         let path = default_windows_cookie_path(Some(&base)).unwrap();
-        assert!(path.ends_with("Blizzard Entertainment\\ClientSdk\\cookie.bin"));
+        assert_eq!(path, base.join("Blizzard Entertainment/ClientSdk/cookie.bin"));
     }
 
     #[test]
