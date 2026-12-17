@@ -203,6 +203,17 @@ class PersonalPathGuardTests(unittest.TestCase):
         formatted = [guard.format_violation(v) for v in violations]
         self.assertEqual(formatted, [], f"Personal profile paths found in tracked files: {formatted}")
 
+    def test_tracked_wasm_modules_have_no_build_paths(self):
+        # The client embeds bundled mods with include_bytes!, so a panic location
+        # left in a committed module would fail the release upload check.
+        listed = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z", "--", "*.wasm"],
+                                capture_output=True, check=True).stdout.split(b"\0")
+        modules = [name.decode() for name in listed if name]
+        self.assertTrue(modules)
+        for name in modules:
+            with self.subTest(module=name):
+                privacy.check_binary(name, (REPO_ROOT / name).read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
