@@ -1780,7 +1780,15 @@ impl Gfx {
     /// The local player's worn items (`play::movement::others::worn_of`; drawing only).
     pub(super) fn set_local_worn(&mut self, worn: Option<Vec<(String, String)>>) {
         if let WorldSlot::Open(world) = &mut self.world {
+            world.legacy.set_local_worn(worn.clone());
             world.host.set_local_worn(worn);
+        }
+    }
+    /// Live confirmed `states.txt` state IDs for all known units (`WireView::unit_states`),
+    /// forwarded to classic 2D Legacy mode for auras, curses, shrines, and body/weapon tints.
+    pub(super) fn set_legacy_unit_states(&mut self, states: &[((u8, u32), Vec<u8>)]) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.legacy.sync_unit_states(states);
         }
     }
     /// The drawn players' worn colour inputs (`crate::worn_colour`; drawing only). The
@@ -1797,6 +1805,7 @@ impl Gfx {
             })).collect())).collect();
             let map = std::sync::Arc::new(map);
             world.worn_colours = Some((colours.clone(), map.clone()));
+            world.legacy.set_worn_colours(map.clone());
             world.host.set_worn_colours(map);
         }
     }
@@ -1901,6 +1910,7 @@ impl Gfx {
                         skill_id,
                         [f32::from(h.position.x), f32::from(h.position.y)],
                         c.target_subtile,
+                        1,
                     );
                 }
             }
@@ -2080,12 +2090,14 @@ impl Gfx {
             // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
             let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
             let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
+            let difficulty = super::legacy::parse_difficulty_index(&world.open.difficulty);
             if let Some(bounds) = world.legacy.render_frame(
                 device,
                 queue,
                 swap,
                 legacy_opts,
                 world.identity,
+                difficulty,
                 level_id,
                 camera_subtile,
                 hero,
@@ -2096,6 +2108,12 @@ impl Gfx {
                 &world.last_other_players,
                 cursor_px,
             ) {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("d2r-legacy-dump-encoder"),
+                });
+                frame_dump::record(device, &mut enc, swap);
+                queue.submit(Some(enc.finish()));
+                frame_dump::finish();
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
                     copied_scene: None,

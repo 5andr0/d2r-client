@@ -3920,6 +3920,7 @@ impl App {
                 g.set_others(o.players(start, std::time::Instant::now())); // Other player units
             }
             let unit_states = ui.snapshot.wire.as_ref().map_or(&[][..], |w| w.unit_states.as_slice());
+            g.set_legacy_unit_states(unit_states);
             d2r_render::shapeshift::set_player_states(unit_states); // The players' state sets (wire state_cues) for the form draw
             d2r_render::classfx::holy_shield::set_confirmed_players(
                 unit_states
