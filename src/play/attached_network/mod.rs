@@ -419,7 +419,14 @@ fn connect_profile(
     shared: StashRoute<'_>,
 ) -> io::Result<Session> {
     let timeout = Duration::from_secs(10);
-    let proof_cfg = crate::realm_proof::active_config();
+    // Private realm joins require CA validation (`active_config`); TCP/IP joins also allow
+    // the ad-hoc ephemeral host verifier (`active_tcpip_config`).
+    let proof_cfg = match route {
+        LogonRoute::Realm | LogonRoute::NativeRealm => crate::realm_proof::active_config(),
+        LogonRoute::ClassicOpen(_) | LogonRoute::NativeOpen(_) => {
+            crate::realm_proof::active_tcpip_config()
+        }
+    };
     let save = match route {
         LogonRoute::Realm => {
             return crate::realm_proof::connect_realm_classic(

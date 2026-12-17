@@ -31,31 +31,36 @@
 //!     profiles) on that same TLS 1.3 stream.
 //!   - Any mismatch or failure closes immediately with zero cleartext or capability fallback.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bnet_crypt_vm::{Login, PendingLogin, PreparedLogin, ROTW_DLC, Vm};
+use bnet_crypt_vm::{PreparedLogin, Vm};
 use d2_gs::d2gs::{GameLogon, Session};
 use d2_gs::d2r::{
-    CAP_MOD_PROTOCOL, CAP_REALM_PROOF, ClientModEntry, MAX_PROOF_TTL_SECS, ModHandshake,
-    ModManifest, ModNegotiationError, ModReject, PROFILE_LEN, Profile, ProofChallenge,
-    ProofNegotiationError, ProofPresentation, ProofResult, ProofStatus, REALM_PROOF_ALPN,
-    SESSION_EXPIRED_MESSAGE, negotiate_client_profile_and_proof,
-    negotiate_server_profile_and_proof,
+    CAP_MOD_PROTOCOL, CAP_REALM_PROOF, ClientModEntry, ModHandshake, ModManifest,
+    ModNegotiationError, ModReject, PROFILE_LEN, Profile, ProofChallenge, ProofNegotiationError,
+    ProofPresentation, ProofResult, ProofStatus, REALM_PROOF_ALPN, SESSION_EXPIRED_MESSAGE,
+    negotiate_client_profile_and_proof,
 };
 use d2_mod::ModChannelMap;
 use d2_realm_tls::{
     EphemeralServerIdentity, build_tls_client_config, build_tls_server_config,
     export_client_channel_binding, export_server_channel_binding, load_pem_certs, server_name,
 };
-use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
-use rustls_pki_types::CertificateDer;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, ServerConnection, SignatureScheme,
+    StreamOwned,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 /// Environment variable supplying the trusted realm TLS CA PEM path (`--realm-proof-ca`).
 pub const ENV_CA: &str = "D2R_REALM_PROOF_CA";
@@ -66,8 +71,6 @@ pub const ENV_PROFILE: &str = "D2R_REALM_PROOF_PROFILE";
 
 /// Default handshake timeout for TLS 1.3 + `D2RX` + `0xED` realm proof negotiation.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Default challenge TTL issued by the TCP/IP host proof verifier.
-pub const DEFAULT_SERVER_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 /// Process-wide embedded `bnet-crypt-vm` instance kept alive for the whole run so the startup
 /// [`PreparedLogin`] can hold a `&'static Vm` reference without re-decoding the program image.
@@ -547,9 +550,321 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
     Ok(enabled)
 }
 
-/// Return the active process-wide [`RealmProofClientConfig`], or `None` when not opted in.
+/// Return `true` when `--no-realm-proof` disabled the D2GS join proof exchange.
+pub fn is_disabled() -> bool {
+    PROOF_DISABLED.load(Ordering::SeqCst)
+}
+
+/// Return the active process-wide [`RealmProofClientConfig`] for private realm joins (CA-verified),
+/// or `None` when no `--realm-proof-ca` is configured or `--no-realm-proof` is set.
 pub fn active_config() -> Option<Arc<RealmProofClientConfig>> {
     ACTIVE_CONFIG.read().ok().and_then(|g| g.clone())
+}
+
+/// TLS 1.3 certificate verifier used ONLY on the ad-hoc TCP/IP join path.
+///
+/// Why accepting an ephemeral host certificate without CA validation is safe here (and why private
+/// realm joins NEVER use this verifier):
+/// - An ad-hoc player-hosted TCP/IP game has no CA; the host generates a fresh ephemeral Ed25519
+///   certificate on startup (`EphemeralHostCertFiles`).
+/// - The `0xED` format v2 login proof is bound to this TLS 1.3 connection's 32-byte
+///   `EXPORTER-Channel-Binding`, and `verify_tls13_signature` still verifies that the peer holds
+///   the private key matching the presented certificate for this handshake. An active MITM
+///   therefore cannot relay the proof across a second TLS session to another host or realm.
+/// - The Battle.net cookie RSA signature, raw `MachineGuid`, and raw volume serial never leave
+///   the client; TCP/IP joiners already trust their chosen host with character saves.
+/// - Private realm joins (`connect_realm_*`) always go through [`active_config`] and enforce full
+///   CA + server-name validation against `--realm-proof-ca`.
+#[derive(Debug)]
+struct TcpipEphemeralCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for TcpipEphemeralCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 is not permitted for TCP/IP realm proof".to_owned(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tcpip_ephemeral_tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    // Reuse the pure-Rust `rustls-pure` CryptoProvider owned by `d2-realm-tls`.
+    let seed = EphemeralServerIdentity::generate("localhost")?;
+    let base = build_tls_client_config(std::slice::from_ref(&seed.cert_der), &[REALM_PROOF_ALPN])?;
+    let provider = Arc::clone(base.crypto_provider());
+    let verifier = Arc::new(TcpipEphemeralCertVerifier {
+        provider: Arc::clone(&provider),
+    });
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TCP/IP TLS 1.3 client version config failed: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![REALM_PROOF_ALPN.to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+static TCPIP_ADHOC_CONFIG: OnceLock<Result<Arc<RealmProofClientConfig>, String>> = OnceLock::new();
+
+/// Build or return the cached TCP/IP-only [`RealmProofClientConfig`] that accepts an ad-hoc
+/// host's ephemeral TLS 1.3 certificate. NEVER used for private realm connections.
+pub fn tcpip_adhoc_config() -> Result<Arc<RealmProofClientConfig>, String> {
+    TCPIP_ADHOC_CONFIG
+        .get_or_init(|| {
+            let vm = embedded_vm()
+                .ok_or("the embedded ownership verifier image is missing or corrupt")?;
+            let tls_client_config = build_tcpip_ephemeral_tls_client_config()?;
+            Ok(Arc::new(RealmProofClientConfig {
+                vm,
+                tls_client_config,
+                server_name: Some("localhost".to_owned()),
+                profile_mode: None,
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                source_paths: None,
+            }))
+        })
+        .clone()
+}
+
+/// Active proof config for the TCP/IP join and probe path ONLY:
+/// - returns `None` if `--no-realm-proof` is set;
+/// - prefers an explicit `--realm-proof-ca` config (`active_config()`) if configured;
+/// - otherwise uses [`tcpip_adhoc_config`] whenever startup prepared a [`PreparedLogin`].
+pub fn active_tcpip_config() -> Option<Arc<RealmProofClientConfig>> {
+    if is_disabled() {
+        return None;
+    }
+    if let Some(explicit) = active_config() {
+        return Some(explicit);
+    }
+    if prepared_login().is_none() {
+        return None;
+    }
+    match tcpip_adhoc_config() {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            eprintln!("d2r-client: failed to build TCP/IP TLS 1.3 proof config: {e}");
+            None
+        }
+    }
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        b64.push(TABLE[(b0 >> 2) as usize] as char);
+        b64.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("ASCII base64"));
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: writing ASCII NUL bytes keeps the buffer valid UTF-8.
+    unsafe {
+        for byte in s.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    s.clear();
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn cleanup_ephemeral_dir(dir: &Path, cert_path: &Path, key_path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(key_path) {
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(key_path) {
+            let zeros = vec![0u8; (meta.len() as usize).min(64 * 1024)];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
+    }
+    let _ = fs::remove_file(key_path);
+    let _ = fs::remove_file(cert_path);
+    fs::remove_dir(dir)
+}
+
+static EPHEMERAL_CERT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Ephemeral TLS 1.3 certificate and PKCS#8 private key written to private temporary PEM files
+/// under the client's own data directory for `d2-server serve-control`. Overwrites the key file
+/// and removes both PEM files and their directory on [`Drop`].
+#[derive(Debug)]
+pub struct EphemeralHostCertFiles {
+    dir: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
+impl PartialEq for EphemeralHostCertFiles {
+    fn eq(&self, other: &Self) -> bool {
+        self.cert_path == other.cert_path && self.key_path == other.key_path
+    }
+}
+
+impl Eq for EphemeralHostCertFiles {}
+
+impl EphemeralHostCertFiles {
+    /// Generate a fresh self-signed Ed25519 identity and write PEM files under the client's own
+    /// data directory (`d2r_ui::options::store::file::settings_dir()`).
+    pub fn generate() -> Result<Self, String> {
+        let base = d2r_ui::options::store::file::settings_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("tmp");
+        Self::generate_in(&base)
+    }
+
+    /// Generate a fresh self-signed Ed25519 identity and write PEM files into a private
+    /// subdirectory under `base_dir`.
+    pub fn generate_in(base_dir: &Path) -> Result<Self, String> {
+        let identity = EphemeralServerIdentity::generate("localhost")?;
+        let cert_pem = encode_pem("CERTIFICATE", identity.cert_der.as_ref());
+        let mut key_pem = encode_pem("PRIVATE KEY", &identity.key_pkcs8_der);
+
+        fs::create_dir_all(base_dir).map_err(|e| {
+            wipe_string(&mut key_pem);
+            format!(
+                "failed to create TCP/IP TLS temp directory root {}: {e}",
+                base_dir.display()
+            )
+        })?;
+
+        let pid = std::process::id();
+        let dir = loop {
+            let seq = EPHEMERAL_CERT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base_dir.join(format!("tcpip-tls-{pid}-{seq}"));
+            match create_private_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    wipe_string(&mut key_pem);
+                    return Err(format!(
+                        "failed to create private TCP/IP TLS dir {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        };
+
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let write_res = (|| -> io::Result<()> {
+            write_private_file(&cert_path, cert_pem.as_bytes())?;
+            write_private_file(&key_path, key_pem.as_bytes())?;
+            Ok(())
+        })();
+        wipe_string(&mut key_pem);
+        if let Err(e) = write_res {
+            let _ = cleanup_ephemeral_dir(&dir, &cert_path, &key_path);
+            return Err(format!("failed to write ephemeral TCP/IP TLS PEM files: {e}"));
+        }
+        Ok(Self {
+            dir,
+            cert_path,
+            key_path,
+        })
+    }
+
+    pub fn cert_path(&self) -> &Path {
+        &self.cert_path
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+}
+
+impl Drop for EphemeralHostCertFiles {
+    fn drop(&mut self) {
+        let _ = cleanup_ephemeral_dir(&self.dir, &self.cert_path, &self.key_path);
+    }
 }
 
 /// CLI arguments to forward when `d2r-client realm` spawns a child `play` or `attach` process.
@@ -1254,258 +1569,6 @@ fn verify_greeting(stream: &mut impl Read) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// TCP/IP host side (server role): challenge, authorize, entitlements, dedup
-// ---------------------------------------------------------------------------
-
-/// Policy enforced by a TCP/IP host when authorizing incoming `0xED` format v2 joins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostProofPolicy {
-    /// Native D2R game edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock), or `None`
-    /// for classic 1.14d games. Only edition 3 requires `bnet_crypt_vm::ROTW_DLC`.
-    pub game_edition: Option<u8>,
-    /// Challenge TTL advertised to joining clients (clamped to `1..=MAX_PROOF_TTL_SECS`).
-    pub challenge_ttl: Duration,
-}
-
-impl Default for HostProofPolicy {
-    fn default() -> Self {
-        Self {
-            game_edition: None,
-            challenge_ttl: DEFAULT_SERVER_CHALLENGE_TTL,
-        }
-    }
-}
-
-impl HostProofPolicy {
-    pub fn for_edition(game_edition: Option<u8>) -> Self {
-        Self {
-            game_edition,
-            challenge_ttl: DEFAULT_SERVER_CHALLENGE_TTL,
-        }
-    }
-
-    pub const fn requires_rotw_dlc(&self) -> bool {
-        matches!(self.game_edition, Some(d2_save::d2r::game_version::WARLOCK))
-    }
-
-    fn effective_ttl(&self) -> (Duration, u16) {
-        let secs = self
-            .challenge_ttl
-            .as_secs()
-            .clamp(1, u64::from(MAX_PROOF_TTL_SECS)) as u16;
-        (Duration::from_secs(u64::from(secs)), secs)
-    }
-}
-
-/// Active `user_hash` registry preventing concurrent duplicate sessions of the same account.
-#[derive(Clone, Default)]
-pub struct ActiveUserSessions {
-    active: Arc<Mutex<HashSet<[u8; 32]>>>,
-}
-
-impl ActiveUserSessions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reserve `user_hash` for an active session; returns `None` if already connected.
-    pub fn try_acquire(&self, user_hash: [u8; 32]) -> Option<ActiveUserSessionGuard> {
-        let mut guard = self.active.lock().ok()?;
-        if !guard.insert(user_hash) {
-            return None;
-        }
-        Some(ActiveUserSessionGuard {
-            active: Arc::clone(&self.active),
-            user_hash,
-        })
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.active.lock().map(|g| g.len()).unwrap_or(0)
-    }
-}
-
-/// Releases the reserved `user_hash` when the peer disconnects.
-pub struct ActiveUserSessionGuard {
-    active: Arc<Mutex<HashSet<[u8; 32]>>>,
-    user_hash: [u8; 32],
-}
-
-impl Drop for ActiveUserSessionGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.remove(&self.user_hash);
-        }
-    }
-}
-
-/// Verified login returned by [`HostProofVerifier`]; holds the active session reservation.
-pub struct AuthorizedPeer {
-    pub login: Login,
-    _session_guard: ActiveUserSessionGuard,
-}
-
-/// Authenticated server-side TLS 1.3 stream positioned right after `0xED ProofResult::Accepted`.
-pub struct AuthenticatedHostStream {
-    pub stream: StreamOwned<ServerConnection, TcpStream>,
-    pub peer: AuthorizedPeer,
-    pub presentation: ProofPresentation,
-    pub wire_profile: Profile,
-}
-
-/// Server-role proof gate for a TCP/IP host using `bnet-crypt-vm`'s `challenge`/`authorize`.
-pub struct HostProofVerifier<'a> {
-    vm: &'a Vm,
-    policy: HostProofPolicy,
-    sessions: ActiveUserSessions,
-}
-
-impl<'a> HostProofVerifier<'a> {
-    pub fn new(vm: &'a Vm, policy: HostProofPolicy) -> Self {
-        Self {
-            vm,
-            policy,
-            sessions: ActiveUserSessions::new(),
-        }
-    }
-
-    pub fn with_sessions(
-        vm: &'a Vm,
-        policy: HostProofPolicy,
-        sessions: ActiveUserSessions,
-    ) -> Self {
-        Self {
-            vm,
-            policy,
-            sessions,
-        }
-    }
-
-    pub fn sessions(&self) -> &ActiveUserSessions {
-        &self.sessions
-    }
-
-    /// Enforce host entitlement and single-session rules on a VM-verified [`Login`].
-    ///
-    /// Trusts ONLY `login.entitlements` returned by `PendingLogin::authorize`. Refuses a Reign of
-    /// the Warlock (edition 3) join when `ROTW_DLC` is absent with
-    /// [`ProofStatus::EntitlementMissing`], and refuses a second concurrent session of the same
-    /// `user_hash` with [`ProofStatus::DuplicateIdentity`].
-    pub fn admit_login(&self, login: Login) -> Result<AuthorizedPeer, ProofResult> {
-        if self.policy.requires_rotw_dlc() && (login.entitlements & ROTW_DLC) == 0 {
-            return Err(ProofResult::rejected(
-                ProofStatus::EntitlementMissing,
-                "Reign of the Warlock entitlement (ROTW_DLC) is required to join this game",
-            ));
-        }
-        let Some(session_guard) = self.sessions.try_acquire(login.user_hash) else {
-            return Err(ProofResult::rejected(
-                ProofStatus::DuplicateIdentity,
-                "This Battle.net account already has an active session in this game",
-            ));
-        };
-        Ok(AuthorizedPeer {
-            login,
-            _session_guard: session_guard,
-        })
-    }
-
-    /// Verify a client [`ProofPresentation`] against a single-use [`PendingLogin`] and apply host
-    /// entitlement and duplicate-session rules.
-    pub fn authorize_presentation(
-        &self,
-        pending: &mut PendingLogin<'_>,
-        presentation: &ProofPresentation,
-    ) -> Result<AuthorizedPeer, ProofResult> {
-        let login = pending
-            .authorize(
-                &presentation.proof,
-                &presentation.token,
-                &presentation.machine_hash,
-            )
-            .map_err(ProofResult::from_vm_status)?;
-        self.admit_login(login)
-    }
-
-    /// Run `D2RX` + `0xED` format v2 challenge/verify over an already-established stream with
-    /// `exporter` derived from the TLS 1.3 connection.
-    pub fn accept_proof_on_stream<S: Read + Write>(
-        &self,
-        stream: &mut S,
-        wire_profile: Profile,
-        exporter: [u8; 32],
-    ) -> io::Result<(ProofPresentation, AuthorizedPeer)> {
-        let (ttl, ttl_secs) = self.policy.effective_ttl();
-        let mut pending = self
-            .vm
-            .challenge(exporter, ttl)
-            .ok_or_else(|| io::Error::other("failed to create bnet-crypt-vm challenge"))?;
-        let challenge = ProofChallenge::new(ttl_secs, pending.nonce());
-        let mut authorized: Option<AuthorizedPeer> = None;
-        let presentation = negotiate_server_profile_and_proof(
-            stream,
-            wire_profile,
-            &challenge,
-            |pres| match self.authorize_presentation(&mut pending, pres) {
-                Ok(peer) => {
-                    authorized = Some(peer);
-                    ProofResult::accepted()
-                }
-                Err(rejected) => rejected,
-            },
-        )?;
-        let peer = authorized.ok_or_else(|| {
-            io::Error::other("proof negotiation accepted without an authorized peer")
-        })?;
-        Ok((presentation, peer))
-    }
-
-    /// Complete the server-side TLS 1.3 handshake (`ALPN = d2-realm-proof/1`), derive the 32-byte
-    /// channel binding, challenge the client, verify the proof via `bnet-crypt-vm`, enforce
-    /// `ROTW_DLC` for edition 3 games, and reject duplicate concurrent `user_hash` sessions.
-    pub fn accept_tls_proof(
-        &self,
-        mut sock: TcpStream,
-        tls_server_config: Arc<ServerConfig>,
-        wire_profile: Profile,
-        timeout: Duration,
-    ) -> io::Result<AuthenticatedHostStream> {
-        let _ = sock.set_nodelay(true);
-        let _ = sock.set_read_timeout(Some(timeout));
-        let _ = sock.set_write_timeout(Some(timeout));
-
-        let mut conn = ServerConnection::new(tls_server_config)
-            .map_err(|e| io::Error::other(format!("TLS 1.3 server init failed: {e}")))?;
-        let deadline = Instant::now() + timeout;
-        while conn.is_handshaking() {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    ErrorKind::TimedOut,
-                    "TLS 1.3 server handshake timed out",
-                ));
-            }
-            let (rd, wr) = conn.complete_io(&mut sock)?;
-            if rd == 0 && wr == 0 && conn.is_handshaking() {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "client closed during TLS 1.3 handshake",
-                ));
-            }
-        }
-        let exporter = export_server_channel_binding(&conn)?;
-        let mut stream = StreamOwned::new(conn, sock);
-        let (presentation, peer) =
-            self.accept_proof_on_stream(&mut stream, wire_profile, exporter)?;
-        Ok(AuthenticatedHostStream {
-            stream,
-            peer,
-            presentation,
-            wire_profile,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Pure-Rust self-contained demo (`d2r-client realm-proof-demo`)
 // ---------------------------------------------------------------------------
 
@@ -1805,160 +1868,99 @@ mod tests {
     }
 
     #[test]
-    fn host_verifier_enforces_rotw_entitlement_and_single_concurrent_session() {
-        let vm = embedded_vm().expect("bundled bnet-crypt-vm image must load");
-        let user_a = [0x11u8; 32];
-        let user_b = [0x22u8; 32];
-        let base_login = |entitlements: u32, user_hash: [u8; 32]| Login {
-            entitlements,
-            entitlement_names: vec!["D2R_HD".to_owned()],
-            user_hash,
-        };
+    fn ephemeral_host_cert_files_roundtrip_with_d2_realm_tls_and_delete_on_drop() {
+        let root = std::env::temp_dir().join(format!("d2r-ephemeral-cert-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files = EphemeralHostCertFiles::generate_in(&root).expect("ephemeral PEM generation");
+        let cert_path = files.cert_path().to_path_buf();
+        let key_path = files.key_path().to_path_buf();
+        let dir_path = cert_path.parent().unwrap().to_path_buf();
+        assert!(cert_path.is_file() && key_path.is_file());
 
-        // Edition 3 (RotW) host refuses any login without ROTW_DLC with EntitlementMissing.
-        let rotw_host = HostProofVerifier::new(
-            vm,
-            HostProofPolicy::for_edition(Some(d2_save::d2r::game_version::WARLOCK)),
-        );
-        let refused = rotw_host
-            .admit_login(base_login(bnet_crypt_vm::HD | bnet_crypt_vm::BETA, user_a))
-            .err()
-            .expect("RotW host must refuse login without ROTW_DLC");
-        assert_eq!(refused.status, ProofStatus::EntitlementMissing);
-        assert_eq!(rotw_host.sessions().active_count(), 0);
+        // Must load cleanly with the exact PEM loaders used by `d2-server serve-control`.
+        let certs = load_pem_certs(&cert_path).expect("d2_realm_tls::load_pem_certs");
+        let key = d2_realm_tls::load_pem_private_key(&key_path)
+            .expect("d2_realm_tls::load_pem_private_key");
+        let _server_cfg = build_tls_server_config(certs, key).expect("build_tls_server_config");
 
-        // With ROTW_DLC the first session is admitted.
-        let first = rotw_host
-            .admit_login(base_login(bnet_crypt_vm::HD | ROTW_DLC, user_a))
-            .ok()
-            .expect("RotW host must admit login with ROTW_DLC");
-        assert_eq!(rotw_host.sessions().active_count(), 1);
-
-        // Second concurrent session of the same user_hash is rejected with DuplicateIdentity.
-        let dup = rotw_host
-            .admit_login(base_login(bnet_crypt_vm::HD | ROTW_DLC, user_a))
-            .err()
-            .expect("duplicate concurrent user_hash must be rejected");
-        assert_eq!(dup.status, ProofStatus::DuplicateIdentity);
-
-        // A different user_hash with ROTW_DLC is admitted concurrently.
-        let second = rotw_host
-            .admit_login(base_login(bnet_crypt_vm::HD | ROTW_DLC, user_b))
-            .ok()
-            .expect("distinct user_hash must be admitted");
-        assert_eq!(rotw_host.sessions().active_count(), 2);
-
-        // Dropping the first peer releases its user_hash so reconnect succeeds.
-        drop(first);
-        assert_eq!(rotw_host.sessions().active_count(), 1);
-        let reconnected = rotw_host
-            .admit_login(base_login(bnet_crypt_vm::HD | ROTW_DLC, user_a))
-            .ok()
-            .expect("reconnect after disconnect must succeed");
-        drop(second);
-        drop(reconnected);
-        assert_eq!(rotw_host.sessions().active_count(), 0);
-
-        // Classic (1), Expansion (2), and 1.14d (None) hosts admit logins without ROTW_DLC.
-        for edition in [
-            None,
-            Some(d2_save::d2r::game_version::CLASSIC),
-            Some(d2_save::d2r::game_version::EXPANSION),
-        ] {
-            let host = HostProofVerifier::new(vm, HostProofPolicy::for_edition(edition));
-            assert!(host.admit_login(base_login(bnet_crypt_vm::HD, user_a)).is_ok());
-        }
+        drop(files);
+        assert!(!cert_path.exists(), "cert.pem must be deleted on drop");
+        assert!(!key_path.exists(), "key.pem must be deleted on drop");
+        assert!(!dir_path.exists(), "ephemeral dir must be deleted on drop");
+        let _ = fs::remove_dir(&root);
     }
 
     #[test]
-    fn host_wire_handshake_rejects_rotw_join_without_entitlement_over_tls() {
-        let vm = embedded_vm().expect("bundled bnet-crypt-vm image must load");
-        let identity = EphemeralServerIdentity::generate("localhost").unwrap();
-        let server_cfg =
-            build_tls_server_config(vec![identity.cert_der.clone()], identity.private_key_der())
-                .unwrap();
-        let client_cfg = build_tls_client_config(
-            std::slice::from_ref(&identity.cert_der),
-            &[REALM_PROOF_ALPN],
-        )
-        .unwrap();
-        let wire_profile = Profile::extended_114d_proof();
+    fn tcpip_adhoc_tls_verifier_matches_channel_binding_and_never_affects_realm_config() {
+        use d2_gs::d2r::negotiate_server_profile_and_proof;
 
+        // Ad-hoc TCP/IP config must never leak into the realm `active_config()`.
+        assert!(active_config().is_none());
+
+        let root = std::env::temp_dir().join(format!("d2r-tcpip-adhoc-tls-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files = EphemeralHostCertFiles::generate_in(&root).unwrap();
+        let certs = load_pem_certs(files.cert_path()).unwrap();
+        let key = d2_realm_tls::load_pem_private_key(files.key_path()).unwrap();
+        let server_cfg = build_tls_server_config(certs, key).unwrap();
+
+        let client_cfg = tcpip_adhoc_config().expect("tcpip_adhoc_config");
+        assert!(active_config().is_none(), "realm active_config must stay CA-gated");
+
+        let wire_profile = Profile::extended_114d_proof();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // Exercise the server role's real `vm.challenge` + `pending.authorize` rejection path
-        // over loopback TLS 1.3 with an invalid synthetic presentation (no real cookie.bin).
-        let server = thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            let verifier = HostProofVerifier::new(
-                vm,
-                HostProofPolicy::for_edition(Some(d2_save::d2r::game_version::WARLOCK)),
-            );
-            verifier.accept_tls_proof(sock, server_cfg, wire_profile, Duration::from_secs(5))
+        // Case 1: ad-hoc TLS 1.3 handshake + matching EXPORTER-Channel-Binding + EntitlementMissing wire refusal.
+        let server = thread::spawn(move || -> io::Result<[u8; 32]> {
+            let (mut sock, _) = listener.accept()?;
+            let mut conn = ServerConnection::new(server_cfg)
+                .map_err(|e| io::Error::other(format!("server TLS init: {e}")))?;
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock)?;
+            }
+            let exporter = export_server_channel_binding(&conn)?;
+            let mut stream = StreamOwned::new(conn, sock);
+            let challenge = ProofChallenge::new(30, [0x44u8; 32]);
+            let _ = negotiate_server_profile_and_proof(&mut stream, wire_profile, &challenge, |_pres| {
+                ProofResult::rejected(
+                    ProofStatus::EntitlementMissing,
+                    "Reign of the Warlock entitlement (ROTW_DLC) is required",
+                )
+            });
+            Ok(exporter)
         });
 
-        let client_res = connect_tls_proof_with_custom_presentation(
+        let mut client_binding = [0u8; 32];
+        let res = connect_tls_proof_with_custom_presentation(
             addr,
             "localhost",
-            client_cfg,
+            Arc::clone(&client_cfg.tls_client_config),
             wire_profile,
             Duration::from_secs(5),
-            |_challenge, _cb| {
+            |_challenge, cb| {
+                client_binding = *cb;
                 Ok(ProofPresentation::new(
-                    vec![0u8; PROOF_SIZE],
-                    vec![0x55u8; 64],
-                    [0x22u8; MACHINE_HASH_SIZE],
+                    vec![0xAB; PROOF_SIZE],
+                    vec![0xCD; 64],
+                    [0x12; MACHINE_HASH_SIZE],
                 ))
             },
         );
-        match client_res {
-            Err(ProofNegotiationError::Rejected(res)) => {
-                assert_eq!(res.status, ProofStatus::InvalidProof);
+        match res {
+            Err(ProofNegotiationError::Rejected(r)) => {
+                assert_eq!(r.status, ProofStatus::EntitlementMissing);
             }
-            Err(other) => panic!("expected InvalidProof rejection over TLS, got {other:?}"),
-            Ok(_) => panic!("expected InvalidProof rejection over TLS, got Ok"),
+            Err(other) => panic!("expected EntitlementMissing over ad-hoc TLS, got {other:?}"),
+            Ok(_) => panic!("expected EntitlementMissing over ad-hoc TLS, got Ok"),
         }
-        assert!(server.join().unwrap().is_err());
-
-        // Also verify wire-level EntitlementMissing refusal over `negotiate_server_profile_and_proof`
-        // + `negotiate_client_profile_and_proof` when the host policy rejects a RotW join lacking ROTW_DLC.
-        let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        let rotw_verifier = HostProofVerifier::new(
-            vm,
-            HostProofPolicy::for_edition(Some(d2_save::d2r::game_version::WARLOCK)),
+        let server_binding = server.join().unwrap().unwrap();
+        assert_eq!(
+            client_binding, server_binding,
+            "ad-hoc TCP/IP TLS 1.3 channel binding must match host exporter exactly"
         );
-        let server2 = thread::spawn(move || {
-            let (mut sock, _) = listener2.accept().unwrap();
-            let challenge = ProofChallenge::new(30, [0x44u8; 32]);
-            negotiate_server_profile_and_proof(&mut sock, wire_profile, &challenge, |_pres| {
-                match rotw_verifier.admit_login(Login {
-                    entitlements: bnet_crypt_vm::HD,
-                    entitlement_names: vec!["D2R_HD".to_owned()],
-                    user_hash: [0x77u8; 32],
-                }) {
-                    Ok(_) => ProofResult::accepted(),
-                    Err(rej) => rej,
-                }
-            })
-        });
-        let mut client_sock = TcpStream::connect(addr2).unwrap();
-        let client_err = negotiate_client_profile_and_proof(&mut client_sock, wire_profile, |_ch| {
-            Ok(ProofPresentation::new(
-                vec![0xAB; PROOF_SIZE],
-                vec![0xCD; 64],
-                [0x12; MACHINE_HASH_SIZE],
-            ))
-        })
-        .unwrap_err();
-        match client_err {
-            ProofNegotiationError::Rejected(res) => {
-                assert_eq!(res.status, ProofStatus::EntitlementMissing);
-            }
-            other => panic!("expected EntitlementMissing rejection on wire, got {other:?}"),
-        }
-        assert_eq!(server2.join().unwrap().unwrap_err().kind(), ErrorKind::PermissionDenied);
+        drop(files);
+        let _ = fs::remove_dir(&root);
     }
 
     #[test]

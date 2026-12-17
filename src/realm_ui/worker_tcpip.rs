@@ -448,7 +448,7 @@ impl<L: server::Launch> Tcpip<L> {
         };
         let address = std::net::SocketAddr::V4(resolved);
         let d2r = crate::ruleset::d2r();
-        let proof_cfg = crate::realm_proof::active_config();
+        let proof_cfg = crate::realm_proof::active_tcpip_config();
         // This is a separate socket. Only the subsequent game logon can publish capabilities.
         if d2r {
             let installed_mods = crate::mods::installed_mod_entries();
@@ -1530,7 +1530,7 @@ mod tests {
     fn the_worker_sends_the_local_roster_and_refuses_a_join_nobody_answers() {
         let dir = std::env::temp_dir().join(format!("tcpip-ui-worker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1), realm_proof_tls: server::HostProofTls::Disabled };
         let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.is_empty()));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.is_empty()));
@@ -1560,7 +1560,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let save = dir.join("Scout.d2s");
         std::fs::write(&save, live::v96_save("Scout", 3)).unwrap();
-        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1), realm_proof_tls: server::HostProofTls::Disabled };
         let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.len() == 1));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.len() == 1 && r[0].0.name == "Scout"));
