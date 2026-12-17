@@ -46,13 +46,13 @@ bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "075dce
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
-d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4" }
-d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4" }
-d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4", features = ["device"] }
-d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4", features = ["gpu"] }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" }
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["device"] }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["gpu"] }
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
-d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4", features = ["gpu", "device"] }
-d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4" } # The client module root (Bestiary catalogue)
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["gpu", "device"] }
+d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" } # The client module root (Bestiary catalogue)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
@@ -62,9 +62,9 @@ serde_json = "=1.0.154"
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
 # monsters step 6: the engine world frame host (`WorldScene`, Windows), only with the feature `world`.
-d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4", features = ["map-viewer"], optional = true }
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["map-viewer"], optional = true }
 # client UI: the viewer's automap tables and reveal (`ui::automap`), world only (d2r-render already builds it).
-d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "fa31993f250cb0378e51dda45cb1b8982a865be4", optional = true }
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", optional = true }
 # sorceress: PNG frames of the presented world for the unattended cast run (`cast_script`), world only.
 png = { version = "=0.18.1", optional = true }
 # cinema: the Bestiary render view (the d2r-es viewer's `bestiary_view`) on the world host's scene, world only.
@@ -89,6 +89,10 @@ d2r-test-saves = { path = "tools/d2r-test-saves" }
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { workspace = true, features = ["metal", "vulkan"] }
 
+# unix_fs_compat: O_NOFOLLOW / O_DIRECTORY for the open-flag mapping of the Windows file-safety code.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); ownership_check: Win32_System_Registry (ACCOUNT_TS); sorceress: Win32_UI_Input_KeyboardAndMouse
 
@@ -106,11 +110,11 @@ wire-raw-send = ["d2-gs/server"]
 map-record = ["dep:d2r-render", "dep:bytemuck", "d2r-render/map-record"]
 
 [patch.crates-io]
-naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
 # The engine workspace's other patched crates, reached through d2r-render (feature world).
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }

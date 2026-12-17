@@ -89,7 +89,7 @@ FORK_SOURCES = {
         "e0613ac73996ecf93c1b692fd738990ec1cdb3a6be6542c357407bde12a27fca",
     ("primase-naga", "daf648d48c185bffee2b619637166009022630a2"):
         "0fef75c25095eb5d27bba2ae64e0f473fbb0755398b4ae415c6231626cc4ac08",
-    ("wgpu", "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"):
+    ("wgpu", "3860a3c309e1bf0d5e2750df2e00018d006470e8"):
         "b3382f99853050b0712d338534038adee04c315a2ccdcaea25d611a14efb559b",
 }
 # Reviewed d2-server Windows notices. Revisions and build information
