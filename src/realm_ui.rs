@@ -738,7 +738,7 @@ impl Frontend {
     fn finish_worker_batch(&mut self) -> Option<CommittedReturn> {
         let returned = self.return_fence.take_acknowledgement()?;
         let zones = self.realm_zones.after_return.take();
-        let committed = returned.commit(|looks, online_editions, rows| {
+        let committed = returned.commit_with_editions(|looks, online_editions, rows| {
             self.apply_reply(Reply::Looks(looks));
             if let Some(rows) = rows {
                 self.online_editions = online_editions;

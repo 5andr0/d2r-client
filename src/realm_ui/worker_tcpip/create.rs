@@ -386,6 +386,7 @@ mod tests {
             data: "d2r".into(),
             data_dir: PathBuf::new(),
             ready_timeout: Duration::from_secs(1),
+            realm_proof_tls: Default::default(),
         };
         Tcpip {
             warm: Warm::new(Spawner(config), Duration::from_secs(1)),

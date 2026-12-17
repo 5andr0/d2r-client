@@ -281,7 +281,15 @@ pub(crate) struct CommittedReturn(RestoredGame);
 impl AcceptedReturn {
     /// Call at the end of the reply batch. Any private roster must be installed before the
     /// capability is released. The frontend discards the accepted return on Closed.
-    pub(crate) fn commit(self, install: impl FnOnce(Vec<Look>, Vec<Option<u8>>, Option<CharacterRows>)) -> CommittedReturn {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn commit(self, install: impl FnOnce(Vec<Look>, Option<CharacterRows>)) -> CommittedReturn {
+        self.commit_with_editions(|looks, _editions, rows| install(looks, rows))
+    }
+
+    pub(crate) fn commit_with_editions(
+        self,
+        install: impl FnOnce(Vec<Look>, Vec<Option<u8>>, Option<CharacterRows>),
+    ) -> CommittedReturn {
         let ReturnedGame { restored, looks, online_editions, rows } = self.0;
         install(looks, online_editions, rows);
         CommittedReturn(restored)
