@@ -279,6 +279,11 @@ fn check_roster_admission_with_source(listed: &[LocalCharacter], c: &LocalCharac
 }
 
 fn check_playable(c: &LocalCharacter, name: &str, difficulty: Option<u8>) -> Result<(), String> {
+    // Hosting or joining with an edition-3 character enters a RotW game. A host
+    // refuses a joiner from another edition, so this also keeps RotW games closed.
+    if c.native_edition.is_some_and(|edition| !crate::ruleset::edition_available(edition)) {
+        return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+    }
     if c.row.hardcore && c.row.dead {
         // the server would refuse the join with 0xB4 0x15 (a dead hardcore character): its classic text, at once
         let key = d2_gs::system_error::system_error_key(d2_gs::system_error::code::DEAD_HARDCORE, c.row.expansion);
@@ -531,6 +536,10 @@ impl<L: server::Launch> Tcpip<L> {
         }
         let (target_edition, result) = match c.native_edition {
             Some(CLASSIC) => (EXPANSION, open::convert_edition1_file(&c.path, &c.row.name, c.row.class)),
+            Some(EXPANSION) if !crate::ruleset::edition_available(WARLOCK) => {
+                let _ = tx.send(failure(crate::ruleset::ROTW_UNAVAILABLE));
+                return;
+            }
             Some(EXPANSION) => (WARLOCK, open::convert_edition2_file(&c.path, &c.row.name, c.row.class)),
             Some(WARLOCK) => {
                 let _ = tx.send(failure(format!("{} is already a Reign of the Warlock save (edition {WARLOCK}).", c.row.name)));
@@ -1115,6 +1124,20 @@ mod tests {
 
     fn character(name: &str, path: PathBuf, progression: u8) -> LocalCharacter {
         LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
+    }
+
+    #[test]
+    fn without_rotw_only_edition_three_characters_cannot_host_or_join() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        let with = |edition| LocalCharacter { native_edition: edition, ..character("Hero", PathBuf::new(), 0) };
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        assert_eq!(check_playable(&with(Some(WARLOCK)), "Hero", None), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        for edition in [None, Some(CLASSIC), Some(EXPANSION)] {
+            assert_eq!(check_playable(&with(edition), "Hero", None), Ok(()), "{edition:?}");
+        }
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        assert_eq!(check_playable(&with(Some(WARLOCK)), "Hero", None), Ok(()));
+        crate::ruleset::override_rotw_for_thread(None);
     }
 
     /// Every class's 1.14d starter encodes and decodes back on the installed tables: the starter weapons are complete

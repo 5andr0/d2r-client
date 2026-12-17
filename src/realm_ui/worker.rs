@@ -451,6 +451,8 @@ pub fn describe(e: &RealmError) -> String {
         RealmError::Refused { step: "game info", code: ms::GAME_INFO_NONE | ms::GAME_LIST_END, .. } => "The realm has no details for this game.".into(),
         RealmError::Refused { step: "version check", code, info } => version_check_text(*code, info.as_deref()),
         RealmError::Protocol(m) if unsupported_check(m) => unsupported_check_text(m),
+        // A local RotW refusal, not a fault of the realm.
+        RealmError::Protocol(m) if m == crate::ruleset::ROTW_UNAVAILABLE => m.clone(),
         RealmError::Refused { step, code, info } => match info {
             Some(i) => format!("The realm refused the {step} (code 0x{code:02x}): {i}"),
             None => format!("The realm refused the {step} (code 0x{code:02x})."),
@@ -1412,6 +1414,9 @@ impl Realm {
     }
 
     fn handle(&mut self, cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Option<Reply>> {
+        if rotw_refused(&cmd, crate::ruleset::rotw_available(), crate::ruleset::native_realm()) {
+            return Err(RealmError::Protocol(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        }
         Ok(Some(match cmd {
             Cmd::RefreshWarlocks { generation } => Reply::WarlockRefreshed {
                 generation,
@@ -1521,6 +1526,26 @@ impl Realm {
             Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. } => return Err(RealmError::Protocol("a TCP/IP game needs the TCP/IP character select".into())),
             Cmd::Quit => return Ok(None),
         }))
+    }
+}
+
+/// Realm commands that would create or enter Reign of the Warlock content while it is
+/// unavailable. The native realm stores every character as edition 3, so there each
+/// character creation and every game entry is RotW. Elsewhere only the Warlock class is.
+fn rotw_refused(cmd: &Cmd, rotw: bool, native_realm: bool) -> bool {
+    const WARLOCK: u8 = 7;
+    if rotw {
+        return false;
+    }
+    match cmd {
+        Cmd::CreateCharacter(c) => native_realm || c.class == WARLOCK,
+        Cmd::ConvertCharacter(_)
+        | Cmd::PlayPrivate { .. }
+        | Cmd::PlayPrivateZones { .. }
+        | Cmd::CreateGame(_)
+        | Cmd::CreateGameZones { .. }
+        | Cmd::JoinGame { .. } => native_realm,
+        _ => false,
     }
 }
 
@@ -1646,6 +1671,34 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/w
 mod tests {
     use super::*;
     use d2_bnet::statstring::CharacterSummary;
+
+    #[test]
+    fn without_rotw_the_native_realm_refuses_creation_and_game_entry() {
+        let create = |class| Cmd::CreateCharacter(NewCharacter { name: "Hero".into(), class, hardcore: false, ladder: false, expansion: true });
+        let entries = [
+            create(1),
+            Cmd::ConvertCharacter("Hero".into()),
+            Cmd::PlayPrivate { character: "Hero".into(), difficulty: 0, timing: None },
+            Cmd::PlayPrivateZones { character: "Hero".into(), difficulty: 0, timing: None, terror_zones: true },
+            Cmd::JoinGame { name: "game".into(), password: String::new(), timing: None },
+        ];
+        for cmd in &entries {
+            // Every native realm character and game is edition 3.
+            assert!(rotw_refused(cmd, false, true), "{cmd:?}");
+            // A legacy realm has no RotW games, and an available RotW refuses nothing.
+            assert!(!rotw_refused(cmd, false, false), "{cmd:?}");
+            assert!(!rotw_refused(cmd, true, true), "{cmd:?}");
+        }
+        // The Warlock class is RotW content on any realm.
+        assert!(rotw_refused(&create(7), false, false));
+        assert!(!rotw_refused(&create(7), true, false));
+        // Character choice, chat and the lists stay usable.
+        for cmd in [Cmd::ChooseCharacter("Hero".into()), Cmd::ListGames, Cmd::Friends, Cmd::Chat("hi".into())] {
+            assert!(!rotw_refused(&cmd, false, true), "{cmd:?}");
+        }
+        let notice = describe(&RealmError::Protocol(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        assert_eq!(notice, crate::ruleset::ROTW_UNAVAILABLE);
+    }
 
     #[test]
     fn version_check_refusals_read_as_version_or_cd_key() {

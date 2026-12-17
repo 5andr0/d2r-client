@@ -290,6 +290,10 @@ fn logon_route(mode: AdmissionMode, class: u8, save: Option<&[u8]>) -> io::Resul
         (Classic, Some(bytes)) => Ok(LogonRoute::ClassicOpen(bytes)),
         (NativeTcpip, Some(bytes)) => Ok(LogonRoute::NativeOpen(bytes)),
         (NativeTcpip, None) => Err(io::Error::new(io::ErrorKind::InvalidInput, "3.4 TCP/IP requires a matching local character save")),
+        // Every native realm game is edition 3. The realm worker refuses earlier; this is the backstop.
+        (NativeRealm, None) if !crate::ruleset::rotw_available() => {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, crate::ruleset::ROTW_UNAVAILABLE))
+        }
         (NativeRealm, None) if class <= 7 => Ok(LogonRoute::NativeRealm),
         (NativeRealm, None) => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported native realm character class")),
         (NativeRealm, Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, "a native realm ticket cannot upload a character")),

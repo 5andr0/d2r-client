@@ -2,7 +2,7 @@
 //! installed build, save files and peers cannot opt the client into D2R.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use d2_gs::d2r::Profile;
 
@@ -230,9 +230,64 @@ pub fn negotiated_caps() -> u32 {
     current().caps()
 }
 
+/// Reign of the Warlock content: edition-3 characters, the Warlock class and games
+/// that only such characters can enter. A runtime check sets this after startup;
+/// until it does, the installed RotW content stays available.
+static ROTW_AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// Each test thread can force the flag without changing what parallel tests read.
+    static ROTW_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refusal shown whenever a RotW-only action is attempted while RotW is unavailable.
+pub const ROTW_UNAVAILABLE: &str = "Reign of the Warlock is not available. Only Classic and Expansion characters can be created and played.";
+
+pub fn rotw_available() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = ROTW_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    ROTW_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// Set by the runtime RotW check. Every create, convert, host and join path reads
+/// the flag at the moment of the action, so a change applies to the next action.
+pub fn set_rotw_available(available: bool) {
+    ROTW_AVAILABLE.store(available, Ordering::Release);
+}
+
+/// Force the flag for the calling test thread only; `None` restores the process value.
+#[cfg(test)]
+pub fn override_rotw_for_thread(available: Option<bool>) {
+    ROTW_OVERRIDE.with(|cell| cell.set(available));
+}
+
+/// Native v105 editions 1 (Classic) and 2 (Expansion) are always available;
+/// edition 3 (Reign of the Warlock) only while RotW is available.
+pub fn edition_available(edition: u8) -> bool {
+    edition != d2_save::d2r::game_version::WARLOCK || rotw_available()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotw_flag_gates_only_edition_three_and_overrides_per_thread() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        override_rotw_for_thread(Some(false));
+        assert!(!rotw_available());
+        assert!(edition_available(CLASSIC) && edition_available(EXPANSION));
+        assert!(!edition_available(WARLOCK));
+        // The override is thread-local: another thread still reads the process default.
+        assert!(std::thread::spawn(rotw_available).join().unwrap());
+        override_rotw_for_thread(Some(true));
+        assert!(edition_available(WARLOCK));
+        override_rotw_for_thread(None);
+        assert!(rotw_available());
+    }
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()

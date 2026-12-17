@@ -307,9 +307,12 @@ impl Frontend {
                 .offline_rows
                 .iter()
                 .map(|row| {
+                    // Classic converts to Expansion; Expansion converts to RotW only while RotW is available.
                     convertible.get(&row.name.to_lowercase()).is_some_and(|&ed| {
                         (ed == d2_save::d2r::game_version::CLASSIC && !row.expansion)
-                            || (ed == d2_save::d2r::game_version::EXPANSION && row.expansion)
+                            || (ed == d2_save::d2r::game_version::EXPANSION
+                                && row.expansion
+                                && crate::ruleset::edition_available(d2_save::d2r::game_version::WARLOCK))
                     })
                 })
                 .collect();
