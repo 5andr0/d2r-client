@@ -1190,9 +1190,9 @@ mod tests {
         );
         assert_eq!(origin, [16.0, 0.0, 14.0]);
         assert!(dir.is_none());
-        assert!((radius - 16.0).abs() < 1e-4);
-        assert!((strength - 34.0).abs() < 1e-4);
-        assert!((lift - 18.0).abs() < 1e-4);
+        assert!((radius - 18.0).abs() < 1e-4);
+        assert!((strength - 38.0).abs() < 1e-4);
+        assert!((lift - 20.0).abs() < 1e-4);
 
         // 2. Directional blast (Shock Wave 243): emits normalized XZ direction vector immediately.
         let sw_cast =
@@ -1427,13 +1427,24 @@ mod tests {
         }
         assert!(!world.ragdoll(100).unwrap().is_sleeping());
         assert!(world.is_corpse_airborne(100));
-        assert!(world.apply_server_corpse_landing(100, 18.0, 11.5));
+        // Let natural ballistic arc + ground slide complete, then verify walkable-tile snap landing.
+        for _ in 0..260 {
+            world.step(1.0 / 60.0, &flat);
+        }
+        let settled_after_ce = world.ragdoll(100).unwrap().center_of_mass();
+        assert!(
+            (settled_after_ce.x - settled.x).hypot(settled_after_ce.z - settled.z) >= 18.0,
+            "Wasm CE blast should carry corpse >= 18 HD outward"
+        );
         assert!(!world.is_corpse_airborne(100));
-        for _ in 0..50 {
+        let snap_x = settled_after_ce.x + 1.5;
+        let snap_z = settled_after_ce.z + 1.0;
+        assert!(world.apply_server_corpse_landing(100, snap_x, snap_z));
+        for _ in 0..60 {
             world.step(1.0 / 60.0, &flat);
         }
         let landed = world.ragdoll(100).unwrap().center_of_mass();
-        assert!((landed.x - 18.0).abs() < 0.2 && (landed.z - 11.5).abs() < 0.2);
+        assert!((landed.x - snap_x).abs() < 0.2 && (landed.z - snap_z).abs() < 0.2);
 
         // 4. Reactive scenery: Wasm Fire Ball (47) scatters barrels while keeping doors static.
         assert_eq!(classify_prop_path("act1/barrel.model", false), PropClass::Scatterable);
@@ -1587,5 +1598,58 @@ mod tests {
             stress_fuel < 200_000,
             "binary ABI stress tick fuel must stay well under 200k (4% of 5M budget), got {stress_fuel}"
         );
+    }
+
+    #[test]
+    fn wasm_emits_c2s_0x04_request_corpse_transport_when_corpses_settle_after_ce_or_vortex_release() {
+        use crate::play::mod_net::ModNetSessionGuard;
+        use d2_mod::ModChannelMap;
+
+        let hooks = Arc::new(HookRegistry::new());
+        let _sink = wasm_host::register_isolated_host_services(&hooks);
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        let mut channels = ModChannelMap::new();
+        channels.insert_exact(9, MOD_ID).unwrap();
+        let (_guard, sender) = ModNetSessionGuard::activate_isolated(&mut manager, channels);
+
+        manager
+            .register_plugin(Box::new(RagdollPhysicsPlugin::default()))
+            .unwrap();
+        manager.enable_mod(MOD_ID).unwrap();
+
+        // Dispatch EVT_CORPSES_SETTLED with two resting corpses in act-subtile coordinates.
+        let ev = wasm_host::encode_corpses_settled_event(&[
+            (401, 5274.5, 5740.25),
+            (702, 5312.75, 5698.5),
+        ]);
+        let (_cmds, rep) = dispatch_events_collect(&hooks, ev).unwrap();
+        assert!(rep.errors.is_empty(), "settled event dispatch errors: {:?}", rep.errors);
+
+        let outbound = sender.drain_outbound();
+        assert_eq!(outbound.len(), 2, "must emit one C2S 0x04 0xEC frame per settled corpse");
+        assert_eq!(outbound[0].channel_id, 9);
+        assert_eq!(outbound[0].payload.len(), 15);
+        assert_eq!(
+            CorpseTransportMessage::decode(&outbound[0].payload).unwrap(),
+            CorpseTransportMessage::CorpseTransportRequest {
+                corpse_id: 401,
+                target_x: 5274.5,
+                target_y: 5740.25,
+                flight_ticks: 0,
+            }
+        );
+        assert_eq!(outbound[1].channel_id, 9);
+        assert_eq!(outbound[1].payload.len(), 15);
+        assert_eq!(
+            CorpseTransportMessage::decode(&outbound[1].payload).unwrap(),
+            CorpseTransportMessage::CorpseTransportRequest {
+                corpse_id: 702,
+                target_x: 5312.75,
+                target_y: 5698.5,
+                flight_ticks: 0,
+            }
+        );
+
+        manager.disable_mod(MOD_ID).unwrap();
     }
 }
