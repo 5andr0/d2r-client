@@ -23,9 +23,11 @@ use d2r_ui::legacy_overlay::{
     LegacyTooltipLine, LegacyTooltipPlacement, LegacyTooltipRarity, LegacyYouDiedFrame,
     STANDARD_PAUSE_ITEMS,
 };
+use d2r_ui::legacy_panels::LegacyHoveredItem;
 use d2r_ui::options::store::{self as opt_store, display as disp_opts};
 use d2r_ui::overlay::Screen;
 use d2r_ui::playtest_hud::{Choice, HudEvents, LowerHud, PickResult, Side, SkillSelect};
+use d2r_ui::skill_tree_panel::SkillHover;
 use d2r_ui::ui::Ui;
 use serde_json::Value;
 
@@ -823,6 +825,8 @@ pub struct LegacyUiFrameResult {
     pub belt_open: bool,
     pub covered: Vec<Rect>,
     pub overlay_hits: Vec<LegacyOverlayHit>,
+    pub hovered_item: Option<LegacyHoveredItem>,
+    pub hovered_skill: Option<SkillHover>,
 }
 
 impl LegacyUiCoordinator {
@@ -935,14 +939,16 @@ impl LegacyUiCoordinator {
         let overlay_out = self.overlay.draw(ui, &overlay_ctx);
 
         // 5. Classic Cursor on `ui.top` (`protate`/`ohand`/`orotate`/`ppress`, `buysell`, carried item)
-        let _ = legacy_hud::draw_cursor(
-            &self.hud,
-            ui,
-            &ctx.space,
-            ctx.cursor,
-            ctx.now,
-            ctx.snapshot.cursor_item.as_ref(),
-        );
+        if ctx.screen != Screen::Bestiary {
+            let _ = legacy_hud::draw_cursor(
+                &self.hud,
+                ui,
+                &ctx.space,
+                ctx.cursor,
+                ctx.now,
+                ctx.snapshot.cursor_item.as_ref(),
+            );
+        }
 
         let mut actions = panels_out.actions;
         actions.extend(overlay_out.actions);
@@ -967,6 +973,8 @@ impl LegacyUiCoordinator {
             belt_open: hud_out.belt_open,
             covered,
             overlay_hits: overlay_out.raw_hits,
+            hovered_item: panels_out.hovered_item,
+            hovered_skill: panels_out.hovered_skill,
         }
     }
 }
@@ -1103,6 +1111,84 @@ fn find_snapshot_item(snapshot: &Snapshot, item_id: u32) -> Option<&ItemView> {
     None
 }
 
+/// Builds classic NPC dialog rows from a live [`NpcMenuView`] using installed string tables.
+pub fn build_legacy_npc_dialog_rows(view: &NpcMenuView) -> Vec<LegacyNpcDialogItem> {
+    let strings = crate::wire::strings::ClassicStrings::installed();
+    if let Some(talk) = &view.talk {
+        return talk
+            .rows
+            .iter()
+            .map(|r| {
+                let label = strings
+                    .get(r.string_id)
+                    .map(|s| s.replace('\n', " "))
+                    .unwrap_or_else(|| match r.row {
+                        TalkRow::Introduction => "Introduction".to_owned(),
+                        TalkRow::Gossip => "Gossip".to_owned(),
+                        TalkRow::Back => "Back".to_owned(),
+                        TalkRow::Topic(_) => "Quest".to_owned(),
+                    });
+                LegacyNpcDialogItem {
+                    label,
+                    enabled: r.available,
+                    action: LegacyNpcDialogAction::Talk(r.row),
+                }
+            })
+            .collect();
+    }
+
+    let mut out = Vec::with_capacity(view.rows.len() + 2);
+    for (idx, row) in view.rows.iter().enumerate() {
+        if view.respec_at == Some(idx) {
+            let label = strings
+                .get(crate::wire::npc_rows::RESPEC_TEXT_ID)
+                .map(|s| s.replace('\n', " "))
+                .unwrap_or_else(|| "Reset Stat/Skill Points".to_owned());
+            out.push(LegacyNpcDialogItem {
+                label,
+                enabled: true,
+                action: LegacyNpcDialogAction::Respec,
+            });
+        }
+        let mut label = strings
+            .get(row.string_id)
+            .map(|s| s.replace('\n', " "))
+            .unwrap_or_else(|| format!("{:?}", row.entry));
+        if row.entry == MenuEntry::IdentifyItems
+            && let Some(cost) = view.identify_cost
+            && let Some(tpl) = strings.get(crate::wire::npc_rows::IDENTIFY_COST_TEXT_ID)
+        {
+            label = tpl.replace("%d", &cost.to_string()).replace('\n', " ");
+        }
+        out.push(LegacyNpcDialogItem {
+            label,
+            enabled: row.available,
+            action: LegacyNpcDialogAction::Entry(row.entry),
+        });
+    }
+    if view.respec_at == Some(view.rows.len()) {
+        let label = strings
+            .get(crate::wire::npc_rows::RESPEC_TEXT_ID)
+            .map(|s| s.replace('\n', " "))
+            .unwrap_or_else(|| "Reset Stat/Skill Points".to_owned());
+        out.push(LegacyNpcDialogItem {
+            label,
+            enabled: true,
+            action: LegacyNpcDialogAction::Respec,
+        });
+    }
+    let cancel_label = strings
+        .get(super::npc_menu::MENU_CANCEL_STRING)
+        .map(|s| s.replace('\n', " "))
+        .unwrap_or_else(|| "Cancel".to_owned());
+    out.push(LegacyNpcDialogItem {
+        label: cancel_label,
+        enabled: true,
+        action: LegacyNpcDialogAction::Cancel,
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1215,32 @@ mod tests {
         assert_eq!(message_color_to_classic(1), ClassicTextColor::Red);
         assert_eq!(message_color_to_classic(4), ClassicTextColor::Gold);
         assert_eq!(message_color_to_classic(8), ClassicTextColor::Orange);
+    }
+
+    #[test]
+    fn legacy_coordinator_initializes_and_resets_with_cursor_mode_switch() {
+        let mut coord = LegacyUiCoordinator::new();
+        assert!(!coord.hud.mini_panel_open);
+        assert!(!coord.hud.belt_hover_open);
+        assert_eq!(coord.overlay.pause_focus, 2);
+        assert_eq!(coord.overlay.options_focus, 0);
+
+        coord.hud.belt_hover_open = true;
+        coord.overlay.pause_focus = 0;
+        coord.overlay.options_focus = 4;
+        coord.overlay.npc_speech_scroll_px = 42.0;
+
+        let mut cursor = HandCursor::default();
+        assert!(!cursor.is_legacy_mode());
+        cursor.set_legacy_mode(true);
+        assert!(cursor.is_legacy_mode());
+
+        coord.reset_transient();
+        cursor.set_legacy_mode(false);
+        assert!(!cursor.is_legacy_mode());
+        assert!(!coord.hud.belt_hover_open);
+        assert_eq!(coord.overlay.pause_focus, 2);
+        assert_eq!(coord.overlay.options_focus, 0);
+        assert_eq!(coord.overlay.npc_speech_scroll_px, 0.0);
     }
 }

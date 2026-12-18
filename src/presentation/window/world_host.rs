@@ -2014,6 +2014,18 @@ impl Gfx {
             && !crate::ui::spawn_waiting()
     }
 
+    /// Returns the active classic 2D [`d2r_ui::legacy_assets::LegacyViewport`] from the last
+    /// presented Legacy 2D frame so Legacy 2D UI aligns 1:1 with the classic world blit rect.
+    pub(super) fn legacy_viewport(
+        &self,
+        extent: [u32; 2],
+    ) -> Option<d2r_ui::legacy_assets::LegacyViewport> {
+        match &self.world {
+            WorldSlot::Open(view) if view.legacy_active => view.legacy.active_viewport(extent),
+            _ => None,
+        }
+    }
+
     pub(super) fn ground_cast_target(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
         if world.legacy_active {

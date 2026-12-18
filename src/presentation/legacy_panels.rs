@@ -70,6 +70,7 @@ pub struct LegacyPanelOpenState {
 pub enum LegacyUiEvent {
     ClosePanel(LegacyPanelKind),
     OpenDropGoldModal,
+    OpenStashDepositModal,
     OpenStashGoldModal,
     OpenTradeGoldModal,
     GoldModalConfirm(u32),
@@ -725,7 +726,7 @@ fn translate_hit(
             if open.trade_open {
                 ui_events.push(LegacyUiEvent::OpenTradeGoldModal);
             } else if open.stash_open {
-                ui_events.push(LegacyUiEvent::OpenStashGoldModal);
+                ui_events.push(LegacyUiEvent::OpenStashDepositModal);
             } else {
                 ui_events.push(LegacyUiEvent::OpenDropGoldModal);
             }
