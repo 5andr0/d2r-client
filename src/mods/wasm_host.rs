@@ -1092,7 +1092,15 @@ pub(crate) mod backend {
                     )
                 }
             };
-            let _ = dispatch_events_and_apply(&hooks, encoded);
+            let mut pending = Some(encoded);
+            let _ = crate::mods::with_manager(|_| {
+                if let Some(batch) = pending.take() {
+                    let _ = dispatch_events_and_apply(&hooks, batch);
+                }
+            });
+            if let Some(batch) = pending.take() {
+                let _ = dispatch_events_and_apply(&hooks, batch);
+            }
         })));
     }
 
