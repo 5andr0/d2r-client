@@ -1303,6 +1303,7 @@ dependencies = [
  "d2-mod",
  "d2r-assets",
  "d2r-bestiary",
+ "d2r-legacy",
  "d2r-options",
  "png",
  "serde",
