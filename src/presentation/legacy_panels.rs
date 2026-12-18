@@ -196,24 +196,39 @@ impl LegacyPanelsBridge {
         open: &LegacyPanelOpenState,
         input: &LegacyPanelInput,
     ) -> LegacyPanelsBridgeOutput {
+        let any_panel_open = open.character_open
+            || open.inventory_open
+            || open.skill_tree_open
+            || open.quest_log_open
+            || open.waypoints_open
+            || open.stash_open
+            || open.cube_open
+            || open.vendor_open
+            || open.trade_open
+            || open.mercenary_open
+            || open.party_open
+            || open.gold_modal_open;
+        if !any_panel_open && snapshot.hireling.is_none() && snapshot.cursor_item.is_none() {
+            return LegacyPanelsBridgeOutput::default();
+        }
+
         let expansion = snapshot.expansion.unwrap_or(true);
 
-        // Pre-resolve owned strings/collections that the borrowed LegacyPanelsFrame slices reference.
-        let left_skill_name = snapshot
-            .hud
-            .left_skill
-            .map(|id| tables.skill_name(id));
-        let right_skill_name = snapshot
-            .hud
-            .right_skill
-            .map(|id| tables.skill_name(id));
-        let skill_pair = (left_skill_name, right_skill_name);
+        // Pre-resolve only the collections referenced by currently open panels.
+        let skill_pair = if open.character_open {
+            let left_skill_name = snapshot.hud.left_skill.map(|id| tables.skill_name(id));
+            let right_skill_name = snapshot.hud.right_skill.map(|id| tables.skill_name(id));
+            (left_skill_name, right_skill_name)
+        } else {
+            (None, None)
+        };
 
-        // Inventory items & classic invfiles
-        let inv_views: &[ItemView] = snapshot
-            .inventory
-            .as_deref()
-            .map_or(&[], |v| v.items.as_slice());
+        // Inventory items & classic invfiles (only when Inventory panel is open)
+        let inv_views: &[ItemView] = if open.inventory_open {
+            snapshot.inventory.as_deref().map_or(&[], |v| v.items.as_slice())
+        } else {
+            &[]
+        };
         let inv_invfiles: Vec<Option<String>> =
             inv_views.iter().map(classic_item_invfile).collect();
         let inv_items: Vec<LegacyInventoryItem<'_>> = inv_views
@@ -238,38 +253,44 @@ impl LegacyPanelsBridge {
             ethereal: c.ethereal,
         });
 
-        // Stash items
-        let stash_views: &[ItemView] = snapshot
-            .stash
-            .as_deref()
-            .map_or(&[], |s| s.items.as_slice());
+        // Stash items (only when Stash panel is open)
+        let stash_views: &[ItemView] = if open.stash_open {
+            snapshot.stash.as_deref().map_or(&[], |s| s.items.as_slice())
+        } else {
+            &[]
+        };
         let stash_invfiles: Vec<Option<String>> =
             stash_views.iter().map(classic_item_invfile).collect();
         let stash_items: Vec<LegacyContainerItem<'_>> =
             to_container_items(stash_views, &stash_invfiles);
 
-        // Cube items
-        let cube_views: &[ItemView] = snapshot
-            .cube
-            .as_deref()
-            .map_or(&[], |c| c.items.as_slice());
+        // Cube items (only when Cube panel is open)
+        let cube_views: &[ItemView] = if open.cube_open {
+            snapshot.cube.as_deref().map_or(&[], |c| c.items.as_slice())
+        } else {
+            &[]
+        };
         let cube_invfiles: Vec<Option<String>> =
             cube_views.iter().map(classic_item_invfile).collect();
         let cube_items: Vec<LegacyContainerItem<'_>> =
             to_container_items(cube_views, &cube_invfiles);
 
-        // Vendor store items filtered to active tab
-        let vendor_views: Vec<&ItemView> = snapshot
-            .vendor
-            .as_deref()
-            .map(|v| {
-                v.items
-                    .iter()
-                    .filter(|s| usize::from(s.tab) == open.vendor_tab || v.mode == VendorMode::Gamble)
-                    .map(|s| &s.item)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Vendor store items filtered to active tab (only when Vendor panel is open)
+        let vendor_views: Vec<&ItemView> = if open.vendor_open {
+            snapshot
+                .vendor
+                .as_deref()
+                .map(|v| {
+                    v.items
+                        .iter()
+                        .filter(|s| usize::from(s.tab) == open.vendor_tab || v.mode == VendorMode::Gamble)
+                        .map(|s| &s.item)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let vendor_invfiles: Vec<Option<String>> = vendor_views
             .iter()
             .map(|iv| classic_item_invfile(iv))
@@ -289,12 +310,20 @@ impl LegacyPanelsBridge {
             })
             .collect();
 
-        // Trade items
-        let trade_view = snapshot.wire.as_deref().and_then(|w| w.trade.as_ref());
-        let trade_items_view = snapshot
-            .wire
-            .as_deref()
-            .and_then(|w| w.trade_items.as_deref());
+        // Trade items (only when Trade panel is open)
+        let trade_view = if open.trade_open {
+            snapshot.wire.as_deref().and_then(|w| w.trade.as_ref())
+        } else {
+            None
+        };
+        let trade_items_view = if open.trade_open {
+            snapshot
+                .wire
+                .as_deref()
+                .and_then(|w| w.trade_items.as_deref())
+        } else {
+            None
+        };
         let their_views: &[ItemView] = trade_items_view.map_or(&[], |t| t.theirs.as_slice());
         let our_views: &[ItemView] = trade_items_view.map_or(&[], |t| t.ours.as_slice());
         let their_invfiles: Vec<Option<String>> =
@@ -304,9 +333,14 @@ impl LegacyPanelsBridge {
         let their_items = to_container_items(their_views, &their_invfiles);
         let our_items = to_container_items(our_views, &our_invfiles);
 
-        // Mercenary equipment
+        // Mercenary equipment (only resolve equipment invfiles when Mercenary panel is open;
+        // top-left portrait uses name/icon/level/life/poisoned only).
         let merc_view = snapshot.hireling.as_deref();
-        let merc_views: &[ItemView] = merc_view.map_or(&[], |m| m.equipment.as_slice());
+        let merc_views: &[ItemView] = if open.mercenary_open {
+            merc_view.map_or(&[], |m| m.equipment.as_slice())
+        } else {
+            &[]
+        };
         let merc_invfiles: Vec<Option<String>> =
             merc_views.iter().map(classic_item_invfile).collect();
         let merc_items: Vec<LegacyMercItem<'_>> = merc_views
@@ -339,15 +373,19 @@ impl LegacyPanelsBridge {
             equipment: &merc_items,
         });
 
-        // Quest slots for the active act tab
-        let quest_record = snapshot
-            .quests
-            .as_deref()
-            .and_then(|q| q.record.as_ref())
-            .and_then(|r| QuestRecord::from_bytes(&r.bytes));
-        let quest_slots = build_quest_slots(open.quest_tab, quest_record.as_ref());
+        // Quest slots for the active act tab (only when Quest Log panel is open)
+        let quest_slots = if open.quest_log_open {
+            let quest_record = snapshot
+                .quests
+                .as_deref()
+                .and_then(|q| q.record.as_ref())
+                .and_then(|r| QuestRecord::from_bytes(&r.bytes));
+            build_quest_slots(open.quest_tab, quest_record.as_ref())
+        } else {
+            Vec::new()
+        };
 
-        // Waypoint rows for the active act tab
+        // Waypoint rows for the active act tab (only when Waypoints panel is open)
         let mut wp_rows_owned: Vec<(u8, u16, String, WaypointState, bool)> = Vec::new();
         if open.waypoints_open {
             self.ensure_waypoint_tables(files);
@@ -386,8 +424,12 @@ impl LegacyPanelsBridge {
             })
             .collect();
 
-        // Party rows
-        let party_view = snapshot.party.as_deref();
+        // Party rows (only when Party panel is open)
+        let party_view = if open.party_open {
+            snapshot.party.as_deref()
+        } else {
+            None
+        };
         let party_hardcore = party_view.and_then(|p| p.hardcore).unwrap_or(false);
         let party_rows: Vec<LegacyPartyRow<'_>> = party_view
             .map(|pv| {
@@ -427,12 +469,16 @@ impl LegacyPanelsBridge {
         } else {
             &["Personal"]
         };
-        let gold_max_str = snapshot
-            .stash
-            .as_deref()
-            .and_then(|s| s.max_deposit.or(s.max_withdraw))
-            .map(|m| format!("Max Gold: {}", d2r_ui::character_panel::grouped_thousands(m)))
-            .unwrap_or_default();
+        let gold_max_str = if open.stash_open {
+            snapshot
+                .stash
+                .as_deref()
+                .and_then(|s| s.max_deposit.or(s.max_withdraw))
+                .map(|m| format!("Max Gold: {}", d2r_ui::character_panel::grouped_thousands(m)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let left = if open.cube_open && snapshot.cube.is_some() {
             let cv = snapshot.cube.as_deref().unwrap();
@@ -515,7 +561,6 @@ impl LegacyPanelsBridge {
         };
 
         // Select active right panel (Inventory vs Skill Tree)
-        let skill_tree_state = model::skill_tree_state(snapshot, tables);
         let right = if open.inventory_open {
             let bag_size = snapshot
                 .inventory
@@ -530,7 +575,7 @@ impl LegacyPanelsBridge {
                 carried: carried_item.clone(),
             }))
         } else if open.skill_tree_open {
-            if let Some(st) = skill_tree_state {
+            if let Some(st) = model::skill_tree_state(snapshot, tables) {
                 let table = tables.skill_tree().unwrap_or(&self.empty_skill_tree);
                 let labels = class_tree_tab_labels(snapshot.hud.class.unwrap_or(3));
                 Some(LegacyRightPanel::SkillTree(LegacySkillTreeFrame {
@@ -547,7 +592,11 @@ impl LegacyPanelsBridge {
         };
 
         // Optional Drop / Stash / Trade Gold modal
-        let amount_text = open.gold_modal_amount.to_string();
+        let amount_text = if open.gold_modal_open {
+            open.gold_modal_amount.to_string()
+        } else {
+            String::new()
+        };
         let gold_modal = open.gold_modal_open.then(|| LegacyGoldModalFrame {
             title: if open.gold_modal_title.is_empty() {
                 "Drop Gold"
@@ -1093,5 +1142,43 @@ fn class_tree_tab_labels(class_id: u8) -> [&'static str; 3] {
         6 => ["Martial\nArts", "Shadow\nDisciplines", "Traps"],
         7 => ["Chaos", "Eldritch", "Demon"],
         _ => ["Tree 1", "Tree 2", "Tree 3"],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct PanicOnReadFiles(Cell<usize>);
+    impl Files for PanicOnReadFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.set(self.0.get() + 1);
+            Err(format!("unexpected read {rel}"))
+        }
+    }
+
+    #[test]
+    fn closed_panels_fast_path_emits_zero_quads_and_reads_zero_files() {
+        let mut bridge = LegacyPanelsBridge::new();
+        let mut list = DrawList::new();
+        let space = LegacyUiSpace::from_sizes(
+            (800, 600),
+            (1920, 1080),
+            d2r_ui::legacy_assets::LegacyAspectMode::Pillarbox4x3,
+        );
+        let assets = LegacyUiAssets::new();
+        let files = PanicOnReadFiles(Cell::new(0));
+        let snapshot = Snapshot::default();
+        let tables = Tables::default();
+        let open = LegacyPanelOpenState::default();
+        let input = LegacyPanelInput::default();
+
+        let out = bridge.draw(&mut list, &space, &assets, &files, &snapshot, &tables, &open, &input);
+        assert!(list.quads.is_empty());
+        assert!(out.covered.is_empty());
+        assert!(out.actions.is_empty());
+        assert!(out.hits.is_empty());
+        assert_eq!(files.0.get(), 0);
     }
 }

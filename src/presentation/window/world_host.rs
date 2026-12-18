@@ -2564,12 +2564,15 @@ impl Gfx {
                 &world.last_other_players,
                 cursor_px,
             ) {
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("d2r-legacy-dump-encoder"),
-                });
-                frame_dump::record(device, &mut enc, swap);
-                queue.submit(Some(enc.finish()));
-                frame_dump::finish();
+                d2r_render::world_limits::heartbeat_beat();
+                if frame_dump::wants_world_dump() {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("d2r-legacy-dump-encoder"),
+                    });
+                    frame_dump::record(device, &mut enc, swap);
+                    queue.submit(Some(enc.finish()));
+                    frame_dump::finish();
+                }
                 d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {

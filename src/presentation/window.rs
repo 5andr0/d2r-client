@@ -5512,8 +5512,8 @@ impl App {
             let legacy_keys = std::mem::take(&mut ui.legacy_menu_keys);
             let legacy_time_sec = now.saturating_duration_since(ui.legacy_ui_epoch).as_secs_f64();
 
-            // Resolve quest descriptions for the currently selected quest in the classic Quest Log.
-            let selected_quest_entry = quest_log.selected();
+            // Resolve quest descriptions only while the classic Quest Log is open.
+            let selected_quest_entry = quest_log.is_open().then(|| quest_log.selected()).flatten();
             let quest_short_desc = selected_quest_entry
                 .and_then(|q| quest_names.and_then(|n| n.name(&q)))
                 .unwrap_or("")
