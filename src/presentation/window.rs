@@ -1278,10 +1278,18 @@ impl UiState {
         self.adv_layout = AdvancedStatsLayout::load(&self.overlay.assets).ok();
         self.tree_layout = SkillTreeLayout::load(&self.overlay.assets).ok();
         self.quest_layout = QuestLogLayout::load(&self.overlay.assets, config.mode.quest_log_variant()).ok();
-        if let Some(l) = &self.quest_layout {
-            let _ = self.overlay.assets.prefetch_sheets(&l.sheet_files()); // ui (ZIP 47d bug D)
-        }
         self.stash_layout = StashLayout::load(&self.overlay.assets, config.mode.inventory_variant()).ok();
+        let prefetch = collect_ui_prefetch_sheets(
+            &self.overlay.assets,
+            config.mode.waypoints_variant(),
+            self.layout.as_ref(),
+            self.char_layout.as_ref(),
+            self.tree_layout.as_ref(),
+            self.quest_layout.as_ref(),
+            self.stash_layout.as_ref(),
+        );
+        let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        let _ = self.overlay.assets.prefetch_sheets(&refs);
         self.gold_layout = GoldDropLayout::load(&self.overlay.assets).ok();
         self.hireling.reload_layouts(&self.overlay.assets);
         self.ui.pets.reload_layout();
@@ -2809,6 +2817,98 @@ fn frame_period(refresh_millihertz: Option<u32>) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz))
 }
 
+/// Advances a paced frame deadline from `prev_deadline` when within one `period` of `now`,
+/// or rebases to `now + period` when more than one period behind (no catch-up burst).
+fn advance_frame_deadline(prev_deadline: Instant, now: Instant, period: Duration) -> Instant {
+    if period.is_zero() {
+        return now;
+    }
+    let stepped = prev_deadline + period;
+    if stepped > now {
+        stepped
+    } else {
+        now + period
+    }
+}
+
+/// Updates `next_frame` at the start of `RedrawRequested` without overwriting a future deadline
+/// already armed by `presentation_deadline` (avoiding double-writing dispatch latency into the
+/// frame interval). Clears `next_frame` when `period` is zero so hardware VSync or uncapped
+/// redraws run without a software timer.
+fn next_frame_after_redraw(current: Option<Instant>, now: Instant, period: Duration) -> Option<Instant> {
+    if period.is_zero() {
+        return None;
+    }
+    match current {
+        Some(deadline) if deadline > now => Some(deadline),
+        Some(deadline) => Some(advance_frame_deadline(deadline, now, period)),
+        None => Some(now + period),
+    }
+}
+
+/// Merges multiple ordered sprite-sheet name lists into one deduplicated prefetch list while
+/// preserving first-seen priority order (so lower HUD sprites decode before secondary panels)
+/// and discarding empty entries.
+fn merge_prefetch_sheet_lists<'a, I, S>(lists: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: IntoIterator<Item = &'a str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for list in lists {
+        for name in list {
+            if !name.is_empty() && seen.insert(name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Collects sprite sheet filenames for the lower HUD, popped belt, and core gameplay panels so
+/// one background prefetch worker decodes them ahead of first draw or first panel open.
+fn collect_ui_prefetch_sheets(
+    assets: &d2r_ui::assets::Assets,
+    waypoints_variant: d2r_ui::waypoints_panel::Variant,
+    inventory: Option<&InventoryLayout>,
+    character: Option<&CharacterPanelLayout>,
+    skill_tree: Option<&SkillTreeLayout>,
+    quest_log: Option<&QuestLogLayout>,
+    stash: Option<&StashLayout>,
+) -> Vec<String> {
+    let lower = d2r_ui::playtest_hud::Panel::sheet_files(assets);
+    let belt = d2r_ui::belt_panel::sheet_files(assets);
+    let inv = inventory.map(InventoryLayout::sheet_files).unwrap_or_default();
+    let chr = character.map(CharacterPanelLayout::sheet_files).unwrap_or_default();
+    let tree = skill_tree.map(SkillTreeLayout::sheet_files).unwrap_or_default();
+    let quest = quest_log.map(QuestLogLayout::sheet_files).unwrap_or_default();
+    let stash_sheets = stash.map(StashLayout::sheet_files).unwrap_or_default();
+    let waypoints = d2r_ui::waypoints_panel::sheet_files(assets, waypoints_variant);
+    let hireling = d2r_ui::hireling_panel::sheet_files(assets);
+    let party = d2r_ui::party_panel::sheet_files(assets);
+    let vendor = d2r_ui::vendor_panel::VendorLayout::installed_sheet_files(assets);
+    let cube = d2r_ui::horadric_cube_panel::CubeLayout::installed_sheet_files(assets);
+    let pause = d2r_ui::pause::sheet_files(assets);
+    let options = d2r_ui::options::sheet_files(assets);
+    let owned_lists: [&[String]; 9] = [
+        &lower, &belt, &waypoints, &hireling, &party, &vendor, &cube, &pause, &options,
+    ];
+    let borrowed_lists: [&[&str]; 5] = [&inv, &chr, &tree, &quest, &stash_sheets];
+    let mut all: Vec<Vec<&str>> = Vec::with_capacity(14);
+    // Priority order: Lower HUD and Belt first (visible on the first uncovered frame),
+    // followed by core side panels and menu panels.
+    all.push(owned_lists[0].iter().map(String::as_str).collect());
+    all.push(owned_lists[1].iter().map(String::as_str).collect());
+    for list in borrowed_lists {
+        all.push(list.to_vec());
+    }
+    for list in &owned_lists[2..] {
+        all.push(list.iter().map(String::as_str).collect());
+    }
+    merge_prefetch_sheet_lists(all)
+}
+
 #[cfg(all(windows, feature = "world"))]
 pub(crate) fn fit_initial_window(window: &Window) {
     initial_placement::fit_window(window);
@@ -3452,15 +3552,25 @@ impl App {
         let quest_layout = QuestLogLayout::load(&overlay.assets, mode.quest_log_variant())
             .map_err(|e| eprintln!("d2r-client presentation: quest log layout not read: {e}"))
             .ok();
-        // ui (ZIP 47d bug D): decode the Quests panel's sprites off the window thread before its first open.
-        if let Some(l) = &quest_layout {
-            let _ = overlay.assets.prefetch_sheets(&l.sheet_files());
-        }
         // ui: the installed Horadric Cube layout (horadriccubelayouthd.json); unread = the cube stays closed.
         let cube = CubePresenter::load(&overlay.assets);
         let stash_layout = StashLayout::load(&overlay.assets, mode.inventory_variant())
             .map_err(|e| eprintln!("d2r-client presentation: stash layout not read: {e}"))
             .ok();
+        // Decode lower HUD, belt, and gameplay panel sprites on a background worker during join
+        // so first uncovered frames and first panel opens hit the in-memory sheet cache.
+        let prefetch = collect_ui_prefetch_sheets(
+            &overlay.assets,
+            mode.waypoints_variant(),
+            layout.as_ref(),
+            char_layout.as_ref(),
+            tree_layout.as_ref(),
+            quest_layout.as_ref(),
+            stash_layout.as_ref(),
+        );
+        let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        let _ = overlay.assets.prefetch_sheets(&refs);
+        crate::play::spawn_bin_table_prewarm();
         let gold_layout = GoldDropLayout::load(&overlay.assets)
             .map_err(|e| eprintln!("d2r-client presentation: drop gold layout not read: {e}"))
             .ok();
@@ -8425,14 +8535,20 @@ impl App {
             return None;
         }
         let now = Instant::now();
-        let mut deadline = self.next_frame.unwrap_or(now);
-        if now >= deadline {
-            let period = self.frame_pacing(); // VSync off redraws at once
-            deadline = now + period;
-            self.next_frame = Some(deadline);
-            g.window.request_redraw();
+        let deadline = self.next_frame.unwrap_or(now);
+        if now < deadline {
+            return Some(deadline);
         }
-        Some(deadline)
+        let period = self.frame_pacing();
+        if period.is_zero() {
+            self.next_frame = None;
+            g.window.request_redraw();
+            return Some(now);
+        }
+        let next = advance_frame_deadline(deadline, now, period);
+        self.next_frame = Some(next);
+        g.window.request_redraw();
+        Some(next)
     }
 
     /// One frame of the unattended mouse hand (`hand`): a cursor event and, on a change, a left
@@ -12274,7 +12390,7 @@ impl App {
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };
-                self.next_frame = Some(now + period);
+                self.next_frame = next_frame_after_redraw(self.next_frame, now, period);
                 if let Err(e) = self.draw() {
                     self.fail(e);
                 } else if self.ui.as_ref().is_some_and(|ui| crate::ui::menu::exit_requested(&ui.overlay)) {
@@ -16291,6 +16407,45 @@ mod run_bridge_tests {
         assert_eq!(held_run_bridge(&mut st, stand, ms(416), false, true), stand, "released: the stop shows at once");
         held_run_bridge(&mut st, run, ms(500), true, true);
         assert_eq!(held_run_bridge(&mut st, stand, ms(710), true, true), stand, "beyond 200 ms");
+    }
+
+    #[test]
+    fn frame_deadline_advances_without_drift_or_double_overwrite() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(33);
+
+        // Waking slightly late within one period preserves cadence from prev_deadline (no drift).
+        let late_wake = t0 + Duration::from_millis(2);
+        assert_eq!(advance_frame_deadline(t0, late_wake, period), t0 + period);
+
+        // Stalling more than one period rebases to now + period (no catch-up burst).
+        let stall = t0 + Duration::from_millis(120);
+        assert_eq!(advance_frame_deadline(t0, stall, period), stall + period);
+
+        // Zero period (focused VSync-on / uncapped) never schedules a future WaitUntil sleep.
+        assert_eq!(advance_frame_deadline(t0, late_wake, Duration::ZERO), late_wake);
+        assert_eq!(next_frame_after_redraw(Some(t0 + period), late_wake, Duration::ZERO), None);
+
+        // RedrawRequested preserves an armed future deadline instead of adding dispatch latency.
+        let armed = t0 + period;
+        assert_eq!(next_frame_after_redraw(Some(armed), late_wake, period), Some(armed));
+
+        // RedrawRequested seeds a deadline when none was armed, and advances expired ones.
+        assert_eq!(next_frame_after_redraw(None, t0, period), Some(t0 + period));
+        assert_eq!(next_frame_after_redraw(Some(t0), late_wake, period), Some(t0 + period));
+    }
+
+    #[test]
+    fn merge_prefetch_sheet_lists_deduplicates_in_priority_order() {
+        let merged = merge_prefetch_sheet_lists([
+            vec!["HUD/Overlay", "", "HUD/Globe", "HUD/Overlay"],
+            vec!["HUD/Globe", "Panel/Inventory", "Panel/Close"],
+            vec!["Panel/Close", "Panel/Stash"],
+        ]);
+        assert_eq!(
+            merged,
+            vec!["HUD/Overlay", "HUD/Globe", "Panel/Inventory", "Panel/Close", "Panel/Stash"]
+        );
     }
 }
 

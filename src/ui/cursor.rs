@@ -52,6 +52,13 @@ fn art() -> Option<&'static [Art]> {
     ART.get()?.as_deref()
 }
 
+/// Starts decoding the HD hand cursor art off the main thread once game files are active.
+pub(crate) fn prewarm() {
+    if super::switch_on(ENV) && d2r_assets::gamefiles::active().is_some() {
+        let _ = art();
+    }
+}
+
 /// The size of a `frame_w` x `h` frame drawn `height` lines tall and its hotspot (the viewer's rounding).
 pub fn scaled(frame_w: u32, h: u32, hotspot: u32, height: i32) -> ([u32; 2], [u32; 2]) {
     let width = (height * frame_w as i32 + h as i32 / 2) / h as i32;
