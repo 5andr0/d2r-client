@@ -43,7 +43,7 @@ d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea394
 # embedded image and performs the startup cookie validation (`prepare_cookie`), per-join login
 # proofs (`prove`), and host-side authorization (`challenge`/`authorize`). No key material lives in
 # this source tree. Pure Rust, no C.
-bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "004dd3cc656eb7e7b421259ad8cac32f2fffe2a9" }
+bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a214d3f0045e78b83444143362ba996cf1da" }
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
