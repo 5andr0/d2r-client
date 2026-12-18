@@ -78,8 +78,8 @@ pub struct Live {
 }
 
 /// Store rows ([`Live::store_rows`]): Shadow Quality, VFX Lighting Quality, Sharpening, Brightness, Color Blind Mode,
-/// Color Blind Strength, Framerate Cap, Perspective, Camera Shake.
-const ROWS: usize = 9;
+/// Color Blind Strength, Framerate Cap, Perspective, Camera Shake, Resolution Scale.
+const ROWS: usize = 10;
 
 /// One store row: its store value, its owner's value, the owner's setter, and the store write for an owner change.
 #[cfg(feature = "world")]
@@ -196,6 +196,21 @@ fn rows() -> [Row; ROWS] {
             },
             live: || shake::option() as i64,
             set: |v| shake::set_option(v != 0),
+        },
+        Row {
+            label: "Resolution Scale",
+            env: "D2R_RENDER_SCALE",
+            read: |s| s.get_i64(store::display::ids::RESOLUTION_SCALE).clamp(
+                d2r_render::world_host::extent::RESOLUTION_SCALE_MIN as i64,
+                d2r_render::world_host::extent::RESOLUTION_SCALE_MAX as i64,
+            ),
+            write: |s, v| {
+                s.set(store::display::ids::RESOLUTION_SCALE, v.into());
+            },
+            live: || d2r_render::world_host::extent::resolution_scale_pct() as i64,
+            set: |v| {
+                d2r_render::world_host::extent::set_resolution_scale_pct(v as u32);
+            },
         },
     ]
 }
@@ -634,5 +649,27 @@ mod tests {
         // Unfocused with VSync on and background cap 0 lets hardware VSync pace natively (Duration::ZERO).
         shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 0.into());
         assert_eq!(super::pacing_for_focus(refresh, &shared, false), Duration::ZERO);
+    }
+
+    #[test]
+    fn resolution_scale_option_syncs_live_and_persists_in_store() {
+        use super::{step, Step};
+
+        let id = store::display::ids::RESOLUTION_SCALE;
+        let mut options = store::Store::memory();
+        assert_eq!(options.get_i64(id), 100, "Resolution Scale defaults to 100%");
+
+        // Stored 75% applies when not overridden by D2R_RENDER_SCALE.
+        options.set(id, 75.into());
+        assert_eq!(step(None, 75, 100, false), Step::Set(75));
+        assert_eq!(step(None, 75, 100, true), Step::Keep, "env start wins until slider moves");
+
+        // Moving the slider updates live render scale; discard restores the snapshot.
+        let snap = options.snapshot();
+        assert_eq!(step(Some((75, 75)), 125, 75, false), Step::Set(125));
+        options.set(id, 125.into());
+        assert_eq!(options.get_i64(id), 125);
+        options.restore(&snap);
+        assert_eq!(options.get_i64(id), 75);
     }
 }

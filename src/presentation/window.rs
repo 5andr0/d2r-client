@@ -2695,6 +2695,9 @@ struct App {
     frame_period: Duration,
     next_frame: Option<Instant>,
     occluded: bool,
+    /// True once a swapchain acquire succeeded after the last configure/resize/focus/occlusion transition;
+    /// skips per-frame Validation error-scope roundtrips on healthy steady-state frames.
+    surface_healthy: bool,
     surface_occluded: bool,
     /// The window surface is unavailable (named error, reconfiguration backoff; `surface`).
     surface_loss: Option<crate::surface::SurfaceLoss>,
@@ -3408,12 +3411,137 @@ fn frame_visible(window: &Window) -> bool {
 }
 
 
+fn deferred_acquire_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_DEFERRED_ACQUIRE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn should_defer_acquire(world_open: bool, occluded: bool, recovering: bool, enabled: bool) -> bool {
+    enabled && world_open && !occluded && !recovering
+}
+
+fn handle_acquire_failure(
+    acquired: wgpu::CurrentSurfaceTexture,
+    acquire_error: Option<String>,
+    input_ready: bool,
+    g: &mut Gfx,
+    ui: &mut UiState,
+    config: &Config,
+    surface_healthy: &mut bool,
+    surface_occluded: &mut bool,
+    surface_loss: &mut Option<crate::surface::SurfaceLoss>,
+    next_frame: &mut Option<Instant>,
+) -> Result<(), PresentationError> {
+    *surface_healthy = false;
+    match acquired {
+        wgpu::CurrentSurfaceTexture::Timeout => {
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("acquire timeout");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::AcquireTimeout, input_ready, focus::window_focused(&g.window)); }
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Occluded => {
+            ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, config.world_casts.as_ref());
+            ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, config.world_casts.as_ref());
+            ui.cancel_waypoint_pointer();
+            ui.cancel_left_ground_hold(config.world_casts.as_ref());
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("surface occluded");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::Occluded, input_ready, focus::window_focused(&g.window)); }
+            *surface_occluded = true;
+            *next_frame = Some(Instant::now() + OCCLUDED_RETRY);
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            ui.cancel_waypoint_pointer();
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("surface outdated / lost");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
+            if crate::surface::recover_on() {
+                // One paced try; a failure keeps the window waiting for its surface (below).
+                let now = Instant::now();
+                let loss = surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+                if loss.due(now) {
+                    match crate::surface::configure_once(&g.surface, &g.device, &g.config) {
+                        Ok(()) => {
+                            g.window.request_redraw();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            if loss.first_time(&e) {
+                                eprintln!("d2r-client presentation pfcrash: surface outdated / lost; reconfiguration failed: {e} (retrying with backoff)");
+                            }
+                            loss.failed(now);
+                        }
+                    }
+                }
+                *surface_occluded = true;
+                *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
+                #[cfg(feature = "world")]
+                d2r_render::world_limits::heartbeat_waiting();
+                return Ok(());
+            }
+            crate::surface::configure(&g.surface, &g.device, &g.config);
+            g.window.request_redraw();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Validation => {
+            #[cfg(feature = "world")]
+            g.pause_unit_overlays();
+            if !crate::surface::recover_on() {
+                return Err(PresentationError("surface texture validation error".into()));
+            }
+            // pfcrash keeps the game open if the surface cannot supply a texture after display sleep,
+            // a mode, scaling or input change, or a lost reconfiguration. Log the named wgpu error,
+            // retry surface configuration with backoff and skip frames until drawing resumes.
+            let now = Instant::now();
+            let loss = surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+            let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
+            if loss.first_time(&named) {
+                eprintln!("d2r-client presentation pfcrash: surface texture unavailable: {named} (after {} ms, {} reconfigurations; the window waits)",
+                    loss.elapsed(now).as_millis(), loss.tries());
+            }
+            trace::skipped("surface unavailable");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
+            if loss.due(now) {
+                if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
+                    if loss.first_time(&e) {
+                        eprintln!("d2r-client presentation pfcrash: reconfiguration failed: {e} (retrying with backoff)");
+                    }
+                }
+                // A configuration that held is confirmed by the next acquire; until then the backoff continues.
+                loss.failed(now);
+            }
+            *surface_occluded = true;
+            *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => Ok(()),
+    }
+}
+
 impl App {
     fn new(shared: Arc<Shared>, actions: ActionSender, config: Config) -> Self {
         move_input::set_world_shown(false); // Arm loading-screen audio gate on window start
         Self {
             shared, actions, config, gfx: None, ui: None, error: None,
-            frame_period: frame_period(None), next_frame: None, occluded: false, surface_occluded: false, surface_loss: None,
+            frame_period: frame_period(None), next_frame: None, occluded: false, surface_healthy: false, surface_occluded: false, surface_loss: None,
             present_trace: PresentTrace::enabled(), loading_actions: None,
             first_world_presented: false, last_world_uncovered: false, stop_intent: None,
             direct_exit: DirectExit::default(),
@@ -3835,121 +3963,63 @@ impl App {
         self.mod_lifecycle.on_frame_tick(Instant::now());
         let t_draw0 = ui_frame_trace_now();
         ui.ui.hud.timing.begin(Instant::now()); // The HUD's frame interval and CPU time
-        ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
+        let reconfigured = ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
+        if reconfigured {
+            self.surface_healthy = false;
+        }
         if !crate::surface::extent_valid(g.config.width, g.config.height) || !frame_visible(&g.window) {
             return Ok(());
         }
-        let t_pre_acq = ui_frame_trace_now();
-        let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
-        let (frame, _surface_current) = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(t) => (t, true),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false),
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+        let acquire_scoped = crate::surface::acquire_scope_needed(self.surface_healthy, self.surface_loss.is_some());
+        #[cfg(feature = "world")]
+        let mut deferred_acquire = if should_defer_acquire(
+            g.has_open_world(),
+            self.surface_occluded,
+            self.surface_loss.is_some(),
+            deferred_acquire_on(),
+        ) {
+            world_host::DeferredAcquire::new(acquire_scoped)
+        } else {
+            let t_pre = ui_frame_trace_now();
+            let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
+            let t_post = ui_frame_trace_now();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(t) => world_host::DeferredAcquire::with_frame(t, true, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => world_host::DeferredAcquire::with_frame(t, false, t_pre, t_post),
+                other => {
+                    return handle_acquire_failure(
+                        other, acquire_error, input_ready, g, ui, &self.config,
+                        &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                    );
                 }
-                trace::skipped("acquire timeout");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::AcquireTimeout, input_ready, focus::window_focused(&g.window)); }
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
-                ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
-                ui.cancel_waypoint_pointer();
-                ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
-                }
-                trace::skipped("surface occluded");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::Occluded, input_ready, focus::window_focused(&g.window)); }
-                self.surface_occluded = true;
-                self.next_frame = Some(Instant::now() + OCCLUDED_RETRY);
-                #[cfg(feature = "world")]
-                d2r_render::world_limits::heartbeat_waiting();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                ui.cancel_waypoint_pointer();
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
-                }
-                trace::skipped("surface outdated / lost");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-                if crate::surface::recover_on() {
-                    // One paced try; a failure keeps the window waiting for its surface (below).
-                    let now = Instant::now();
-                    let loss = self.surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
-                    if loss.due(now) {
-                        match crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                            Ok(()) => {
-                                g.window.request_redraw();
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                if loss.first_time(&e) {
-                                    eprintln!("d2r-client presentation pfcrash: surface outdated / lost; reconfiguration failed: {e} (retrying with backoff)");
-                                }
-                                loss.failed(now);
-                            }
-                        }
-                    }
-                    self.surface_occluded = true;
-                    self.next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
-                    #[cfg(feature = "world")]
-                    d2r_render::world_limits::heartbeat_waiting();
-                    return Ok(());
-                }
-                crate::surface::configure(&g.surface, &g.device, &g.config);
-                g.window.request_redraw();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                #[cfg(feature = "world")]
-                g.pause_unit_overlays();
-                if !crate::surface::recover_on() {
-                    return Err(PresentationError("surface texture validation error".into()));
-                }
-                // pfcrash keeps the game open if the surface cannot supply a texture after display sleep,
-                // a mode, scaling or input change, or a lost reconfiguration. Log the named wgpu error,
-                // retry surface configuration with backoff and skip frames until drawing resumes.
-                let now = Instant::now();
-                let loss = self.surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
-                let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
-                if loss.first_time(&named) {
-                    eprintln!("d2r-client presentation pfcrash: surface texture unavailable: {named} (after {} ms, {} reconfigurations; the window waits)",
-                        loss.elapsed(now).as_millis(), loss.tries());
-                }
-                trace::skipped("surface unavailable");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-                if loss.due(now) {
-                    if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                        if loss.first_time(&e) {
-                            eprintln!("d2r-client presentation pfcrash: reconfiguration failed: {e} (retrying with backoff)");
-                        }
-                    }
-                    // A configuration that held is confirmed by the next acquire; until then the backoff continues.
-                    loss.failed(now);
-                }
-                self.surface_occluded = true;
-                self.next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
-                #[cfg(feature = "world")]
-                d2r_render::world_limits::heartbeat_waiting();
-                return Ok(());
             }
         };
-        if let Some(loss) = self.surface_loss.take() {
-            eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
-                loss.elapsed(Instant::now()).as_millis(), loss.tries());
+        #[cfg(not(feature = "world"))]
+        let (frame, _surface_current, t_pre_acq, t_acq) = {
+            let t_pre = ui_frame_trace_now();
+            let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
+            let t_post = ui_frame_trace_now();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(t) => (t, true, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false, t_pre, t_post),
+                other => {
+                    return handle_acquire_failure(
+                        other, acquire_error, input_ready, g, ui, &self.config,
+                        &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                    );
+                }
+            }
+        };
+        #[cfg(not(feature = "world"))]
+        {
+            if let Some(loss) = self.surface_loss.take() {
+                eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
+                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+            }
+            self.surface_healthy = true;
+            self.surface_occluded = false;
+            trace::mark(trace::Mark::Acquired);
         }
-        self.surface_occluded = false;
-        let t_acq = ui_frame_trace_now();
-        trace::mark(trace::Mark::Acquired);
         ui.begin_input_frame(&self.config);
         let (w, h) = (g.config.width, g.config.height);
         // When opening/closing a side panel shifts the hero
@@ -4097,7 +4167,7 @@ impl App {
                 ui.snapshot.world_hero,
                 (input_ready && focus::window_focused(&g.window) && !self.shared.ended()).then(|| ui.ground_sample()).flatten(),
                 move_focus,
-                &frame.texture,
+                &mut deferred_acquire,
                 self.config.world_units.as_ref(),
                 ui.snapshot.ground_items.as_deref().map(Vec::as_slice),
                 #[cfg(d2r_world_host)]
@@ -4115,6 +4185,27 @@ impl App {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
             (world, motion_sample)
+        };
+        #[cfg(feature = "world")]
+        let (frame, _surface_current, t_pre_acq, t_acq) = {
+            if deferred_acquire.frame.is_none() && deferred_acquire.failed.is_none() {
+                let _ = deferred_acquire.acquire(&g.surface, &g.device);
+            }
+            if let Some((failed, acquire_error)) = deferred_acquire.failed.take() {
+                return handle_acquire_failure(
+                    failed, acquire_error, input_ready, g, ui, &self.config,
+                    &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                );
+            }
+            let (frame, current) = deferred_acquire.frame.take().expect("swapchain frame acquired");
+            if let Some(loss) = self.surface_loss.take() {
+                eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
+                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+            }
+            self.surface_healthy = true;
+            self.surface_occluded = false;
+            trace::mark(trace::Mark::Acquired);
+            (frame, current, deferred_acquire.t_pre_acq, deferred_acquire.t_acq)
         };
         #[cfg(d2r_world_host)]
         let entry_world = world.as_ref().and_then(|frame| {
@@ -8462,6 +8553,7 @@ impl Gfx {
             config.format = f;
         }
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.desired_maximum_frame_latency = crate::surface::frame_latency(config.desired_maximum_frame_latency);
         config.usage |= crate::ui::recorder::SURFACE_USAGE; // The recorder copies the swap image
         surface.configure(&device, &config);
         trace::step("Gfx::new surface configured", t0);
@@ -11426,11 +11518,14 @@ impl App {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(size.width, size.height);
                     #[cfg(feature = "world")]
-                    if matches!(g.world, world_host::WorldSlot::Open(_)) && size.width > 0 && size.height > 0 {
+                    if matches!(g.world, world_host::WorldSlot::Open(_) | world_host::WorldSlot::Opening(_))
+                        && size.width > 0 && size.height > 0
+                    {
                         self.extent_resize = Some((Instant::now(), [size.width, size.height]));
                         g.window.request_redraw();
                     }
                 }
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.refresh_frame_period();
                 self.redraw();
@@ -11441,6 +11536,7 @@ impl App {
                     gfx.pause_unit_overlays();
                 }
                 self.occluded = occluded;
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.next_frame = None;
                 if let Some(ui) = self.ui.as_mut() {
@@ -11636,6 +11732,7 @@ impl App {
             }
             // A Shift or Ctrl released outside the window is not reported: no stuck hireling use or sell click.
             WindowEvent::Focused(false) => {
+                self.surface_healthy = false;
                 if let Some(ui) = self.ui.as_mut() {
                     if ui.trade_holds_panels() {
                         ui.reset_panel_pointer = true;
@@ -11686,6 +11783,7 @@ impl App {
                 // Occluded(false) and without CursorMoved when the pointer already rests over the window,
                 // leaving `occluded = true` or `ui.cursor = [-1, -1]` (breaking waypoint / world hover).
                 self.occluded = false;
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.next_frame = None;
                 let refreshed = self.gfx.as_ref().and_then(|g| os_client_cursor(&g.window));
@@ -16446,6 +16544,15 @@ mod run_bridge_tests {
             merged,
             vec!["HUD/Overlay", "HUD/Globe", "Panel/Inventory", "Panel/Close", "Panel/Stash"]
         );
+    }
+
+    #[test]
+    fn deferred_acquire_activates_only_on_healthy_open_world_frames() {
+        assert!(should_defer_acquire(true, false, false, true));
+        assert!(!should_defer_acquire(false, false, false, true));
+        assert!(!should_defer_acquire(true, true, false, true));
+        assert!(!should_defer_acquire(true, false, true, true));
+        assert!(!should_defer_acquire(true, false, false, false));
     }
 }
 
