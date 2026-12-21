@@ -1759,7 +1759,7 @@ impl Gfx {
         if realm_loop::enabled() && surface.get_capabilities(adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.present_mode = wgpu::PresentMode::Fifo;
         let configured = configure_new_surface(&surface, &device, &config, false);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
         Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
@@ -1809,7 +1809,7 @@ impl Gfx {
         if realm_loop::enabled() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.present_mode = wgpu::PresentMode::Fifo;
         let configured = configure_new_surface(&surface, &device, &config, true);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
         Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
