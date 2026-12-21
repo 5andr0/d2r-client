@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The connected render host (`world`) builds on macOS (Metal) as well as Windows (DX12) and Linux (Vulkan). Unix loot and Chronicle stores resolve macOS `/var` `/tmp` `/etc` prefixes, read open-file paths with `F_GETPATH`, and rename with `renameatx_np(RENAME_EXCL)`.
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.
 - The client inherits its workspace version. [Cargo.toml](Cargo.toml) pins the protocol crates to a d2-proto revision.
 - The Cargo feature for the live scene renderer is now `world`.
