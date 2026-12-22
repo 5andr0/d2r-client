@@ -893,6 +893,9 @@ mod live {
                         code,
                         subtile: [f32::from(it.subtile[0]), f32::from(it.subtile[1])],
                         is_gold,
+                        quality: it.quality,
+                        quality_row: it.quality_row,
+                        transform_color: None,
                     })
                 })
                 .collect();
