@@ -153,6 +153,7 @@ mod live {
     };
     use d2r_render::equip::colour::ColourItem;
     use d2r_render::locomotion::{HeroMotion, Locomotion};
+    use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
     use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
     use d2r_render::world_host::legacy::{
         LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
@@ -165,7 +166,8 @@ mod live {
     use crate::monster_motion::MonsterPath;
     use crate::monster_view::ActorKey;
     use crate::monsters::{MonsterInstance, MonsterRank};
-    use crate::presentation::world_view::FrameBounds;
+    use crate::presentation::window::overhead::OverheadTarget;
+    use crate::presentation::world_view::{actor_of_supplier, FrameBounds};
     use crate::world_feed::{MissileView, UnitCommand, WorldIdentity};
 
     type WornColoursMap = BTreeMap<u32, Vec<(String, ColourItem)>>;
@@ -261,6 +263,62 @@ mod live {
 
     fn supplier_key_of(key: ActorKey) -> u64 {
         (u64::from(key.spawn) << 32) | u64::from(key.id.0)
+    }
+
+    fn monster_subtile_at(m: &SyncedMonster, now: Instant) -> [f32; 2] {
+        m.path.as_ref().map_or(m.subtile, |p| {
+            let dt_ms = now.saturating_duration_since(m.path_synced_at).as_millis() as u64;
+            p.at(p.since_ms.saturating_add(dt_ms))
+        })
+    }
+
+    pub(super) fn project_overhead_points(
+        roots: &[(usize, OverheadTarget, [f32; 3])],
+        out: &LegacyFrameOutput,
+        extent: [u32; 2],
+    ) -> Vec<(usize, [f32; 2])> {
+        if extent.contains(&0) {
+            return Vec::new();
+        }
+        let rect_on_screen = |r: [f32; 4]| {
+            r.iter().all(|v| v.is_finite())
+                && r[2] > 0.0
+                && r[3] > 0.0
+                && r[0] < extent[0] as f32
+                && r[1] < extent[1] as f32
+                && r[0] + r[2] > 0.0
+                && r[1] + r[3] > 0.0
+        };
+        roots
+            .iter()
+            .filter_map(|&(i, target, root)| {
+                if let OverheadTarget::Object(guid) = target {
+                    let &(_, pixel) = out.object_roots.iter().find(|(key, _)| *key as u32 == guid)?;
+                    let inside = pixel.iter().all(|v| v.is_finite())
+                        && pixel[0] >= 0.0
+                        && pixel[1] >= 0.0
+                        && pixel[0] < extent[0] as f32
+                        && pixel[1] < extent[1] as f32;
+                    return inside.then_some((i, pixel));
+                }
+                let drawn = match target {
+                    OverheadTarget::Local => true,
+                    OverheadTarget::OtherPlayer(id) => out
+                        .player_bounds
+                        .iter()
+                        .any(|&(pid, r)| pid == id && rect_on_screen(r)),
+                    OverheadTarget::Monster(key) => out.unit_bounds.iter().any(|&(supplier, r)| {
+                        actor_of_supplier(supplier) == Some(key) && rect_on_screen(r)
+                    }),
+                    OverheadTarget::Object(_) => false,
+                };
+                if !drawn || !root[0].is_finite() || !root[2].is_finite() {
+                    return None;
+                }
+                let (sx, sy) = out.viewport.world_to_screen(root[0], root[2]);
+                (sx.is_finite() && sy.is_finite()).then_some((i, [sx, sy]))
+            })
+            .collect()
     }
 
     fn convert_rank(rank: MonsterRank) -> LegacyMonsterRank {
@@ -641,6 +699,34 @@ mod live {
             }
         }
 
+        /// Resolves an overhead label owner's subtile root `[subtile_x, 0.0, subtile_y]` for classic 2D projection.
+        pub fn owner_subtile(
+            &self,
+            now: Instant,
+            owner: StagedOverlayOwner,
+            hero: Option<crate::connected_movement::ConfirmedHero>,
+            hero_subtile: Option<[f32; 2]>,
+            other_players: &[OtherPlayer],
+        ) -> Option<[f32; 3]> {
+            let pos = match owner {
+                StagedOverlayOwner::Local(id) => {
+                    let h = hero.filter(|h| h.player == id)?;
+                    hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)])
+                }
+                StagedOverlayOwner::Other { id, generation } => {
+                    let p = other_players
+                        .iter()
+                        .find(|p| p.id == id && p.generation == generation)?;
+                    [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5]
+                }
+                StagedOverlayOwner::Monster { id, spawn } => {
+                    let sk = (u64::from(spawn) << 32) | u64::from(id);
+                    monster_subtile_at(self.monsters.get(&sk)?, now)
+                }
+            };
+            Some([pos[0], 0.0, pos[1]])
+        }
+
         /// Renders and presents one classic 2D frame onto `swap` and returns interactive [`FrameBounds`].
         #[allow(clippy::too_many_arguments)]
         pub fn render_frame(
@@ -659,6 +745,7 @@ mod live {
             hero_life: Option<crate::play::movement::LifeState>,
             ground_items: Option<&[GroundItemView]>,
             other_players: &[OtherPlayer],
+            overhead_roots: &[(usize, OverheadTarget, [f32; 3])],
             cursor_px: Option<[f32; 2]>,
         ) -> Option<FrameBounds> {
             if self.init_failed {
@@ -981,6 +1068,11 @@ mod live {
 
             match view.render_and_present(device, queue, swap, &input) {
                 Ok(out) => {
+                    let overhead_points = project_overhead_points(
+                        overhead_roots,
+                        &out,
+                        [swap.width(), swap.height()],
+                    );
                     let bounds = FrameBounds {
                         waypoint_frame: None,
                         units: out.unit_bounds.clone(),
@@ -992,7 +1084,7 @@ mod live {
                         items: out.item_bounds.clone(),
                         item_flights: Vec::new(),
                         players: out.player_bounds.clone(),
-                        overhead_points: Vec::new(),
+                        overhead_points,
                     };
                     self.last_output = Some(out);
                     Some(bounds)
@@ -1224,5 +1316,47 @@ mod tests {
         assert!(equipped[0].ethereal);
         assert_eq!(equipped[1].slot, EquipSlot::RightArm);
         assert_eq!(equipped[1].color_code, None);
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn project_overhead_points_handles_local_peer_object_and_offscreen_culling() {
+        use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+        use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::world_host::legacy::LegacyFrameOutput;
+
+        let vp = LegacyViewport::new(
+            (800, 600),
+            (1920, 1080),
+            LegacyAspectMode::Pillarbox4x3,
+            (154.0, 104.0),
+        );
+        let out = LegacyFrameOutput {
+            viewport: vp,
+            unit_bounds: Vec::new(),
+            unit_name_anchors: Vec::new(),
+            object_bounds: Vec::new(),
+            object_roots: vec![(77, [960.0, 500.0]), (78, [2500.0, 500.0])],
+            stash_root: None,
+            item_bounds: Vec::new(),
+            player_bounds: vec![
+                (9, [920.0, 480.0, 80.0, 120.0]),
+                (10, [2100.0, 480.0, 80.0, 120.0]),
+            ],
+        };
+        let roots = vec![
+            (0, super::super::overhead::OverheadTarget::Local, [154.0, 0.0, 104.0]),
+            (1, super::super::overhead::OverheadTarget::OtherPlayer(9), [154.0, 0.0, 104.0]),
+            (2, super::super::overhead::OverheadTarget::OtherPlayer(10), [154.0, 0.0, 104.0]),
+            (3, super::super::overhead::OverheadTarget::Object(77), [f32::NAN; 3]),
+            (4, super::super::overhead::OverheadTarget::Object(78), [f32::NAN; 3]),
+        ];
+        let pts = live::project_overhead_points(&roots, &out, [1920, 1080]);
+        assert_eq!(pts.len(), 3, "local, onscreen peer, and onscreen object project; offscreen entries culled");
+        assert_eq!(pts[0].0, 0);
+        assert!((pts[0].1[0] - 960.0).abs() < 1e-2 && (pts[0].1[1] - 540.0).abs() < 1e-2);
+        assert_eq!(pts[1].0, 1);
+        assert!((pts[1].1[0] - 960.0).abs() < 1e-2 && (pts[1].1[1] - 540.0).abs() < 1e-2);
+        assert_eq!(pts[2], (3, [960.0, 500.0]));
     }
 }
