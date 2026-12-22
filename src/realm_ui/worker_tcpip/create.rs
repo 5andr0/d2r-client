@@ -56,7 +56,7 @@ fn next_generation() -> Option<u64> {
 fn installed_profile() -> Result<Profile, String> {
     if !crate::ruleset::d2r()
         || d2r_assets::gamefiles::active().is_none()
-        || !cfg!(any(windows, all(target_os = "linux", target_arch = "x86_64")))
+        || !cfg!(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))
     {
         return Err(UNAVAILABLE.into());
     }
@@ -397,7 +397,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     #[test]
     fn old_or_replayed_command_cannot_consume_a_new_offer() {
         Roots::with_test_snapshot(false, |root, _, _| {
@@ -416,7 +416,7 @@ mod tests {
         });
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     #[test]
     fn same_path_same_row_replacement_invalidates_the_ready_offer() {
         Roots::with_test_snapshot(true, |root, _, reopen| {
@@ -439,7 +439,7 @@ mod tests {
         });
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     #[test]
     fn empty_secondary_appearing_after_ready_invalidates_the_spent_offer() {
         Roots::with_test_snapshot(false, |root, secondary, reopen| {
@@ -512,7 +512,7 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         assert!(creator.offer.is_none());
-        #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
         Roots::with_test_snapshot(false, |root, _, _| {
             creator.offer = Some((generation, root));
             creator.submit(&mut t, generation, profile_93847(), "QaHero".into(), CLASS, WARLOCK, &tx);
@@ -531,7 +531,7 @@ mod tests {
             rx.try_recv(),
             Ok(Reply::WarlockCreated { result: Err(_), .. })
         ));
-        #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
         Roots::with_test_snapshot(false, |root, _, _| {
             creator.offer = Some((generation, root));
             creator.submit(&mut t, generation, profile_93847(), "QaHero".into(), CLASS, WARLOCK, &tx);
