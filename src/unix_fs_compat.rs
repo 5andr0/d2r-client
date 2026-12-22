@@ -222,20 +222,27 @@ fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
 /// Rewrite macOS system symlink prefixes (`/var`, `/tmp`, `/etc`) to `/private/...`.
 /// Later user-controlled components stay unresolved so `O_NOFOLLOW` still refuses them.
 #[cfg(target_os = "macos")]
-fn macos_real_dir(dir: &std::path::Path, _create: bool) -> io::Result<std::path::PathBuf> {
+pub fn macos_system_prefix(dir: &std::path::Path) -> std::path::PathBuf {
     let Some(text) = dir.to_str() else {
-        return Ok(dir.to_path_buf());
+        return dir.to_path_buf();
     };
     for (from, to) in [("/var", "/private/var"), ("/tmp", "/private/tmp"), ("/etc", "/private/etc")] {
         if text == from {
-            return Ok(std::path::PathBuf::from(to));
+            return std::path::PathBuf::from(to);
         }
         let prefix = format!("{from}/");
         if let Some(rest) = text.strip_prefix(&prefix) {
-            return Ok(std::path::PathBuf::from(format!("{to}/{rest}")));
+            return std::path::PathBuf::from(format!("{to}/{rest}"));
         }
     }
-    Ok(dir.to_path_buf())
+    dir.to_path_buf()
+}
+
+/// Rewrite macOS system symlink prefixes (`/var`, `/tmp`, `/etc`) to `/private/...`.
+/// Later user-controlled components stay unresolved so `O_NOFOLLOW` still refuses them.
+#[cfg(target_os = "macos")]
+fn macos_real_dir(dir: &std::path::Path, _create: bool) -> io::Result<std::path::PathBuf> {
+    Ok(macos_system_prefix(dir))
 }
 
 /// Walks `dir` from `/` using descriptor-relative `openat` / `mkdirat` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
