@@ -1397,7 +1397,7 @@ impl LiveItems {
             code: code.or_else(|| previous.as_ref().and_then(|p| p.code.clone())),
             ear_name: ear_name.or_else(|| previous.as_ref().and_then(|p| p.ear_name.clone())),
             ear_owner: ear_owner.or_else(|| previous.as_ref().and_then(|p| p.ear_owner)),
-            flags: flags.or(previous.as_ref().and_then(|p| p.flags)),
+            flags: flags.or(previous.as_ref().and_then(|p| p.flags)).map(|f| kept_flags(f, place, crate::ruleset::d2r())),
             quality,
             inv_gfx: complete.map_or(previous.as_ref().and_then(|p| p.inv_gfx), |c| c.inv_gfx),
             quality_row,
@@ -2576,6 +2576,13 @@ impl LiveItems {
     }
 }
 
+/// The flags kept for an item at `place`. On an equipped item 1.14d's 0x8 (`ItemFlags::DELETED`) only tells the
+/// client to leave the cursor alone: the server sets it on a worn stack that could not take the whole cursor stack
+/// and on an item equipped by a body swap. The item is still worn, so the flag is not kept there.
+fn kept_flags(flags: ItemFlags, place: Place, d2r: bool) -> ItemFlags {
+    if !d2r && matches!(place, Place::Equipped(_)) { ItemFlags(flags.0 & !ItemFlags::DELETED) } else { flags }
+}
+
 fn place_of(packet: &ItemPacket, shop: bool) -> Option<Place> {
     let mode = packet.item.mode?;
     let location = packet.item.location?;
@@ -3072,6 +3079,14 @@ Nameless\t1\thax\t
 
     pub const F: u32 = ItemFlags::IDENTIFIED | ItemFlags::ITEM | ItemFlags::JUST_SAVED;
     pub(crate) const ME: u32 = 1;
+
+    #[test]
+    fn only_a_worn_1_14d_item_drops_the_cursor_flag() {
+        let sent = ItemFlags(ItemFlags::IDENTIFIED | ItemFlags::DELETED);
+        assert_eq!(kept_flags(sent, Place::Equipped(5), false).0, ItemFlags::IDENTIFIED);
+        assert_eq!(kept_flags(sent, Place::Cursor, false).0, sent.0);
+        assert_eq!(kept_flags(sent, Place::Equipped(5), true).0, sent.0, "3.4 keeps the flag as sent");
+    }
 
     #[test]
     #[ignore = "requires installed item tables"]
