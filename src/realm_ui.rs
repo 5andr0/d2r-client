@@ -1461,7 +1461,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let sounds = Some(crate::item_sounds::ItemSounds::open());
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
+    let mut app = App { selecting: false, intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
         #[cfg(d2r_world_host)]
         stage: stage::StageState::new(),
         #[cfg(d2r_world_host)]
@@ -1847,6 +1847,8 @@ struct App {
     cinema: cinema::Host,
     /// The start-up logo movie (`viewer.intro_video`, `ui::intro`)
     intro: crate::ui::intro::Movie,
+    /// Character select was up on the last frame (its opening starts the loading picture's read).
+    selecting: bool,
     /// the 3D stage under character select and create (world builds)
     #[cfg(d2r_world_host)]
     stage: stage::StageState,
@@ -2297,6 +2299,11 @@ impl App {
             self.host_event(e);
         }
         self.front.sync_tcpip(&self.overlay.options.store);
+        let selecting = self.front.screen == Screen::Select;
+        if selecting && !self.selecting {
+            crate::loadscreen::prefetch(&self.overlay.assets, &self.overlay.options.store);
+        }
+        self.selecting = selecting;
         #[cfg(d2r_world_host)]
         {
             self.stage_tick();
