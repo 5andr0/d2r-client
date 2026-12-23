@@ -216,6 +216,7 @@ mod assign_all; // The assign-all stat spend confirmation
 mod press_trace;
 mod ground_query;
 mod waypoint_press;
+mod picture_ahead;
 mod friendly_aim; // Ally aim (Enchant / Holy Bolt on a drawn party member or owned pet)
 mod focus; // The window owns the input when it is the OS foreground window (`focus` note)
 pub(crate) use d2r_client_core::presentation::window::move_input; // Walk / run input (`move_input` module note; library side)
@@ -1195,6 +1196,8 @@ struct UiState {
     legacy_ui: super::legacy_overlay::LegacyUiCoordinator,
     /// Last synchronized `display.legacy_active` state for 1-frame cursor/act/transient sync.
     legacy_mode_active: bool,
+    /// Item views whose pictures were sent to the read-ahead.
+    pictures_sent: picture_ahead::Sent,
     /// Active classic 2D viewport from the last presented Legacy world frame (None before first frame).
     legacy_viewport: Option<d2r_ui::legacy_assets::LegacyViewport>,
     /// Active classic vendor tab index (`0..4`).
@@ -1236,6 +1239,10 @@ struct LegacyMenuKeys {
 mod trade_window; // The trade window's panel rules
 
 impl UiState {
+    fn read_item_pictures_ahead(&mut self) {
+        self.pictures_sent.send(&self.overlay.assets, &self.snapshot, self.legacy_mode_active);
+    }
+
     /// Synchronizes Classic Legacy 2D UI cursor mode, active Act palette (`1..=5`), and
     /// transient state whenever `legacy_active` changes (via `G`, `D2R_LEGACY_MODE=1`,
     /// `D2R_LEGACY_TOGGLE_AT`, or Classic Options). Returns `true` when `legacy_active` changed.
@@ -3632,6 +3639,7 @@ impl App {
             let difficulty = snapshot.difficulty.unwrap_or(0).min(usize::from(u8::MAX)) as u8;
             self.mod_lifecycle.on_world_snapshot(area_id, act, difficulty);
             ui.accept_snapshot(snapshot);
+            ui.read_item_pictures_ahead();
             #[cfg(feature = "world")]
             if ui.ground_sample().is_none() && let Some(gfx) = &mut self.gfx {
                 gfx.clear_ground_sample();
@@ -3912,6 +3920,7 @@ impl App {
             legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
             legacy_ui: super::legacy_overlay::LegacyUiCoordinator::new(),
             legacy_mode_active: initial_legacy_active,
+            pictures_sent: Default::default(),
             legacy_viewport: None,
             legacy_vendor_tab: 0,
             legacy_stash_tab: 0,
@@ -4832,6 +4841,7 @@ impl App {
         let legacy_active = legacy_opts.active;
         let legacy_mode_changed = ui.sync_legacy_ui_mode(legacy_active);
         if legacy_mode_changed {
+            ui.read_item_pictures_ahead();
             request_redraw();
         }
         let legacy_space = legacy::legacy_ui_space(ui.legacy_viewport, &legacy_opts, [w, h]);
