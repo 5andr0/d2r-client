@@ -2544,6 +2544,20 @@ impl Gfx {
                 world.hide_frame_inputs();
                 return None;
             };
+            let now = std::time::Instant::now();
+            let legacy_overhead_roots = super::overhead::staged_roots(
+                overhead_rows,
+                overlay_assignment,
+                |owner| {
+                    world.legacy.owner_subtile(
+                        now,
+                        owner,
+                        hero,
+                        predicted_hero,
+                        &world.last_other_players,
+                    )
+                },
+            );
             let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
             let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
             let difficulty = super::legacy::parse_difficulty_index(&world.open.difficulty);
@@ -2562,6 +2576,7 @@ impl Gfx {
                 world.last_hero_life,
                 ground,
                 &world.last_other_players,
+                &legacy_overhead_roots,
                 cursor_px,
             ) {
                 d2r_render::world_limits::heartbeat_beat();
