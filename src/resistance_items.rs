@@ -13,14 +13,14 @@
 //!   of equipped pieces from the same set, including switch slots and excluding broken and `NOEQUIP`
 //!   items. Each bit is the piece's index within its set. For function 1, list i corresponds to the
 //!   i-th other piece. Function 2 uses the first `popcount(mask) - 1` lists. Function 0 uses none.
-//! - **Set bonuses** from sets.txt apply to player states `itemset1..6`. Resends after a count change
-//!   are unverified and `itemset6` is `nosend`. Two or more pieces leave the layer unknown unless
-//!   all overall set properties are disjoint from the requested stats. Six counted sets remain unknown.
+//! - **Set bonuses** from sets.txt follow the counted pieces ([`set_bonuses`]): two partial slots per piece after the
+//!   first, and the full bonuses with every piece. The server keeps them on player states `itemset1..6` and does not
+//!   send their stats; `resistance_feed` leaves out any it does send. More than six sets with a bonus are unknown.
 //! - **Sockets** merge through the parent. Jewels carry their own lists. Gems and runes use gems.txt
 //!   mods selected by the parent's `gemapplytype` (0 weapon, 1 helm, 2 shield). For a resistance input,
 //!   properties.txt function 1 uses `min` when `min == max`, shifted by `ValShift`. Function 3 uses the
 //!   previous value. Functions without a stat column write fixed stats ([`implicit_targets`]).
-//!   Other contributions to a requested stat are unknown.
+//!   Set bonuses use the same functions ([`ItemRules::fixed_mods`]). Other contributions to a requested stat are unknown.
 //! - **Armor base speed** (items, ZIP 47 drift): an armor.txt row's `speed` (0 / 5 / 10, body armor and shields
 //!   alike) is the item's own stat 67 `velocitypercent` = -speed. The server sets it from the base row and never sends
 //!   it (the 1.14d bitstream carries only the modifier lists), so the layer adds it for a merging item
@@ -43,7 +43,7 @@ use d2_items::items::{ItemFlags, ItemQuality, StatLists, TailField};
 
 use crate::live_items::{InstanceTail, OwnStats, Place};
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "data/global/excel/weapons.txt",
     "data/global/excel/armor.txt",
     "data/global/excel/misc.txt",
@@ -54,12 +54,17 @@ const TABLES: [&str; 10] = [
     "data/global/excel/gems.txt",
     "data/global/excel/properties.txt",
     "data/global/excel/sets.txt",
+    "data/global/excel/skills.txt",
 ];
+
+/// The most sets the player's bonus states can hold.
+const SET_STATES: usize = 6;
 
 /// itemstatcost.txt ids the requirement check reads.
 const ITEM_LEVELREQ: u16 = 92;
 const ITEM_NONCLASSSKILL: u16 = 97;
 const ITEM_SINGLESKILL: u16 = 107;
+const ITEM_INDESTRUCTIBLE: u16 = 152;
 
 /// Item-type facts of one base row (`ItemEntry::is_type`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -111,12 +116,28 @@ struct AffixReq {
     class_specific: bool,
 }
 
+/// One property with its cells; `param` is `None` when the cell names nothing known.
 #[derive(Clone, Debug)]
-struct GemMod {
+struct Mod {
     code: String,
-    param: i32,
+    param: Option<i32>,
     min: i32,
     max: i32,
+}
+
+/// One properties.txt slot.
+#[derive(Clone, Debug)]
+struct PropertySlot {
+    func: u8,
+    stat: String,
+    val: i32,
+}
+
+/// One sets.txt row: the partial slots 2a, 2b .. 5b and the full bonuses up to the first empty one.
+#[derive(Clone, Debug)]
+struct SetBonus {
+    partial: Vec<Option<Mod>>,
+    full: Vec<Mod>,
 }
 
 /// The installed tables this layer reads; each one is `Err(why)` when it could not be read.
@@ -127,11 +148,9 @@ pub struct ItemRules {
     suffixes: Result<Vec<AffixReq>, String>,
     uniques: Result<Vec<i32>, String>,
     /// By gem code: weapon, helm, shield mods.
-    gems: Result<HashMap<String, [Vec<GemMod>; 3]>, String>,
-    /// By property code: `(func, stat name)` slots.
-    properties: Result<HashMap<String, Vec<(u8, String)>>, String>,
-    /// Sets whose entire player-level bonus stat surface is known, including inactive tiers.
-    set_bonus_stats: HashMap<String, BTreeSet<u16>>,
+    gems: Result<HashMap<String, [Vec<Mod>; 3]>, String>,
+    properties: Result<HashMap<String, Vec<PropertySlot>>, String>,
+    sets: Result<HashMap<String, SetBonus>, String>,
     /// itemstatcost.txt `Stat` name to `*ID` and `ValShift`.
     stats: HashMap<String, (u16, u8)>,
     /// Every stat a gems.txt mod can write (explicit and implicit targets), for the Advanced Stats candidates.
@@ -151,7 +170,7 @@ impl Default for ItemRules {
             uniques: none(),
             gems: none(),
             properties: none(),
-            set_bonus_stats: HashMap::new(),
+            sets: none(),
             stats: HashMap::new(),
             gem_stats: BTreeSet::new(),
         }
@@ -247,20 +266,28 @@ impl ItemRules {
             let lvl = t.col("lvl req")?;
             t.records().map(|r| num(r, lvl)).collect()
         });
+        let skill_ids = table(10).and_then(|t| {
+            let (name, id) = (t.col("skill")?, t.col("*Id")?);
+            t.records().filter(|r| !cell(r, id).is_empty()).map(|r| Ok((cell(r, name).to_owned(), num(r, id)?))).collect::<Result<HashMap<_, _>, String>>()
+        });
+        let read_mod = |r: &[&str], [code, param, min, max]: [Option<usize>; 4]| -> Result<Option<Mod>, String> {
+            let at = |c: Option<usize>| c.map_or("", |c| cell(r, c));
+            if at(code).is_empty() {
+                return Ok(None);
+            }
+            let number = |c: Option<usize>| c.map_or(Ok(0), |c| num(r, c));
+            let param = number(param).ok().or_else(|| skill_ids.as_ref().ok()?.get(at(param)).copied());
+            Ok(Some(Mod { code: at(code).to_owned(), param, min: number(min)?, max: number(max)? }))
+        };
         rules.gems = table(7).and_then(|t| {
             let code = t.col("code")?;
             let mut out = HashMap::new();
             for r in t.records() {
-                let mut mods: [Vec<GemMod>; 3] = Default::default();
+                let mut mods: [Vec<Mod>; 3] = Default::default();
                 for (k, kind) in ["weapon", "helm", "shield"].iter().enumerate() {
                     for m in 1..=3 {
-                        let c = t.col(&format!("{kind}Mod{m}Code"))?;
-                        let param_c = t.col(&format!("{kind}Mod{m}Param")).ok();
-                        let (lo, hi) = (t.col(&format!("{kind}Mod{m}Min"))?, t.col(&format!("{kind}Mod{m}Max"))?);
-                        if !cell(r, c).is_empty() {
-                            let param = param_c.map(|pc| num(r, pc)).transpose()?.unwrap_or(0);
-                            mods[k].push(GemMod { code: cell(r, c).to_owned(), param, min: num(r, lo)?, max: num(r, hi)? });
-                        }
+                        let col = |cell: &str| t.col(&format!("{kind}Mod{m}{cell}"));
+                        mods[k].extend(read_mod(r, [Some(col("Code")?), col("Param").ok(), Some(col("Min")?), Some(col("Max")?)])?);
                     }
                 }
                 out.insert(cell(r, code).to_owned(), mods);
@@ -269,35 +296,43 @@ impl ItemRules {
         });
         rules.properties = table(8).and_then(|t| {
             let code = t.col("code")?;
-            let slots: Vec<(usize, usize)> =
-                (1..=7).map(|i| -> Result<(usize, usize), String> { Ok((t.col(&format!("func{i}"))?, t.col(&format!("stat{i}"))?)) }).collect::<Result<_, String>>()?;
+            let slots = (1..=7)
+                .map(|i| Ok((t.col(&format!("func{i}"))?, t.col(&format!("stat{i}"))?, t.col(&format!("val{i}")).ok())))
+                .collect::<Result<Vec<_>, String>>()?;
             let mut out = HashMap::new();
             for r in t.records() {
                 let mut v = Vec::new();
-                for &(f, s) in &slots {
+                for &(f, s, val) in &slots {
                     let func = u8::try_from(num(r, f)?).map_err(|e| e.to_string())?;
                     if func != 0 {
-                        v.push((func, cell(r, s).to_owned()));
+                        v.push(PropertySlot { func, stat: cell(r, s).to_owned(), val: val.map(|c| num(r, c)).transpose()?.unwrap_or(0) });
                     }
                 }
                 out.insert(cell(r, code).to_owned(), v);
             }
             Ok(out)
         });
-        if let (Ok(sets), Ok(properties)) = (table(9), &rules.properties) {
-            rules.set_bonus_stats = set_bonus_stats(&sets, properties, &rules.stats).unwrap_or_default();
-        }
-        let mut gem_stats = BTreeSet::new();
-        if let (Ok(gems), Ok(props)) = (&rules.gems, &rules.properties) {
-            for slot in gems.values().flatten().flatten().filter_map(|m| props.get(&m.code)).flatten() {
-                match (slot.1.as_str(), implicit_targets(slot.0)) {
-                    ("", Some(ids)) => gem_stats.extend(ids.iter().copied()),
-                    ("", None) => {}
-                    (stat, _) => gem_stats.extend(rules.stats.get(stat).map(|t| t.0)),
+        rules.sets = table(9).and_then(|t| {
+            let index = t.col("index")?;
+            let columns = |kind: &str, tier: String| ["Code", "Param", "Min", "Max"].map(|cell| t.col(&format!("{kind}{cell}{tier}")).ok());
+            let partial: Vec<_> = (2..=5).flat_map(|n| ["a", "b"].map(|slot| columns("P", format!("{n}{slot}")))).collect();
+            let full: Vec<_> = (1..=8).map(|n| columns("F", n.to_string())).collect();
+            if partial.iter().chain(&full).any(|c| c[0].is_none() || c[2].is_none() || c[3].is_none()) {
+                return Err("sets.txt bonus columns missing".into());
+            }
+            let mut out = HashMap::new();
+            for r in t.records() {
+                let partial = partial.iter().map(|&c| read_mod(r, c)).collect::<Result<_, _>>()?;
+                let full = full.iter().map(|&c| read_mod(r, c)).collect::<Result<Vec<_>, _>>()?.into_iter().map_while(|m| m).collect();
+                if out.insert(cell(r, index).to_owned(), SetBonus { partial, full }).is_some() {
+                    return Err(format!("sets.txt has two rows `{}`", cell(r, index)));
                 }
             }
+            Ok(out)
+        });
+        if let Ok(gems) = &rules.gems {
+            rules.gem_stats = gems.values().flatten().flatten().flat_map(|m| rules.mod_stat_ids(m)).collect();
         }
-        rules.gem_stats = gem_stats;
         rules
     }
 
@@ -322,6 +357,33 @@ impl ItemRules {
     /// Every stat a socketed gem or rune can add (gems.txt mods through properties.txt).
     pub fn gem_stat_ids(&self) -> &BTreeSet<u16> {
         &self.gem_stats
+    }
+
+    fn mod_stat_ids(&self, m: &Mod) -> Vec<u16> {
+        let slots = self.properties.as_ref().ok().and_then(|props| props.get(&m.code));
+        slots.into_iter().flatten().flat_map(|slot| match (slot.stat.as_str(), implicit_targets(slot.func)) {
+            ("", ids) => ids.unwrap_or_default().to_vec(),
+            (stat, _) => self.stats.get(stat).map(|t| t.0).into_iter().collect(),
+        }).collect()
+    }
+
+    /// Every stat the earned bonuses of the worn sets can add, for the totals candidates.
+    pub fn set_stat_ids(&self, held: &[Held]) -> BTreeSet<u16> {
+        let masks = set_masks(held, self).unwrap_or_default();
+        let earned = masks.iter().filter_map(|(set, mask)| self.earned(set, mask.count_ones() as usize).ok());
+        earned.flatten().flat_map(|m| self.mod_stat_ids(m)).collect()
+    }
+
+    /// The bonuses of `set` with `pieces` counted pieces.
+    fn earned(&self, set: &str, pieces: usize) -> Result<Vec<&Mod>, String> {
+        if pieces < 2 {
+            return Ok(Vec::new());
+        }
+        let size = self.set_items.as_ref()?.iter().flatten().filter(|item| item.set == set).count();
+        let bonus = self.sets.as_ref()?.get(set).ok_or_else(|| format!("no sets.txt row `{set}`"))?;
+        let slots = pieces.min(size.saturating_sub(1)).saturating_sub(1) * 2;
+        let full: &[Mod] = if pieces >= size { &bonus.full } else { &[] };
+        Ok(bonus.partial.iter().take(slots).flatten().chain(full).collect())
     }
 
     /// Required level for a charm when all terms are known, otherwise `Err(why)`.
@@ -369,109 +431,70 @@ impl ItemRules {
     fn gem_mods(&self, code: &str, apply: u8, relevant: &dyn Fn(u16) -> bool) -> Result<Vec<StatValue>, String> {
         let mods = self.gems.as_ref()?.get(code).ok_or_else(|| format!("no gems.txt row `{code}`"))?;
         let mods = mods.get(usize::from(apply)).ok_or_else(|| format!("gem apply type {apply}"))?;
-        let props = self.properties.as_ref()?;
+        mods.iter().map(|m| self.fixed_mods(m, relevant)).collect::<Result<Vec<_>, _>>().map(|mods| mods.concat())
+    }
+
+    /// The requested stats of one property whose value is fixed by its cells; a rolled one is unknown.
+    fn fixed_mods(&self, m: &Mod, relevant: &dyn Fn(u16) -> bool) -> Result<Vec<StatValue>, String> {
+        let extended = crate::character_damage::runeword_damage();
+        let slots = self.properties.as_ref()?.get(&m.code).ok_or_else(|| format!("no properties.txt row `{}`", m.code))?;
+        let fixed = (m.min == m.max).then_some(m.min);
         let mut out = Vec::new();
-        let extended_gems = crate::character_damage::runeword_damage();
-        for m in mods {
-            let slots = props.get(&m.code).ok_or_else(|| format!("no properties.txt row `{}`", m.code))?;
-            let mut previous: Option<i32> = None;
-            for (func, stat) in slots {
-                let target = (!stat.is_empty()).then(|| self.stats.get(stat).copied().ok_or_else(|| format!("stat `{stat}` unknown")));
-                let fixed = (m.min == m.max).then_some(m.min);
-                let value = match func {
-                    1 => fixed,
-                    3 => previous.filter(|v| *v != 0).or(fixed),
-                    15 if extended_gems => Some(m.min),
-                    16 if extended_gems => Some(m.max),
-                    17 if extended_gems => (m.param != 0).then_some(m.param).or(fixed),
+        let mut previous: Option<i32> = None;
+        for PropertySlot { func, stat, val } in slots {
+            let repeated = previous.filter(|v| *v != 0).or(fixed);
+            let param = m.param.map(|p| p as u32);
+            let (param, value) = match func {
+                1 | 2 => (Some(0), fixed),
+                3 | 4 | 8 => (Some(0), repeated),
+                9 | 24 => (param, repeated),
+                11 => (m.param.filter(|_| m.max > 0).map(|skill| ((skill << 6) + (m.max & 0x3F)) as u32), Some(if m.min <= 0 { 5 } else { m.min })),
+                15 if extended => (Some(0), Some(m.min)),
+                16 if extended => (Some(0), Some(m.max)),
+                17 if extended => (Some(0), m.param.filter(|p| *p != 0).or(fixed)),
+                21 => (Some(*val as u32), fixed),
+                22 => (param, fixed),
+                _ => (Some(0), None),
+            };
+            previous = value;
+            if stat.is_empty() {
+                let emit: Option<&[u16]> = match func {
+                    5 => Some(&[21, 23, 159]),
+                    6 => Some(&[22, 24, 160]),
+                    7 => Some(&[17, 18]),
                     _ => None,
                 };
-                previous = value;
-                let Some(target) = target else {
-                    if extended_gems {
-                        if let Some(v) = fixed {
-                            let emit: Option<&[u16]> = match func {
-                                5 => Some(&[21, 23, 159]),
-                                6 => Some(&[22, 24, 160]),
-                                7 => Some(&[17, 18]),
-                                _ => None,
-                            };
-                            if let Some(ids) = emit {
-                                for &id in ids {
-                                    if relevant(id) {
-                                        out.push(StatValue { stat: id, param: 0, value: v });
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    match implicit_targets(*func) {
-                        Some(ids) if !ids.iter().any(|&i| relevant(i)) => continue,
-                        _ => return Err(format!("property `{}` function {func} without a stat column (not evaluated)", m.code)),
-                    }
-                };
-                let (id, shift) = target?;
-                if id == 58 && extended_gems && relevant(326) {
-                    out.push(StatValue { stat: 326, param: 0, value: 1 });
-                }
-                if !relevant(id) {
+                if let (true, Some(value), Some(ids)) = (extended, fixed, emit) {
+                    out.extend(ids.iter().filter(|&&id| relevant(id)).map(|&stat| StatValue { stat, param: 0, value }));
                     continue;
                 }
-                let v = value.ok_or_else(|| format!("property `{}` function {func} on stat {id} (not evaluated)", m.code))?;
-                out.push(StatValue { stat: id, param: 0, value: v << shift });
+                match implicit_targets(*func) {
+                    Some(ids) if !ids.iter().any(|&i| relevant(i)) => continue,
+                    Some([ITEM_INDESTRUCTIBLE]) => {
+                        out.push(StatValue { stat: ITEM_INDESTRUCTIBLE, param: 0, value: 1 });
+                        continue;
+                    }
+                    _ => return Err(format!("property `{}` function {func} without a stat column (not evaluated)", m.code)),
+                }
+            }
+            let &(id, shift) = self.stats.get(stat).ok_or_else(|| format!("stat `{stat}` unknown"))?;
+            if id == 58 && extended && relevant(326) {
+                out.push(StatValue { stat: 326, param: 0, value: 1 });
+            }
+            let ids: &[u16] = match (func, id) {
+                (15, 21) => &[21, 23, 159],
+                (16, 22) => &[22, 24, 160],
+                _ => &[id],
+            };
+            for &id in ids.iter().filter(|&&id| relevant(id)) {
+                let (Some(param), Some(value)) = (param, value) else {
+                    return Err(format!("property `{}` function {func} on stat {id} (not evaluated)", m.code));
+                };
+                out.push(StatValue { stat: id, param, value: value << shift });
             }
         }
         Ok(out)
     }
-}
-
-/// Track every partial and complete player-level bonus target. Inactive tiers are included so this
-/// proof does not depend on when the server adds or removes the corresponding player stat lists.
-fn set_bonus_stats(
-    table: &Tsv<'_>,
-    properties: &HashMap<String, Vec<(u8, String)>>,
-    stats: &HashMap<String, (u16, u8)>,
-) -> Result<HashMap<String, BTreeSet<u16>>, String> {
-    let name = table.col("index")?;
-    let columns = (2..=5)
-        .flat_map(|count| ['a', 'b'].map(move |slot| format!("PCode{count}{slot}")))
-        .chain((1..=8).map(|slot| format!("FCode{slot}")))
-        .map(|column| table.col(&column))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut seen = BTreeSet::new();
-    let mut known = HashMap::new();
-    for row in table.records() {
-        let set = cell(row, name);
-        if set.is_empty() || !seen.insert(set) {
-            return Err(format!("sets.txt has a missing or duplicate index `{set}`"));
-        }
-        let targets = || -> Option<BTreeSet<u16>> {
-            let mut targets = BTreeSet::new();
-            for &column in &columns {
-                let code = *row.get(column)?;
-                if code.is_empty() {
-                    continue;
-                }
-                let slots = properties.get(code)?;
-                if slots.is_empty() {
-                    return None;
-                }
-                for (func, stat) in slots {
-                    // Properties.txt functions 1, 3 and 8 write the supplied stat id.
-                    if !matches!(func, 1 | 3 | 8) {
-                        return None;
-                    }
-                    targets.insert(stats.get(stat)?.0);
-                }
-            }
-            Some(targets)
-        };
-        if let Some(targets) = targets() {
-            known.insert(set.to_owned(), targets);
-        }
-    }
-    Ok(known)
 }
 
 /// Possible targets of properties.txt functions without a stat column. Functions 5, 6, 7, 20 and 23
@@ -656,9 +679,31 @@ fn active(h: &Held, rules: &ItemRules, level: Option<i32>) -> Result<bool, Strin
     Ok(level >= req)
 }
 
+/// The bonuses of every worn set ([`ItemRules::earned`]) in the requested stats. They count while a piece merges.
+pub fn set_bonuses(held: &[Held], rules: &ItemRules, relevant: &dyn Fn(u16) -> bool) -> Result<Vec<StatValue>, String> {
+    let masks = set_masks(held, rules)?;
+    let mut merging = BTreeSet::new();
+    for h in held.iter().filter(|h| matches!(h.place, Place::Equipped(1..=10)) && h.quality == Some(ItemQuality::Set)) {
+        if let (WireRow::Row(row), true) = (h.row, active(h, rules, None)?) {
+            merging.extend(rules.set_items.as_ref()?.get(usize::from(row)).cloned().flatten().map(|item| item.set));
+        }
+    }
+    let mut out = Vec::new();
+    for (set, mask) in masks.iter().filter(|(set, _)| merging.contains(*set)) {
+        if masks.len() > SET_STATES && mask.count_ones() > 1 {
+            return Err("more sets worn than the player has bonus states".into());
+        }
+        for m in rules.earned(set, mask.count_ones() as usize)? {
+            out.extend(rules.fixed_mods(m, relevant).map_err(|why| format!("set `{set}`: {why}"))?);
+        }
+    }
+    Ok(out)
+}
+
 /// Every own item that merges (module note) with the requested stats of its applying lists and socket fillers;
 /// `Err(why)` when any of them is unknown. An item whose activation is unknown is skipped only when it carries no
-/// requested stat and `carries` (a fact outside its lists, such as its base defense) is false.
+/// requested stat and `carries` (a fact outside its lists, such as its base defense) is false. [`set_bonuses`] are
+/// not part of any item.
 pub fn item_groups<'h, 'a>(
     held: &'h [Held<'a>],
     rules: &ItemRules,
@@ -666,20 +711,7 @@ pub fn item_groups<'h, 'a>(
     relevant: &dyn Fn(u16) -> bool,
     carries: &dyn Fn(&Held) -> bool,
 ) -> Result<Vec<(&'h Held<'a>, Vec<StatValue>)>, String> {
-    // An unknown mask also leaves the sets.txt bonus check open.
     let masks = set_masks(held, rules)?;
-    if let Some((set, mask)) = masks.iter().find(|(set, mask)| {
-        mask.count_ones() >= 2
-            && !rules.set_bonus_stats.get(*set).is_some_and(|stats| stats.iter().copied().all(|id| !relevant(id)))
-    }) {
-        return Err(format!(
-            "set `{set}`: {} items worn; sets.txt bonuses arrive through itemset states (resend UNRESOLVED)",
-            mask.count_ones()
-        ));
-    }
-    if masks.len() >= 6 {
-        return Err("six sets worn: state itemset6 is nosend".into());
-    }
     let mut out = Vec::new();
     for h in held.iter().filter(|h| matches!(h.place, Place::Equipped(_) | Place::Bag { .. })) {
         match (active(h, rules, level), contribution(h, held, rules, &masks, relevant)) {
@@ -692,13 +724,14 @@ pub fn item_groups<'h, 'a>(
     Ok(out)
 }
 
-/// The items layer from every own item that can merge and every socket filler (`held`). `relevant` names the
-/// requested stats (module note).
+/// The items layer from every own item that can merge, every socket filler (`held`) and the worn sets. `relevant`
+/// names the requested stats (module note).
 pub fn item_layer(held: &[Held], rules: &ItemRules, level: Option<i32>, relevant: &dyn Fn(u16) -> bool) -> Layer {
-    match item_groups(held, rules, level, relevant, &|_| false) {
-        Ok(groups) => Layer::Known(groups.into_iter().flat_map(|(_, v)| v).collect()),
-        Err(why) => Layer::unknown(why),
-    }
+    let stats = set_bonuses(held, rules, relevant).and_then(|mut stats| {
+        stats.extend(item_groups(held, rules, level, relevant, &|_| false)?.into_iter().flat_map(|(_, v)| v));
+        Ok(stats)
+    });
+    stats.map_or_else(Layer::unknown, Layer::Known)
 }
 
 /// The item's base defense (`ItemTail::armor_class`, stat `armorclass`), zero when absent on the wire.
@@ -906,7 +939,7 @@ mod tests {
         (a1.quality, a1.row) = (Some(ItemQuality::Set), WireRow::Row(0));
         // alone: add func 1 list 0 belongs to the other item (A2), which is not worn
         assert_eq!(known(item_layer(&[a1.clone()], &r, Some(10), &relevant)), [(39, 10)]);
-        // A2 worn too (record 1, after the Expansion separator): sets.txt bonuses make the layer unknown
+        // A2 worn too (record 1, after the Expansion separator): without sets.txt the layer is unknown
         let mut a2 = a1.clone();
         (a2.id, a2.place, a2.row) = (2, Place::Equipped(3), WireRow::Row(1));
         assert!(matches!(item_layer(&[a1.clone(), a2.clone()], &r, Some(10), &relevant), Layer::Unknown(_)));
@@ -926,41 +959,79 @@ mod tests {
         assert_eq!((set_list_active(&f2, 0, &r, &masks), set_list_active(&f2, 1, &r, &masks)), (Ok(true), Ok(false)));
     }
 
+    /// sets.txt rows of the fixture: SetA has two pieces, SetC three.
+    fn with_sets(rules: &mut ItemRules, full: &str) {
+        let slot = |func, stat: &str, val| PropertySlot { func, stat: stat.into(), val };
+        rules.stats.extend([("armorclass".to_owned(), (31, 0)), ("item_fasterattackrate".to_owned(), (93, 0)), ("item_nonclassskill".to_owned(), (97, 0))]);
+        rules.properties.as_mut().unwrap().extend([
+            ("ac".to_owned(), vec![slot(1, "armorclass", 0)]),
+            ("swing2".to_owned(), vec![slot(8, "item_fasterattackrate", 0)]),
+            ("oskill".to_owned(), vec![slot(22, "item_nonclassskill", 0)]),
+            ("untraced".to_owned(), vec![slot(77, "armorclass", 0)]),
+        ]);
+        let bonus = |code: &str, param, value| Mod { code: code.into(), param: Some(param), min: value, max: value };
+        let sets = HashMap::from([
+            ("SetA".to_owned(), SetBonus { partial: vec![None; 8], full: vec![bonus("swing2", 0, 20), bonus("oskill", 54, 3), bonus(full, 0, 15)] }),
+            ("SetC".to_owned(), SetBonus { partial: vec![Some(bonus("ac", 0, 40)), None, Some(bonus("res-fire", 0, 9))], full: vec![bonus("res-all", 0, 25)] }),
+        ]);
+        rules.sets = Ok(sets);
+        let items = rules.set_items.as_mut().unwrap();
+        items.extend((0..3).map(|index| Some(SetItem { set: "SetC".into(), index: Some(index), add_func: 0 })));
+    }
+
     #[test]
-    fn sets_with_disjoint_overall_bonuses_keep_decoded_item_resistance() {
+    fn worn_sets_add_their_partial_and_full_bonuses() {
         let mut rules = rules();
-        rules.stats.insert("armorclass".into(), (31, 0));
-        rules.stats.insert("item_fasterattackrate".into(), (93, 0));
-        let properties = rules.properties.as_mut().unwrap();
-        properties.insert("ac".into(), vec![(1, "armorclass".into())]);
-        properties.insert("swing2".into(), vec![(8, "item_fasterattackrate".into())]);
-        properties.insert("untraced".into(), vec![(77, "armorclass".into())]);
+        with_sets(&mut rules, "res-all");
+        let plain = decoded(vec![(StatListKind::Base, vec![])], 0);
+        let piece = |id: u32, record: u16, slot: u8| Held { quality: Some(ItemQuality::Set), row: WireRow::Row(record), ..held(id, "cap", Place::Equipped(slot), ID, &plain) };
+        let all = |held: &[Held]| known(item_layer(held, &rules, Some(10), &|_| true));
+        assert_eq!(all(&[piece(1, 0, 1)]), NONE);
+        assert_eq!(all(&[piece(1, 0, 1), piece(2, 1, 3)]), [(93, 20), (97, 3), (39, 15), (41, 15), (43, 15), (45, 15)]);
+        assert_eq!(all(&[piece(1, 3, 1), piece(2, 4, 3)]), [(31, 40)], "two of three pieces: the first partial tier");
+        assert_eq!(all(&[piece(1, 3, 1), piece(2, 4, 3), piece(3, 5, 8)]), [(31, 40), (39, 25), (41, 25), (43, 25), (45, 25)]);
+        // a piece whose requirements are not met counts neither itself nor for the set
+        let unusable = Held { flags: Some(ItemFlags(ID | ItemFlags::NO_EQUIP)), ..piece(3, 5, 8) };
+        assert_eq!(all(&[piece(1, 3, 1), piece(2, 4, 3), unusable]), [(31, 40)]);
+        // pieces only on the weapon switch give nothing
+        assert_eq!(all(&[piece(1, 3, 11), piece(2, 4, 12)]), NONE);
+    }
 
-        let header = "index\tPCode2a\tPCode2b\tPCode3a\tPCode3b\tPCode4a\tPCode4b\tPCode5a\tPCode5b\tFCode1\tFCode2\tFCode3\tFCode4\tFCode5\tFCode6\tFCode7\tFCode8";
-        let source = |last: &str| {
-            let row = ["SetA", "ac", "", "", "", "", "", "", "", "swing2", "", "", "", "", "", "", last];
-            format!("{header}\n{}\n", row.join("\t"))
+    /// Every complete installed set gives known strength, dexterity, defense and resistance bonuses.
+    #[test]
+    #[ignore = "requires installed D2R game files (D2R_GAME_FILES)"]
+    fn installed_sets_have_known_bonuses() {
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| d2r_assets::item_catalog::CatalogFiles::read(files, path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let rules = ItemRules::parse(&read("data/global/excel/itemstatcost.txt").unwrap(), read);
+        let wanted = |id: u16| relevant(id) || matches!(id, 0 | 2 | 31);
+        for set in rules.sets.as_ref().unwrap().keys() {
+            for pieces in 2..=6 {
+                for m in rules.earned(set, pieces).unwrap() {
+                    rules.fixed_mods(m, &wanted).unwrap_or_else(|why| panic!("{set}: {why}"));
+                }
+            }
+        }
+        let resist = |set: &str| {
+            let mods = rules.earned(set, 6).unwrap();
+            mods.iter().flat_map(|m| rules.fixed_mods(m, &|id| id == 39).unwrap()).map(|s| s.value).sum::<i32>()
         };
-        let targets = |last| set_bonus_stats(&Tsv::parse(&source(last)), rules.properties.as_ref().unwrap(), &rules.stats).unwrap();
-        let disjoint = targets("");
-        let has_resist = targets("res-all");
-        let untraced = targets("untraced");
-        assert_eq!(disjoint["SetA"], BTreeSet::from([31, 93]));
+        assert_eq!(resist("Tal Rasha's Wrappings"), 50);
+    }
 
+    #[test]
+    fn an_unknown_set_bonus_blanks_only_its_own_stat() {
+        let mut rules = rules();
+        with_sets(&mut rules, "untraced");
         let shield_tail = decoded(vec![(StatListKind::Set(0), vec![stat(39, 15)])], 0);
         let weapon_tail = decoded(vec![(StatListKind::Base, vec![])], 0);
         let shield = Held { quality: Some(ItemQuality::Set), row: WireRow::Row(1), ..held(1, "buc", Place::Equipped(5), ID, &shield_tail) };
         let weapon = Held { quality: Some(ItemQuality::Set), row: WireRow::Row(0), ..held(2, "swd", Place::Equipped(4), ID, &weapon_tail) };
-
-        rules.set_bonus_stats = disjoint;
         assert_eq!(known(item_layer(&[shield.clone()], &rules, Some(10), &relevant)), NONE);
         assert_eq!(known(item_layer(&[shield.clone(), weapon.clone()], &rules, Some(10), &relevant)), [(39, 15)]);
         assert!(matches!(item_layer(&[shield.clone(), weapon.clone()], &rules, Some(10), &|id| id == 31), Layer::Unknown(_)));
-
-        for unresolved in [has_resist, untraced, HashMap::new()] {
-            rules.set_bonus_stats = unresolved;
-            assert!(matches!(item_layer(&[shield.clone(), weapon.clone()], &rules, Some(10), &relevant), Layer::Unknown(_)));
-        }
+        rules.sets = Err("not read".into());
+        assert!(matches!(item_layer(&[shield, weapon], &rules, Some(10), &relevant), Layer::Unknown(_)));
     }
 
     fn filler<'a>(id: u32, code: &'a str, tail: &'a InstanceTail, types: Types) -> Held<'a> {
