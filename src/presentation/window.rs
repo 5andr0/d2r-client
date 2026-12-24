@@ -13602,6 +13602,7 @@ fn installed_95032_plain_tint_overrides_embedded_ground_colors() {
         key, arrival: 1, subtile: [0; 2], depth: 0., code: Some("brs".into()), label: Some("Stealth".into()),
         art: None, hover: Default::default(), action: ItemAction::OnGround, mode: Some(ItemMode::OnGround),
         held_drop: false, refusal_replay: false, table: None, amount: Default::default(), size: None,
+        quality: None, quality_row: None,
     };
     let facts = std::collections::BTreeMap::from([(key, Facts { name: "Stealth".into(), ..Default::default() })]);
     let mut loot = Runtime::default();
