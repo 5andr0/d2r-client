@@ -1004,11 +1004,96 @@ impl AspectBlitter {
     }
 }
 
+struct OverlaySlotRouter {
+    hd: crate::wire::unit_overlay_visual::OverlaySlots<u64>,
+    legacy: crate::wire::unit_overlay_visual::OverlaySlots<u64>,
+    held: crate::wire::unit_overlay_visual::HeldSet,
+    hd_reset_pending: bool,
+    legacy_sync_pending: bool,
+}
+
+impl Default for OverlaySlotRouter {
+    fn default() -> Self {
+        Self {
+            hd: Default::default(),
+            legacy: Default::default(),
+            held: Default::default(),
+            hd_reset_pending: false,
+            legacy_sync_pending: true,
+        }
+    }
+}
+
+impl OverlaySlotRouter {
+    fn render_legacy(
+        &mut self,
+        commands: &[crate::wire::unit_overlay_visual::OverlayCommand],
+        tracker: &mut dyn d2r_render::world_frame::unit_overlay::StagedOverlays,
+        assignment: Option<crate::world::SkillOwner>,
+    ) {
+        use crate::wire::unit_overlay_visual::OverlayCommand;
+        if self.legacy_sync_pending {
+            let batch = std::iter::once(OverlayCommand::Reset)
+                .chain(self.held.commands())
+                .chain(commands.iter().copied());
+            self.legacy.render_overlays(batch, tracker, assignment, &|_, _| false);
+        } else {
+            self.legacy.render_overlays(commands.iter().copied(), tracker, assignment, &|_, _| false);
+        }
+    }
+
+    fn commit_legacy(&mut self, commands: &[crate::wire::unit_overlay_visual::OverlayCommand]) {
+        for cmd in commands {
+            self.held.apply(cmd);
+        }
+        self.legacy_sync_pending = false;
+        self.hd_reset_pending = true;
+    }
+
+    fn clear_legacy(
+        &mut self,
+        tracker: &mut dyn d2r_render::world_frame::unit_overlay::StagedOverlays,
+        assignment: Option<crate::world::SkillOwner>,
+    ) {
+        use crate::wire::unit_overlay_visual::OverlayCommand;
+        self.legacy.render_overlays(
+            std::iter::once(OverlayCommand::Reset),
+            tracker,
+            assignment,
+            &|_, _| false,
+        );
+        self.legacy_sync_pending = true;
+    }
+
+    fn render_hd(
+        &mut self,
+        commands: Vec<crate::wire::unit_overlay_visual::OverlayCommand>,
+        draw: &mut dyn d2r_render::world_frame::unit_overlay::StagedOverlays,
+        assignment: Option<crate::world::SkillOwner>,
+    ) {
+        use crate::wire::unit_overlay_visual::OverlayCommand;
+        let prev_held = self.hd_reset_pending.then(|| self.held.commands());
+        for cmd in &commands {
+            self.held.apply(cmd);
+        }
+        if let Some(prev_held) = prev_held {
+            let batch = std::iter::once(OverlayCommand::Reset)
+                .chain(prev_held)
+                .chain(commands);
+            self.hd.render_overlays(batch, draw, assignment, &|_, _| false);
+            self.hd_reset_pending = false;
+        } else {
+            self.hd.render_overlays(commands, draw, assignment, &|_, _| false);
+        }
+        self.legacy_sync_pending = true;
+    }
+}
+
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
     warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
-    unit_overlay_slots: crate::wire::unit_overlay_visual::OverlaySlots<u64>,
+    unit_overlay_slots: OverlaySlotRouter,
     object_input: crate::world_pointer::ObjectInput,
     /// `Send`, so a level change can close it on a thread.
     host: Box<dyn GroundWorldHost + Send>,
@@ -2460,6 +2545,8 @@ impl Gfx {
     pub(super) fn pause_unit_overlays(&mut self) {
         if let WorldSlot::Open(world) = &mut self.world {
             world.unit_overlay_lease = None;
+            world.unit_overlay_slots.clear_legacy(world.legacy.overlay_tracker_mut(), None);
+            world.legacy.clear_active_overlays();
             world.hide_frame_inputs();
         }
     }
@@ -2537,6 +2624,7 @@ impl Gfx {
             world.hide_frame_inputs();
             return None;
         };
+        let was_legacy = world.legacy_active;
         world.legacy_active = legacy_opts.active;
         if legacy_opts.active {
             // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
@@ -2544,6 +2632,17 @@ impl Gfx {
                 world.hide_frame_inputs();
                 return None;
             };
+            let now = std::time::Instant::now();
+            world
+                .legacy
+                .sync_overlay_poses(now, hero, predicted_hero, &world.last_other_players);
+            if world.unit_overlay_lease.is_some() {
+                world.unit_overlay_slots.render_legacy(
+                    &overlay_commands,
+                    world.legacy.overlay_tracker_mut(),
+                    overlay_assignment,
+                );
+            }
             let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
             let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
             let difficulty = super::legacy::parse_difficulty_index(&world.open.difficulty);
@@ -2564,6 +2663,9 @@ impl Gfx {
                 &world.last_other_players,
                 cursor_px,
             ) {
+                if world.unit_overlay_lease.is_some() {
+                    world.unit_overlay_slots.commit_legacy(&overlay_commands);
+                }
                 d2r_render::world_limits::heartbeat_beat();
                 if frame_dump::wants_world_dump() {
                     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2587,6 +2689,15 @@ impl Gfx {
                 });
             }
             world.legacy_active = false;
+            world
+                .unit_overlay_slots
+                .clear_legacy(world.legacy.overlay_tracker_mut(), overlay_assignment);
+            world.legacy.clear_active_overlays();
+        } else if was_legacy {
+            world
+                .unit_overlay_slots
+                .clear_legacy(world.legacy.overlay_tracker_mut(), overlay_assignment);
+            world.legacy.clear_active_overlays();
         }
         world.host.set_focus(focus);
         // Drawn at the movement lane's predicted subtile (the camera's focus), else the confirmed
@@ -2616,8 +2727,7 @@ impl Gfx {
         let mut overhead_roots = Vec::new();
         let mut update = |draw: &mut dyn d2r_render::world_frame::unit_overlay::StagedOverlays| {
             if let Some(commands) = overlay_commands.take() {
-                // Other same-row producers are skill-test simulation paths in the pinned connected host.
-                slots.render_overlays(commands, draw, overlay_assignment, &|_, _| false);
+                slots.render_hd(commands, draw, overlay_assignment);
                 overhead_roots = super::overhead::staged_roots(overhead_rows, overlay_assignment, |owner| {
                     draw.overlay_pose(owner).map(|pose| pose.at)
                 });
@@ -3327,5 +3437,113 @@ mod tests {
         let (direct, _) = publish(&[&act_i, &room_i]);
         assert_eq!(direct.world_level, Some(1));
         assert!(open_target(&direct).is_none());
+    }
+
+    #[test]
+    fn overlay_slot_router_isolates_hd_and_legacy_serials_across_roundtrip_and_fallback() {
+        use std::collections::BTreeMap;
+        use crate::wire::unit_overlay_visual::{asset_attachment, OverlayCommand, OverlayRecipient};
+        use crate::world::SkillOwner;
+        use d2r_render::world_frame::unit_overlay::{OverlayPose, StagedOverlayOwner, StagedOverlays};
+
+        struct MockBackend {
+            next_serial: u64,
+            active: BTreeMap<u64, u16>,
+            started: Vec<(u64, u16)>,
+            cut: Vec<u64>,
+            foreign_calls: usize,
+        }
+
+        impl MockBackend {
+            fn new() -> Self {
+                Self {
+                    next_serial: 1,
+                    active: BTreeMap::new(),
+                    started: Vec::new(),
+                    cut: Vec::new(),
+                    foreign_calls: 0,
+                }
+            }
+        }
+
+        impl StagedOverlays for MockBackend {
+            fn overlay_pose(&self, owner: StagedOverlayOwner) -> Option<OverlayPose> {
+                matches!(owner, StagedOverlayOwner::Local(7))
+                    .then(|| OverlayPose::new([100.0, 0.0, 80.0], 0.0, false))
+                    .flatten()
+            }
+            fn overlay_ready(&self, _row: u16) -> bool { true }
+            fn overlay_playing(&self, serial: u64) -> bool { self.active.contains_key(&serial) }
+            fn start_overlay(&mut self, row: u16, _pose: OverlayPose) -> Option<u64> {
+                let s = self.next_serial;
+                self.next_serial += 1;
+                self.active.insert(s, row);
+                self.started.push((s, row));
+                Some(s)
+            }
+            fn follow_overlay(&mut self, serial: u64, _pose: OverlayPose) {
+                if !self.active.contains_key(&serial) {
+                    self.foreign_calls += 1;
+                }
+            }
+            fn cut_overlay(&mut self, serial: u64) {
+                if self.active.remove(&serial).is_none() {
+                    self.foreign_calls += 1;
+                }
+                self.cut.push(serial);
+            }
+        }
+
+        let owner_assign = SkillOwner::for_test(7, 1);
+        let hero = OverlayRecipient::Local { id: 7, assignment: owner_assign };
+        let hold_a = asset_attachment(hero, 1).expect("overlay row 1");
+        let hold_b = asset_attachment(hero, 42).expect("overlay row 42");
+        let once_c = asset_attachment(hero, 26).expect("overlay row 26");
+
+        let mut router = OverlaySlotRouter::default();
+        let mut hd = MockBackend::new();
+        let mut legacy = MockBackend::new();
+
+        // 1. HD frame starts hold_a with HD serial 1.
+        router.render_hd(vec![OverlayCommand::Hold(hold_a)], &mut hd, Some(owner_assign));
+        assert_eq!(hd.active.len(), 1);
+        assert_eq!(hd.active[&1], 1);
+        assert!(legacy.active.is_empty());
+
+        // 2. Switch HD -> Classic: legacy receives hold_a + hold_b with its own serials 1 & 2.
+        let cmds = vec![OverlayCommand::Hold(hold_b)];
+        router.render_legacy(&cmds, &mut legacy, Some(owner_assign));
+        router.commit_legacy(&cmds);
+        assert_eq!(legacy.active.len(), 2);
+        assert!(legacy.active.values().any(|&r| r == 1));
+        assert!(legacy.active.values().any(|&r| r == 42));
+
+        // 3. While in Classic, cut hold_a; only hold_b remains active in Classic.
+        let cut_a = vec![OverlayCommand::Cut(hero, 1)];
+        router.render_legacy(&cut_a, &mut legacy, Some(owner_assign));
+        router.commit_legacy(&cut_a);
+        assert_eq!(legacy.active.len(), 1);
+        assert!(legacy.active.values().all(|&r| r == 42));
+
+        // 4. Return Classic -> HD: legacy clears all classic serials; HD cuts old serial 1 (hold_a) and starts only hold_b.
+        router.clear_legacy(&mut legacy, Some(owner_assign));
+        assert!(legacy.active.is_empty());
+        router.render_hd(Vec::new(), &mut hd, Some(owner_assign));
+        assert_eq!(hd.cut, vec![1], "prior 3D overlay serial 1 must be cut cleanly");
+        assert_eq!(hd.active.len(), 1);
+        assert_eq!(*hd.active.values().next().unwrap(), 42);
+
+        // 5. Failed legacy frame falls back to HD without double-applying commands or leaking legacy serials.
+        let fallback_cmds = vec![OverlayCommand::Once(once_c)];
+        router.render_legacy(&fallback_cmds, &mut legacy, Some(owner_assign));
+        assert!(!legacy.active.is_empty());
+        router.clear_legacy(&mut legacy, Some(owner_assign));
+        assert!(legacy.active.is_empty());
+        let hd_starts_before = hd.started.len();
+        router.render_hd(fallback_cmds, &mut hd, Some(owner_assign));
+        let new_once_starts = hd.started[hd_starts_before..].iter().filter(|&&(_, r)| r == 26).count();
+        assert_eq!(new_once_starts, 1, "fallback must apply once_c exactly once on HD");
+        assert_eq!(hd.foreign_calls, 0);
+        assert_eq!(legacy.foreign_calls, 0);
     }
 }

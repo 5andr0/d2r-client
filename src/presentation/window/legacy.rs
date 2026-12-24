@@ -141,7 +141,7 @@ pub use live::LegacyClientBridge;
 
 #[cfg(feature = "world")]
 mod live {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -153,11 +153,12 @@ mod live {
     };
     use d2r_render::equip::colour::ColourItem;
     use d2r_render::locomotion::{HeroMotion, Locomotion};
+    use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
     use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
     use d2r_render::world_host::legacy::{
         LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
         LegacyHeroMode, LegacyMissileInput, LegacyMonsterInput, LegacyObjectInput,
-        LegacyOtherPlayerInput, LegacySkillCastEvent, LegacyWorldView,
+        LegacyOtherPlayerInput, LegacyOverlayTracker, LegacySkillCastEvent, LegacyWorldView,
     };
     use d2r_ui::options::store::display::LegacyVideoOptions;
 
@@ -228,6 +229,8 @@ mod live {
         last_hero_mode: LegacyHeroMode,
         hero_mode_started: Instant,
         cast_pose_until: Option<Instant>,
+        overlay_tracker: LegacyOverlayTracker,
+        overlay_durations_seeded: HashSet<u32>,
         last_output: Option<LegacyFrameOutput>,
         last_opts: Option<LegacyVideoOptions>,
     }
@@ -253,6 +256,8 @@ mod live {
                 last_hero_mode: LegacyHeroMode::TownNeutral,
                 hero_mode_started: now,
                 cast_pose_until: None,
+                overlay_tracker: LegacyOverlayTracker::new(),
+                overlay_durations_seeded: HashSet::new(),
                 last_output: None,
                 last_opts: None,
             }
@@ -428,6 +433,80 @@ mod live {
             }
         }
 
+        /// Mutable access to the classic unit-overlay tracker fed by `OverlaySlotRouter`.
+        pub fn overlay_tracker_mut(&mut self) -> &mut LegacyOverlayTracker {
+            &mut self.overlay_tracker
+        }
+
+        /// Clears all active classic overlays (e.g. when returning to HD or pausing overlays).
+        pub fn clear_active_overlays(&mut self) {
+            self.overlay_tracker.clear_active();
+        }
+
+        /// Publishes current local hero, monster, and peer poses into the overlay tracker.
+        pub fn sync_overlay_poses(
+            &mut self,
+            now: Instant,
+            hero: Option<crate::connected_movement::ConfirmedHero>,
+            hero_subtile: Option<[f32; 2]>,
+            other_players: &[OtherPlayer],
+        ) {
+            self.overlay_tracker.set_now(now);
+            self.overlay_tracker.clear_poses();
+
+            if let Some(h) = hero {
+                let pos = hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)]);
+                if let Some(prev) = self.last_hero_subtile {
+                    let dx = pos[0] - prev[0];
+                    let dy = pos[1] - prev[1];
+                    if dx * dx + dy * dy > 1e-4 {
+                        self.last_hero_dir64 = delta_to_dir64(dx, dy);
+                    }
+                }
+                self.last_hero_subtile = Some(pos);
+                self.overlay_tracker
+                    .set_owner_pose(StagedOverlayOwner::Local(h.player), pos, self.last_hero_dir64);
+            }
+
+            for (&sk, m) in &self.monsters {
+                let pos = m.path.as_ref().map_or(m.subtile, |p| {
+                    let dt_ms = now
+                        .saturating_duration_since(m.path_synced_at)
+                        .as_millis() as u64;
+                    p.at(p.since_ms.saturating_add(dt_ms))
+                });
+                let dir64 = m
+                    .destination
+                    .and_then(|dst| {
+                        let dx = dst[0] - pos[0];
+                        let dy = dst[1] - pos[1];
+                        (dx * dx + dy * dy > 0.04).then(|| delta_to_dir64(dx, dy))
+                    })
+                    .unwrap_or(m.dir64);
+                self.overlay_tracker.set_owner_pose(
+                    StagedOverlayOwner::Monster {
+                        id: sk as u32,
+                        spawn: (sk >> 32) as u32,
+                    },
+                    pos,
+                    dir64,
+                );
+            }
+
+            for p in other_players {
+                let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
+                let dir64 = self.peer_last_pos.get(&p.id).map_or(0, |&(_, d)| d);
+                self.overlay_tracker.set_owner_pose(
+                    StagedOverlayOwner::Other {
+                        id: p.id,
+                        generation: p.generation,
+                    },
+                    subtile,
+                    dir64,
+                );
+            }
+        }
+
         /// Mirrors the session's drained `UnitCommand`s into the legacy entity table so
         /// switching to Legacy on any frame already has every live monster, NPC, and missile.
         pub fn sync_unit_commands(&mut self, commands: &[UnitCommand]) {
@@ -441,6 +520,8 @@ mod live {
                         self.pending_casts.clear();
                         self.peer_last_pos.clear();
                         self.peer_cast_serials.clear();
+                        self.overlay_tracker.clear_active();
+                        self.overlay_tracker.clear_poses();
                         if let Some(view) = self.view.as_mut() {
                             view.reset_simulation();
                         }
@@ -958,7 +1039,20 @@ mod live {
                 })
                 .collect();
 
+            let mut overlays = self.overlay_tracker.collect_inputs(now);
             let view = self.view.as_mut()?;
+            let mut seeded_any = false;
+            for ov in &overlays {
+                if self.overlay_durations_seeded.insert(ov.overlay_id) {
+                    if let Some(dur) = view.overlay_duration_s(ov.overlay_id) {
+                        self.overlay_tracker.set_overlay_duration(ov.overlay_id, dur);
+                        seeded_any = true;
+                    }
+                }
+            }
+            if seeded_any {
+                overlays = self.overlay_tracker.collect_inputs(now);
+            }
             if self.last_opts.as_ref() != Some(opts) {
                 view.apply_options(opts);
                 self.last_opts = Some(opts.clone());
@@ -977,6 +1071,7 @@ mod live {
                 other_players: peers,
                 missiles,
                 skill_casts,
+                overlays,
             };
 
             match view.render_and_present(device, queue, swap, &input) {
