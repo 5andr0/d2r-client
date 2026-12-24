@@ -2286,7 +2286,25 @@ impl LiveItems {
             row: item.quality_row,
         };
         let picked = catalog.packet_icon(entry, &wire);
-        let art = picked.icon.hd.path().map(str::to_owned);
+        let art = picked.icon.hd.path().map(str::to_owned).or_else(|| {
+            if picked.row.is_none() {
+                return None;
+            }
+            let base_wire = ItemWire {
+                id: wire.id,
+                code: wire.code.clone(),
+                quality: None,
+                gfx_index: wire.gfx_index,
+                row: WireRow::NotDecoded,
+            };
+            catalog
+                .packet_icon(entry, &base_wire)
+                .icon
+                .hd
+                .path()
+                .or_else(|| wire.gfx_index.and_then(|_| entry.base_icon.hd.path()))
+                .map(str::to_owned)
+        });
         if art.is_none() {
             notes.push(format!("item code {}: HD picture UNRESOLVED ({})", code.as_str(), picked.note));
         }
@@ -4121,12 +4139,12 @@ Odd	odd	1	1	x
         assert_eq!((item.quality_row, item.personal_name.as_deref()), (WireRow::Row(0), Some(&b"Bob"[..])));
         // Unidentified: no row on the wire, base name and picture (no uniqueinvfile column here).
         l.apply(&world(ItemAction::PutInContainer, 121, unique_axe(F & !ItemFlags::IDENTIFIED, Some(QualityData::Unique(QualityRow::NotSent)), ItemStop::Tables, 4)));
-        // A row without a string: base name, picture UNRESOLVED (no uniques.json entry).
+        // A row without a string or uniques.json entry keeps the base name and falls back to the base HD sprite.
         l.apply(&world(ItemAction::PutInContainer, 122, unique_axe(F, Some(QualityData::Unique(QualityRow::Row(1))), ItemStop::Tables, 6)));
         let v = l.view();
         let by_id = |id| v.items.iter().find(|i| i.id == id).unwrap();
         assert_eq!((by_id(121).label.as_str(), by_id(121).art.as_deref()), ("Hand Axe", Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite")));
-        assert_eq!((by_id(122).label.as_str(), by_id(122).art.as_deref()), ("Hand Axe", None));
+        assert_eq!((by_id(122).label.as_str(), by_id(122).art.as_deref()), ("Hand Axe", Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite")));
         assert_eq!(l.get(121).unwrap().quality_row, WireRow::NotSent);
         let notes = l.take_notes();
         assert!(notes.iter().any(|n| n.contains("Unique row 1 name key \"Nameless\" UNRESOLVED")), "{notes:?}");
@@ -4134,6 +4152,62 @@ Odd	odd	1	1	x
         l.apply(&world(ItemAction::PutInContainer, 120, bits(F, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"cap "))));
         let item = l.get(120).unwrap();
         assert_eq!((item.quality_row, item.personal_name.as_ref(), item.quality), (WireRow::NotDecoded, None, None));
+    }
+
+    #[test]
+    fn unique_and_set_items_fall_back_to_base_hd_sprite_when_record_art_is_absent() {
+        use d2r_assets::item_catalog::{DEFAULT_LANGUAGE, ITEMTYPES, SETITEMS};
+        let mut f = HashMap::new();
+        f.insert(WEAPONS, "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\nHand Axe\taxe\thax\thax\t1\t3\tinvhax\nShort Bow\tbow\tsbw\tsbw\t2\t3\tinvsbw\n".to_owned());
+        f.insert(MISC, "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\nRing\tring\trin\trin\t1\t1\tinvrin\n".to_owned());
+        f.insert(ITEMTYPES, "Code\tEquiv1\tVarInvGfx\tInvGfx1\tInvGfx2\naxe\tweap\t0\t\t\nbow\tweap\t0\t\t\nring\tmisc\t2\tinvrin1\tinvrin2\n".to_owned());
+        f.insert(ITEMS_JSON, r#"[{"hax":{"asset":"axe/hand_axe"}},{"sbw":{"asset":"bow/short_bow"}},{"rin":{"asset":"ring/ring"}}]"#.to_owned());
+        f.insert(STRING_FILES[0], r#"[{"Key":"hax","enUS":"Hand Axe"},{"Key":"sbw","enUS":"Short Bow"},{"Key":"rin","enUS":"Ring"},{"Key":"NoJsonRing","enUS":"Band of Echoes"},{"Key":"MissingSpriteAxe","enUS":"Shadow Cleaver"},{"Key":"MissingBaseBow","enUS":"Phantom Bow"},{"Key":"SetNoJsonAxe","enUS":"Warden Hatchet"}]"#.to_owned());
+        f.insert(UNIQUEITEMS, "index\t*ID\tcode\tinvfile\nNoJsonRing\t0\trin\t\nMissingSpriteAxe\t1\thax\tinvcustom\nMissingBaseBow\t2\tsbw\tinvcustom\n".to_owned());
+        f.insert(SETITEMS, "index\t*ID\titem\tinvfile\nSetNoJsonAxe\t0\thax\t\n".to_owned());
+        f.insert(UNIQUES_JSON, r#"[{"missing_sprite_axe":{"normal":"axe/not_stored","uber":"axe/not_stored","ultra":"axe/not_stored"}}]"#.to_owned());
+        let stored_paths = [
+            "data/hd/global/ui/items/weapon/axe/hand_axe.sprite",
+            "data/hd/global/ui/items/misc/ring/ring.sprite",
+            "data/hd/global/ui/items/misc/ring/ring1.sprite",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cat = Arc::new(ItemCatalog::load(&Files(f, stored_paths), DEFAULT_LANGUAGE));
+        let mut l = LiveItems::new(Some(cat));
+        l.set_player(ME);
+
+        let put = |id: u32, raw_code: &[u8; 4], quality: ItemQuality, row: QualityData, gfx: Option<u8>, x: u8| {
+            let mut b = bits(F, ItemMode::Stored, stored(x, 0, Some(InvPage::Inventory)), code(raw_code));
+            b.complete = Some(CompleteHeader { sockets_filled: 0, item_level: 10, quality, inv_gfx: gfx, auto_affix: None });
+            b.quality_data = Some(row);
+            b.stop = Some(ItemStop::Tables);
+            world(ItemAction::PutInContainer, id, b)
+        };
+        l.apply(&put(201, b"rin ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(0)), Some(0), 0));
+        l.apply(&put(202, b"rin ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(0)), Some(1), 1));
+        l.apply(&put(203, b"hax ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(1)), None, 2));
+        l.apply(&put(204, b"hax ", ItemQuality::Set, QualityData::Set(QualityRow::Row(0)), None, 3));
+        l.apply(&put(205, b"sbw ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(2)), None, 4));
+
+        let v = l.view();
+        let by_id = |id| v.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(by_id(201).art.as_deref(), Some("data/hd/global/ui/items/misc/ring/ring1.sprite"));
+        assert_eq!(by_id(202).art.as_deref(), Some("data/hd/global/ui/items/misc/ring/ring.sprite"));
+        assert_eq!(by_id(203).art.as_deref(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        assert_eq!(by_id(204).art.as_deref(), Some("data/hd/global/ui/items/weapon/axe/hand_axe.sprite"));
+        assert_eq!(by_id(205).art.as_deref(), None);
+        let notes = l.take_notes();
+        assert!(notes.iter().any(|n| n.contains("item code sbw: HD picture UNRESOLVED")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("item code hax: HD picture UNRESOLVED")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("item code rin: HD picture UNRESOLVED")), "{notes:?}");
+
+        l.apply(&put(206, b"rin ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(0)), None, 6));
+        let v = l.view();
+        assert_eq!(v.items.iter().find(|i| i.id == 206).unwrap().art.as_deref(), None);
+        let notes = l.take_notes();
+        assert!(notes.iter().any(|n| n.contains("item code rin: HD picture UNRESOLVED")), "{notes:?}");
     }
 
     #[test]
@@ -5586,7 +5660,7 @@ Odd	odd	1	1	x
         }
         let view = controls.view();
         let art = |id| view.items.iter().find(|item| item.id == id).unwrap().art.as_deref();
-        assert_eq!(art(263), None);
+        assert_eq!(art(263), Some("data/hd/global/ui/items/misc/ring/ring2.sprite"));
         assert!(!art(999).is_some_and(|path| path.starts_with(STEM)));
         assert_eq!(art(401), Some("data/hd/global/ui/items/misc/charm/charm_large2.sprite"));
         check_bag(&mut controls, 401, 1, 2);
