@@ -2000,6 +2000,11 @@ pub(super) struct WorldDraw {
     pub revealed: bool,
 }
 
+// Reveal timeout uncovers the world even if the player avatar look is withheld.
+fn hd_avatar_ready(player_ready: bool, reveal_how: Option<reveal::How>) -> bool {
+    player_ready || reveal_how == Some(reveal::How::TimedOut)
+}
+
 impl Gfx {
     pub(super) fn player_busy(&self) -> bool {
         matches!(&self.world, WorldSlot::Open(world) if world.host.player_busy())
@@ -2010,8 +2015,10 @@ impl Gfx {
     }
 
     pub(super) fn attached_world_ready(&self) -> bool {
-        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready() || (view.legacy_active && view.ready))
-            && !crate::ui::spawn_waiting()
+        matches!(
+            &self.world,
+            WorldSlot::Open(view) if hd_avatar_ready(view.host.player_ready(), view.reveal.how()) || (view.legacy_active && view.ready)
+        ) && !crate::ui::spawn_waiting()
     }
 
     /// Returns the active classic 2D [`d2r_ui::legacy_assets::LegacyViewport`] from the last
@@ -2419,7 +2426,10 @@ impl Gfx {
         // Latched per open world. `resident` is false while an on-screen window is
         // still streaming in, so walking in town flipped the flag; a reopen (new `WorldView`) starts unready again.
         // Ready once the loading screen has ended (the hero's skill effects built).
-        world.ready |= world.host.resident() && world.host.player_ready() && !crate::ui::spawn_waiting() && world.reveal.revealed();
+        world.ready |= world.host.resident()
+            && hd_avatar_ready(world.host.player_ready(), world.reveal.how())
+            && !crate::ui::spawn_waiting()
+            && world.reveal.revealed();
         // bug 2: every 5 s of an unready world, the gate that holds the loading screen.
         if !world.ready {
             static GATE_LOG: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -3157,6 +3167,16 @@ mod tests {
         assert!(present_gate_rule(false, true, true), "a ready world stays shown");
         assert!(!present_gate_rule(false, true, false), "switch off: the former gate");
         assert!(present_gate_rule(true, true, false));
+    }
+
+    #[test]
+    fn hd_avatar_ready_admits_reveal_timeout_without_avatar() {
+        assert!(!hd_avatar_ready(false, None));
+        assert!(!hd_avatar_ready(false, Some(reveal::How::Former)));
+        assert!(!hd_avatar_ready(false, Some(reveal::How::Complete)));
+        assert!(hd_avatar_ready(false, Some(reveal::How::TimedOut)));
+        assert!(hd_avatar_ready(true, Some(reveal::How::Complete)));
+        assert!(hd_avatar_ready(true, None));
     }
 
     #[test]
