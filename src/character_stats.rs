@@ -766,6 +766,7 @@ pub fn totals(
     candidates.extend(listed_stats(held));
     candidates.extend(rules.base_stat_ids(held)); // Armor base speed (stat 67) outside the lists
     candidates.extend(rules.gem_stat_ids());
+    candidates.extend(rules.set_stat_ids(held));
     let carried: Vec<u16> = candidates.iter().copied().collect();
     for s in carried {
         if let Some(op) = ops.stats.get(&s) {

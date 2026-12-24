@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 
 use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, LEVEL};
 
-use crate::resistance_items::{base_armor_class, item_groups, item_layer, Held, ItemRules};
+use crate::resistance_items::{base_armor_class, item_groups, item_layer, set_bonuses, Held, ItemRules};
 
 pub const DEXTERITY: u16 = 2;
 pub const ARMORCLASS: u16 = 31;
@@ -183,7 +183,14 @@ pub fn defense(
     }
     let relevant = |id: u16| id == ARMORCLASS || ac_ops.contains(&id);
     let groups = item_groups(held, items, level, &relevant, &|h: &Held| base_armor_class(h) != Ok(0))?;
-    let mut armorclass = sum(base, ARMORCLASS)?.checked_add(sum(states, ARMORCLASS)?).ok_or("armor class overflows")?;
+    let sets = set_bonuses(held, items, &|id| relevant(id) || id == ITEM_ARMOR_PERCENT)?;
+    if let Some(s) = sets.iter().find(|s| s.stat != ARMORCLASS && s.value != 0) {
+        return Err(format!("set bonus stat {} on armor class is not ported", s.stat));
+    }
+    let mut armorclass = 0i32;
+    for own in [base, states, &sets] {
+        armorclass = armorclass.checked_add(sum(own, ARMORCLASS)?).ok_or("armor class overflows")?;
+    }
     for (h, stats) in &groups {
         armorclass = armorclass.checked_add(item_armorclass(h, stats, ops, level)?).ok_or("armor class overflows")?;
     }
