@@ -12757,11 +12757,7 @@ impl App {
                             let on = crate::ui::quick_cast::enabled(&ui.overlay.options.store);
                             let sel = ui.skill_key(command);
                             if matches!(sel, Some(Action::SelectSkill { .. })) { ui.ui.cycle.activated(command.hotkey_slot()) }
-                            if on && qc_blocked {
-                                action = None;
-                            } else {
-                                action = crate::ui::quick_cast::on_key(&mut ui.ui.quick, on, quick_vk, sel, &ui.snapshot);
-                            }
+                            action = crate::ui::quick_cast::on_key_gated(&mut ui.ui.quick, on, qc_blocked, quick_vk, sel, &ui.snapshot);
                         }
                         G::SwapWeapons => {
                             ui.ui.quick.release_all();
@@ -13273,11 +13269,7 @@ impl App {
                         let on = crate::ui::quick_cast::enabled(&ui.overlay.options.store);
                         let sel = ui.skill_key(command);
                         if matches!(sel, Some(Action::SelectSkill { .. })) { ui.ui.cycle.activated(command.hotkey_slot()) }
-                        if on && qc_blocked {
-                            action = None;
-                        } else {
-                            action = crate::ui::quick_cast::on_key(&mut ui.ui.quick, on, vk, sel, &ui.snapshot);
-                        }
+                        action = crate::ui::quick_cast::on_key_gated(&mut ui.ui.quick, on, qc_blocked, vk, sel, &ui.snapshot);
                     } // Quick Cast, the cycle's last slot
                     // The other weapon set, as the inventory's swap tabs ask; only with a known active set. The
                     // product's swap guard refuses it outside Expansion or while another request waits.
