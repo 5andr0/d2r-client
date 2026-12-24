@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Legacy view releases the file caches that the HD world loaded with once they are idle.
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.
 - The client inherits its workspace version. [Cargo.toml](Cargo.toml) pins the protocol crates to a d2-proto revision.
 - The Cargo feature for the live scene renderer is now `world`.
