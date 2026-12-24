@@ -2573,6 +2573,9 @@ impl Gfx {
                     queue.submit(Some(enc.finish()));
                     frame_dump::finish();
                 }
+                if let Some((scene, _)) = world.host.bestiary_scene() {
+                    scene.idle_upkeep_for_legacy_2d();
+                }
                 d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
