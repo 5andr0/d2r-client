@@ -1209,7 +1209,7 @@ impl Frontend {
         // The input that opened a notice must not dismiss it in the same frame.
         if !notice && self.notice.is_some() { return; }
         if let Some(m) = self.notice.as_mut() {
-            if m.draw(ui, &l.confirm, enter, escape).is_some() {
+            if m.draw_with_centered_ok(ui, &l.confirm, enter, escape, crate::ruleset::d2r()).is_some() {
                 self.notice = None;
             }
         } else if self.screen == Screen::Connecting {
@@ -1697,6 +1697,16 @@ fn surface_fault() -> bool {
     false
 }
 
+/// Gameplay can change the internal render size without resizing the window.
+#[cfg(d2r_world_host)]
+fn stage_extent(surface: [u32; 2], native: bool, current: impl FnOnce() -> Option<[u32; 2]>) -> [u32; 2] {
+    if native {
+        current().filter(|size| !size.contains(&0)).unwrap_or(surface)
+    } else {
+        surface
+    }
+}
+
 /// The first configuration of a new window surface (see [`surface_ready_on`]).
 fn configure_new_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, stage: bool) -> bool {
     if stage && surface_fault() {
@@ -2029,7 +2039,8 @@ impl App {
             Err(error) => { self.error = Some(error.into()); return; }
         };
         if matches!(self.front.screen, Screen::Select | Screen::Lobby) {
-            let extent = [g.config.width, g.config.height];
+            let extent = stage_extent([g.config.width, g.config.height], crate::ruleset::d2r(),
+                d2r_render::world_host::client::WorldScene::process_extent);
             // Character select shows the selected character's act first (an idle stage only reads it).
             if self.front.screen == Screen::Select {
                 self.stage.first_shown(self.front.select_stage_input().and_then(|(_, act)| act));
@@ -3311,6 +3322,19 @@ fn note_presented() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn stage_extent_tracks_live_resolution_only_in_native_scenes() {
+        let surface = [3840, 2160];
+        for size in [[1920, 1080], [2560, 1440]] {
+            assert_eq!(stage_extent(surface, true, || Some(size)), size);
+        }
+        for missing in [None, Some([0, 1440]), Some([1920, 0])] {
+            assert_eq!(stage_extent(surface, true, || missing), surface);
+        }
+        assert_eq!(stage_extent(surface, false, || panic!("classic queried world extent")), surface);
+    }
 
     #[cfg(d2r_world_host)]
     mod realm_watchdog;
