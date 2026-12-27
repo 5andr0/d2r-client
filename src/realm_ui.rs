@@ -3336,6 +3336,44 @@ mod tests {
         assert_eq!(stage_extent(surface, false, || panic!("classic queried world extent")), surface);
     }
 
+    #[test]
+    #[ignore = "requires installed confirmation layout, sprites and fonts"]
+    fn installed_notice_clicks_follow_centered_button_edges() {
+        use d2r_ui::assets::{Assets, GameReader};
+        use d2r_ui::frontend::{modal::CONFIRM_FILE, tree};
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::UiState;
+
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let layout = tree::Tree::load(&assets, CONFIRM_FILE).unwrap();
+        let confirm = layout.get("Confirm").unwrap();
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            let mut state = UiState::default();
+            let idle = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &idle, &mut state, w, h);
+            let frame = Modal::frame_rect(&ui, &layout).unwrap();
+            let [bw, bh] = ui.sheet_px(confirm.str("filename").unwrap());
+            assert!(bw > 2. && bh > 0. && frame.w > bw);
+            let origin = tree::origin(&ui, confirm, [0., 0.]);
+            let y = origin[1] + bh / 2.;
+            let center = frame.x + frame.w / 2.;
+            let _ = ui.finish();
+            for (native, left) in [(false, origin[0]), (true, (center - bw / 2.).round())] {
+                for (x, hit) in [(left - 1., false), (left + 1., true), (left + bw - 1., true), (left + bw + 1., false)] {
+                    let mut modal = Modal::message("Notice");
+                    for pressed in [true, false] {
+                        let input = Input { cursor: [x, y], pressed, down: pressed, released: !pressed, ..Default::default() };
+                        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
+                        let result = modal.draw_with_centered_ok(&mut ui, &layout, false, false, native);
+                        assert_eq!(result, (!pressed && hit).then_some(true), "{w}x{h} native={native} x={x}");
+                        let _ = ui.finish();
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(d2r_world_host)]
     mod realm_watchdog;
 
