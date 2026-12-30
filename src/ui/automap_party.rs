@@ -375,6 +375,9 @@ mod tests {
         empty(Scope { world: WorldIdentity { seed: 8, ..world }, ..scope }, &frame, &roster);
         empty(scope, &Frame { show: false, ..frame }, &roster);
         empty(scope, &Frame { primary_players: &[2], ..frame }, &roster);
+        // A live player can leave view between two confirmed roster updates.
+        // The current point may return immediately, but never survive a revision.
+        assert_eq!(project(scope, &frame, &roster, to_plan, visible).1, labels);
         roster.revision += 1;
         empty(scope, &frame, &roster);
         roster.revision -= 1;
@@ -454,8 +457,13 @@ mod tests {
         let (hidden_icons, hidden_primary) = live_other_icons_with_show(&view, 20., Some(1), Some(&roster), false, |p| p);
         assert!(hidden_icons.iter().all(|i| i.frame != FRAME_PARTY));
         assert!(hidden_icons.iter().any(|i| i.frame == FRAME_HOSTILE));
+        assert!(hidden_icons.iter().any(|i| i.plan_hd == [130., 100.] && i.frame == FRAME_NEUTRAL));
         assert!(hidden_icons.iter().any(|i| i.frame == FRAME_CORPSE));
         assert!(hidden_primary.contains(&2), "suppressed ally stays in primary set so 0x90 does not duplicate it");
+        let (unclassified, live) = live_other_icons_with_show(&view, 20., Some(1), None, false, |p| p);
+        assert_eq!(live, [2, 3, 4]);
+        assert_eq!(unclassified.iter().filter(|i| i.frame == FRAME_NEUTRAL).count(), live.len());
+        assert!(unclassified.iter().all(|i| matches!(i.frame, FRAME_NEUTRAL | FRAME_CORPSE)));
 
         let player_labels = other_player_plan_labels(&view, 20., Some(&roster), true, |p| p);
         assert_eq!(player_labels, vec![

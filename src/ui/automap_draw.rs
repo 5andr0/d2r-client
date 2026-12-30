@@ -154,6 +154,53 @@ struct Inst {
     quad: [f32; 4],
 }
 
+/// Static suppression and its cache key must follow exactly the instances
+/// admitted to the live draw. Optional atlas frames can be absent.
+struct ObjectDraws {
+    instances: Vec<Inst>,
+    replaces: [Option<u16>; OBJECT_SLOTS as usize],
+}
+
+impl ObjectDraws {
+    fn prepare(objects: &[ObjectIcon], atlas: &HashMap<u16, [f32; 4]>, capacity: u32) -> Self {
+        let limit = capacity.min(OBJECT_SLOTS) as usize;
+        let mut instances = Vec::with_capacity(objects.len().min(limit));
+        let mut replaces = [None; OBJECT_SLOTS as usize];
+        for object in objects {
+            if instances.len() == limit {
+                break;
+            }
+            if !object.plan_hd.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some(&src) = atlas.get(&object.cel) else { continue };
+            replaces[instances.len()] = object.replace_static;
+            instances.push(Inst { world: object.plan_hd, src, quad: [-32., -112., 64., 128.] });
+        }
+        Self { instances, replaces }
+    }
+
+    fn suppresses(&self, tile: [f32; 2], cel: u16) -> bool {
+        self.instances.iter().zip(&self.replaces).any(|(inst, old)| {
+            *old == Some(cel)
+                && (tile[0] * 10. - inst.world[0]).abs() <= 5.
+                && (tile[1] * 10. - inst.world[1]).abs() <= 5.
+        })
+    }
+
+    fn replacement_hash(&self, mut hash: u64) -> u64 {
+        for (inst, old) in self.instances.iter().zip(&self.replaces) {
+            if let Some(cel) = old {
+                // Rounding can alias points on opposite sides of the five-HD boundary.
+                for v in [u32::from(*cel), inst.world[0].to_bits(), inst.world[1].to_bits()] {
+                    hash = (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+}
+
 /// The built map and its GPU objects (after the background build finished).
 struct Ready {
     map: AutomapGrid,
@@ -452,6 +499,110 @@ pub fn draw_terror_lines(u: &mut Ui<'_>, first: usize, lines: &[String]) -> usiz
         u.text(label, &row, Rect::new(0., o[1], o[0].max(0.), height));
     }
     lines.len()
+}
+
+#[cfg(test)]
+mod object_draw_tests {
+    use super::*;
+
+    #[test]
+    fn live_replacements_require_an_admitted_sprite_and_refresh_at_the_boundary() {
+        let atlas = HashMap::from([(311, [0.; 4]), (339, [1.; 4])]);
+        let shrine = ObjectIcon { plan_hd: [5., 0.], cel: 311, replace_static: Some(310) };
+        let missing = ObjectIcon { cel: 308, ..shrine };
+        let invalid = ObjectIcon { plan_hd: [f32::NAN, 0.], ..shrine };
+        let start = 123;
+        for draws in [
+            ObjectDraws::prepare(&[shrine], &atlas, 0),
+            ObjectDraws::prepare(&[missing, invalid], &atlas, OBJECT_SLOTS),
+            ObjectDraws::prepare(&[], &atlas, OBJECT_SLOTS),
+        ] {
+            assert!(draws.instances.is_empty());
+            assert!(!draws.suppresses([0., 0.], 310));
+            assert_eq!(draws.replacement_hash(start), start);
+        }
+        let inside = ObjectDraws::prepare(&[missing, invalid, shrine], &atlas, 1);
+        assert_eq!(inside.instances.len(), 1);
+        assert!(inside.suppresses([0., 0.], 310));
+        assert!(!inside.suppresses([0., 0.], 309));
+        let outside = ObjectDraws::prepare(&[ObjectIcon { plan_hd: [5.25, 0.], ..shrine }], &atlas, 1);
+        assert!(!outside.suppresses([0., 0.], 310));
+        assert_ne!(inside.replacement_hash(start), outside.replacement_hash(start));
+
+        let mut crowded = vec![ObjectIcon { cel: 339, replace_static: None, ..shrine }; OBJECT_SLOTS as usize];
+        crowded.push(shrine);
+        let overflow = ObjectDraws::prepare(&crowded, &atlas, OBJECT_SLOTS);
+        assert_eq!(overflow.instances.len(), OBJECT_SLOTS as usize);
+        assert!(!overflow.suppresses([0., 0.], 310));
+        assert_eq!(overflow.replacement_hash(start), start);
+        let admitted = ObjectDraws::prepare(&crowded[1..], &atlas, OBJECT_SLOTS);
+        assert!(admitted.suppresses([0., 0.], 310));
+        assert_eq!(admitted.replacement_hash(start), inside.replacement_hash(start));
+    }
+
+    #[test]
+    fn drawn_two_cell_room_keeps_both_three_way_rolls_on_revisit() {
+        use d2r_map::generation::automap::{Cell, Room, KIND_FLOOR, KIND_WALL};
+        for at_init in [false, true] {
+            // Store the wall first. The first two rolls are both even but differ modulo three.
+            let map = AutomapGrid {
+                cells: vec![
+                    Cell { tile: [2., 3.], cands: [60, 70, 71, 0], n: 3, kind: KIND_WALL, lower: false },
+                    Cell { tile: [3., 2.], cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false },
+                ],
+                rooms: vec![Room { rect: [0, 0, 8, 8], level: 1, cells: 0..2, at_init, warp: 0 }],
+                near: vec![vec![0]],
+                level_rooms: vec![(1, vec![0])],
+                ..Default::default()
+            };
+            let mut reveal = Reveal::with_rule(&map, RevealRule::Screen);
+            assert_eq!(reveal.update(&map, [30., 30.]), !at_init);
+            assert_eq!(reveal.cell_order(), &[1, 0]);
+            let expected = [([3., 2.], 6), ([2., 3.], 71)];
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, None, false), expected);
+            assert!(!reveal.update(&map, [50., 30.]));
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, Some(1), false), expected);
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, None, false), expected);
+        }
+    }
+
+    #[test]
+    fn installed_revealed_sewer_stairs_follow_live_mode_across_return() {
+        use d2r_map::generation::seed_pairing::UserSeed;
+        use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};
+
+        let files = d2r_assets::gamefiles::require();
+        let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        let tables = AutomapTables::load(&mut read).unwrap();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let plan = generator.level_plan(UserSeed::CommandLine(3), 0, 92, &PlanOptions::default()).unwrap().plan;
+        let stair = plan.preset_units.iter().find(|u| u.unit_type == 2 && u.objects_record == Some(366)).unwrap();
+        let tile = stair.subtile.map(|n| n as f32 / 5.);
+        let plan_hd = tile.map(|n| n * 10.);
+        let map = AutomapGrid::build(&tables, &plan, &[], &mut read).unwrap();
+        let mut reveal = Reveal::with_rule(&map, RevealRule::Screen);
+        reveal.update(&map, plan_hd);
+        assert!(reveal.current_room().is_some());
+        let base = tables.object_cel(366).unwrap();
+        assert_eq!(base, 223);
+        assert!(DYNAMIC_LANDMARK_CELS.contains(&base));
+        let sheet = read("data/hd/global/ui/automap/default02/tiles.sprite").unwrap();
+        let (header, pixels) = d2r_assets::sprite::frame_rgba(&sheet, 23).unwrap();
+        assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
+        let atlas = HashMap::from([(base, [1., 1., header.frame_width as f32, header.height as f32])]);
+        // Keep the explored map across deactivation, unload and reassignment.
+        for (mode, expected) in [(Some(0), 0), (Some(2), 1), (Some(0), 0), (Some(2), 1), (None, 0), (Some(2), 1)] {
+            let icon = mode.and_then(|m| crate::automap_marks::object_automap_cel(366, base, false, false, false, m))
+                .map(|(cel, replace_static)| ObjectIcon { plan_hd, cel, replace_static });
+            let draws = ObjectDraws::prepare(icon.as_slice(), &atlas, OBJECT_SLOTS);
+            for level in [None, Some(92)] {
+                let static_count = reveal.drawn_cells_with_full_reveal(&map, level, false).into_iter()
+                    .filter(|(t, cel)| *t == tile && *cel == base && !draws.suppresses(*t, *cel))
+                    .count();
+                assert_eq!(static_count + draws.instances.len(), expected, "mode={mode:?}, full level={level:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1264,13 +1415,8 @@ impl Automap {
         if self.full_reveal {
             repl_hash = (repl_hash ^ (cur_lvl.unwrap_or(-1) as u64)).wrapping_mul(0x100_0000_01b3);
         }
-        for o in objects {
-            if let Some(old) = o.replace_static {
-                for v in [u64::from(old), (o.plan_hd[0].round() as i32) as u64, (o.plan_hd[1].round() as i32) as u64] {
-                    repl_hash = (repl_hash ^ v).wrapping_mul(0x100_0000_01b3);
-                }
-            }
-        }
+        let objects = ObjectDraws::prepare(objects, &r.slots, r.object_slots);
+        repl_hash = objects.replacement_hash(repl_hash);
         let (mut n, mut cells, generation, written_repl) = r.written.get();
         if generation != r.reveal.generation || written_repl != repl_hash {
             let full_level = if self.full_reveal { cur_lvl } else { None };
@@ -1280,15 +1426,7 @@ impl Automap {
                 .drawn_cells_with_full_reveal(&r.map, full_level, full_all) // Classic layer order (floors, walls, objects), d2r-map note
                 .into_iter()
                 .filter(|(_, cel)| *cel != UNCHOSEN)
-                .filter(|(t, cel)| {
-                    let wx = t[0] * 10.;
-                    let wz = t[1] * 10.;
-                    !objects.iter().any(|o| {
-                        o.replace_static == Some(*cel)
-                            && (wx - o.plan_hd[0]).abs() <= 5.0
-                            && (wz - o.plan_hd[1]).abs() <= 5.0
-                    })
-                })
+                .filter(|(t, cel)| !objects.suppresses(*t, *cel))
                 .filter_map(|(t, cel)| r.slots.get(&cel).map(|s| Inst { world: [t[0] * 10., t[1] * 10.], src: *s, quad: [-32., -112., 64., 128.] }))
                 .collect();
             cells = inst.len() as u32;
@@ -1297,17 +1435,9 @@ impl Automap {
             n = inst.len() as u32;
             r.written.set((n, cells, r.reveal.generation, repl_hash));
         }
-        if r.object_slots != 0 && !objects.is_empty() {
-            let obj_insts: Vec<Inst> = objects.iter().filter_map(|o| {
-                if !o.plan_hd.iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                r.slots.get(&o.cel).map(|&src| Inst { world: o.plan_hd, src, quad: [-32., -112., 64., 128.] })
-            }).take(r.object_slots as usize).collect();
-            if !obj_insts.is_empty() {
-                queue.write_buffer(&r.instances, n as u64 * stride, bytemuck::cast_slice(&obj_insts));
-                n += obj_insts.len() as u32;
-            }
+        if !objects.instances.is_empty() {
+            queue.write_buffer(&r.instances, n as u64 * stride, bytemuck::cast_slice(&objects.instances));
+            n += objects.instances.len() as u32;
         }
         if r.party_slots != 0 && !party.is_empty() {
             let icons: Vec<Inst> = party.iter().filter_map(|icon| {
