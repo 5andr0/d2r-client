@@ -5040,7 +5040,7 @@ impl Network {
             }
             if let Some(press) = pick {
                 let corpse = crate::casts::targets_corpse(crate::casts::active_skill_costs(), Some(kind.skill()));
-                let aim = if kind.skill() == crate::casts::TELEKINESIS
+                let aim = if crate::casts::is_vanilla(Some(kind.skill()), crate::casts::TELEKINESIS)
                     && crate::casts::telekinesis_object_on()
                     && let Some(object) = press.object_target
                     && self.pointer.object_telekinesis_live(object, &self.world)
@@ -7439,7 +7439,7 @@ impl Network {
                         STUCK.fetch_add(1, Ordering::Relaxed) + 1
                     };
                     // Every 5th stuck attempt, walk via pathfinder around tight corridor corners; otherwise rotate Teleport!
-                    let use_tp = this.world.hud.right_skill == Some(54)
+                    let use_tp = this.world.hud.right_skill.is_some_and(is_retail_teleport)
                         && !this.world.in_town().unwrap_or(true)
                         && d > 9
                         && (stuck == 0 || stuck % 5 != 4);
@@ -7450,7 +7450,7 @@ impl Network {
                     // `D2R_MOVE_TP_ROUTE_MOVED=0`: the straight-gap gate as before.
                     let route_moved = !std::env::var("D2R_MOVE_TP_ROUTE_MOVED").is_ok_and(|v| v.trim() == "0");
                     let route_gate = if route_moved {
-                        this.world.hud.right_skill == Some(54) && !this.world.in_town().unwrap_or(true) && d > 9 && no_move < 4
+                        this.world.hud.right_skill.is_some_and(is_retail_teleport) && !this.world.in_town().unwrap_or(true) && d > 9 && no_move < 4
                     } else {
                         use_tp && stuck < 3
                     };
@@ -7499,7 +7499,7 @@ impl Network {
                 // Room-graph Teleport hops over the MapPlan rooms (D2R_ROOM_ROUTE=0 = greedy hop only).
                 let route_or_greedy = |this: &mut Self, dest: (u16, u16), try_n: u32, _live_warp: bool| -> (String, std::io::Result<bool>) {
                     #[cfg(feature = "world")]
-                    if crate::room_route::on() && this.world.hud.right_skill == Some(54) && !this.world.in_town().unwrap_or(true) {
+                    if crate::room_route::on() && this.world.hud.right_skill.is_some_and(is_retail_teleport) && !this.world.in_town().unwrap_or(true) {
                         let Some(script) = this.movement_script.as_mut() else { return teleport_or_walk(this, dest, try_n) };
                         let (same, undo, keep) = script.room_attempt(lvl, here, dest, _live_warp, || {
                             no_move < 4 && !std::env::var("D2R_MOVE_TP_ROUTE").is_ok_and(|v| v.trim() == "0")
@@ -9017,23 +9017,23 @@ impl Network {
         // 3D positional cast, warcry & weapon swing/bow/throw audio for remote connected players (`OtherPlayer`),
         // plus local Amazon passive Dodge (13), Avoid (18), and Evade (29) server-triggered procs.
         match event {
-            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, item_effect: 0, .. })
                 if Some(*unit_id) != self.world.player_id =>
             {
                 self.remote_cast_sound(*unit_id, u32::from(*skill));
             }
-            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, .. })
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, item_effect: 0, .. })
                 if Some(*unit_id) != self.world.player_id =>
             {
                 self.remote_cast_sound(*unit_id, *skill);
             }
-            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, item_effect: 0, .. })
                 if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29)
                     && d2r_assets::skill_identity::retail(u32::from(*skill)) =>
             {
                 crate::cast_sounds::play(&mut self.sounds, self.world.hud.class, u32::from(*skill), None, None);
             }
-            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, .. })
+            WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, item_effect: 0, .. })
                 if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29)
                     && d2r_assets::skill_identity::retail(*skill) =>
             {
@@ -9267,6 +9267,7 @@ impl Network {
         #[cfg(feature = "world")]
         if let Some(feed) = &self.cast_feed {
             feed.observe_druid(event, &self.world, &self.movement, now);
+            feed.observe_item_cast(event, &self.world, &self.movement, self.now_ms());
         }
         if let (Some(script), WorldEvent::Object(a)) = (self.script.as_mut(), event) {
             script.on_object(a.guid, a.class, (a.position.x, a.position.y));
