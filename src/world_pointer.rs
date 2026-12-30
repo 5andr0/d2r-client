@@ -198,7 +198,7 @@ impl PointerSnapshot {
         }
         let monster_classes = actors
             .actors()
-            .filter(|a| !a.dying() && !a.corpse() && !a.class.npc && a.class.killable)
+            .filter(|a| !a.dying() && !a.corpse() && !a.class.npc && !a.class.interact)
             .map(|a| (a.key, a.class.class.0))
             .collect();
         Self { player, units, monster_classes, objects: stash.pickables(facts), classic_select: stash.classic_select_boxes(), automap_marks, town_npc_subtiles, ..Default::default() }

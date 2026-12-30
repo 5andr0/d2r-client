@@ -116,6 +116,8 @@ pub struct Tables {
     /// Base item `code` (`armor.txt` / `weapons.txt` / `misc.txt`) ->
     /// `bodylocs.txt` equipment slots (`body_loc::HEAD..=GLOVES`) inherited from `itemtypes.txt` `BodyLoc1`/`BodyLoc2`.
     item_body_locs: HashMap<String, Vec<u8>>,
+    /// Base item `code` -> full `itemtypes.txt` type + Equiv1/Equiv2 inheritance chain.
+    item_type_chains: HashMap<String, Vec<String>>,
     /// difficultylevels.txt resistance rows; None: not read (logged in `missing`).
     resistance_rules: Option<ResistanceRules>,
     pub shields: shield_tooltip::Shields,
@@ -203,6 +205,7 @@ impl Tables {
             let w_tsv = weapons_bytes.as_deref().ok().map(Tsv::parse);
             let m_tsv = misc_bytes.as_deref().map(Tsv::parse);
             t.item_body_locs = item_body_locs_of(&it_tsv, a_tsv.as_ref(), w_tsv.as_ref(), m_tsv.as_ref());
+            t.item_type_chains = item_type_chains_of(&it_tsv, a_tsv.as_ref(), w_tsv.as_ref(), m_tsv.as_ref());
         }
         match shield_tooltip::Shields::load(files) {
             Ok(shields) => t.shields = shields,
@@ -218,8 +221,7 @@ impl Tables {
         }
         let text = |rel: &str| files.read(rel).map(|b| String::from_utf8_lossy(&b).into_owned());
         match (files.read(MONSTATS), files.read(MONLVL), text(MONSTER_STRINGS).and_then(|s| strings_en(&s))) {
-            (Ok(monstats), Ok(monlvl), Ok(mut names)) => {
-                overlay_namespaced_strings(&mut names, files);
+            (Ok(monstats), Ok(monlvl), Ok(names)) => {
                 t.combat_monsters = Some(super::sheet_tips::CombatMonsters::new(&monstats, &monlvl, names));
             }
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => t.missing.push(format!("character sheet monsters: {e}")),
@@ -311,10 +313,19 @@ impl Tables {
         self.item_body_locs.get(code.trim()).map_or(&[], Vec::as_slice)
     }
 
+    pub fn item_types(&self, code: &str) -> Option<&[String]> {
+        self.item_type_chains.get(code.trim()).map(Vec::as_slice)
+    }
+
     // Ungated for the bin tests (d2r_client_core split: cfg(test) is per crate).
     #[doc(hidden)]
     pub fn insert_equip_body_locs_for_test(&mut self, code: &str, locs: Vec<u8>) {
         self.item_body_locs.insert(code.to_string(), locs);
+    }
+
+    #[doc(hidden)]
+    pub fn insert_item_types_for_test(&mut self, code: &str, chain: Vec<String>) {
+        self.item_type_chains.insert(code.to_string(), chain);
     }
 
     /// The stat's raw value is fixed point (itemstatcost `ValShift` above 0).
@@ -646,6 +657,64 @@ fn item_body_locs_of(
             let locs = resolve_type(ty);
             if !locs.is_empty() {
                 out.insert(code.to_owned(), locs);
+            }
+        }
+    }
+    out
+}
+
+fn item_type_chains_of(
+    itemtypes: &Tsv,
+    armor: Option<&Tsv>,
+    weapons: Option<&Tsv>,
+    misc: Option<&Tsv>,
+) -> HashMap<String, Vec<String>> {
+    let Some(code_c) = itemtypes.col("Code") else { return HashMap::new() };
+    let eq1_c = itemtypes.col("Equiv1");
+    let eq2_c = itemtypes.col("Equiv2");
+    let mut equivs_map: HashMap<String, Vec<String>> = HashMap::new();
+    for r in &itemtypes.rows {
+        let Some(c) = r.get(code_c).map(|v| v.trim()).filter(|v| !v.is_empty()) else { continue };
+        let mut equivs = Vec::new();
+        for ec in [eq1_c, eq2_c].into_iter().flatten() {
+            if let Some(eq) = r.get(ec).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                equivs.push(eq.to_owned());
+            }
+        }
+        equivs_map.insert(c.to_owned(), equivs);
+    }
+    let resolve = |starts: &[&str]| -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut stack: Vec<String> = starts.iter().map(|s| (*s).to_owned()).collect();
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            chain.push(cur.clone());
+            if let Some(equivs) = equivs_map.get(&cur) {
+                for eq in equivs {
+                    stack.push(eq.clone());
+                }
+            }
+        }
+        chain
+    };
+    let mut out = HashMap::new();
+    for table in [armor, weapons, misc].into_iter().flatten() {
+        let (Some(cc), Some(tc)) = (table.col("code"), table.col("type")) else { continue };
+        let t2c = table.col("type2");
+        for r in &table.rows {
+            let Some(code) = r.get(cc).map(|v| v.trim()).filter(|v| !v.is_empty()) else { continue };
+            let mut starts = Vec::new();
+            if let Some(ty) = r.get(tc).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                starts.push(ty);
+            }
+            if let Some(ty2) = t2c.and_then(|c| r.get(c)).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                starts.push(ty2);
+            }
+            if !starts.is_empty() {
+                out.insert(code.to_owned(), resolve(&starts));
             }
         }
     }
