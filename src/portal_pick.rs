@@ -677,6 +677,8 @@ struct LiveObject {
     record: u16,
     subtile: [f32; 2],
     mode: u8,
+    /// Last assignment or object state. Finishing an animation locally does not confirm access.
+    confirmed_mode: u8,
     interact_type: u8,
     /// Mode 1 of a record with [`ObjectDef::operate_ms`]: when the client moves it to mode 2.
     opens_at: Option<std::time::Instant>,
@@ -1316,6 +1318,7 @@ impl PortalBinding {
         }
         let prev_mode = o.mode;
         o.mode = mode;
+        o.confirmed_mode = mode;
         o.opens_at = opens_at;
         if self.tables.as_ref().and_then(|t| t.objects.get(&o.record)).is_some_and(|d| d.kind == ObjectKind::Shrine) {
             eprintln!("shrine: 0x0E guid {guid} rec {} code {} mode {prev_mode} -> {mode}", o.record, o.interact_type);
@@ -1425,7 +1428,7 @@ impl PortalBinding {
                     def.kind == ObjectKind::Portal,
                     def.kind == ObjectKind::Shrine,
                     def.kind == ObjectKind::Well,
-                    o.mode,
+                    if o.record == crate::automap_marks::SEWER_STAIRS { o.confirmed_mode } else { o.mode },
                 )?;
                 Some(Mark { subtile: o.subtile, walk: None, kind: Kind::ObjectCel { cel, replace_static } })
             })
@@ -1502,7 +1505,7 @@ impl PortalBinding {
                     eprintln!("portal: object {} record {} at ({}, {}) mode {} area {} definition {:?}", a.guid, a.class, a.position.x, a.position.y, a.mode, a.interact_type, def.path);
                 }
                 let level = room_of(&self.rooms, subtile).map(|r| u16::from(r.2)).or(self.level);
-                self.objects.insert(a.guid, LiveObject { key, record: a.class, subtile, mode: a.mode, interact_type: a.interact_type, opens_at, level });
+                self.objects.insert(a.guid, LiveObject { key, record: a.class, subtile, mode: a.mode, confirmed_mode: a.mode, interact_type: a.interact_type, opens_at, level });
                 self.update_loop(a.guid);
                 if a.class == 60 && a.mode != 0 {
                     self.set_cairn_stones_silenced(true);
