@@ -92,7 +92,7 @@ pub(super) fn bind_view<'a>(
     }
     let scope = Scope { world, plan, level, local_player: roster.local, roster_revision: roster.revision };
     let frame = automap_others_on().then_some(FRAME_PARTY);
-    let points = view.points.iter().map(|(&player, &act_subtiles)| {
+    let points = view.points.iter().map(|(&player, &(level, act_subtiles))| {
         (player, ConfirmedPoint { level, act_subtiles, hd_frame: frame })
     }).collect();
     Some((scope, points))
@@ -227,40 +227,6 @@ pub(super) fn other_player_plan_labels(
     out
 }
 
-/// Out-of-view confirmed party member `(plan_hd, name)` labels from `0x90` party automap points.
-pub(super) fn project_labels(
-    active: Scope<'_>,
-    frame: &Frame<'_>,
-    roster: &PartyView,
-    project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
-    room_contains: impl Fn(u16, [f32; 2]) -> bool,
-) -> Vec<([f32; 2], String)> {
-    if !frame.show
-        || !active.matches(frame.scope)
-        || roster.local != active.local_player
-        || roster.revision != active.roster_revision
-    {
-        return Vec::new();
-    }
-    let Some(party) = roster.local_party else { return Vec::new() };
-    frame.points.iter().filter_map(|(&player, point)| {
-        let _frame_index = point.hd_frame.filter(|&index| index < PARTY_FRAME_COUNT)?;
-        if point.level != active.level
-            || player == active.local_player
-            || frame.primary_players.contains(&player)
-        {
-            return None;
-        }
-        let member = roster.members.iter().find(|m| m.player == player && m.party == Some(party))?;
-        let name = member.name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        let plan_hd = project_to_plan(point.act_subtiles.map(|n| n as f32));
-        room_contains(point.level, plan_hd).then(|| (plan_hd, name.to_owned()))
-    }).collect()
-}
-
 /// Return `(plan_hd, player_name)` for EACH own corpse in view
 /// or persisted in the current act, so the overlay draws the red player name centered directly above every
 /// purple/magenta own-corpse cross.
@@ -319,33 +285,45 @@ pub(super) fn own_corpse_plan_labels(
     labels
 }
 
+/// Project a roster point once for both the cross and its name. The active map must
+/// confirm the point's own room and any shared layer across a level boundary.
 pub(super) fn project(
     active: Scope<'_>,
     frame: &Frame<'_>,
     roster: &PartyView,
     project_to_plan: impl Fn([f32; 2]) -> [f32; 2],
     room_contains: impl Fn(u16, [f32; 2]) -> bool,
-) -> Vec<PartyIcon> {
+) -> (Vec<PartyIcon>, Vec<([f32; 2], String)>) {
     if !frame.show
         || !active.matches(frame.scope)
         || roster.local != active.local_player
         || roster.revision != active.roster_revision
     {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let Some(party) = roster.local_party else { return Vec::new() };
-    frame.points.iter().filter_map(|(&player, point)| {
-        let frame_index = point.hd_frame.filter(|&index| index < PARTY_FRAME_COUNT)?;
-        if point.level != active.level
-            || player == active.local_player
-            || frame.primary_players.contains(&player)
-            || !roster.members.iter().any(|m| m.player == player && m.party == Some(party))
-        {
-            return None;
+    let Some(party) = roster.local_party else { return (Vec::new(), Vec::new()) };
+    let mut icons = Vec::new();
+    let mut labels = Vec::new();
+    for (&player, point) in frame.points {
+        let Some(index) = point.hd_frame.filter(|&index| index < PARTY_FRAME_COUNT) else { continue };
+        if point.level == 0 || player == active.local_player || frame.primary_players.contains(&player) {
+            continue;
+        }
+        let Some(member) = roster.members.iter().find(|m| m.player == player && m.party == Some(party)) else { continue };
+        if member.area.is_some_and(|id| id != point.level) {
+            continue;
         }
         let plan_hd = project_to_plan(point.act_subtiles.map(|n| n as f32));
-        room_contains(point.level, plan_hd).then_some(PartyIcon { plan_hd, frame: frame_index })
-    }).collect()
+        if !plan_hd.iter().all(|v| v.is_finite()) || !room_contains(point.level, plan_hd) {
+            continue;
+        }
+        icons.push(PartyIcon { plan_hd, frame: index });
+        let name = member.name.trim();
+        if !name.is_empty() {
+            labels.push((plan_hd, name.to_owned()));
+        }
+    }
+    (icons, labels)
 }
 
 #[cfg(test)]
@@ -356,6 +334,55 @@ mod tests {
     use d2_gs::d2gs::{Position, WorldEvent};
     use d2_gs::movement::ServerMotion;
     use d2_gs::party_roster::relation;
+
+    #[test]
+    fn party_fallback_preserves_remote_area_and_rejects_stale_or_primary_points() {
+        let world = WorldIdentity { act: 0, area: 1, seed: 7 };
+        let mut roster = PartyView {
+            local: 1, local_party: Some(3), revision: 5, hardcore: None,
+            members: vec![PartyMemberView {
+                player: 2, class: 3, name: "Ally".into(), level: 99, party: Some(3), state: None,
+                flags: None, flags_to_you: None, area: Some(27),
+            }],
+        };
+        let plan = [("left".into(), [0, 0, 8, 8]), ("right".into(), [8, 0, 8, 8])];
+        let reopened = plan.clone();
+        let rooms = [(26, 800, 1000), (27, 808, 1000)];
+        let level = crate::casts::hero_level_of(&rooms, Some((4039, 5010)), None).unwrap();
+        assert_eq!(level, 26);
+        assert_eq!(crate::casts::hero_level_of(&rooms, None, None), None);
+        let view = ConfirmedView {
+            world, level, local: 1, party: 3, roster_revision: 5,
+            points: BTreeMap::from([(2, (27, [4040, 5010]))]),
+        };
+        assert!(bind_view(&view, world, 27, &roster, &plan).is_none());
+        assert!(bind_view(&view, world, level, &roster, &[]).is_none());
+        let (scope, points) = bind_view(&view, world, level, &roster, &plan).unwrap();
+        assert_eq!(points[&2].level, 27);
+        let frame = Frame { scope, show: true, points: &points, primary_players: &[] };
+        let to_plan = |p| super::super::plan_ground_hd(crate::world_feed::ground_hd(p), [800, 1000]);
+        let visible = |id, hd| id == 27 && hd == [80., 20.];
+        let (icons, labels) = project(scope, &frame, &roster, to_plan, visible);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].frame, FRAME_PARTY);
+        assert_eq!(labels, [(icons[0].plan_hd, "Ally".to_string())]);
+        let empty = |active, f: &Frame<'_>, roster: &PartyView| {
+            let (icons, labels) = project(active, f, roster, to_plan, visible);
+            assert!(icons.is_empty() && labels.is_empty());
+        };
+        empty(Scope { plan: &reopened, ..scope }, &frame, &roster);
+        empty(Scope { level: 27, ..scope }, &frame, &roster);
+        empty(Scope { world: WorldIdentity { seed: 8, ..world }, ..scope }, &frame, &roster);
+        empty(scope, &Frame { show: false, ..frame }, &roster);
+        empty(scope, &Frame { primary_players: &[2], ..frame }, &roster);
+        roster.revision += 1;
+        empty(scope, &frame, &roster);
+        roster.revision -= 1;
+        roster.members[0].area = Some(28);
+        empty(scope, &frame, &roster);
+        roster.members.clear();
+        empty(scope, &frame, &roster);
+    }
 
     #[test]
     fn live_other_icons_classify_party_hostile_neutral_and_own_corpse() {

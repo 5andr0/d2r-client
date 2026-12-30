@@ -240,7 +240,7 @@ enum Built {
 pub struct Automap {
     ready: Option<Ready>,
     /// The CPU build (tables, plan cells and rooms) runs off the start path.
-    pending: Option<std::thread::JoinHandle<Result<(Built, Result<Terror, String>), String>>>,
+    pending: Option<std::thread::JoinHandle<Result<(Built, OverlayTables), String>>>,
     /// HD positions at each tile change while the build runs; replayed in order on ready so
     /// the reveal (and its rolls) is the same as with a synchronous build.
     walked: Vec<[f32; 2]>,
@@ -264,6 +264,7 @@ pub struct Automap {
     pub full_reveal: bool,
     /// The installed Terror Zone data (loaded with the map; None until the build is joined).
     terror: Option<Result<Terror, String>>,
+    party_layers: PartyLayers,
     /// The client's run-time option state (fade values, shift, size mode, visibility).
     options: Options,
     /// The stored settings were applied as the client's game-start init ([`Automap::seed_settings`]).
@@ -277,6 +278,63 @@ pub struct Automap {
     moved: bool,
 }
 
+/// Read the installed level table once for both overlay features. Missing names or
+/// groups must not disable layer checks, and an unknown layer must never mean layer zero.
+struct OverlayTables {
+    party_layers: PartyLayers,
+    terror: Result<Terror, String>,
+}
+
+impl OverlayTables {
+    fn load(read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Self {
+        let levels = read("data/global/excel/levels.txt");
+        let party_layers = levels.as_deref().map(PartyLayers::parse).unwrap_or_default();
+        let terror = levels.and_then(|bytes| Terror::load(&bytes, read));
+        Self { party_layers, terror }
+    }
+}
+
+#[derive(Default)]
+struct PartyLayers(HashMap<u16, (u8, u16)>);
+
+impl PartyLayers {
+    fn parse(bytes: &[u8]) -> Self {
+        let table = d2_tables::table::Table::parse("levels", bytes);
+        let mut layers = HashMap::new();
+        for row in &table.rows {
+            let Ok(id) = table.get(row, "Id").trim().parse::<u16>() else { continue };
+            let Ok(act) = table.get(row, "Act").trim().parse::<u8>() else { continue };
+            let Ok(layer) = table.get(row, "Layer").trim().parse::<u16>() else { continue };
+            if layers.insert(id, (act, layer)).is_some() {
+                return Self::default();
+            }
+        }
+        Self(layers)
+    }
+
+    fn allows(&self, map: &AutomapGrid, local: u16, local_hd: Option<[f32; 2]>, single: Option<u16>, remote: u16, remote_hd: [f32; 2]) -> bool {
+        use d2r_map::generation::automap::HD_PER_TILE;
+        let inside = |id, hd: [f32; 2]| {
+            let [x, z] = hd.map(|axis| (axis / HD_PER_TILE).floor() as i32);
+            hd.iter().all(|v| v.is_finite())
+                && map.room_at(x, z).is_some_and(|room| map.rooms[room as usize].level == i32::from(id))
+        };
+        if local == 0 || remote == 0 || single.is_some_and(|id| id != local) {
+            return false;
+        }
+        if local != remote {
+            let Some(&(act, layer)) = self.0.get(&local) else { return false };
+            if act != map.act || self.0.get(&remote) != Some(&(act, layer)) {
+                return false;
+            }
+        }
+        // A single-level feed already confirms the local room for same-level points.
+        // Otherwise both positions must resolve in this very plan using its shared origin.
+        ((single == Some(local) && local == remote) || local_hd.is_some_and(|hd| inside(local, hd)))
+            && inside(remote, remote_hd)
+    }
+}
+
 /// Only installed names and grouping data are needed. An offline schedule must never
 /// determine whether a connected game can show a level or zone.
 struct Terror {
@@ -285,9 +343,9 @@ struct Terror {
 }
 
 impl Terror {
-    fn load(read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+    fn load(levels: &[u8], read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         let text = |b: Vec<u8>| String::from_utf8_lossy(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).into_owned();
-        let names = TerrorNames::from_tables(&read("data/global/excel/levels.txt")?, &read("data/global/excel/levelgroups.txt")?)?;
+        let names = TerrorNames::from_tables(levels, &read("data/global/excel/levelgroups.txt")?)?;
         let strings = string_table(&text(read("data/local/lng/strings/levels.json")?))?;
         Ok(Terror { names, strings })
     }
@@ -397,6 +455,99 @@ pub fn draw_terror_lines(u: &mut Ui<'_>, first: usize, lines: &[String]) -> usiz
 }
 
 #[cfg(test)]
+mod party_layer_tests {
+    use super::*;
+    use d2r_map::generation::automap::Room;
+    use d2r_ui::assets::{Files, GameReader};
+
+    fn adjacent(act: u8, left: i32, right: i32) -> AutomapGrid {
+        let room = |level, x| Room { level, rect: [x, 0, 8, 8], cells: 0..0, at_init: false, warp: 0 };
+        AutomapGrid { act, rooms: vec![room(left, 0), room(right, 8)], ..Default::default() }
+    }
+
+    #[test]
+    fn installed_party_points_share_the_generated_monastery_origin() {
+        use d2r_map::generation::seed_pairing::UserSeed;
+        use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};
+
+        let files = d2r_assets::gamefiles::require();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let seed = UserSeed::CommandLine(2025993473);
+        let (ids, why) = generator.border_group(seed, 0, 26).unwrap();
+        assert_eq!(ids, [26, 27], "{why}");
+        let joined = generator.joined_plan(seed, 0, &ids, &PlanOptions::default()).unwrap();
+        let levels: Vec<_> = joined.levels.iter().map(|l| {
+            let [x, z] = l.offset_tiles;
+            let [w, h] = l.size_tiles;
+            (l.name.clone(), [x, z, w, h].map(i64::from))
+        }).collect();
+        let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        let tables = AutomapTables::load(&mut read).unwrap();
+        let map = AutomapGrid::build(&tables, &joined.plan, &levels, &mut read).unwrap();
+        let layers = OverlayTables::load(&mut read).party_layers;
+        let project_room = |id| {
+            let level = joined.levels.iter().find(|l| l.level == id).unwrap();
+            let room = map.rooms.iter().find(|r| r.level == id).unwrap();
+            let tile = [0, 1].map(|i| room.rect[i] + room.rect[2 + i] / 2);
+            // Construct act subtiles independently from each level's own act origin.
+            let subtiles = [0, 1].map(|i| {
+                let act_tile = level.origin_tiles[i] + (tile[i] - level.offset_tiles[i]);
+                f32::from(u16::try_from(act_tile * 5 + 2).unwrap())
+            });
+            let hd = super::super::plan_ground_hd(crate::world_feed::ground_hd(subtiles), joined.plan.origin_tiles);
+            assert_eq!(hd, tile.map(|v| (v * 10 + 4) as f32));
+            hd
+        };
+        let gate = project_room(26);
+        let cloister = project_room(27);
+        assert!(layers.allows(&map, 26, Some(gate), None, 27, cloister));
+        assert!(layers.allows(&map, 27, Some(cloister), None, 26, gate));
+        assert!(!layers.allows(&map, 26, Some(gate), None, 27, gate));
+    }
+
+    #[test]
+    fn installed_party_layers_match_joined_rooms_across_the_seam() {
+        let reader = GameReader::new().expect("installed files");
+        let layers = OverlayTables::load(&mut |path| reader.read(path)).party_layers;
+        // The two subtiles straddle the shared tile edge in the same act coordinate frame.
+        let project = |p| super::super::plan_ground_hd(crate::world_feed::ground_hd(p), [800, 1000]);
+        let left = project([4039., 5010.]);
+        let right = project([4040., 5010.]);
+        assert_eq!((left, right), ([78., 20.], [80., 20.]));
+        for (act, a, b) in [(0, 26, 27), (0, 27, 28), (0, 32, 33), (3, 107, 108)] {
+            let map = adjacent(act, i32::from(a), i32::from(b));
+            assert!(layers.allows(&map, a, Some(left), None, b, right));
+            assert!(layers.allows(&map, b, Some(right), Some(b), a, left));
+        }
+        let map = adjacent(0, 26, 27);
+        assert!(!layers.allows(&map, 26, None, None, 27, right));
+        assert!(!layers.allows(&map, 26, Some(left), Some(27), 27, right));
+        assert!(!layers.allows(&map, 26, Some(right), None, 27, right));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, left));
+        assert!(!layers.allows(&map, 26, Some(left), None, 28, right));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, [160., 20.]));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, [f32::NAN, 20.]));
+        assert!(!layers.allows(&adjacent(0, 26, 29), 26, Some(left), None, 29, right));
+        assert!(!layers.allows(&adjacent(1, 26, 27), 26, Some(left), None, 27, right));
+    }
+
+    #[test]
+    fn party_layers_distinguish_zero_from_missing_and_keep_the_same_level_path() {
+        let map = adjacent(0, 26, 27);
+        let left = [78., 20.];
+        let right = [80., 20.];
+        for bad in ["", "27\t0\t", "27\t0\tbad", "27\t1\t0", "27\t0\t0\n27\t0\t2"] {
+            let levels = format!("Id\tAct\tLayer\n26\t0\t0\n{bad}\n");
+            let layers = PartyLayers::parse(levels.as_bytes());
+            assert!(!layers.allows(&map, 26, Some(left), None, 27, right));
+            assert!(layers.allows(&map, 26, None, Some(26), 26, left));
+            assert!(!layers.allows(&map, 26, None, None, 26, left));
+            assert!(!layers.allows(&map, 26, None, Some(26), 26, right));
+        }
+    }
+}
+
+#[cfg(test)]
 mod terror_tests {
     use super::*;
     use d2r_ui::assets::{Files, GameReader};
@@ -404,7 +555,7 @@ mod terror_tests {
     #[test]
     fn tz_retail_group_escapes_and_localized_counts_are_not_literal_glyphs() {
         let reader = GameReader::new().expect("installed files");
-        let tables = Terror::load(&mut |path| reader.read(path)).unwrap();
+        let tables = OverlayTables::load(&mut |path| reader.read(path)).terror.unwrap();
         let assets = Assets::load(Box::new(reader)).unwrap();
         let hud = assets.layout(hud::HUD_WARNINGS);
         let fields = jsonc::fields(&hud, &assets.profile, "TerrorZoneInfoText").unwrap();
@@ -437,7 +588,7 @@ mod terror_tests {
     fn installed_names_group_in_wire_order_and_local_values_are_authoritative() {
         d2r_assets::gamefiles::require();
         let reader = GameReader::new().expect("installed files");
-        let tables = Terror::load(&mut |path| reader.read(path)).unwrap();
+        let tables = OverlayTables::load(&mut |path| reader.read(path)).terror.unwrap();
         let assets = Assets::load(Box::new(reader)).unwrap();
         let game = TerrorGame { active: vec![(34, 86), (2, 73), (35, 91), (65535, 80)] };
         let lines = |current, show| terror_hud(&game, current, show, Some(&tables), &assets.strings);
@@ -474,7 +625,7 @@ impl Automap {
         let pending = crate::worker_stack::builder("automap")
             .spawn(move || {
                 let mut read = reader(&root);
-                let terror = Terror::load(&mut read);
+                let overlay = OverlayTables::load(&mut read);
                 let map = super::generated::with_plan(|plan| -> Result<_, String> {
                     let tables = AutomapTables::load(&mut read).map_err(|e| e.to_string())?;
                     AutomapGrid::build(&tables, plan, super::generated::plan_levels(), &mut read).map_err(|e| e.to_string())
@@ -482,7 +633,7 @@ impl Automap {
                 .unwrap_or_else(|| Err("placement plan gone".into()))?;
                 // The atlas (sprite reads) and the GPU objects on this thread, not at the first frame.
                 let built = if ahead { Ready::with_map(&device, &queue, format, map, &mut read, party_slots).map(Built::Ready) } else { Ok(Built::Map(map)) };
-                built.map(|b| (b, terror))
+                built.map(|b| (b, overlay))
             })
             .map_err(|e| eprintln!("906 automap WARNING overlay map off: build thread: {e}"))
             .ok()?;
@@ -526,6 +677,7 @@ impl Automap {
             show_terror_zones,
             full_reveal: false,
             terror: None,
+            party_layers: PartyLayers::default(),
             options,
             seeded: false,
             shift_keys,
@@ -556,6 +708,7 @@ impl Automap {
             show_terror_zones: true,
             full_reveal: false,
             terror: None,
+            party_layers: PartyLayers::default(),
             options: Options::new(new, layout != Layout::Center, true),
             seeded: true,
             shift_keys: false,
@@ -605,8 +758,9 @@ impl Automap {
             None => return,
         };
         let walked = std::mem::take(&mut self.walked);
-        let built = built.map(|(b, terror)| {
-            self.terror_loaded(terror);
+        let built = built.map(|(b, overlay)| {
+            self.party_layers = overlay.party_layers;
+            self.terror_loaded(overlay.terror);
             b
         });
         // A map built ahead (default) is ready as it is; else the former frame-thread path.
@@ -1004,15 +1158,10 @@ impl Automap {
         })
     }
 
-    /// Spatial sanity check after the caller has confirmed the point's level.
-    pub fn contains_party_point(&self, level: u16, plan_hd: [f32; 2]) -> bool {
-        use d2r_map::generation::automap::HD_PER_TILE;
-        if !plan_hd.iter().all(|v| v.is_finite()) {
-            return false;
-        }
+    /// Qualify a paired party point against the currently drawn plan.
+    pub fn contains_party_point(&self, local: u16, local_hd: Option<[f32; 2]>, single: Option<u16>, remote: u16, remote_hd: [f32; 2]) -> bool {
         let Some(r) = self.ready.as_ref() else { return false };
-        let [x, z] = plan_hd.map(|axis| (axis / HD_PER_TILE).floor() as i32);
-        r.map.room_at(x, z).is_some_and(|room| r.map.rooms[room as usize].level == i32::from(level))
+        self.party_layers.allows(&r.map, local, local_hd, single, remote, remote_hd)
     }
 
     /// The output pixel of a plan-local HD point as the cell shader places a

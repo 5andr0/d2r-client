@@ -10353,7 +10353,7 @@ impl PlayNetwork {
                 let quests = net.quest_views.publish(world);
                 // The game's player roster for the Party screen (`crate::party_feed`); one Arc per roster change.
                 let party_view = net.party_views.publish(world);
-                let party_automap = net.wire.confirmed_automap_view(world_identity, world_level, party_view.as_deref());
+                let party_automap = net.wire.confirmed_automap_view(world_identity, hero_level, party_view.as_deref());
                 // Character sheet resistances (`crate::resistance_feed`): unknown until the join completes and every
                 // source is verified; in the key so a state or attribute change republishes.
                 let resistance_totals = world.resistance.totals(&world.hud.attributes, &world.items);
