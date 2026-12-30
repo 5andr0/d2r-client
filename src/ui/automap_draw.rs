@@ -567,6 +567,56 @@ mod object_draw_tests {
     }
 
     #[test]
+    #[ignore = "installed automap sprites and DX12 under gpu_run"]
+    fn dx12_only_visible_live_sprites_replace_discovered_objects() {
+        use d2r_map::generation::automap::{Cell, Room, KIND_OBJECT};
+        d2r_assets::gamefiles::require();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        // Keep the installed shrine sprite clear of the player arrow.
+        let grid = AutomapGrid {
+            cells: vec![Cell { tile: [12., 12.], cands: [310, 0, 0, 0], n: 1, kind: KIND_OBJECT, lower: false }],
+            cels: vec![310],
+            rooms: vec![Room { rect: [0, 0, 24, 24], level: 2, cells: 0..1, at_init: true, warp: 0 }],
+            near: vec![vec![0]],
+            level_rooms: vec![(2, vec![0])],
+            ..Default::default()
+        };
+        let mut map = Automap::from_map(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, grid, Path::new(""), Layout::Center).unwrap();
+        map.release_gpu();
+        map.party_slots = 1;
+        map.update(&device, &queue, [60., 0., 180.]);
+        let ready = map.ready.as_ref().unwrap();
+        assert_eq!(ready.object_slots, OBJECT_SLOTS);
+        assert!(ready.slots.contains_key(&310) && ready.slots.contains_key(&311));
+        let bg = vec![48; 960 * 540 * 4];
+        let render = |objects: &[ObjectIcon], expected| {
+            let rgba = d2r_ui::gpu::Renderer::composite_rgba_with(&device, &queue, &bg, 960, 540, |encoder, target| {
+                map.encode_with_party_and_objects(&queue, encoder, target, 960, 540, &[], objects);
+            }).unwrap();
+            assert_eq!(ready.written.get().1, expected);
+            rgba
+        };
+        let base = render(&[], 1);
+        let icon = ObjectIcon { plan_hd: [120., 120.], cel: 311, replace_static: Some(310) };
+        let active = render(&[icon], 0);
+        let changed = base.chunks_exact(4).zip(active.chunks_exact(4)).filter(|(a,b)| a != b).count();
+        assert!(changed > 0);
+        eprintln!("automap live replacement changed {changed} pixels");
+        // Missing frames must restore the exact static image, even directly after a live draw.
+        assert!(render(&[ObjectIcon { cel: u16::MAX, ..icon }], 1) == base);
+        let mut full = vec![ObjectIcon { plan_hd: [10000., 10000.], ..icon }; OBJECT_SLOTS as usize];
+        full.push(icon);
+        assert!(render(&full, 1) == base);
+        render(&[ObjectIcon { plan_hd: [125., 120.], ..icon }], 0);
+        render(&[ObjectIcon { plan_hd: [125.25, 120.], ..icon }], 1);
+        assert!(render(&[], 1) == base);
+    }
+
+    #[test]
     fn installed_revealed_sewer_stairs_follow_live_mode_across_return() {
         use d2r_map::generation::seed_pairing::UserSeed;
         use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};
