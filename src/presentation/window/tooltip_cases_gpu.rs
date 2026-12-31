@@ -236,7 +236,26 @@ fn worlds() -> Vec<World> {
     g_items.extend(sigon());
     g_items.extend(runes(200, &|c, r| At::Stash(c, r), sw, sh));
     let g = World { items: g_items, strength: 150, stash: true };
-    vec![a(true), a(false), b, World { items: c(), strength: 120, stash: false }, d, e, f, g]
+    // A +1 Might staffmod requires level one. Arctic Furs has a requirement of two.
+    let boundary = World {
+        items: vec![
+            (Spec { level: 4, durability: (50, 50), param_stats: &[(107, 98, 1)], ..spec(201, b"scp ") }, At::Bag(0, 0)),
+            (
+                Spec {
+                    quality: 5,
+                    row: 55,
+                    defense: Some(12),
+                    durability: (20, 20),
+                    stats: &[(16, 300), (39, 10), (41, 10), (43, 10), (45, 10)],
+                    ..spec(202, b"qui ")
+                },
+                At::Bag(2, 0),
+            ),
+        ],
+        strength: 120,
+        stash: false,
+    };
+    vec![a(true), a(false), b, World { items: c(), strength: 120, stash: false }, d, e, f, g, boundary]
 }
 
 const SOJ_ROWS: &[&str] = &[
@@ -373,6 +392,34 @@ fn cases() -> Vec<Case> {
         Case { rows: SIGON_ROWS, ..case("15-stash-item-move-to-inventory", 6, Point::Stash(40), &[&[EQUIP, MOVE_INV, SHIFT]], "Sigon's Guard") },
         Case { rows: SIGON_ROWS, ..case("16-inventory-item-stash-full-no-move", 7, Point::Bag(40), &[&[EQUIP, SHIFT]], "Sigon's Guard") },
         case("17-low-quality-leather-armor", 0, Point::Bag(1), &[&[DROP]], "Low Quality Leather Armor"),
+        Case {
+            rows: &[
+                "One-Hand Damage: 6 to 11",
+                "Durability: 50 of 50",
+                "Required Strength: 25",
+                "Mace Class - Fast Attack Speed",
+                "+1 to Might (Paladin Only)",
+            ],
+            ..case("18-level-one-scepter", 8, Point::Bag(201), &[&[EQUIP, DROP]], "Scepter")
+        },
+        Case {
+            rows: &[
+                "Quilted Armor",
+                "Defense: 48",
+                "Durability: 20 of 20",
+                "Required Strength: 12",
+                "Required Level: 2",
+                "+300% Enhanced Defense",
+                "All Resistances +10",
+                "",
+                "Arctic Gear",
+                "Arctic Mitts",
+                "Arctic Binding",
+                "Arctic Furs",
+                "Arctic Horn",
+            ],
+            ..case("19-level-two-armor", 8, Point::Bag(202), &[&[EQUIP, DROP]], "Arctic Furs")
+        },
     ]
 }
 

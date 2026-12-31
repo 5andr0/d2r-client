@@ -142,6 +142,7 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
     let rules = ItemRules::load(w.files);
     let worlds = worlds();
     let (mut bodies, mut hints) = (0, 0);
+    let (mut boundary_rows, mut boundary_hints) = (0, 0);
     for case in cases().into_iter().filter(|c| !c.rows.is_empty()) {
         let (mut app, _publisher, actions) = open_inventory(publish(w, &worlds[case.world], &rules));
         let ui = app.ui.as_mut().unwrap();
@@ -177,8 +178,13 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
                 })
                 .collect();
             assert_eq!(card.hints.iter().map(|s| visible(s)).collect::<Vec<_>>(), expected, "{} card {i}", case.name);
-            bodies += rows.len();
-            hints += keys.len();
+            if matches!(case.point, Point::Bag(201 | 202)) {
+                boundary_rows += rows.len();
+                boundary_hints += keys.len();
+            } else {
+                bodies += rows.len();
+                hints += keys.len();
+            }
         }
         if let Point::Bag(24) = case.point {
             assert_eq!(ui.panel.hovered_item(), Some(24));
@@ -193,6 +199,7 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
         }
     }
     assert_eq!((bodies, hints), (156, 35), "numbered cases 07 through 16");
+    assert_eq!((boundary_rows, boundary_hints), (20, 4), "level requirement cases 18 and 19");
 }
 
 #[test]
