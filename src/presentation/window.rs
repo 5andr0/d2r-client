@@ -825,6 +825,9 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    /// The requested configuration is usable on this specific surface.
+    /// Independent of the acquire scope optimization in App.
+    surface_ready: bool,
     renderer: d2r_ui::gpu::Renderer,
     /// This window device's generation (`crate::ui::hud::next_device_epoch`); the window's
     /// cached GPU objects outside `Gfx` (the HUD pass) are made again when it changes.
@@ -838,7 +841,7 @@ impl Gfx {
     /// The exit's teardown, timed (`crate::exit`): the world (host, scene, producers) first, then the
     /// UI renderer, the surface, the queue and device, and the window last.
     fn release(self) {
-        let Gfx { window, window_state: _, surface, device, queue, config, renderer, device_epoch: _, #[cfg(feature = "world")] world } = self;
+        let Gfx { window, window_state: _, surface, device, queue, config, surface_ready: _, renderer, device_epoch: _, #[cfg(feature = "world")] world } = self;
         #[cfg(feature = "world")]
         {
             world.release();
@@ -3474,6 +3477,137 @@ fn should_defer_acquire(world_open: bool, occluded: bool, recovering: bool, enab
     enabled && world_open && !occluded && !recovering
 }
 
+/// A rejected candidate can destroy the previous presentation. Only an explicit
+/// successful restore authorizes another frame with the committed configuration.
+#[cfg(any(feature = "world", test))]
+fn replace_surface(ready: &mut bool, candidate: impl FnOnce() -> bool, restore: impl FnOnce() -> bool) -> bool {
+    *ready = false;
+    let committed = candidate();
+    *ready = committed || restore();
+    committed
+}
+
+/// Gate the whole frame, including deferred world encoding and its fallback acquire.
+/// A successful configure allows a scoped probe. Only an image ends the loss episode.
+fn prepare_surface(
+    ready: &mut bool,
+    loss: &mut Option<crate::surface::SurfaceLoss>,
+    now: Instant,
+    configure: impl FnOnce() -> Result<(), String>,
+) -> Result<(), Instant> {
+    if let Some(active) = loss.as_ref()
+        && !active.due(now)
+    {
+        return Err(now + active.wait(now));
+    }
+    if *ready {
+        return Ok(());
+    }
+    match configure() {
+        Ok(()) => {
+            *ready = true;
+            Ok(())
+        }
+        Err(error) => {
+            let active = loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+            if active.first_time(&error) {
+                eprintln!("d2r-client presentation: surface configuration failed: {error} (retrying with backoff)");
+            }
+            Err(now + active.failed(now))
+        }
+    }
+}
+
+#[cfg(test)]
+mod surface_frame_tests {
+    use super::*;
+
+    fn frame(
+        ready: &mut bool,
+        loss: &mut Option<crate::surface::SurfaceLoss>,
+        now: Instant,
+        configure: impl FnOnce() -> Result<(), String>,
+        defer: bool,
+        acquired: &mut Vec<bool>,
+    ) {
+        if prepare_surface(ready, loss, now, configure).is_ok() {
+            acquired.push(should_defer_acquire(true, false, loss.is_some(), defer));
+        }
+    }
+
+    #[test]
+    fn no_acquire_before_first_success_and_one_on_recovery() {
+        for defer in [false, true] {
+            let now = Instant::now();
+            let mut ready = false;
+            let mut loss = None;
+            let mut acquired = Vec::new();
+            frame(&mut ready, &mut loss, now, || Err("startup".into()), defer, &mut acquired);
+            frame(&mut ready, &mut loss, now, || panic!("before retry deadline"), defer, &mut acquired);
+            assert!(acquired.is_empty());
+            let due = now + loss.as_ref().unwrap().wait(now);
+            frame(&mut ready, &mut loss, due, || Ok(()), defer, &mut acquired);
+            assert_eq!(acquired, [false], "the recovery image is acquired directly");
+            assert!(ready && loss.is_some());
+            loss = None; // The frame supplied an image.
+            frame(&mut ready, &mut loss, due, || panic!("already configured"), defer, &mut acquired);
+            assert_eq!(acquired, [false, defer]);
+        }
+    }
+
+    #[test]
+    fn repeated_loss_waits_even_when_configuration_succeeds() {
+        let start = Instant::now();
+        let mut loss = Some(crate::surface::SurfaceLoss::new(start));
+        let mut now = start;
+        let mut acquired = Vec::new();
+        for attempt in 0..3 {
+            let mut ready = false; // Lost invalidated even the last successful configuration.
+            let delay = loss.as_mut().unwrap().failed(now);
+            assert_eq!(delay, Duration::from_millis(100 << attempt));
+            frame(&mut ready, &mut loss, now, || panic!("early redraw"), true, &mut acquired);
+            assert_eq!(acquired.len(), attempt);
+            now += delay;
+            frame(&mut ready, &mut loss, now, || Ok(()), true, &mut acquired);
+            assert!(ready);
+            assert_eq!(acquired.len(), attempt + 1);
+            // The probe produced Lost, so retain the episode for the next iteration.
+        }
+    }
+
+    #[test]
+    fn failed_rollback_allows_successful_retry_before_acquire_in_the_same_frame() {
+        for defer in [false, true] {
+            let mut ready = true;
+            let mut acquired = Vec::new();
+            assert!(!replace_surface(&mut ready, || false, || false));
+            frame(&mut ready, &mut None, Instant::now(), || Ok(()), defer, &mut acquired);
+            assert_eq!(acquired, [defer]);
+            assert!(ready);
+        }
+    }
+
+    #[test]
+    fn failed_rollback_blocks_both_acquire_paths_until_restore_succeeds() {
+        for defer in [false, true] {
+            let now = Instant::now();
+            let mut ready = true;
+            let mut loss = None;
+            let mut acquired = Vec::new();
+            assert!(!replace_surface(&mut ready, || false, || false));
+            frame(&mut ready, &mut loss, now, || Err("still unavailable".into()), defer, &mut acquired);
+            assert!(acquired.is_empty());
+            assert!(!ready);
+            let due = now + loss.as_ref().unwrap().wait(now);
+            frame(&mut ready, &mut loss, due, || Ok(()), defer, &mut acquired);
+            assert_eq!(acquired, [false]);
+            assert!(!replace_surface(&mut ready, || false, || true));
+            assert!(ready);
+            assert!(replace_surface(&mut ready, || true, || panic!("no rollback")));
+        }
+    }
+}
+
 fn handle_acquire_failure(
     acquired: wgpu::CurrentSurfaceTexture,
     acquire_error: Option<String>,
@@ -3529,35 +3663,19 @@ fn handle_acquire_failure(
             }
             trace::skipped("surface outdated / lost");
             if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-            if crate::surface::recover_on() {
-                // One paced try; a failure keeps the window waiting for its surface (below).
-                let now = Instant::now();
-                let loss = surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
-                if loss.due(now) {
-                    match crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                        Ok(()) => {
-                            g.window.request_redraw();
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            if loss.first_time(&e) {
-                                eprintln!("d2r-client presentation pfcrash: surface outdated / lost; reconfiguration failed: {e} (retrying with backoff)");
-                            }
-                            loss.failed(now);
-                        }
-                    }
-                }
-                *surface_occluded = true;
-                *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
-                #[cfg(feature = "world")]
-                d2r_render::world_limits::heartbeat_waiting();
-                return Ok(());
-            }
-            crate::surface::configure(&g.surface, &g.device, &g.config);
-            g.window.request_redraw();
+            // Even successful reconfiguration can be followed by another Lost.
+            let now = Instant::now();
+            let loss = crate::surface::begin_loss(
+                &mut g.surface_ready, surface_loss, now, crate::surface::recover_on(),
+            ).map_err(PresentationError)?;
+            *surface_occluded = true;
+            *next_frame = Some(now + loss.failed(now));
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
             Ok(())
         }
         wgpu::CurrentSurfaceTexture::Validation => {
+            g.surface_ready = false;
             #[cfg(feature = "world")]
             g.pause_unit_overlays();
             if !crate::surface::recover_on() {
@@ -3575,17 +3693,8 @@ fn handle_acquire_failure(
             }
             trace::skipped("surface unavailable");
             if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-            if loss.due(now) {
-                if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                    if loss.first_time(&e) {
-                        eprintln!("d2r-client presentation pfcrash: reconfiguration failed: {e} (retrying with backoff)");
-                    }
-                }
-                // A configuration that held is confirmed by the next acquire; until then the backoff continues.
-                loss.failed(now);
-            }
             *surface_occluded = true;
-            *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
+            *next_frame = Some(now + loss.failed(now));
             #[cfg(feature = "world")]
             d2r_render::world_limits::heartbeat_waiting();
             Ok(())
@@ -4015,7 +4124,15 @@ impl App {
         #[cfg(feature = "world")]
         {
             let t0 = Instant::now();
+            let previous_epoch = self.gfx.as_ref().map(|g| g.device_epoch);
             let attached = self.attach_world()?;
+            if self.gfx.as_ref().map(|g| g.device_epoch) != previous_epoch {
+                // A fresh surface carries its own configure result and retry schedule.
+                self.surface_loss = None;
+                self.surface_occluded = false;
+                self.surface_healthy = false;
+                self.next_frame = None;
+            }
             trace::step_if_slow("attach_world", t0);
             if attached {
                 if let Some(ui) = self.ui.as_mut() {
@@ -4036,11 +4153,31 @@ impl App {
         self.mod_lifecycle.on_frame_tick(Instant::now());
         let t_draw0 = ui_frame_trace_now();
         ui.ui.hud.timing.begin(Instant::now()); // The HUD's frame interval and CPU time
-        let reconfigured = ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
-        if reconfigured {
+        if !crate::surface::extent_valid(g.config.width, g.config.height) || !g.window_state.frame_visible() {
+            return Ok(());
+        }
+        if ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.device, &mut g.config) {
+            // The row reports a mode change, not proof of successful configuration.
+            g.surface_ready = false;
+        }
+        if !g.surface_ready {
             self.surface_healthy = false;
         }
-        if !crate::surface::extent_valid(g.config.width, g.config.height) || !g.window_state.frame_visible() {
+        if let Err(deadline) = prepare_surface(&mut g.surface_ready, &mut self.surface_loss, Instant::now(), || {
+            crate::surface::configure_once(&g.surface, &g.device, &g.config)
+        }) {
+            if !crate::surface::recover_on() {
+                return Err(PresentationError("surface configuration failed with recovery disabled".into()));
+            }
+            self.surface_occluded = true;
+            self.next_frame = Some(deadline);
+            trace::skipped("surface configuration pending");
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+                d2r_render::world_limits::heartbeat_waiting();
+            }
             return Ok(());
         }
         let acquire_scoped = crate::surface::acquire_scope_needed(self.surface_healthy, self.surface_loss.is_some());
@@ -9411,8 +9548,9 @@ impl Gfx {
         config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
         config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         config.usage |= crate::ui::recorder::SURFACE_USAGE; // The recorder copies the swap image
-        surface.configure(&device, &config);
-        trace::step("Gfx::new surface configured", t0);
+        let surface_ready = crate::surface::extent_valid(size.width, size.height)
+            && crate::surface::configure(&surface, &device, &config);
+        trace::step("Gfx::new surface configuration", t0);
         let device_epoch = crate::ui::hud::next_device_epoch(); // Also the UI texture cache's key
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, device_epoch);
         trace::step("Gfx::new UI renderer", t0);
@@ -9423,6 +9561,7 @@ impl Gfx {
             device,
             queue,
             config,
+            surface_ready,
             renderer,
             device_epoch,
             #[cfg(feature = "world")]
@@ -9439,9 +9578,10 @@ impl Gfx {
         if matches!(self.world, world_host::WorldSlot::Open(_)) {
             return;
         }
+        // Coalesce resize events and the next VSync change into one scoped attempt.
+        self.surface_ready = false;
         self.config.width = width;
         self.config.height = height;
-        crate::surface::configure(&self.surface, &self.device, &self.config);
     }
 }
 

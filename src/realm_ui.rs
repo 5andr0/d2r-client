@@ -1652,7 +1652,7 @@ struct Gfx {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: d2r_ui::gpu::Renderer,
-    /// The swap chain has been configured once ([`Gfx::ready`]).
+    /// The current request succeeded. A failed replacement can destroy the old presentation.
     configured: bool,
     /// The surface cannot hand out textures (display asleep, a mode change); `surface`.
     loss: Option<crate::surface::SurfaceLoss>,
@@ -1661,7 +1661,7 @@ struct Gfx {
 /// Switching stages can create a new surface while the loader is still submitting work.
 /// If the initial `Surface::configure` fails, the surface stays unconfigured and
 /// `get_current_texture` can panic. Retry through `surface` and skip frames until ready.
-/// `D2R_SURFACE_READY=0`: one plain `configure` call, as before.
+/// `D2R_SURFACE_READY=0`: one scoped startup attempt, with failure returned to the caller.
 fn surface_ready_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| surface_ready_for(std::env::var("D2R_SURFACE_READY").ok().as_deref()))
@@ -1709,36 +1709,68 @@ fn stage_extent(surface: [u32; 2], native: bool, current: impl FnOnce() -> Optio
 }
 
 /// The first configuration of a new window surface (see [`surface_ready_on`]).
-fn configure_new_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, stage: bool) -> bool {
+fn configure_new_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, stage: bool) -> Result<bool, String> {
+    let retry = surface_ready_on() && crate::surface::recover_on();
     if stage && surface_fault() {
-        eprintln!("d2r-client realm pfcrash: test fault: the new window surface is left unconfigured (D2R_SURFACE_FAULT)");
-        return false;
+        let error = "test fault: the new window surface is left unconfigured (D2R_SURFACE_FAULT)";
+        eprintln!("d2r-client realm pfcrash: {error}");
+        return if retry { Ok(false) } else { Err(error.into()) };
     }
-    if !surface_ready_on() {
-        surface.configure(device, config);
-        return true;
+    if !retry {
+        crate::surface::configure_once(surface, device, config)
+            .map_err(|e| format!("realm surface configuration failed: {e}"))?;
+        return Ok(true);
     }
     let ok = crate::surface::configure(surface, device, config);
     if !ok {
         eprintln!("d2r-client realm pfcrash: the new window surface is not configured yet; frames wait for it");
     }
-    ok
+    Ok(ok)
+}
+
+/// A successful configure permits acquisition, but only an actual image ends a loss episode.
+fn replace_surface(
+    configured: &mut bool,
+    loss: &mut Option<crate::surface::SurfaceLoss>,
+    now: Instant,
+    recover: bool,
+    configure: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    *configured = false;
+    if loss.as_ref().is_some_and(|l| !l.due(now)) {
+        return Ok(());
+    }
+    match configure() {
+        Ok(()) => *configured = true,
+        Err(e) if !recover => return Err(format!("realm surface reconfiguration failed: {e}")),
+        Err(e) => {
+            let loss = loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+            if loss.first_time(&e) {
+                eprintln!("d2r-client realm pfcrash: reconfiguration failed: {e} (retrying with backoff)");
+            }
+        }
+    }
+    if let Some(loss) = loss {
+        loss.failed(now);
+    }
+    Ok(())
 }
 
 impl Gfx {
-    /// True when the swap chain may be asked for a texture. A surface whose first configuration lost
-    /// the submit race is configured again here; until that holds the frame is skipped and another one requested.
-    fn ready(&mut self) -> bool {
-        if self.configured || !surface_ready_on() {
-            return true;
-        }
-        self.configured = crate::surface::configure(&self.surface, &self.device, &self.config);
-        if self.configured {
-            eprintln!("d2r-client realm pfcrash: the window surface is configured; frames resume");
-        } else {
-            self.window.request_redraw();
-        }
-        self.configured
+    fn drawable(&self) -> bool {
+        let size = self.window_state.inner_size();
+        crate::surface::extent_valid(size.width, size.height)
+    }
+
+    /// The optional loading image also checks this, without initiating a retry.
+    fn ready(&self) -> bool {
+        self.configured && self.drawable()
+    }
+
+    fn reconfigure(&mut self) -> Result<(), String> {
+        replace_surface(&mut self.configured, &mut self.loss, Instant::now(), crate::surface::recover_on(), || {
+            crate::surface::configure_once(&self.surface, &self.device, &self.config)
+        })
     }
 
     /// Open a standalone realm device when the window has no stage device to share.
@@ -1773,7 +1805,7 @@ impl Gfx {
         }
         config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
         config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
-        let configured = configure_new_surface(&surface, &device, &config, false);
+        let configured = configure_new_surface(&surface, &device, &config, false)?;
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
         Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
     }
@@ -1824,7 +1856,7 @@ impl Gfx {
         }
         config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
         config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
-        let configured = configure_new_surface(&surface, &device, &config, true);
+        let configured = configure_new_surface(&surface, &device, &config, true)?;
         let window_state = crate::display::CachedWindowState::from_window(&window);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
         Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
@@ -2191,7 +2223,11 @@ impl App {
                 {
                     lobby_state::from_game(link, &mut self.front);
                 }
-                if let Some(game) = self.front.joined.take() {
+                if let Some(game) = self.front.joined.take()
+                    && allow_realm_join(host.realm_visible(), &mut self.error, || {
+                        realm_device_health(self.render_lease.as_ref())
+                    })
+                {
                     host.start(self, game);
                 }
             }
@@ -2342,44 +2378,56 @@ impl App {
             driver.tick(&mut self.front, Instant::now(), stage_ready);
         }
         let Some(g) = self.gfx.as_mut() else { return };
-        if !g.ready() {
+        if self.error.is_some() || !g.drawable() {
             return;
+        }
+        if !g.ready() {
+            if let Err(e) = g.reconfigure() {
+                self.error = Some(e);
+                return;
+            }
+            if !g.ready() {
+                return;
+            }
         }
         let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                #[cfg(d2r_world_host)]
+                if let Err(error) = note_skipped_acquire(realm_device_health(self.render_lease.as_ref())) {
+                    self.error = Some(error);
+                    return;
+                }
                 self.next_frame = Some(Instant::now() + crate::display::OCCLUDED_RETRY);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                if let Err(error) = crate::surface::begin_loss(
+                    &mut g.configured, &mut g.loss, Instant::now(), crate::surface::recover_on(),
+                ) {
+                    self.error = Some(error);
+                    return;
+                }
+                if let Err(e) = g.reconfigure() {
+                    self.error = Some(e);
+                }
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
+                g.configured = false;
                 if !crate::surface::recover_on() {
                     self.error = Some("surface texture validation error".into());
                     return;
                 }
-                // The realm window waits for its surface (display asleep, a mode change) instead of
-                // closing; the wgpu error is named and the surface configured again with backoff (`surface`).
-                let now = std::time::Instant::now();
-                let loss = g.loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+                let loss = g.loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(Instant::now()));
                 let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
                 if loss.first_time(&named) {
                     eprintln!("d2r-client realm pfcrash: surface texture unavailable: {named} (the window waits)");
                 }
-                if loss.due(now) {
-                    if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                        if loss.first_time(&e) {
-                            eprintln!("d2r-client realm pfcrash: reconfiguration failed: {e} (retrying with backoff)");
-                        }
-                    }
-                    loss.failed(now);
+                if let Err(e) = g.reconfigure() {
+                    self.error = Some(e);
                 }
-                // Nothing can be shown: pace the retries instead of spinning the event loop.
-                std::thread::sleep(loss.wait(now).clamp(std::time::Duration::from_millis(16), std::time::Duration::from_millis(100)));
-                g.window.request_redraw();
                 return;
             }
         };
@@ -2680,9 +2728,13 @@ impl ApplicationHandler<Wake> for App {
         // While the game child runs, the realm skips its 3D stage even if restored.
         // The realm event loop still polls the child and can feed its own watchdog.
         #[cfg(d2r_world_host)]
-        if minimized || self.front.screen == Screen::InGame {
-            d2r_render::world_limits::heartbeat_waiting();
+        if let Err(error) = realm_device_health(self.render_lease.as_ref()) {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
         }
+        #[cfg(d2r_world_host)]
+        note_realm_wait(minimized, self.front.screen == Screen::InGame, self.gfx.as_ref().map(|g| (g.ready(), g.loss.is_some())));
         let now = Instant::now();
         // the worker and the game process are polled: wake at the frame rate, slower while minimized
         let wait = if let Some(g) = &self.gfx
@@ -2731,6 +2783,14 @@ impl ApplicationHandler<Wake> for App {
             }
             return;
         }
+        #[cfg(d2r_world_host)]
+        if matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_))
+            && let Err(error) = realm_device_health(self.render_lease.as_ref())
+        {
+            self.error.get_or_insert(error);
+            event_loop.exit();
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 #[cfg(d2r_world_host)]
@@ -2746,7 +2806,9 @@ impl ApplicationHandler<Wake> for App {
                     if s.width > 0 && s.height > 0 {
                         g.config.width = s.width;
                         g.config.height = s.height;
-                        g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                        if let Err(e) = g.reconfigure() {
+                            self.error = Some(e);
+                        }
                     }
                 }
             }
@@ -3360,6 +3422,46 @@ fn check(dir: &Path, overlay: Overlay, layouts: &Layouts, worker: Worker, friend
 #[cfg(all(test, windows, feature = "world"))]
 pub(crate) use tests::picker_return::picker_lobby_visits;
 
+/// A queued join can arrive between a failed draw and the next wait check.
+/// Fail before the game can take the lease or submit its loading frame.
+#[cfg(d2r_world_host)]
+fn allow_realm_join(visible: bool, error: &mut Option<String>, check: impl FnOnce() -> Result<(), String>) -> bool {
+    if !visible || error.is_some() {
+        return false;
+    }
+    if let Err(reason) = check() {
+        *error = Some(reason);
+        return false;
+    }
+    true
+}
+
+/// Only the active realm generation can vouch for the current surface.
+#[cfg(d2r_world_host)]
+fn realm_device_health(lease: Option<&std::rc::Rc<std::cell::RefCell<leased_open::Lease>>>) -> Result<(), String> {
+    if let Some(lease) = lease {
+        lease.borrow().realm()?.device.check_health()?;
+    }
+    Ok(())
+}
+
+/// A completed Timeout or Occluded acquire proves the event loop is responsive.
+/// Keep recovery state intact and never arm a new watchdog here.
+#[cfg(d2r_world_host)]
+fn note_skipped_acquire(health: Result<(), String>) -> Result<bool, String> {
+    health?;
+    Ok(d2r_render::world_limits::heartbeat_waiting())
+}
+
+/// Called only from the responsive realm loop, after handing off to any embedded game.
+/// A configuration attempt is not a presented image. Keep the existing watchdog
+/// alive until the first image arrives, without arming it during startup.
+#[cfg(d2r_world_host)]
+fn note_realm_wait(minimized: bool, in_game: bool, surface: Option<(bool, bool)>) -> bool {
+    let pending = surface.is_some_and(|(ready, recovering)| !ready || recovering);
+    (minimized || in_game || pending) && d2r_render::world_limits::heartbeat_waiting()
+}
+
 /// A presented realm frame shows that the window thread runs, so it refreshes an armed frame watchdog. Realm screens
 /// without a 3D frame (a closed session, the Lobby between two captures) otherwise let the heartbeat age until the
 /// watchdog ends a running window. A hang inside the stage or a capture never reaches the present and is still caught.
@@ -3459,6 +3561,33 @@ mod tests {
         assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x20), false)), 0x1B);
         assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x20), true)), 0x1B + 2);
         assert_eq!(mcp_ladder_type(rank_ladder(&member(1, 0x04), true)), 0x02);
+    }
+
+    #[test]
+    fn failed_replacement_blocks_acquisition_until_a_due_success() {
+        let now = Instant::now();
+        let mut configured = true;
+        let mut loss = None;
+        replace_surface(&mut configured, &mut loss, now, true, || Err("refused".into())).unwrap();
+        assert!(!configured);
+        replace_surface(&mut configured, &mut loss, now, true, || panic!("early retry")).unwrap();
+        assert!(!configured);
+        let due = now + loss.as_ref().unwrap().wait(now);
+        replace_surface(&mut configured, &mut loss, due, true, || Ok(())).unwrap();
+        assert!(configured);
+        // Lost again before an image arrived. The previous success cannot bypass backoff.
+        replace_surface(&mut configured, &mut loss, due, true, || panic!("early retry")).unwrap();
+        assert!(!configured);
+        assert_eq!(loss.unwrap().tries(), 2);
+    }
+
+    #[test]
+    fn disabled_recovery_returns_the_configuration_error() {
+        let mut configured = true;
+        let mut loss = None;
+        let result = replace_surface(&mut configured, &mut loss, Instant::now(), false, || Err("refused".into()));
+        assert!(result.unwrap_err().contains("refused"));
+        assert!(!configured && loss.is_none());
     }
 
     #[test]

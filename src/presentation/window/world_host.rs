@@ -1534,6 +1534,21 @@ const EXTENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// Alt+Enter without a loading screen. Off, the opt-in reopen rule above sees the sizes instead.
 const LIVE_RESIZE_ENV: &str = "D2R_LIVE_RESIZE";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResizeController {
+    Live,
+    WaitingForSurface,
+    Reopen,
+}
+
+fn resize_controller(live: bool, surface_ready: bool) -> ResizeController {
+    match (live, surface_ready) {
+        (false, _) => ResizeController::Reopen,
+        (true, false) => ResizeController::WaitingForSurface,
+        (true, true) => ResizeController::Live,
+    }
+}
+
 fn live_resize_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var(LIVE_RESIZE_ENV).is_ok_and(|v| v.trim() == "0"))
@@ -1556,28 +1571,46 @@ fn live_want_rule(
     super::packet_extent_at_most(size).filter(|extent| *extent != open)
 }
 
+/// Keep the native window size even when quantization leaves the packet unchanged.
+fn settle_live_resize(
+    controller: ResizeController,
+    seen: &mut Option<(std::time::Instant, [u32; 2])>,
+    window: &mut Option<[u32; 2]>,
+    want: &mut Option<[u32; 2]>,
+    open: [u32; 2],
+    now: std::time::Instant,
+) -> bool {
+    if controller != ResizeController::Live {
+        return false;
+    }
+    if let Some((at, size)) = *seen
+        && now.saturating_duration_since(at) >= EXTENT_SETTLE
+    {
+        *window = Some(size);
+    }
+    *want = live_want_rule(seen, *want, open, now);
+    true
+}
+
 /// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
 /// controller, `map-viewer/window_resize.rs`). The host prepares the targets on a worker, reconfigures this
 /// surface through the closure on a quiet queue and swaps them; a committed extent becomes the swap-chain config
-/// and the view's extent. Returns true when the surface was reconfigured.
-fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
+/// and the view's extent. Returns true after any configuration attempt, even if restoration failed.
+fn live_resize(controller: ResizeController, g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
     use d2r_render::world_frame::ResizeOutput as Out;
-    let super::Gfx { surface, config, world, window, window_state, device, .. } = g;
+    let super::Gfx { surface, config, world, window, window_state, device, surface_ready, .. } = g;
     let WorldSlot::Open(v) = world else { return false };
     if v.unshowable {
         return false;
     }
+    if !settle_live_resize(controller, seen, &mut v.live_window, &mut v.live_want, v.extent, now) {
+        return false;
+    }
     let fixed = fixed_extent_override();
     let max_dim = device.limits().max_texture_dimension_2d;
-    if let Some((at, size)) = *seen
-        && now.saturating_duration_since(at) >= EXTENT_SETTLE
-    {
-        v.live_window = Some(size);
-    }
-    v.live_want = live_want_rule(seen, v.live_want, v.extent, now);
     let old = config.clone();
     let mut configured_swap = [old.width, old.height];
-    let mut surface_reconfigured = false;
+    let mut attempted = false;
     let target_window = v.live_window.unwrap_or_else(|| {
         let s = window_state.inner_size();
         [s.width, s.height]
@@ -1586,12 +1619,15 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
         let swap_ext = swapchain_extent_for(target_window, extent, max_dim, fixed);
         let mut next = old.clone();
         (next.width, next.height) = (swap_ext[0], swap_ext[1]);
-        if crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next) {
+        attempted = true;
+        if super::replace_surface(
+            surface_ready,
+            || crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next),
+            || crate::surface::configure(surface, device, &old),
+        ) {
             configured_swap = swap_ext;
-            surface_reconfigured = true;
             return Ok(());
         }
-        crate::surface::configure(surface, device, &old);
         Err(format!("the window surface was not configured at {swap_ext:?}"))
     });
     match out {
@@ -1601,8 +1637,12 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
             v.extent = extent;
             v.open.extent = extent;
             v.live_want = None;
-            v.live_window = None;
-            surface_reconfigured
+            // An internal scale change can commit without touching the swap chain.
+            // Keep the native window request until its aspect ratio is reconciled.
+            if attempted {
+                v.live_window = None;
+            }
+            attempted
         }
         Out::Pending => {
             window.request_redraw();
@@ -1611,7 +1651,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
         Out::Rejected(_) => {
             v.live_want = None;
             v.live_window = None;
-            false
+            attempted
         }
         Out::Unsupported | Out::Idle => {
             // Reconcile native swapchain size if the window aspect changed without changing the 16:9 packet extent.
@@ -1620,10 +1660,14 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
                 if desired_swap != [config.width, config.height] && crate::surface::extent_valid(desired_swap[0], desired_swap[1]) {
                     let mut next = config.clone();
                     (next.width, next.height) = (desired_swap[0], desired_swap[1]);
-                    if crate::surface::configure(surface, device, &next) {
+                    if super::replace_surface(
+                        surface_ready,
+                        || crate::surface::configure(surface, device, &next),
+                        || crate::surface::configure(surface, device, &old),
+                    ) {
                         (config.width, config.height) = (desired_swap[0], desired_swap[1]);
-                        return true;
                     }
+                    return true;
                 }
             }
             false
@@ -1694,13 +1738,16 @@ impl App {
             self.extent_resize = None;
         }
         // The live resize of the open world's targets and swap chain (default on).
-        if live_resize_on() && live_resize(g, &mut self.extent_resize, std::time::Instant::now()) {
+        // Both controllers consume the same settled event. Leave it queued while
+        // live resize waits for the current swap chain to recover.
+        let controller = resize_controller(live_resize_on(), g.surface_ready);
+        if live_resize(controller, g, &mut self.extent_resize, std::time::Instant::now()) {
             self.surface_healthy = false;
         }
         // Alt+Enter to a 4K fullscreen (or any lasting resize) reopens the world at the
         // window's new packet extent, through the level change's close and open (loading frame).
         let extent_reopen = match &g.world {
-            WorldSlot::Open(v) if wanted.is_some() => {
+            WorldSlot::Open(v) if controller == ResizeController::Reopen && wanted.is_some() => {
                 extent_reopen(&mut self.extent_resize, v.extent, std::time::Instant::now()).map(|e| (e, v.extent, v.identity))
             }
             _ => None,
@@ -2507,7 +2554,7 @@ impl Gfx {
         match surface_parts {
             Ok((surface, device, queue, config, renderer, device_epoch)) => {
                 let window_state = crate::display::CachedWindowState::from_window(&window);
-                Ok(Self { window, window_state, surface, device, queue, config, renderer, device_epoch, world: WorldSlot::Open(world) })
+                Ok(Self { window, window_state, surface, device, queue, config, surface_ready: true, renderer, device_epoch, world: WorldSlot::Open(world) })
             }
             Err(error) => Err((error, world)),
         }
@@ -3456,6 +3503,31 @@ mod tests {
         assert!(!hidden_door_mode(2, opened, None));
         assert!(!hidden_door_mode(2, None, None));
         assert!(!hidden_door_mode(2, opened, Some((2, 3))));
+    }
+
+    #[test]
+    fn surface_recovery_preserves_settled_native_and_packet_sizes() {
+        let start = std::time::Instant::now();
+        let ms = |n| start + std::time::Duration::from_millis(n);
+        let open = [1680, 945];
+        for (native, packet) in [([3840, 2160], Some([3840, 2160])), ([1692, 952], None)] {
+            let mut seen = Some((start, native));
+            let (mut window, mut want) = (None, None);
+            for at in [499, 500] {
+                let owner = resize_controller(true, false);
+                assert_eq!(owner, ResizeController::WaitingForSurface);
+                assert!(!settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(at)));
+                assert_eq!((seen, window, want), (Some((start, native)), None, None));
+            }
+            let owner = resize_controller(true, true);
+            assert!(settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(501)));
+            assert_eq!((seen, window.take(), want.take()), (None, Some(native), packet));
+            assert!(settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(502)));
+            assert_eq!((window, want), (None, None));
+        }
+        let mut seen = Some((start, [3840, 2160]));
+        assert_eq!(resize_controller(false, true), ResizeController::Reopen);
+        assert_eq!(extent_reopen_rule(&mut seen, open, ms(500), true), Some([3840, 2160]));
     }
 
     /// Alt+Enter from a 1680x945 window to a 3840x2160 fullscreen reopens at 3840x2160 once
