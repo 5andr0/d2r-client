@@ -340,6 +340,8 @@ pub struct ItemSounds {
     instances: HashMap<String, Vec<u64>>,
     /// The said NPC Talk line and its voice (`npc_talk`).
     talk: npc_talk::TalkVoice,
+    /// Voice IDs belong to this player and mixer, including during world teardown.
+    quest_replay: Option<(String, u64)>,
     /// Nonlocal NPC service voice scoped to the confirmed service actor (`npc_service`).
     npc_service: npc_service::NpcServiceVoice,
     /// Deduplicates `cursor_identify_item` when a Cain Identify send
@@ -420,6 +422,7 @@ impl ItemSounds {
             mixer: None,
             instances: HashMap::new(),
             talk: npc_talk::TalkVoice::default(),
+            quest_replay: None,
             npc_service: npc_service::NpcServiceVoice::default(),
             last_cain_identify: None,
             last_npc_heal: None,
