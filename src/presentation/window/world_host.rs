@@ -1206,48 +1206,48 @@ impl OverlaySlotRouter {
     }
 }
 
-/// The local actor may still be displaying the preceding weapon when a sent
-/// Echoing Strike reaches the frame. Only this stationary placement can resume it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EchoSource {
-    hero: crate::connected_movement::ConfirmedHero,
-    assignment: u64,
-    placement: u64,
-    hands: Vec<(String, String)>,
-}
+use crate::casts::{EchoSource, EchoTicket};
 
 struct WaitingEcho {
-    source: EchoSource,
+    ticket: Box<EchoTicket>,
     cast: crate::casts::PresentedCast,
-    since: std::time::Instant,
 }
 
 impl WaitingEcho {
-    /// An existing unpresented-cast timeout bounds retries. Never restart that
-    /// timeout, issue a second network request, or move an old aim to a new owner.
+    /// Play can send after the window reads its snapshot but before it drains
+    /// casts. Even a ready actor may still match the old snapshot in that gap.
     fn poll(
         pending: &mut Option<Self>,
-        sent: Option<crate::casts::PresentedCast>,
+        sent: Option<Self>,
         source: Option<EchoSource>,
+        revision: u64,
+        moving: bool,
         ready: bool,
         now: std::time::Instant,
     ) -> Option<crate::casts::PresentedCast> {
-        let old = pending.take();
-        if let Some(cast) = sent {
-            if ready {
-                return Some(cast);
+        let first = sent.is_some();
+        let event = sent.or(pending.take())?;
+        let ticket = &event.ticket;
+        let drawn = source?;
+        let expected = &ticket.source;
+        if now.saturating_duration_since(ticket.sent) >= std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS)
+            || drawn.assignment != expected.assignment || drawn.placement != expected.placement
+            || drawn.hero != expected.hero
+        {
+            return None;
+        }
+        let stationary = !moving && !ticket.moving;
+        if revision >= ticket.revision {
+            if drawn.hands != expected.hands {
+                return None;
             }
-            *pending = Some(Self { source: source?, cast, since: now });
-            return None;
+            if ready && (first || stationary) {
+                return Some(event.cast);
+            }
         }
-        let old = old?;
-        if old.source != source? || now.saturating_duration_since(old.since).as_millis() >= u128::from(crate::casts::HELD_FALLBACK_MS) {
-            return None;
+        if stationary {
+            *pending = Some(event);
         }
-        if ready {
-            return Some(old.cast);
-        }
-        *pending = Some(old);
         None
     }
 }
@@ -2590,6 +2590,7 @@ impl Gfx {
         alive: bool,
         placement: Option<u64>,
         worn: Option<&[(String, String)]>,
+        worn_revision: u64,
         moving: bool,
     ) {
         let Some(feed) = feed else {
@@ -2640,10 +2641,9 @@ impl Gfx {
         }
         let identity = world.identity;
         let echo_source = || {
-            let hero = hero.filter(|h| alive && !moving && h.class == 7 && h.world == identity)?;
+            let hero = hero.filter(|h| alive && h.class == 7 && h.world == identity)?;
             let assignment = owner?.generation_for(hero.player)?;
-            let mut hands: Vec<_> = worn?.iter().filter(|(_, slot)| matches!(slot.as_str(), "rarm" | "larm")).cloned().collect();
-            hands.sort();
+            let hands = EchoSource::hands(worn?);
             Some(EchoSource { hero, assignment, placement: placement?, hands })
         };
         // Query this frame's requested hands directly. set_local_worn and actor
@@ -2653,7 +2653,7 @@ impl Gfx {
             _ => true,
         };
         if events.is_empty() && world.waiting_echo.is_some() {
-            if let Some(c) = WaitingEcho::poll(&mut world.waiting_echo, None, echo_source(), ready(&*world.host), std::time::Instant::now()) {
+            if let Some(c) = WaitingEcho::poll(&mut world.waiting_echo, None, echo_source(), worn_revision, moving, ready(&*world.host), std::time::Instant::now()) {
                 let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
                 if let Err(e) = world.host.player_cast_with_owner(cast, c.faster_cast_rate, c.held_fire_bolt, None, None) {
                     eprintln!("d2r-client world: cast not presented ({e})");
@@ -2663,14 +2663,14 @@ impl Gfx {
         for event in events {
             // A newer command or scope/pose edge supersedes the pending presentation.
             world.waiting_echo = None;
-            let (c, spin) = match event {
-                CastEvent::Cast(c, Some((write, original))) => {
+            let (c, spin, echo) = match event {
+                CastEvent::Cast(c, Some((write, original)), _) => {
                     if Some(write.owner) != scope || original.is_some() && original != world.host.fitted_whirlwind() {
                         continue;
                     }
-                    (c, original.map(|r| (write, r)))
+                    (c, original.map(|r| (write, r)), None)
                 }
-                CastEvent::Cast(c, None) => (c, None),
+                CastEvent::Cast(c, None, echo) => (c, None, echo),
                 CastEvent::Scope(next) => {
                     scope = next.filter(live);
                     world.host.set_whirlwind_owner(scope);
@@ -2695,9 +2695,14 @@ impl Gfx {
             }
             // The legacy bridge records the send once. Only the HD presentation
             // can wait, and only while the original local handoff is pending.
-            if c.skill == 388 && spin.is_none() && !ready(&*world.host) {
-                let _ = WaitingEcho::poll(&mut world.waiting_echo, Some(c), echo_source(), false, std::time::Instant::now());
-                continue;
+            if c.skill == 388 && spin.is_none() {
+                let Some(ticket) = echo else { continue };
+                let sent = WaitingEcho { ticket, cast: c };
+                if WaitingEcho::poll(&mut world.waiting_echo, Some(sent), echo_source(), worn_revision,
+                    moving, ready(&*world.host), std::time::Instant::now()).is_none()
+                {
+                    continue;
+                }
             }
             let war_cry = c.local_war_cry
                 .filter(|cast| cast.world == world.identity && Some(cast.owner) == owner)
@@ -3240,32 +3245,55 @@ mod tests {
         };
         let now = std::time::Instant::now();
         let limit = now + std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS);
+        let sent = |moving| WaitingEcho {
+            ticket: Box::new(EchoTicket { source: source.clone(), revision: 12, sent: now, moving }),
+            cast,
+        };
         let mut pending = None;
         let poll = WaitingEcho::poll;
-        assert_eq!(poll(&mut pending, Some(cast), Some(source.clone()), true, now), Some(cast));
+        let drawn = || Some(source.clone());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, now), Some(cast));
         assert!(pending.is_none());
-        let stage = || {
-            let mut wait = None;
-            assert_eq!(poll(&mut wait, Some(cast), Some(source.clone()), false, now), None);
-            assert!(wait.is_some());
-            wait
-        };
-        let mut pending = stage();
-        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, now), Some(cast));
-        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, now), None);
-        let mut pending = stage();
-        assert_eq!(poll(&mut pending, None, Some(source.clone()), false, limit - std::time::Duration::from_millis(1)), None);
-        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, limit), None);
+
+        // Both the actor and the last UI snapshot still agree on the dagger.
+        let dagger = EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() };
+        assert_eq!(poll(&mut pending, Some(sent(false)), Some(dagger.clone()), 11, false, true, now), None);
+        assert!(pending.is_some());
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, false, now), None);
+        assert_eq!(poll(&mut pending, None, drawn(), 13, false, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, None, drawn(), 13, false, true, now), None);
+
+        // A later swap before the first drain cannot rebind the send.
+        assert_eq!(poll(&mut pending, Some(sent(false)), Some(dagger.clone()), 13, false, true, now), None);
         assert!(pending.is_none());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, limit), None);
+        assert!(pending.is_none());
+        let latest = limit - std::time::Duration::from_millis(1);
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, latest), None);
+        assert!(pending.is_some());
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, true, limit), None);
+        assert!(pending.is_none());
+
+        // Movement allows an immediate matching cast only.
+        assert_eq!(poll(&mut pending, Some(sent(true)), drawn(), 12, true, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, Some(sent(true)), drawn(), 12, false, false, now), None);
+        assert!(pending.is_none());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+        assert_eq!(poll(&mut pending, None, drawn(), 12, true, true, now), None);
+        assert!(pending.is_none());
+
         for next in [
             None,
             Some(EchoSource { assignment: 5, ..source.clone() }),
             Some(EchoSource { placement: 8, ..source.clone() }),
             Some(EchoSource { hero: crate::connected_movement::ConfirmedHero { position: Position { x: 5667, y: 5605 }, ..hero }, ..source.clone() }),
-            Some(EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() }),
+            Some(dagger),
         ] {
-            let mut pending = stage();
-            assert_eq!(poll(&mut pending, None, next, true, now), None);
+            assert_eq!(poll(&mut pending, Some(sent(false)), next.clone(), 12, false, true, now), None);
+            assert!(pending.is_none());
+            assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+            assert!(pending.is_some());
+            assert_eq!(poll(&mut pending, None, next, 12, false, true, now), None);
             assert!(pending.is_none());
         }
     }

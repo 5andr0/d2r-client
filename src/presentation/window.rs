@@ -4153,6 +4153,7 @@ impl App {
                 ui.snapshot.movement.is_some_and(|motion| motion.life == crate::play::movement::LifeState::Alive),
                 ui.snapshot.movement.map(|motion| motion.placement_epoch),
                 worn.as_deref(),
+                ui.snapshot.local_worn_revision,
                 ui.snapshot.movement.is_some_and(|motion| motion.moving || motion.path.is_some()),
             ); // Player class and sent casts, before the frame
             g.set_local_worn(worn); // equip HOOK + ZIP 40 lift-hides-worn
