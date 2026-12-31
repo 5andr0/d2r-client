@@ -742,6 +742,10 @@ mod object_draw_tests {
 }
 
 #[cfg(test)]
+#[path = "automap_draw/neutral_tests.rs"]
+mod neutral_tests;
+
+#[cfg(test)]
 mod party_layer_tests {
     use super::*;
     use d2r_map::generation::automap::Room;

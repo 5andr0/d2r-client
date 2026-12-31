@@ -310,7 +310,11 @@ pub(super) fn project(
             continue;
         }
         let Some(member) = roster.members.iter().find(|m| m.player == player && m.party == Some(party)) else { continue };
-        if member.area.is_some_and(|id| id != point.level) {
+        // A hostile relation can arrive before the party ID changes. A fallback
+        // point must not restore a friendly marker or name that live actors reject.
+        if member.hostile() == Some(true) || member.hostile_to_you() == Some(true)
+            || member.area.is_some_and(|id| id != point.level)
+        {
             continue;
         }
         let plan_hd = project_to_plan(point.act_subtiles.map(|n| n as f32));
