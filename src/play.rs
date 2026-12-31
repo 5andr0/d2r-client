@@ -9409,7 +9409,7 @@ impl Network {
                     // ui: the NPC arrived at the quest player (server `_PlayerNpcInteraction`, greeting.rs).
                     self.npc_approach_greeting(id);
                 } else if self.sounds.npc_service_event(unit_type, id, event, &self.world) {
-                    // Nonlocal NPC service audio (Akara heal/cure 0x2C event 10) scoped to confirmed actor.
+                    // The confirmed healer owns the positional service effect.
                 } else if self.full_bag_refusal.take_event(unit_type == 0 && self.world.player_id == Some(id), event, self.now_ms()) {
                     // The server's can't-carry event after its full-bag refusal: voice, [Game] line, 2 s.
                     self.full_bag_speech();

@@ -434,6 +434,14 @@ fn overlapping_npc_talk_and_quest_voice_replace_each_other_and_world_reset_stops
     assert!(!mixer.lock().unwrap().playing(talk_voice), "quest voice must stop earlier NPC Talk voice");
     assert!(super::quest_voice::playing(&s, "quest_intro"));
 
+    // A service effect does not own the active replay, even when its audio is unavailable.
+    let at = d2_gs::d2gs::Position { x: 100, y: 100 };
+    let world = super::npc_service::tests::world_with_akara(AKARA, 148, at, at, 1);
+    let before = s.resolved_sounds().len();
+    assert!(s.npc_service_event(1, AKARA, 10, &world));
+    assert_eq!(&s.resolved_sounds()[before..], ["npc_heal"]);
+    assert!(super::quest_voice::playing(&s, "quest_intro"));
+
     // 3. Starting a new NPC Talk line stops the active Quest Voice cleanly.
     assert!(menu.speech_done(AKARA));
     say(&mut menu, AKARA, TalkRow::Gossip);
