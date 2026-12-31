@@ -204,6 +204,9 @@ pub struct ClientWorld {
     tiger_overlay: Option<tiger_overlay::TigerOverlayObserver>,
     character: String,
     pub player_id: Option<u32>,
+    // Only observed foreign assignments can supply a departing peer's equipment.
+    // Saved bodies share the local name and also use unit type zero.
+    visible_peers: std::collections::BTreeSet<u32>,
     pub position: Option<d2_gs::d2gs::Position>,
     /// Last complete 0x18 for this local placement, including potion rates, offsets and padding.
     pub(crate) vitals18: Option<d2_gs::d2gs_messages::s2c::VitalsPrediction>,
@@ -1066,6 +1069,7 @@ impl ClientWorld {
         Self {
             character: character.to_owned(),
             player_id: None,
+            visible_peers: Default::default(),
             vitals18: None,
             position: None,
             skills: d2_gs::skill_packets::LocalSkills::new(),
@@ -1198,6 +1202,20 @@ impl ClientWorld {
         }
     }
 
+    fn forget_peer(&mut self, id: u32) {
+        if self.visible_peers.remove(&id) {
+            self.items.retire_peer_equipment(id);
+        }
+        self.resistance.forget_peer(id);
+    }
+
+    fn forget_visible_peers(&mut self) {
+        for id in std::mem::take(&mut self.visible_peers) {
+            self.items.retire_peer_equipment(id);
+            self.resistance.forget_peer(id);
+        }
+    }
+
     pub fn apply(&mut self, event: &WorldEvent) {
         match event {
             WorldEvent::Skill(packet) => {
@@ -1267,8 +1285,12 @@ impl ClientWorld {
             }
             WorldEvent::Monster(packet) => {
                 if let d2_gs::monsters::MonsterPacket::Removed { unit } = packet {
-                    if unit.unit_type == 0 && self.player_id == Some(unit.id.0) {
-                        self.resistance.bind_tiger_assignment(None);
+                    if unit.unit_type == 0 {
+                        if self.player_id == Some(unit.id.0) {
+                            self.resistance.bind_tiger_assignment(None);
+                        } else {
+                            self.forget_peer(unit.id.0);
+                        }
                     }
                     if unit.unit_type == 4 {
                         self.items.remove(unit.id.0);
@@ -1335,6 +1357,8 @@ impl ClientWorld {
                     self.ally_life.remove(*player);
                     if self.player_id == Some(*player) {
                         self.resistance.bind_tiger_assignment(None);
+                    } else {
+                        self.forget_peer(*player);
                     }
                 }
                 self.party.apply(packet);
@@ -1342,6 +1366,7 @@ impl ClientWorld {
             WorldEvent::Room(room) => self.area.on_room(room),
             WorldEvent::UnloadComplete => {
                 self.resistance.tiger_unload();
+                self.forget_visible_peers();
                 self.vitals18 = None;
                 self.hud.clear_potion_previews();
                 self.position = None;
@@ -1360,6 +1385,7 @@ impl ClientWorld {
                 self.position = None;
                 if self.monsters.act().is_some() {
                     self.pets.retire_aim_assignments();
+                    self.forget_visible_peers();
                 }
                 self.monsters.reset_act(*act);
                 self.stash_object.reset_act();
@@ -1395,10 +1421,16 @@ impl ClientWorld {
                     .unwrap_or(name.len());
                 // The first local player id lasts for the game. A later 0x59 with the same name and
                 // a different id can be a corpse after rejoining. Keep the original player, skill owner and HUD.
+                let local_name = name[..end].eq_ignore_ascii_case(self.character.as_bytes());
                 let own_corpse = self.player_id.is_some_and(|first| first != *id);
-                if own_corpse && name[..end].eq_ignore_ascii_case(self.character.as_bytes()) {
+                if local_name {
+                    self.visible_peers.remove(id);
+                } else if self.player_id != Some(*id) {
+                    self.visible_peers.insert(*id);
+                }
+                if own_corpse && local_name {
                     eprintln!("world: 0x59 unit {id} with the local name is the local player's corpse (the player stays unit {:?})", self.player_id);
-                } else if name[..end].eq_ignore_ascii_case(self.character.as_bytes()) {
+                } else if local_name {
                     if self.player_id != Some(*id) || self.hud.class != Some(*class) {
                         self.vitals18 = None;
                         self.hud.clear_potion_previews();

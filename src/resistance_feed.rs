@@ -564,6 +564,12 @@ impl ResistanceFeed {
         self.others_revision += 1;
     }
 
+    pub(crate) fn forget_peer(&mut self, id: u32) {
+        if self.others_states.remove(&id).is_some() {
+            self.others_revision += 1;
+        }
+    }
+
     /// The summed state stats (`(stat, value)`, param 0 and every param) of another player unit; empty while its
     /// states are unknown (before its 0xAA, or after a lost message).
     pub fn unit_state_totals(&self, unit_id: u32) -> Vec<(u16, i32)> {

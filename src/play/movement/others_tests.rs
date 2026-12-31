@@ -1218,6 +1218,33 @@ mod peer_attack_wire {
     }
 
     #[test]
+    fn returning_peer_without_equipment_starts_with_empty_hands_and_unknown_states() {
+        let baseline = [0xaa, 0, 2, 0, 0, 0, 8, 0xff];
+        for boundary in [&[0x0a, 0, 2, 0, 0, 0][..], &[0x5c, 2, 0, 0, 0]] {
+            let mut s = Session::new();
+            s.receive(3, &baseline);
+            let before = s.peer(4);
+            assert_eq!(before.worn, [("ssd".to_owned(), "rarm".to_owned())]);
+            assert!(s.world.resistance.unit_states_known(2));
+            s.receive(5, &[0x1b, 0xff, 0]);
+            assert_eq!(s.peer(6).generation, before.generation);
+            assert!(s.world.resistance.unit_states_known(2));
+            s.receive(7, boundary);
+            assert!(s.frame(8).is_empty());
+            s.receive(9, &assign(2, b"Peer", 100));
+            let stale = s.world.resistance.unit_states_known(2);
+            // The new reveal contains no equipment between placement and its full state list.
+            s.receive(10, &baseline);
+            let after = s.peer(11);
+            assert_ne!(after.generation, before.generation);
+            assert!(s.world.resistance.unit_states_known(2));
+            assert_eq!((after.worn, stale), (Vec::new(), false), "boundary {boundary:?}");
+            s.receive(12, &weapon(ItemAction::Equip, 42, b"hax ", true));
+            assert_eq!(s.peer(13).worn, [("hax".to_owned(), "rarm".to_owned())]);
+        }
+    }
+
+    #[test]
     fn stationary_attack_serial_survives_observer_item_receipts() {
         let mut s = Session::new();
         s.receive(20, &TARGET);
@@ -1252,6 +1279,27 @@ mod peer_attack_wire {
         attack(&s.peer(6021), 3);
         s.receive(6022, &[0x05]);
         assert!(s.frame(6023).is_empty());
+    }
+
+    #[test]
+    fn act_travel_retires_peer_equipment_but_keeps_local_gear() {
+        let mut s = Session::new();
+        let mut local = weapon(ItemAction::Equip, 42, b"hax ", true);
+        local[9..13].copy_from_slice(&1u32.to_le_bytes());
+        s.receive(3, &local);
+        let before = s.peer(4);
+        assert_eq!(before.worn, [("ssd".to_owned(), "rarm".to_owned())]);
+        let owner = s.world.hud.skill_owner;
+        s.receive(5, &[0x05]);
+        s.receive(6, &[0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0]);
+        assert!(s.frame(7).is_empty());
+        s.receive(8, &assign(2, b"Peer", 100));
+        s.receive(9, &[0xaa, 0, 2, 0, 0, 0, 8, 0xff]);
+        let after = s.peer(10);
+        assert_ne!(after.generation, before.generation);
+        assert_eq!(s.world.hud.skill_owner, owner);
+        assert!(s.world.items.get(42).is_some());
+        assert!(after.worn.is_empty(), "{:?}", after.worn);
     }
 
     #[test]
