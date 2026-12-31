@@ -391,7 +391,8 @@ impl OthersTracker {
     fn observe_event(&mut self, event: &WorldEvent, player: Option<u32>, in_town: bool, velocity: &dyn Fn(u8) -> Option<ClassVelocity>, now: u64) {
         match event {
             WorldEvent::ActLoaded { .. } | WorldEvent::UnloadComplete => {
-                if !self.units.is_empty() || !self.own_corpses.is_empty() {
+                if !self.units.is_empty() || !self.own_corpses.is_empty() || !self.worn_cache.is_empty() {
+                    self.worn_cache.clear();
                     self.units.clear();
                     self.own_corpses.clear();
                     self.bump();
@@ -410,6 +411,7 @@ impl OthersTracker {
                 };
                 // A known player's name with a new id: that player's corpse (module note).
                 let owner = local.or_else(|| self.units.values().find(|u| u.id != *id && u.corpse_of.is_none() && u.name.eq_ignore_ascii_case(&name)).map(|u| u.id));
+                self.worn_cache.remove(id);
                 let generation = {
                     let g = self.generations.entry(*id).or_insert(0);
                     *g += 1;
@@ -632,7 +634,8 @@ impl OthersTracker {
                 }
             }
             WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) => {
-                if self.units.remove(player).is_some() {
+                let cached = self.worn_cache.remove(player).is_some();
+                if self.units.remove(player).is_some() || cached {
                     self.bump();
                 }
             }
@@ -801,7 +804,10 @@ impl OthersTracker {
         let mut units = Vec::with_capacity(self.units.len());
         for u in self.units.values() {
             let worn = worn_of(items, u.id);
-            if !worn.is_empty() {
+            // The fallback belongs only to a temporarily absent owner.
+            if worn.is_empty() {
+                self.worn_cache.remove(&u.id);
+            } else {
                 self.worn_cache.insert(u.id, worn.clone());
             }
             units.push((u.clone(), worn));
