@@ -432,12 +432,22 @@ impl OthersTracker {
                 if unit.unit_type == 0 && self.units.remove(&unit.id.0).is_some() {
                     self.bump();
                 }
-                let mut stopped = false;
-                for u in self.units.values_mut().filter(|u| u.unit_move.is_some_and(|b| b.target == *unit)) {
-                    Self::place(u, u.at(now as f64), now);
-                    stopped = true;
+                let mut changed = false;
+                for u in self.units.values_mut() {
+                    if u.unit_move.is_some_and(|b| b.target == *unit) {
+                        Self::place(u, u.at(now as f64), now);
+                        changed = true;
+                    }
+                    // A unit cast can precede its target's position. A replacement
+                    // with the same ID cannot supply that missing aim.
+                    if let Some(cast) = u.cast.as_mut()
+                        && cast.target_unit == Some((unit.unit_type, unit.id.0))
+                    {
+                        cast.target_unit = None;
+                        changed = true;
+                    }
                 }
-                if stopped {
+                if changed {
                     self.bump();
                 }
             }

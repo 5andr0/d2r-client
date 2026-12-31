@@ -9,6 +9,113 @@ fn sorc(_: u8) -> Option<ClassVelocity> {
     Some(SORC)
 }
 
+#[cfg(feature = "world")]
+#[test]
+fn bind_demon_pending_aim_ends_with_the_target_assignment() {
+    use d2_gs::monsters::{MonsterPacket, UNIT_MONSTER};
+    use d2r_render::world_frame::OtherPlayerPose;
+
+    let mut t = OthersTracker::default();
+    let observe =
+        |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    for (id, name) in [(8, "Local"), (9, "Other")] {
+        observe(
+            &mut t,
+            WorldEvent::PlayerAssigned {
+                id,
+                name: name.as_bytes().to_vec(),
+                class: 7,
+                position: at(12, 36),
+            },
+            0,
+        );
+    }
+    let bind = |unit_id, queued| {
+        WorldEvent::Cast(CastPacket::OnUnit {
+            queued,
+            unit_type: 0,
+            unit_id,
+            skill: 382,
+            level: 1,
+            target_type: UNIT_MONSTER,
+            target_id: 77,
+            item_effect: 0,
+        })
+    };
+    let remove = |unit_type, id| {
+        WorldEvent::Monster(MonsterPacket::Removed {
+            unit: UnitRef {
+                unit_type,
+                id: ServerUnitId(id),
+            },
+        })
+    };
+    let start = std::time::Instant::now();
+    let items = LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        let players = v.players(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(players.len(), 1);
+        assert_eq!((players[0].id, players[0].class), (9, 7));
+        players[0].pose
+    };
+    observe(&mut t, bind(8, false), 1);
+    observe(&mut t, bind(9, true), 2);
+    assert!(matches!(sample(&mut t, 3), OtherPlayerPose::Loco(_)));
+
+    observe(&mut t, bind(9, false), 4);
+    t.resolve_cast_targets(&|_, _| None);
+    assert_eq!(
+        t.units[&9].cast.unwrap().target_unit,
+        Some((UNIT_MONSTER, 77))
+    );
+    observe(&mut t, remove(0, 77), 5);
+    observe(&mut t, remove(UNIT_MONSTER, 78), 6);
+    assert_eq!(
+        t.units[&9].cast.unwrap().target_unit,
+        Some((UNIT_MONSTER, 77))
+    );
+    observe(&mut t, remove(UNIT_MONSTER, 77), 7);
+    let replacement = [18., 34.];
+    let lookup = |kind, id| (kind == UNIT_MONSTER && id == 77).then_some(replacement);
+    t.resolve_cast_targets(&lookup);
+    assert!(
+        matches!(
+            sample(&mut t, 8),
+            OtherPlayerPose::Cast {
+                skill: 382,
+                serial: 1,
+                target_hd: None,
+                ..
+            }
+        ),
+        "an old Bind Demon cast acquired a removed target's replacement"
+    );
+    assert_eq!(t.units[&9].cast.unwrap().target_unit, None);
+
+    // A new cast may use that ID. Removing it later cannot rewrite an observed aim.
+    observe(&mut t, bind(9, false), 9);
+    t.resolve_cast_targets(&lookup);
+    observe(&mut t, remove(UNIT_MONSTER, 77), 10);
+    t.resolve_cast_targets(&|_, _| Some([20., 38.]));
+    assert!(matches!(sample(&mut t, 11), OtherPlayerPose::Cast {
+        skill: 382, serial: 2, target_hd: Some(p), ..
+    } if p==crate::world_feed::ground_hd(replacement)));
+    observe(
+        &mut t,
+        WorldEvent::Position {
+            unit_type: 0,
+            id: 9,
+            position: at(12, 36),
+        },
+        12,
+    );
+    assert!(matches!(sample(&mut t, 13), OtherPlayerPose::Loco(_)));
+    observe(&mut t, remove(0, 9), 14);
+    observe(&mut t, bind(9, false), 15);
+    assert!(t.publish(&items, false).at(16.).is_empty());
+}
+
 fn at(x: u16, y: u16) -> Position {
     Position { x, y }
 }
