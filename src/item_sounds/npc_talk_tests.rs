@@ -442,7 +442,12 @@ fn overlapping_npc_talk_and_quest_voice_replace_each_other_and_world_reset_stops
     let at = d2_gs::d2gs::Position { x: 100, y: 100 };
     let world = super::npc_service::tests::world_with_akara(AKARA, 148, at, at, 1);
     let before = s.resolved_sounds().len();
+    // Model an unavailable service player explicitly. The dialogue fixture
+    // returns WAVE bytes for every path and cannot supply spatial settings.
+    // Keep the mixer and the active replay attached throughout the event.
+    let dialogue = s.player.take().unwrap();
     assert!(s.npc_service_event(1, AKARA, 10, &world));
+    s.player = Some(dialogue);
     assert_eq!(&s.resolved_sounds()[before..], ["npc_heal"]);
     assert!(super::quest_voice::playing(&s, "quest_intro"));
 
