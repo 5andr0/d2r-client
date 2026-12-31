@@ -939,6 +939,95 @@ pub(crate) fn starter_snapshot(world: &ClientWorld) -> (crate::world::PlayerHud,
     connected_skills_snapshot(world, None)
 }
 
+#[cfg(feature = "world")]
+fn retire_overlays_before_event(
+    event: &WorldEvent,
+    world: &ClientWorld,
+    players: &movement::others::OthersTracker,
+    mut queue: impl FnMut(crate::wire::unit_overlay_visual::OverlayCommand),
+) {
+    use crate::wire::unit_overlay_visual::{OverlayCommand, overlay_recipient};
+    if let WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) = event
+        && let Some(owner) = overlay_recipient(
+            (unit.unit_type, unit.id.0), world, |id| players.units.get(&id).map(|p| p.generation),
+        )
+    {
+        queue(OverlayCommand::Retire(owner));
+    }
+}
+
+#[cfg(all(test, feature = "world"))]
+#[test]
+fn peer_overlay_holds_retire_before_departure_and_act_reduction() {
+    use crate::wire::unit_overlay_visual::{HeldSet, OverlayCommand, OverlayRecipient, StateHolds, state_commands};
+    use d2_gs::d2gs::decode_world_typed;
+    use d2_gs::d2gs_messages::{ServerMessage, s2c};
+
+    d2r_assets::gamefiles::require();
+    let assign = |unit_id, name: &[u8]| ServerMessage::CreatePlayer(s2c::CreatePlayer {
+        unit_id, name: name.to_vec(), class_id: 1, x: 180, y: 200,
+    }).encode();
+    let act = [0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0];
+    let mut remaining = Vec::new();
+    for boundary in [&[0x0a, 0, 2, 0, 0, 0][..], &[0x5c, 2, 0, 0, 0], &[0x05], &act] {
+        let mut world = ClientWorld::new("Sage");
+        let mut lane = movement::MovementLane::new(None, false, false);
+        let mut wire = crate::wire::Wire::new();
+        let mut order = StateHolds::default();
+        let mut held = HeldSet::default();
+        let mut receive = |bytes: &[u8]| {
+            let (event, used) = decode_world_typed(bytes).unwrap().unwrap();
+            assert_eq!(used, bytes.len());
+            wire.before_world(&world, &event);
+            let mut retired = Vec::new();
+            retire_overlays_before_event(&event, &world, &lane.players, |command| {
+                held.apply(&command);
+                retired.push(command);
+            });
+            world.apply(&event);
+            lane.observe(&event, world.position, world.player_id, 10);
+            let _ = wire.play_step(&mut world, &event, bytes, 10, &lane);
+            let cues = wire.take_state_overlays_with_chronicle(&world, lane.players.units.iter().map(|(&id, p)| (id, p.generation)), |_| 0);
+            for cue in cues {
+                let commands = state_commands(&cue, &world, |id| lane.players.units.get(&id).map(|u| u.generation));
+                for command in order.admit(10, &cue, commands, None) {
+                    held.apply(&command);
+                }
+            }
+            (held.commands(), retired)
+        };
+        receive(&assign(1, b"Sage"));
+        let peer = |id| assign(id, if id == 2 { b"West" } else { b"East" });
+        let mut before = Vec::new();
+        for id in [2, 3] {
+            receive(&peer(id));
+            assert!(receive(&peer(id)).1.is_empty(), "a duplicate assignment is not a removal");
+            receive(&ServerMessage::UnitStat(s2c::UnitStat { unit_id: id, stat: 68, value: 100 }).encode());
+            before = receive(&[0xa7, 0, id as u8, 0, 0, 0, 21]).0;
+        }
+        assert_eq!(before.len(), 2, "each peer received the installed stun hold");
+        assert_eq!(receive(&[0x0a, 1, 2, 0, 0, 0]).0, before);
+        assert_eq!(receive(&[0x1b, 0xff, 0]).0, before);
+        let (after, retired) = receive(boundary);
+        let target = |id| OverlayCommand::Retire(OverlayRecipient::OtherPlayer { id, generation: 2 });
+        let correct = if matches!(boundary[0], 0x0a | 0x5c) {
+            after == [before[1]] && retired == [target(2)]
+        } else {
+            after.is_empty() && retired == [target(2), target(3)]
+        };
+        if !correct {
+            remaining.push((boundary[0], after.len(), retired));
+        }
+        if boundary[0] == 0x05 {
+            let (after_load, _) = receive(&act);
+            if !after_load.is_empty() {
+                remaining.push((0x03, after_load.len(), Vec::new()));
+            }
+        }
+    }
+    assert!(remaining.is_empty(), "stale held overlays or wrong retirements: {remaining:?}");
+}
+
 /// Check after each reduction so a revive in the same batch cannot mask a death.
 /// A repeated 0x59 or a saved corpse keeps the same skill owner. Removal and
 /// roster departure also keep that owner in the HUD, but end the actor's actions.
@@ -9848,13 +9937,9 @@ impl PlayNetwork {
                         }
                         net.wire.before_world(&net.world, &event); // Checks before the apply (0x37)
                             #[cfg(feature = "world")]
-                            if let WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) = &event
-                                && let Some(owner) = crate::wire::unit_overlay_visual::overlay_recipient(
-                                    (unit.unit_type, unit.id.0), &net.world, |id| net.movement.players.units.get(&id).map(|p| p.generation),
-                                )
-                            {
-                                net.pointer.queue_unit_overlay(crate::wire::unit_overlay_visual::OverlayCommand::Retire(owner));
-                            }
+                            retire_overlays_before_event(&event, &net.world, &net.movement.players, |command| {
+                                net.pointer.queue_unit_overlay(command);
+                            });
                             net.on_event(&event)?;
                             mod_packets_bridge::observe_world_event(&event);
                             remote_wards.advance(&net.world, &net.movement.players, Some(&event), net.now_ms(), &mut net.sounds);
