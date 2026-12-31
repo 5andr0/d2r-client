@@ -14658,6 +14658,7 @@ fn hover_facts_inner<'a>(
         HoverField::Value(c) if c.max_final => Some((c.current, c.max)),
         _ => None,
     };
+    let (damage, one_hand_enhanced) = h.weapon_damage_at(viewer.level);
     ItemFacts {
         name: &item.label,
         quality: Some(title.name),
@@ -14668,10 +14669,10 @@ fn hover_facts_inner<'a>(
         identified: h.identified,
         quantity: count(h.quantity),
         durability: count(h.durability),
-        one_hand_damage: h.weapon_damage.one_hand,
-        one_hand_enhanced: h.one_hand_enhanced,
-        two_hand_damage: h.weapon_damage.two_hand,
-        throw_damage: h.weapon_damage.throw,
+        one_hand_damage: damage.one_hand,
+        one_hand_enhanced,
+        two_hand_damage: damage.two_hand,
+        throw_damage: damage.throw,
         ethereal: h.ethereal == Some(true) && (h.socketed != Some(true) || sockets.is_some()),
         sockets,
         properties: item_stat_lines::tooltip_lines(tables.item_stat_text(), &hover_property_lines_inner(h, tables, viewer, extended)),
