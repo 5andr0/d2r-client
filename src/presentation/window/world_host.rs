@@ -1206,8 +1206,55 @@ impl OverlaySlotRouter {
     }
 }
 
+/// The local actor may still be displaying the preceding weapon when a sent
+/// Echoing Strike reaches the frame. Only this stationary placement can resume it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EchoSource {
+    hero: crate::connected_movement::ConfirmedHero,
+    assignment: u64,
+    placement: u64,
+    hands: Vec<(String, String)>,
+}
+
+struct WaitingEcho {
+    source: EchoSource,
+    cast: crate::casts::PresentedCast,
+    since: std::time::Instant,
+}
+
+impl WaitingEcho {
+    /// An existing unpresented-cast timeout bounds retries. Never restart that
+    /// timeout, issue a second network request, or move an old aim to a new owner.
+    fn poll(
+        pending: &mut Option<Self>,
+        sent: Option<crate::casts::PresentedCast>,
+        source: Option<EchoSource>,
+        ready: bool,
+        now: std::time::Instant,
+    ) -> Option<crate::casts::PresentedCast> {
+        let old = pending.take();
+        if let Some(cast) = sent {
+            if ready {
+                return Some(cast);
+            }
+            *pending = Some(Self { source: source?, cast, since: now });
+            return None;
+        }
+        let old = old?;
+        if old.source != source? || now.saturating_duration_since(old.since).as_millis() >= u128::from(crate::casts::HELD_FALLBACK_MS) {
+            return None;
+        }
+        if ready {
+            return Some(old.cast);
+        }
+        *pending = Some(old);
+        None
+    }
+}
+
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
+    waiting_echo: Option<WaitingEcho>,
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
     warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
     unit_overlay_slots: OverlaySlotRouter,
@@ -1877,7 +1924,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -2542,8 +2589,15 @@ impl Gfx {
         owner: Option<crate::world::SkillOwner>,
         alive: bool,
         placement: Option<u64>,
+        worn: Option<&[(String, String)]>,
+        moving: bool,
     ) {
-        let Some(feed) = feed else { return };
+        let Some(feed) = feed else {
+            if let WorldSlot::Open(world) = &mut self.world {
+                world.waiting_echo = None;
+            }
+            return;
+        };
         // No open world (closed for a reopen, failed, loading): the cast script waits; nothing is presented.
         let WorldSlot::Open(world) = &mut self.world else {
             feed.set_ready(false);
@@ -2584,7 +2638,31 @@ impl Gfx {
         if let Some(class) = class {
             world.host.player_class(class);
         }
+        let identity = world.identity;
+        let echo_source = || {
+            let hero = hero.filter(|h| alive && !moving && h.class == 7 && h.world == identity)?;
+            let assignment = owner?.generation_for(hero.player)?;
+            let mut hands: Vec<_> = worn?.iter().filter(|(_, slot)| matches!(slot.as_str(), "rarm" | "larm")).cloned().collect();
+            hands.sort();
+            Some(EchoSource { hero, assignment, placement: placement?, hands })
+        };
+        // Query this frame's requested hands directly. set_local_worn and actor
+        // sampling run after this feed, so the resident look alone can be stale.
+        let ready = |host: &dyn GroundWorldHost| match (hero, worn) {
+            (Some(h), Some(items)) if h.class == 7 => host.local_action_hands_ready(h.player, h.class, items),
+            _ => true,
+        };
+        if events.is_empty() && world.waiting_echo.is_some() {
+            if let Some(c) = WaitingEcho::poll(&mut world.waiting_echo, None, echo_source(), ready(&*world.host), std::time::Instant::now()) {
+                let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
+                if let Err(e) = world.host.player_cast_with_owner(cast, c.faster_cast_rate, c.held_fire_bolt, None, None) {
+                    eprintln!("d2r-client world: cast not presented ({e})");
+                }
+            }
+        }
         for event in events {
+            // A newer command or scope/pose edge supersedes the pending presentation.
+            world.waiting_echo = None;
             let (c, spin) = match event {
                 CastEvent::Cast(c, Some((write, original))) => {
                     if Some(write.owner) != scope || original.is_some() && original != world.host.fitted_whirlwind() {
@@ -2614,6 +2692,12 @@ impl Gfx {
                         super::legacy::cast_rates(c.faster_cast_rate, d2r_render::attack::local_attack_rate()),
                     );
                 }
+            }
+            // The legacy bridge records the send once. Only the HD presentation
+            // can wait, and only while the original local handoff is pending.
+            if c.skill == 388 && spin.is_none() && !ready(&*world.host) {
+                let _ = WaitingEcho::poll(&mut world.waiting_echo, Some(c), echo_source(), false, std::time::Instant::now());
+                continue;
             }
             let war_cry = c.local_war_cry
                 .filter(|cast| cast.world == world.identity && Some(cast.owner) == owner)
@@ -3143,6 +3227,48 @@ impl Gfx {
 mod tests {
     use super::*;
     use crate::monster_view::ActorKey;
+
+    #[test]
+    fn echo_wait_preserves_the_sent_cast_only_for_the_same_placement_and_hands() {
+        let hero = crate::connected_movement::ConfirmedHero {
+            world: WorldIdentity { act: 0, area: 2, seed: 17 },
+            player: 1, class: 7, position: Position { x: 5666, y: 5605 },
+        };
+        let source = EchoSource { hero, assignment: 4, placement: 7, hands: vec![("fla".into(), "rarm".into()), ("uit".into(), "larm".into())] };
+        let cast = crate::casts::PresentedCast {
+            skill: 388, target_subtile: [5670., 5607.], faster_cast_rate: Some(155), held_fire_bolt: false, local_war_cry: None,
+        };
+        let now = std::time::Instant::now();
+        let limit = now + std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS);
+        let mut pending = None;
+        let poll = WaitingEcho::poll;
+        assert_eq!(poll(&mut pending, Some(cast), Some(source.clone()), true, now), Some(cast));
+        assert!(pending.is_none());
+        let stage = || {
+            let mut wait = None;
+            assert_eq!(poll(&mut wait, Some(cast), Some(source.clone()), false, now), None);
+            assert!(wait.is_some());
+            wait
+        };
+        let mut pending = stage();
+        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, now), Some(cast));
+        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, now), None);
+        let mut pending = stage();
+        assert_eq!(poll(&mut pending, None, Some(source.clone()), false, limit - std::time::Duration::from_millis(1)), None);
+        assert_eq!(poll(&mut pending, None, Some(source.clone()), true, limit), None);
+        assert!(pending.is_none());
+        for next in [
+            None,
+            Some(EchoSource { assignment: 5, ..source.clone() }),
+            Some(EchoSource { placement: 8, ..source.clone() }),
+            Some(EchoSource { hero: crate::connected_movement::ConfirmedHero { position: Position { x: 5667, y: 5605 }, ..hero }, ..source.clone() }),
+            Some(EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() }),
+        ] {
+            let mut pending = stage();
+            assert_eq!(poll(&mut pending, None, next, true, now), None);
+            assert!(pending.is_none());
+        }
+    }
     use crate::npc_pick::TownNpcList;
     use crate::presentation::Snapshot;
     use crate::presentation::world_view::frame_picks;

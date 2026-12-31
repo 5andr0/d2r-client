@@ -4140,19 +4140,22 @@ impl App {
                 .or_else(|| ui.snapshot.world_pointer.as_ref().and_then(|p| p.player).map(|p| [f32::from(p.x), f32::from(p.y)]))
                 .map(|p| [p[0] + panel_shift[0], p[1] + panel_shift[1]])
                 .map(crate::world_feed::ground_hd);
+            let lifted_slot = lift_hides_worn_on().then(|| {
+                let (id, super::Location::Equipment(slot)) = ui.panel.selected_location()? else { return None };
+                let inv = ui.snapshot.inventory.as_ref()?;
+                inv.items.iter().any(|i| i.id == id && i.location == super::Location::Equipment(slot)).then_some(slot)
+            }).flatten();
+            let worn = local_worn_excluding_lifted(ui.snapshot.local_worn.clone(), lifted_slot);
             g.feed_casts(
                 self.config.world_casts.as_ref(),
                 ui.snapshot.world_hero,
                 ui.snapshot.hud.skill_owner,
                 ui.snapshot.movement.is_some_and(|motion| motion.life == crate::play::movement::LifeState::Alive),
                 ui.snapshot.movement.map(|motion| motion.placement_epoch),
+                worn.as_deref(),
+                ui.snapshot.movement.is_some_and(|motion| motion.moving || motion.path.is_some()),
             ); // Player class and sent casts, before the frame
-            let lifted_slot = lift_hides_worn_on().then(|| {
-                let (id, super::Location::Equipment(slot)) = ui.panel.selected_location()? else { return None };
-                let inv = ui.snapshot.inventory.as_ref()?;
-                inv.items.iter().any(|i| i.id == id && i.location == super::Location::Equipment(slot)).then_some(slot)
-            }).flatten();
-            g.set_local_worn(local_worn_excluding_lifted(ui.snapshot.local_worn.clone(), lifted_slot)); // equip HOOK + ZIP 40 lift-hides-worn
+            g.set_local_worn(worn); // equip HOOK + ZIP 40 lift-hides-worn
             g.set_local_down(ui.snapshot.movement.as_ref().map(|m| m.life)); // Dying / dead
             g.set_worn_colours(ui.snapshot.worn_colours.as_ref()); // Worn item colours
             let held_move = ui.down || ui.moves.force_moving(&ui.keys, ui.ctrl, ui.shift);
