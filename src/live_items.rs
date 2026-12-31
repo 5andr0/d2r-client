@@ -3536,6 +3536,26 @@ Nameless\t1\thax\t
     }
 
     #[test]
+    fn foreign_body_reveal_preserves_equipment_across_visibility_loss() {
+        use d2_gs::d2gs::{Position, WorldEvent, decode_world_typed};
+        let event = |bytes: &[u8]| decode_world_typed(bytes).unwrap().unwrap().0;
+        for fresh in [0, 1] {
+            let mut world = crate::world::ClientWorld::new("Sage");
+            world.items = live();
+            for (id, name) in [(ME, b"Sage"), (3, b"Peer")] {
+                world.apply(&WorldEvent::PlayerAssigned {
+                    id, class: 1, name: name.to_vec(), position: Position { x: 180, y: 200 },
+                });
+            }
+            world.apply(&event(&[0x74, fresh, 2, 0, 0, 0, 3, 0, 0, 0]));
+            world.apply(&WorldEvent::Item(owned(ItemAction::Equip, 10, (0, 3),
+                bits(F, ItemMode::Equip, equip(BodyLoc::Head), code(b"cap ")))));
+            world.apply(&event(&[0x0a, 0, 3, 0, 0, 0]));
+            assert!(world.items.get(10).is_some());
+        }
+    }
+
+    #[test]
     fn clear_inventory_frees_the_named_units_items_and_keeps_the_others() {
         const PARTNER: u32 = 2;
         let mut l = live();
