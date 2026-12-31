@@ -1222,6 +1222,8 @@ impl LiveItems {
             Some(ItemBase::Ear { class, level, name }) => (Some(name.clone()), Some(HoverEarOwner { class: *class, level: *level })),
             _ => (None, None),
         };
+        // An owned 0x9D packet with a unit owner is never vendor stock even when 0x2000 (IN_STORE) is set.
+        let owned_unit = packet.owner.is_some_and(|owner| !owner.is_none());
         let trade_grid =
             matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Trade | InvPage::TradeOffer), .. }));
         let personal_grid =
@@ -1269,7 +1271,7 @@ impl LiveItems {
             };
         let shop = packet.action == ItemAction::AddToShop
             || packet.action == ItemAction::RemoveFromShop
-            || (!own_container_put && !carried_move && flags.is_some_and(|f| f.has(ItemFlags::IN_STORE)));
+            || (!owned_unit && !own_container_put && !carried_move && flags.is_some_and(|f| f.has(ItemFlags::IN_STORE)));
         let place = place_of(packet, shop);
         let holder = match packet.owner {
             Some(owner) if owner.is_none() => Holder::Unknown,
@@ -6383,6 +6385,54 @@ Odd	odd	1	1	x
             assert_eq!(item.holder, Holder::Vendor, "item {id} must not be claimed as Holder::Own");
             assert!(!l.is_local(item), "item {id} must stay non-local");
         }
+    }
+
+    #[test]
+    fn owned_update_stats_with_in_store_flag_keeps_socketed_runeword_in_personal_grids() {
+        let mut l = live();
+        let initial_flags = F | ItemFlags::IN_STORE | ItemFlags::SOCKETED;
+        let runeword_flags = initial_flags | ItemFlags::RUNEWORD;
+        let filler_flags = F | ItemFlags::IN_STORE;
+        let cases = [
+            (InvPage::Inventory, Place::Bag { x: 2, y: 1 }, 301u32, 311u32, 2u8, 1u8),
+            (InvPage::Stash, Place::Stash { x: 1, y: 2 }, 302, 312, 1, 2),
+            (InvPage::Cube, Place::Cube { x: 0, y: 0 }, 303, 313, 0, 0),
+        ];
+
+        for (page, expected_place, parent_id, filler_id, x, y) in cases {
+            l.apply(&world(
+                ItemAction::PutInContainer,
+                parent_id,
+                bits(initial_flags, ItemMode::Stored, stored(x, y, Some(page)), code(b"cap ")),
+            ));
+            l.apply(&owned(
+                ItemAction::UpdateStats,
+                parent_id,
+                (UNIT_PLAYER, ME),
+                bits(runeword_flags, ItemMode::Stored, stored(x, y, Some(page)), code(b"cap ")),
+            ));
+            l.apply(&owned(
+                ItemAction::ItemInSocket,
+                filler_id,
+                (UNIT_ITEM, parent_id),
+                bits(filler_flags, ItemMode::Socketed, stored(0, 0, None), code(b"hp1 ")),
+            ));
+
+            let parent = l.get(parent_id).expect("updated socketed parent tracked");
+            assert_eq!(parent.place, expected_place);
+            assert_eq!(parent.holder, Holder::Unit { unit_type: UNIT_PLAYER, unit_id: ME });
+            assert!(l.is_local(parent));
+            assert!(parent.flags.is_some_and(|f| f.has(ItemFlags::RUNEWORD)));
+
+            let filler = l.get(filler_id).expect("socket filler tracked");
+            assert_eq!(filler.place, Place::Socket { parent: parent_id });
+            assert_eq!(filler.holder, Holder::Parent(parent_id));
+            assert_eq!(l.socketed(parent_id).iter().map(|i| i.id).collect::<Vec<_>>(), [filler_id]);
+        }
+
+        let bag_view = l.view();
+        assert_eq!(bag_view.items.iter().map(|i| (i.id, i.location)).collect::<Vec<_>>(), [(301, Location::Bag { column: 2, row: 1 })]);
+        assert!(l.items().all(|item| !matches!(item.place, Place::Shop { .. })));
     }
 
 }
