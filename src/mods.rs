@@ -1561,6 +1561,8 @@ number = 4
             table: None,
             amount: GroundAmount::None,
             size: Some([2, 4]),
+            quality: None,
+            quality_row: None,
         };
         let facts = BTreeMap::from([(
             key,

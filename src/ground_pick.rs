@@ -153,6 +153,10 @@ pub struct GroundItemView {
     pub amount: GroundAmount,
     /// Item inventory footprint `[w, h]` from catalog, for full-bag pickup guard.
     pub size: Option<[u8; 2]>,
+    /// Wire item quality number (`5 = Set`, `7 = Unique`), for classic ground art lookup.
+    pub quality: Option<u8>,
+    /// Decoded `uniqueitems.txt` / `setitems.txt` row index, for classic ground art lookup.
+    pub quality_row: Option<u32>,
 }
 
 /// The amount carried by a ground item.
@@ -251,6 +255,11 @@ pub fn ground_items(items: &LiveItems) -> Vec<GroundItemView> {
                 arrival: items.ground_arrival(item.id).unwrap_or(0),
                 amount: amount_of(item, items.entry(item)),
                 size: items.size_of(item),
+                quality: item.quality.and_then(crate::worn_colour::quality_number),
+                quality_row: match item.quality_row {
+                    d2r_assets::item_catalog::WireRow::Row(r) => Some(u32::from(r)),
+                    _ => None,
+                },
                 art: view.and_then(|v| v.art),
             })
         })
@@ -1710,6 +1719,8 @@ pub(crate) mod tests {
                 label: Some(label.into()),
                 amount,
                 size: None,
+                quality: None,
+                quality_row: None,
                 hover,
             }
         };
@@ -1844,6 +1855,8 @@ pub(crate) mod tests {
             label: Some("Spirit".into()),
             amount: GroundAmount::None,
             size: None,
+            quality: None,
+            quality_row: None,
             hover: broken_rw,
         }];
         let drawn = drawn_items(&[boxed(key, [400., 500., 20., 20.])]);
@@ -1885,6 +1898,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amt),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let non_gold = GroundItemView {
@@ -2000,6 +2015,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2054,6 +2071,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount,
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2121,6 +2140,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2174,6 +2195,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2338,6 +2361,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(100 + id),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2451,6 +2476,8 @@ pub(crate) mod tests {
             arrival: 1,
             amount: GroundAmount::None,
             size: Some([1, 3]),
+            quality: None,
+            quality_row: None,
         };
         assert!(bag_has_no_room(&axe, false, Some(&full_inv), true), "full bag blocks closed-inventory pickup");
         assert!(
@@ -2478,5 +2505,57 @@ pub(crate) mod tests {
         assert!(picker.per_item_ms.is_empty(), "removed gold pile pruned from AutoGoldPicker");
         let drawn = drawn_items(&[boxed(gold.key, [400., 300., 20., 20.])]);
         assert!(labels_with_gold(&items_after, &drawn, |_| Tint::Default).is_empty(), "zero ghost labels after gold removal");
+    }
+
+    #[test]
+    fn ground_items_carries_classic_quality_and_quality_row() {
+        use d2_items::items::{CompleteHeader, ItemQuality, QualityData, QualityRow};
+
+        let mut l = live();
+        let mut uniq = bits(F, ItemMode::OnGround, ItemLocation::Ground { x: 5001, y: 5100 }, code(b"hax "));
+        uniq.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 85,
+            quality: ItemQuality::Unique,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        uniq.quality_data = Some(QualityData::Unique(QualityRow::Row(250)));
+        l.apply(&ItemPacket {
+            opcode: 0x9c,
+            action: ItemAction::AddToGround,
+            length: 0,
+            component: 0,
+            item_id: 401,
+            owner: None,
+            item: uniq,
+        });
+
+        let mut set_item = bits(F, ItemMode::OnGround, ItemLocation::Ground { x: 5002, y: 5100 }, code(b"cap "));
+        set_item.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 70,
+            quality: ItemQuality::Set,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        set_item.quality_data = Some(QualityData::Set(QualityRow::Row(79)));
+        l.apply(&ItemPacket {
+            opcode: 0x9c,
+            action: ItemAction::AddToGround,
+            length: 0,
+            component: 0,
+            item_id: 402,
+            owner: None,
+            item: set_item,
+        });
+
+        let items = ground_items(&l);
+        let u = items.iter().find(|g| g.key.id == 401).expect("unique ground item");
+        assert_eq!(u.quality, Some(7));
+        assert_eq!(u.quality_row, Some(250));
+        let s = items.iter().find(|g| g.key.id == 402).expect("set ground item");
+        assert_eq!(s.quality, Some(5));
+        assert_eq!(s.quality_row, Some(79));
     }
 }
