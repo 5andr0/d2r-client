@@ -210,7 +210,7 @@ mod tests {
         feed(&mut wire, &mut world, FIRST);
         feed(&mut wire, &mut world, &remove(0));
         assert_eq!(wire.units.party_areas[&ALLY], 3, "roster survives view loss");
-        assert!(!wire.units.party_positions.contains_key(&ALLY));
+        assert_eq!(wire.units.party_positions[&ALLY], (4312, 5707), "position belongs to the roster");
 
         feed(&mut wire, &mut world, FIRST);
         feed(&mut wire, &mut world, &[0x8d, 2, 0, 0, 0, 0xff, 0xff]);
@@ -241,6 +241,16 @@ mod tests {
         let view = publication(&wire, &world, 26).unwrap();
         assert_eq!(view.level, 26);
         assert_eq!(view.points[&ALLY], (27, [4312, 5707]));
+        // An update can precede view loss. There is no guarantee that the next
+        // position update will arrive in the same frame as the removal.
+        step(&mut wire, &mut world, &WorldEvent::PlayerAssigned {
+            id: ALLY, class: 1, name: b"New".to_vec(), position: Position { x: 4312, y: 5707 },
+        }, &[]);
+        feed(&mut wire, &mut world, SECOND);
+        feed(&mut wire, &mut world, &remove(0));
+        assert_eq!(publication(&wire, &world, 26).unwrap().points[&ALLY], (27, [4320, 5702]));
+        feed(&mut wire, &mut world, FIRST);
+        assert_eq!(publication(&wire, &world, 26).unwrap().points[&ALLY], (27, [4312, 5707]));
         for invalid in [0, 40, 1024] {
             assert!(publication(&wire, &world, invalid).is_none());
             feed(&mut wire, &mut world, &area(1, ALLY as i32, invalid));
