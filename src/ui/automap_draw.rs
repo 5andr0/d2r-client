@@ -750,6 +750,10 @@ mod neutral_tests;
 mod wagon_tests;
 
 #[cfg(test)]
+#[path = "automap_draw/stair_tests.rs"]
+mod stair_tests;
+
+#[cfg(test)]
 mod party_layer_tests {
     use super::*;
     use d2r_map::generation::automap::Room;
