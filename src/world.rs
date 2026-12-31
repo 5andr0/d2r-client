@@ -1352,6 +1352,11 @@ impl ClientWorld {
                 self.pets.apply(packet);
                 self.ally_life.apply(packet); // A party member's 0x7F life
             }
+            // The body can be revealed without its owner. Both fresh and
+            // existing bodies use 0x74, independently of the 0x8E pickup.
+            WorldEvent::Motion(d2_gs::movement::ServerMotion::Corpse { player_message: true, corpse, .. }) => {
+                self.visible_peers.remove(corpse);
+            }
             WorldEvent::Roster(packet) => {
                 if let d2_gs::party_roster::RosterPacket::Left { player } = packet {
                     self.ally_life.remove(*player);
