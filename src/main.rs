@@ -73,7 +73,11 @@ mod switch_env;
 fn main() {
     // SAFETY: this is the first operation, before any worker, option export or relaunch.
     unsafe { switch_env::initialize() };
-    let prompt_on_exit = match run() {
+    let result = run();
+    // The render hosts have returned. Reap persistent workers before prompting or exiting.
+    #[cfg(feature = "world")]
+    d2r_render::pretrans::shutdown();
+    let prompt_on_exit = match result {
         Ok(prompt_on_exit) => prompt_on_exit,
         Err(error) => {
             mods::shutdown("client error");
