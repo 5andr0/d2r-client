@@ -939,6 +939,29 @@ pub(crate) fn starter_snapshot(world: &ClientWorld) -> (crate::world::PlayerHud,
     connected_skills_snapshot(world, None)
 }
 
+/// Check after each reduction so a revive in the same batch cannot mask a death.
+/// A repeated 0x59 or a saved corpse keeps the same skill owner. Removal and
+/// roster departure also keep that owner in the HUD, but end the actor's actions.
+fn retires_local_actions(
+    event: &WorldEvent,
+    world: &ClientWorld,
+    previous_owner: Option<crate::world::SkillOwner>,
+    before: movement::LifeState,
+    after: movement::LifeState,
+) -> bool {
+    if previous_owner != world.hud.skill_owner || (before == movement::LifeState::Alive && after != before) {
+        return true;
+    }
+    match event {
+        WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) => {
+            unit.unit_type == 0 && Some(unit.id.0) == world.player_id
+        }
+        WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) => Some(*player) == world.player_id,
+        WorldEvent::UnloadComplete | WorldEvent::Motion(d2_gs::movement::ServerMotion::Terminated) => true,
+        _ => false,
+    }
+}
+
 fn selection_owner_is_current(world: &ClientWorld, owner: Option<crate::world::SkillOwner>) -> bool {
     owner.is_some() && owner == world.hud.skill_owner
 }
@@ -8649,6 +8672,9 @@ impl Network {
         }
         let life_before = self.movement.life;
         self.movement.observe_with_spin(event, self.world.position, self.world.player_id, now, spin_point);
+        if retires_local_actions(event, &self.world, previous_skill_owner, life_before, self.movement.life) {
+            self.sounds.retire_local_actions();
+        }
         trace_combat_input(event, self.world.player_id, now);
         self.world.monsters.trace_firebolt_contact(event, |s| self.world.resistance.send_width(s), now);
         impact_sounds::observe(&mut self.sounds, &self.world.monsters, self.world.position, event); // Monster impact sounds
@@ -10894,6 +10920,46 @@ mod player_state_tests {
             "gate chest: no container was pressed (none in AOI)",
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_action_lifetime_follows_confirmed_life_and_assignment() {
+    use d2_gs::d2gs::Position;
+    use d2_gs::monsters::{MonsterPacket, ServerUnitId, UnitRef};
+    use d2_gs::movement::ServerMotion;
+    use d2_gs::party_roster::RosterPacket;
+
+    let mut world = ClientWorld::new("Sage");
+    let mut lane = movement::MovementLane::new(None, false, false);
+    let position = Position { x: 120, y: 180 };
+    let assign = |id, class| WorldEvent::PlayerAssigned { id, class, name: b"Sage".to_vec(), position };
+    let remove = |unit_type, id| WorldEvent::Monster(MonsterPacket::Removed { unit: UnitRef { unit_type, id: ServerUnitId(id) } });
+    world.apply(&assign(7, 1));
+    let mut reduce = |event: WorldEvent| {
+        let owner = world.hud.skill_owner;
+        let before = lane.life;
+        world.apply(&event);
+        lane.observe(&event, world.position, world.player_id, 100);
+        retires_local_actions(&event, &world, owner, before, lane.life)
+    };
+    assert!(!reduce(assign(7, 1)), "assignment replay");
+    assert!(!reduce(assign(8, 1)), "saved corpse");
+    assert!(!reduce(remove(1, 7)), "monster with the same id");
+    assert!(!reduce(remove(0, 8)));
+    assert!(!reduce(WorldEvent::Roster(RosterPacket::Left { player: 8 })));
+    assert!(reduce(assign(7, 2)), "replacement owner");
+    assert!(!reduce(assign(7, 2)));
+    let vitals = |life| WorldEvent::Vitals { life, mana: 10, stamina: 10, position };
+    assert!(!reduce(vitals(50)));
+    assert!(reduce(vitals(0)), "death before the next audio tick");
+    assert!(!reduce(WorldEvent::Motion(ServerMotion::Corpse { player_message: false, assign: true, owner: 7, corpse: 9 })));
+    assert!(!reduce(vitals(50)), "revival");
+    assert!(reduce(vitals(0)), "next life");
+    assert!(reduce(WorldEvent::Roster(RosterPacket::Left { player: 7 })));
+    assert!(reduce(remove(0, 7)));
+    assert!(reduce(WorldEvent::UnloadComplete));
+    assert!(reduce(WorldEvent::Motion(ServerMotion::Terminated)));
 }
 
 #[cfg(test)]
