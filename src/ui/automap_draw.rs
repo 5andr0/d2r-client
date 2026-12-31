@@ -284,13 +284,38 @@ enum Built {
     Ready(Ready),
 }
 
+// Keep the samples with the task. Joining or dropping a failed task also
+// retires its walk, and there is no queue to fill after an error.
+struct PendingMap {
+    task: std::thread::JoinHandle<Result<(Built, OverlayTables), String>>,
+    walk: PendingWalk,
+}
+
+#[derive(Default)]
+struct PendingWalk(Vec<[f32; 2]>);
+
+impl PendingWalk {
+    fn record(&mut self, hd: [f32; 2]) {
+        // Even a move inside one tile can mark a cell at the viewport edge.
+        // Reveal consumes those marks (and advances the seed) on a later move.
+        if hd.iter().all(|v| v.is_finite()) && self.0.last() != Some(&hd) {
+            self.0.push(hd);
+        }
+    }
+
+    fn replay(self, map: &AutomapGrid, reveal: &mut Reveal) -> usize {
+        let count = self.0.len();
+        for hd in self.0 {
+            reveal.update(map, hd);
+        }
+        count
+    }
+}
+
 pub struct Automap {
     ready: Option<Ready>,
     /// The CPU build (tables, plan cells and rooms) runs off the start path.
-    pending: Option<std::thread::JoinHandle<Result<(Built, OverlayTables), String>>>,
-    /// HD positions at each tile change while the build runs; replayed in order on ready so
-    /// the reveal (and its rolls) is the same as with a synchronous build.
-    walked: Vec<[f32; 2]>,
+    pending: Option<PendingMap>,
     format: wgpu::TextureFormat,
     legacy: std::path::PathBuf,
     t0: std::time::Instant,
@@ -499,6 +524,67 @@ pub fn draw_terror_lines(u: &mut Ui<'_>, first: usize, lines: &[String]) -> usiz
         u.text(label, &row, Rect::new(0., o[1], o[0].max(0.), height));
     }
     lines.len()
+}
+
+#[cfg(test)]
+mod pending_walk_tests {
+    use super::*;
+    use d2r_map::generation::automap::{Cell, Room, KIND_FLOOR};
+
+    #[test]
+    fn keeps_subtile_changes_and_returns_but_skips_invalid_and_repeated_positions() {
+        let mut walk = PendingWalk::default();
+        let a = [840., 660.];
+        let b = [840.25, 660.];
+        for hd in [a, a, [f32::NAN, 1.], a, b, [0., f32::INFINITY], b, a] {
+            walk.record(hd);
+        }
+        assert_eq!(walk.0, [a, b, a]);
+    }
+
+    #[test]
+    fn every_build_completion_point_matches_live_reveal_and_the_next_roll() {
+        // Two river tiles at the right edge enter the view for one frame.
+        // The next update is west of the start, with both already offscreen.
+        let map = AutomapGrid {
+            cells: [[86., 62.], [87., 63.], [77., 66.]].map(|tile| {
+                Cell { tile, cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false }
+            }).to_vec(),
+            rooms: vec![Room { rect: [76, 56, 16, 16], level: 2, cells: 0..3, at_init: false, warp: 0 }],
+            near: vec![vec![0]],
+            level_rooms: vec![(2, vec![0])],
+            ..Default::default()
+        };
+        let path = [[840., 660.], [842., 660.], [842., 660.], [832., 660.]];
+        let start = || Reveal::with_rule(&map, RevealRule::Screen);
+        let mut live = start();
+        for hd in path {
+            live.update(&map, hd);
+        }
+        assert_eq!(live.cell_order(), [0, 1]);
+        assert_eq!((live.chosen(0), live.chosen(1), live.chosen(2)), (6, 8, UNCHOSEN));
+        for split in 0..=path.len() {
+            let mut walk = PendingWalk::default();
+            for &hd in &path[..split] {
+                walk.record(hd);
+            }
+            let mut deferred = start();
+            walk.replay(&map, &mut deferred);
+            for &hd in &path[split..] {
+                deferred.update(&map, hd);
+            }
+            assert_eq!(deferred.generation, live.generation);
+            assert_eq!(deferred.cell_order(), live.cell_order());
+            for id in 0..3 {
+                assert_eq!(deferred.is_drawn(id), live.is_drawn(id));
+                assert_eq!(deferred.chosen(id), live.chosen(id));
+            }
+            // This westward step exposes the third tile. Without the two
+            // earlier rolls it would receive the first choice (6).
+            assert!(deferred.update(&map, [824., 660.]));
+            assert_eq!(deferred.chosen(2), 8);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -863,8 +949,7 @@ impl Automap {
         let options = Options::new(settings, layout != Layout::Center, visible);
         Some(Self {
             ready: None,
-            pending: Some(pending),
-            walked: Vec::new(),
+            pending: Some(PendingMap { task: pending, walk: PendingWalk::default() }),
             format,
             legacy,
             t0,
@@ -895,7 +980,6 @@ impl Automap {
         Ok(Self {
             ready: Some(ready),
             pending: None,
-            walked: Vec::new(),
             format,
             legacy: legacy_root.to_path_buf(),
             t0: std::time::Instant::now(),
@@ -950,15 +1034,14 @@ impl Automap {
                 Err(e) => eprintln!("906 automap WARNING overlay map off after the device move: {e}"),
             }
         }
-        if !self.pending.as_ref().is_some_and(|h| h.is_finished()) {
+        if !self.pending.as_ref().is_some_and(|p| p.task.is_finished()) {
             return;
         }
-        let built = match self.pending.take().map(|h| h.join()) {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => Err("build thread panicked".into()),
-            None => return,
+        let Some(PendingMap { task, walk }) = self.pending.take() else { return };
+        let built = match task.join() {
+            Ok(r) => r,
+            Err(_) => Err("build thread panicked".into()),
         };
-        let walked = std::mem::take(&mut self.walked);
         let built = built.map(|(b, overlay)| {
             self.party_layers = overlay.party_layers;
             self.terror_loaded(overlay.terror);
@@ -973,15 +1056,13 @@ impl Automap {
         }) {
             Ok(mut r) => {
                 let at_init = r.map.rooms.iter().filter(|x| x.at_init).count();
-                for &hd in &walked {
-                    r.reveal.update(&r.map, hd);
-                }
+                let samples = walk.replay(&r.map, &mut r.reveal);
                 println!(
-                    "906 automap overlay map ready: {} rooms ({} revealed at level init, {} after {} replayed tiles), {} cells, {} town pictures, {} cels in a {}x{} atlas, {} MAPTILE_HIDDEN tiles skipped (HYPOTHESIS), rooms near across levels: {}, {:.0} ms in the background",
+                    "906 automap overlay map ready: {} rooms ({} revealed at level init, {} after {} replayed positions), {} cells, {} town pictures, {} cels in a {}x{} atlas, {} MAPTILE_HIDDEN tiles skipped (HYPOTHESIS), rooms near across levels: {}, {:.0} ms in the background",
                     r.map.rooms.len(),
                     at_init,
                     r.reveal.order().len(),
-                    walked.len(),
+                    samples,
                     r.map.cells.len(),
                     r.towns.len(),
                     r.map.cels.len(),
@@ -1230,16 +1311,14 @@ impl Automap {
 
     /// Per frame: the player's HD position `[x, y, z]` (plan-local) reveals rooms (always, also
     /// while the map is hidden, as the game's automap fills while walking).
-    /// While the background build runs, the tiles walked are recorded and replayed on ready.
+    /// While the background build runs, distinct consecutive positions are replayed in order on ready.
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, player: [f32; 3]) {
         self.options();
-        let prev = self.player;
         self.player = [player[0], player[2]];
         self.finish(device, queue);
         let Some(r) = self.ready.as_mut() else {
-            let tile = |p: [f32; 2]| [(p[0] / 10.).floor(), (p[1] / 10.).floor()];
-            if self.player.iter().all(|v| v.is_finite()) && (self.walked.is_empty() || tile(prev) != tile(self.player)) {
-                self.walked.push(self.player);
+            if let Some(pending) = &mut self.pending {
+                pending.walk.record(self.player);
             }
             return;
         };
