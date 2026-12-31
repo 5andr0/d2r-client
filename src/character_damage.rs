@@ -70,7 +70,7 @@ use d2_items::items::{ItemFlags, ItemQuality};
 use crate::character_attack::{mastery_bonus, total, SkillLevel};
 use crate::character_defense::apply_ratio;
 use crate::live_items::{OwnStats, Place};
-use crate::resistance_items::{item_groups, Held, ItemRules};
+use crate::resistance_items::{item_groups, set_bonuses, Held, ItemRules};
 use crate::weapon_mastery::{Inputs as MasteryInputs, THROW};
 
 pub const WEAPONS: &str = "data/global/excel/weapons.txt";
@@ -947,7 +947,8 @@ pub fn damage_range(
     // The unit's 17, 18, 21..24 (module note): base and states, the other lists, the weapon's own values.
     let mut unit = [0i32; 6];
     let mut thrown = [0i32; 2];
-    for v in [base, states] {
+    let sets = set_bonuses(held, items, &local_stat)?;
+    for v in [base, states, &sets] {
         for (slot, stat) in unit.iter_mut().zip(&LOCAL[..6]) {
             *slot += sum(v, *stat)?;
         }
@@ -1101,7 +1102,8 @@ pub fn damage_range(
         let mut poison_count = total(POISON_COUNT)?;
         if poison_count <= 0 {
             let mut count = 0i32;
-            for layer in [base, states] {
+            let sets = set_bonuses(held, items, &|id| id == POISONMAXDAM)?;
+            for layer in [base, states, &sets] {
                 if sum(layer, POISONMAXDAM).unwrap_or(0) > 0 {
                     count += 1;
                 }

@@ -253,6 +253,17 @@ struct Derived {
     vital_max_stamina_q8: Option<u32>,
 }
 
+/// states.txt ids of `itemset1..6`.
+const SET_STATES: std::ops::RangeInclusive<u8> = 165..=170;
+
+/// The player's stats from states. [`item_layer`] counts the worn sets, so a bonus sent with a set state is left out.
+fn state_stats(states: &UnitStates) -> Option<Vec<StatValue>> {
+    states.stats()?;
+    let other = (0..=u8::MAX).filter(|state| !SET_STATES.contains(state));
+    let stats = other.filter_map(|state| states.observe_state(state).flatten()).flatten();
+    Some(stats.map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect())
+}
+
 /// Own items equipped or in the inventory grid, and the socket fillers of those (`Held` for `item_layer`).
 fn held_items(items: &LiveItems, player: u32) -> Vec<Held<'_>> {
     let own = |h: &Holder| matches!(h, Holder::Own) || *h == Holder::Unit { unit_type: PLAYER, unit_id: player };
@@ -800,8 +811,8 @@ impl ResistanceFeed {
                 };
                 item_layer(&held_items(items, player), &self.items, attributes.get(&(LEVEL as u8)).map(|&v| v as i32), &relevant)
             },
-            states: match self.states.as_ref().and_then(UnitStates::stats) {
-                Some(stats) => Layer::Known(stats.iter().map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect()),
+            states: match self.states.as_ref().and_then(state_stats) {
+                Some(stats) => Layer::Known(stats),
                 None => Layer::unknown("a player state message was lost"),
             },
             level: attributes.get(&(LEVEL as u8)).map(|&v| v as i32),
@@ -1074,8 +1085,7 @@ impl ResistanceFeed {
         let (Some(player), true, Some(ops), Some(hidden)) = (player, self.joined, self.all_ops.as_ref(), self.hidden.as_ref()) else {
             return None;
         };
-        let states = self.states.as_ref().and_then(UnitStates::stats)?;
-        let states: Vec<StatValue> = states.iter().map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect();
+        let states = self.states.as_ref().and_then(state_stats)?;
         // Every attribute is a base value (`resistance_feed` module note); an absent one is 0.
         let base: Vec<StatValue> = attributes.iter().map(|(&stat, &raw)| StatValue { stat: u16::from(stat), param: 0, value: raw as i32 }).collect();
         let level = attributes.get(&(LEVEL as u8)).map(|&v| v as i32);
@@ -1318,6 +1328,17 @@ mod tests {
         m.extend(id.to_le_bytes());
         m.push(state);
         m
+    }
+
+    #[test]
+    fn a_bonus_sent_with_a_set_state_is_not_counted_twice() {
+        let mut feed = ResistanceFeed::parse(ISC).unwrap();
+        feed.act_loaded();
+        feed.player_assigned(5);
+        feed.on_state_message(&all_with(5, 165, &[(39, 25)]));
+        feed.on_state_message(&set_state(5, 181, &[(39, 7)]));
+        let stats = state_stats(feed.states.as_ref().unwrap()).unwrap();
+        assert_eq!(stats, [StatValue { stat: 39, param: 0, value: 7 }]);
     }
 
     #[test]
