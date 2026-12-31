@@ -543,6 +543,52 @@ mod pending_walk_tests {
     }
 
     #[test]
+    fn pending_walk_retains_a_clipped_mark_across_a_level_round_trip() {
+        use d2r_map::generation::automap::KIND_WALL;
+        let cell = |tile, kind, n, a, b| Cell { tile, kind, n, cands: [a, b, 0, 0], lower: false };
+        let room = |level, rect, cells| Room { level, rect, cells, at_init: false, warp: 0 };
+        let map = AutomapGrid {
+            cells: vec![
+                cell([6., 7.], KIND_WALL, 2, 20, 38),
+                cell([7., 7.], KIND_WALL, 2, 20, 38),
+                cell([7., 1.], KIND_WALL, 2, 21, 39),
+                cell([6., 8.], KIND_WALL, 2, 21, 39),
+                cell([5., 8.], KIND_FLOOR, 1, 307, 0),
+                cell([9., 3.], KIND_WALL, 1, 21, 0),
+                cell([8., 4.], KIND_WALL, 1, 22, 0),
+            ],
+            rooms: vec![
+                room(27, [0, 0, 8, 8], 0..3),
+                room(27, [0, 8, 8, 8], 3..5),
+                room(28, [8, 0, 8, 8], 5..7),
+            ],
+            near: vec![vec![0, 1, 2]; 3],
+            level_rooms: vec![(27, vec![0, 1]), (28, vec![2])],
+            ..Default::default()
+        };
+        let start = [74., 74.];
+        let mut walk = PendingWalk::default();
+        for p in [start, [79., 74.], [81., 74.]] {
+            walk.record(p);
+        }
+        let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+        assert_eq!(walk.replay(&map, &mut r), 3);
+        // The first room's walls precede the second room's floor. That
+        // singleton must take the third roll before its own room's wall.
+        assert_eq!(r.cell_order(), [0, 1, 4, 3, 5, 6]);
+        assert_eq!((r.chosen(1), r.chosen(3)), (20, 21));
+        // Cell 2 entered the right margin before the crossing, below the
+        // movement threshold. Only the two other-level cells were admitted.
+        assert!(r.is_drawn(2));
+        assert_eq!(r.chosen(2), UNCHOSEN);
+        // At the start position cell 2 is clipped again (x = 880). Its
+        // retained mark takes roll seven after both single-choice walls.
+        assert!(r.update(&map, start));
+        assert_eq!(r.cell_order(), [0, 1, 4, 3, 5, 6, 2]);
+        assert_eq!(r.chosen(2), 21);
+    }
+
+    #[test]
     fn every_build_completion_point_matches_live_reveal_and_the_next_roll() {
         // Two river tiles at the right edge enter the view for one frame.
         // The next update is west of the start, with both already offscreen.
