@@ -3420,6 +3420,14 @@ mod tests {
             let normal = crate::wire::greeting::greeting_sound_for_class(class, 0)
                 .unwrap_or_else(|| panic!("missing mode 0 greeting for NPC class {class}"));
             greeting_cues.push((normal, class));
+            if (511..=515).contains(&class) {
+                let set = crate::wire::greeting::greeting_set(class).unwrap();
+                greeting_cues.push((set.inactive.unwrap(), class));
+                for row in set.time.unwrap() {
+                    greeting_cues.push((row, class));
+                }
+                greeting_cues.push((crate::wire::greeting::greeting_sound_for_class(class, 2).unwrap(), class));
+            }
         }
         let read: Reader = Box::new(move |path| files.read(path).map_err(|e| e.0));
         let caps = ItemPlayer::voice_caps(&*read).unwrap();

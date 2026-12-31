@@ -492,6 +492,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn act_five_click_and_dialogue_keep_the_assigned_speaker() {
+        for (class, entry, speaker) in [
+            (511, 27, "larzuk"), (512, 24, "anya"), (513, 26, "malah"),
+            (514, 28, "nihlathak"), (515, 25, "qualkehk"),
+        ] {
+            let set = greeting_set(class).unwrap();
+            assert_eq!(set.entry, entry, "class {class}");
+            let choose = |mode, cycle, inactive| select_greeting(
+                class, mode, cycle, None, |_| true, |n| if n == 2 && inactive { 0 } else { 1 },
+            ).unwrap();
+            for mode in [0, 1] {
+                for (cycle, time) in [(1, 1), (2, 2), (3, 2), (4, 3)] {
+                    assert_eq!(choose(mode, cycle, false), format!("{speaker}_greeting_time_{time}"));
+                }
+            }
+            assert_eq!(choose(0, 1, true), format!("{speaker}_greeting_inactive_1"));
+            assert_eq!(choose(2, 1, false), format!("{speaker}_greeting_return"));
+        }
+    }
+
     /// Every NPC's click greetings and return greeting are the same person's.
     #[test]
     fn click_greetings_are_the_npcs_own_voice() {
