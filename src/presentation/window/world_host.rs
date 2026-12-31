@@ -830,6 +830,7 @@ fn ensure_legacy_target<'a>(
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         }));
     }
@@ -1088,6 +1089,7 @@ impl AspectBlitter {
                     dimension: wgpu::TextureDimension::D2,
                     format: frame.format(),
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 }));
             }

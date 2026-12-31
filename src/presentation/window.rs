@@ -4471,7 +4471,8 @@ impl App {
         #[cfg(feature = "world")]
         world_host::record_ui(&g.device, &mut encoder, &frame.texture); // `-ui` script frames
         ui.ui.hud.timing.end(Instant::now()); // The HUD's CPU time up to the submit
-        let _ui_submit = g.queue.submit([encoder.finish()]);
+        let _ui_submit = g.queue.submit([encoder.finish()])
+            .ok_or_else(|| PresentationError("UI frame submission failed".into()))?;
         #[cfg(feature = "world")]
         world_host::finish_ui();
         trace::mark(trace::Mark::Submitted);
