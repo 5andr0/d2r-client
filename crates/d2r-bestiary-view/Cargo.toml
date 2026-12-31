@@ -13,24 +13,24 @@ publish = false
 doctest = false
 
 [dependencies]
-d2r-animation = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-bestiary = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-particles = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855", features = ["map-viewer"] }
-d2r-shader = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855" }
-d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855", features = ["gpu"] }
+d2r-animation = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-bestiary = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-particles = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00", features = ["map-viewer"] }
+d2r-shader = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00" }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00", features = ["gpu"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
 glam = { version = "=0.33.12", features = ["bytemuck"] }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 png = "=0.18.1"
-d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855", optional = true }
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00", optional = true }
 # audio-followups: the music streams its FLAC from the engine's media cache (`d2r_cinema::source::locate`).
-d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "8b28b46fd5093386a9a1ce495e09546301668855", optional = true }
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "500c4edf4de4e211429cf88383217af014e6fe00", optional = true }
 wgpu.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
