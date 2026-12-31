@@ -484,6 +484,10 @@ impl ResistanceFeed {
         }
     }
 
+    pub(crate) fn retire_local_states(&mut self) {
+        self.player_replaced |= self.states.take().is_some();
+    }
+
     /// 0x59 named the local player (the world's confirmed identity). Its states start unknown until its 0xAA.
     pub fn player_assigned(&mut self, unit_id: u32) {
         self.revision += 1;
