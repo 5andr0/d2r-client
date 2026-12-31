@@ -7219,33 +7219,20 @@ impl Network {
                     (format!("walk leg -> [{x}, {y}] toward {dest:?} (d={d}, try {try_n}, stuck {stuck})"), this.on_action(Action::Move { target: d2_gs::d2gs::Position { x, y }, run: true }))
                 };
                 // Room-graph Teleport hops over the MapPlan rooms (D2R_ROOM_ROUTE=0 = greedy hop only).
-                let route_or_greedy = |this: &mut Self, dest: (u16, u16), try_n: u32| -> (String, std::io::Result<bool>) {
-                    static LAST_HERE: AtomicU32 = AtomicU32::new(u32::MAX);
-                    static SAME: AtomicU32 = AtomicU32::new(0);
-                    // Track the previous position to detect two hops that undo each other.
-                    static BEFORE_HERE: AtomicU32 = AtomicU32::new(u32::MAX);
-                    static BACK: AtomicU32 = AtomicU32::new(0);
+                let route_or_greedy = |this: &mut Self, dest: (u16, u16), try_n: u32, _live_warp: bool| -> (String, std::io::Result<bool>) {
                     #[cfg(feature = "world")]
                     if crate::room_route::on() && this.world.hud.right_skill == Some(54) && !this.world.in_town().unwrap_or(true) {
-                        let packed = (u32::from(here.0) << 16) | u32::from(here.1);
-                        let last = LAST_HERE.swap(packed, Ordering::Relaxed);
-                        let same = if last == packed {
-                            SAME.fetch_add(1, Ordering::Relaxed) + 1
-                        } else {
-                            SAME.store(0, Ordering::Relaxed);
-                            0
-                        };
-                        if last != packed {
-                            let before = BEFORE_HERE.swap(last, Ordering::Relaxed);
-                            if before == packed {
-                                BACK.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                BACK.store(0, Ordering::Relaxed);
-                            }
-                        }
-                        if BACK.load(Ordering::Relaxed) >= 4 {
+                        let Some(script) = this.movement_script.as_mut() else { return teleport_or_walk(this, dest, try_n) };
+                        let (same, undo, keep) = script.room_attempt(lvl, here, dest, _live_warp, || {
+                            no_move < 4 && !std::env::var("D2R_MOVE_TP_ROUTE").is_ok_and(|v| v.trim() == "0")
+                                && !std::env::var("D2R_MOVE_TP_ROUTE_MOVED").is_ok_and(|v| v.trim() == "0")
+                                && feed.route().0.is_some_and(|(to, points)| to == [dest.0, dest.1]
+                                    && crate::cast_script::route_hop(&points, here, crate::cast_script::TP_ROUTE_REACH).is_some())
+                        });
+                        if undo || keep {
                             let (msg, r) = teleport_or_walk(this, dest, try_n);
-                            return (format!("room hops undo each other: {msg}"), r);
+                            let reason = if undo { "room hops undo each other" } else { "room warp recovery" };
+                            return (format!("{reason}: {msg}"), r);
                         }
                         if let Some(rooms) = crate::room_route::plan_rooms() {
                             let h = (i32::from(here.0), i32::from(here.1));
@@ -7382,7 +7369,7 @@ impl Network {
                                     self.on_action(Action::OperateStash { object: key }))
                             } else {
                                 let dest_u = (pt[0].round().clamp(0., 65535.) as u16, pt[1].round().clamp(0., 65535.) as u16);
-                                let r = route_or_greedy(self, dest_u, tries);
+                                let r = route_or_greedy(self, dest_u, tries, true);
                                 self.again_now();
                                 r
                             }
@@ -7459,7 +7446,7 @@ impl Network {
                                         self.on_action(Action::OperateStash { object: key }))
                                 }
                                 (Some(dest), None) => {
-                                    let r = route_or_greedy(self, dest, tries);
+                                    let r = route_or_greedy(self, dest, tries, false);
                                     self.again_now();
                                     r
                                 }
@@ -7574,7 +7561,7 @@ impl Network {
                                 } else if tries >= 80 {
                                     (format!("BossNav chamber target={target} stopped at lvl={lvl} {here:?} after {tries} tries"), Ok(true))
                                 } else {
-                                    let r = if target == 37 { route_or_greedy(self, dpt, tries) } else { teleport_or_walk(self, dpt, tries) };
+                                    let r = if target == 37 { route_or_greedy(self, dpt, tries, false) } else { teleport_or_walk(self, dpt, tries) };
                                     self.again_now();
                                     r
                                 }
