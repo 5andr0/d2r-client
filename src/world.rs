@@ -276,6 +276,34 @@ mod tests {
     use d2_gs::d2gs::Position;
 
     #[test]
+    fn classic_join_experience_follows_byte_word_and_total_packets() {
+        let receive = |world: &mut ClientWorld, packet: &[u8]| {
+            let (event, used) = d2_gs::d2gs::decode_world_typed(packet).unwrap().unwrap();
+            assert_eq!(used, packet.len());
+            world.apply(&event);
+        };
+        for (packet, expected) in [
+            (&[0x1a, 0xfe][..], 254),
+            (&[0x1b, 0xff, 0x00][..], 255),
+            (&[0x1b, 0xfe, 0xff][..], 65_534),
+            (&[0x1c, 0xff, 0xff, 0x00, 0x00][..], 65_535),
+        ] {
+            let mut world = ClientWorld::new("Sage");
+            world.apply(&WorldEvent::PlayerAssigned {
+                id: 9, class: 1, name: b"Sage".to_vec(), position: Position { x: 5646, y: 5524 },
+            });
+            world.apply(&WorldEvent::Attribute { id: 12, raw: if expected < 500 { 1 } else { 10 } });
+            receive(&mut world, packet);
+            receive(&mut world, &[0x04]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&expected));
+            receive(&mut world, &[0x1a, 1]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&(expected + 1)));
+            receive(&mut world, &[0x1c, 0x00, 0x00, 0x01, 0x00]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&65_536));
+        }
+    }
+
+    #[test]
     fn an_omitted_experience_stat_anchors_at_zero_at_level_one_or_once_loaded() {
         let assigned = || {
             let mut world = ClientWorld::new("Sage");
