@@ -916,6 +916,38 @@ fn worn_of_filters_auto_unequip_and_decoy_resolves_stored_owner_for_local_and_re
     let d_local = view.decoys.iter().find(|d| d.monster_id == 502).expect("local decoy via 0x7A fallback");
     assert_eq!(d_local.owner_id, Some(10));
     assert_eq!(d_local.worn, vec![("cap".into(), "head".into()), ("sbw".into(), "rarm".into())]);
+
+    // A cached outfit is useful while the same owner's actor is temporarily
+    // absent. A new assignment or a departure ends that fallback.
+    let decoy = |t: &mut OthersTracker, world: &ClientWorld| {
+        t.publish_with_world(world, false).decoys.iter().find(|d| d.monster_id == 501).unwrap().worn.clone()
+    };
+    let hide = decode_world_typed(&[0x0a, 0, 22, 0, 0, 0]).unwrap().unwrap().0;
+    let reveal = WorldEvent::PlayerAssigned {
+        id: 22, name: b"PartyAma".to_vec(), class: 0, position: at(60, 60),
+    };
+    tracker.observe(&hide, Some(10), false, &sorc, 10);
+    world.items.remove(4);
+    assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+    tracker.observe(&reveal, Some(10), false, &sorc, 20);
+    assert!(decoy(&mut tracker, &world).is_empty());
+    let equip = |world: &mut ClientWorld| world.items.test_insert_equipped(
+        4, Holder::Unit { unit_type: 0, unit_id: 22 }, 4, "jav", ItemFlags(0), ItemAction::Equip, None,
+    );
+    equip(&mut world);
+    assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+    world.items.remove(4);
+    assert!(decoy(&mut tracker, &world).is_empty(), "visible owner unequipped");
+    for boundary in [WorldEvent::Roster(RosterPacket::Left { player: 22 }), WorldEvent::UnloadComplete] {
+        tracker.observe(&reveal, Some(10), false, &sorc, 30);
+        equip(&mut world);
+        assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+        tracker.observe(&hide, Some(10), false, &sorc, 40);
+        world.items.remove(4);
+        assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+        tracker.observe(&boundary, Some(10), false, &sorc, 50);
+        assert!(decoy(&mut tracker, &world).is_empty());
+    }
 }
 
 /// Recorded live `uber22` resends corpse 2 at 107849 as `0x59.. 0x74 00` (a body
