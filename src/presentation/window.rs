@@ -4358,7 +4358,7 @@ impl App {
             .unwrap_or_default();
         let world_shown = world_drawn && world_revealed && !crate::ui::spawn_waiting();
         move_input::set_world_shown(world_shown);
-        #[cfg(d2r_world_host)]
+        #[cfg(all(d2r_world_host, any(windows, target_os = "linux")))]
         d2r_client_core::allocator::set_loading(!world_shown);
         #[cfg(feature = "world")]
         {
