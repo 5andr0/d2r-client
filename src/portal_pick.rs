@@ -671,6 +671,24 @@ fn resolve_plan_warp_meta(class: u8, subtile: [f32; 2], level: Option<u16>) -> O
     }
 }
 
+/// Test-driver output. A warp may share an object GUID but has no object mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScriptObjectMode {
+    Known(u8),
+    Warp,
+    Unknown,
+}
+
+impl std::fmt::Debug for ScriptObjectMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(mode) => write!(f, "{mode}"),
+            Self::Warp => f.write_str("unknown(warp)"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LiveObject {
     key: ObjectKey,
@@ -1835,6 +1853,17 @@ impl PortalBinding {
                 Some((o.key, o.record, o.mode, o.subtile, self.object_selectable(o), label))
             })
             .collect()
+    }
+
+    /// Test driver only. A locally finished animation is not a server mode change.
+    pub fn script_object_mode(&self, key: ObjectKey, record: u16) -> ScriptObjectMode {
+        if self.script_key(UNIT_WARP, key.guid) == Some(key) {
+            return ScriptObjectMode::Warp;
+        }
+        match self.objects.get(&key.guid) {
+            Some(o) if o.key == key && o.record == record => ScriptObjectMode::Known(o.confirmed_mode),
+            _ => ScriptObjectMode::Unknown,
+        }
     }
 
     /// Test driver: the pick key of a live warp (unit type 5) or object (unit type 2).

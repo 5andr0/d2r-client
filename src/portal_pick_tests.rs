@@ -308,6 +308,43 @@ fn travincal_binding() -> PortalBinding {
 }
 
 #[test]
+fn boss_nav_reports_confirmed_object_mode_for_exact_key_and_record() {
+    let mut t = tables();
+    t.objects.insert(366, ObjectDef {
+        record: 366, kind: ObjectKind::Stairs, open_warp: false, path: None,
+        selectable: [false, false, true, false, false, false, false, false],
+        operate_ms: Some(50),
+        ..t.objects[&2].clone()
+    });
+    let mut b = PortalBinding::new(t);
+    let id = 181;
+    let report = |b: &PortalBinding, key, rec| format!("{:?}", b.script_object_mode(key, rec));
+    assert!(b.on_event(&assign(id, 366, 100, 101, 0, 0), Some(92)));
+    let key = b.script_key(UNIT_OBJECT, id).unwrap();
+    assert_eq!(report(&b, key, 366), "0");
+    assert!(b.on_frame(&mode_frame(id, 1)));
+    assert!(b.advance_at(std::time::Instant::now() + std::time::Duration::from_secs(1)));
+    assert_eq!(b.press(key), Some((UNIT_OBJECT, id)));
+    assert_eq!(report(&b, key, 366), "1", "animation advanced locally");
+    let mut state = mode_frame_with_targetable(id, 0, 2);
+    state[6] = 3;
+    assert!(b.on_frame(&state));
+    assert_eq!(report(&b, key, 366), "2");
+    assert_eq!(report(&b, key, 74), "unknown");
+
+    // A type-5 warp and type-2 stairs can both be offered with this GUID.
+    assert!(b.on_frame(&warp_frame(id, 0, 110, 110)));
+    let warp = b.script_key(UNIT_WARP, id).unwrap();
+    assert_eq!(report(&b, warp, 366), "unknown(warp)");
+    assert_eq!(report(&b, key, 366), "2");
+    assert_eq!(b.press(warp), Some((UNIT_WARP, id)));
+    assert_eq!(b.press(key), Some((UNIT_OBJECT, id)));
+    assert!(b.on_event(&assign(id, 366, 100, 101, 2, 0), Some(92)));
+    assert_eq!(report(&b, key, 366), "unknown", "stale generation");
+    assert_eq!(report(&b, b.script_key(UNIT_OBJECT, id).unwrap(), 366), "2");
+}
+
+#[test]
 fn travincal_landing_keeps_the_landmark_separate_from_clicks() {
     let mut b = travincal_binding();
     let landing = |b: &PortalBinding| b.script_return_warp_landing(83, 100, (101, 102));

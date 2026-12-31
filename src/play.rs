@@ -7766,31 +7766,33 @@ impl Network {
                         let by_record = target >= 2;
                         // A record target is owned by the portal binding (objects.txt OpenWarp / stairs: the Trap Door 74),
                         // so its offered keys and press go through `portals` like a user click; records come from 0x51.
-                        let (offered, live): (Vec<crate::stash_pick::ObjectKey>, Vec<(crate::stash_pick::ObjectKey, u16, u8, [f32; 2], bool)>) = if by_record {
-                            // Mode is not exposed by the portal binding; the 0x0E/0x51 log lines carry it (logged as 0 here).
-                            let picks = self.pointer.portals().pickables();
+                        use crate::portal_pick::ScriptObjectMode::Known;
+                        let door_row = |(key, rec, mode, pt, door)| (key, rec, Known(mode), pt, door);
+                        let (offered, live) = if by_record {
+                            let portals = self.pointer.portals();
+                            let picks = portals.pickables();
                             let mut offered: Vec<_> = picks.iter().map(|p| p.key).collect();
                             let mut rows: Vec<_> = picks.iter().filter_map(|p| {
                                 let rec = self.approach.object_record(p.key.guid)?;
-                                Some((p.key, rec, 0u8, p.subtile, false))
+                                Some((p.key, rec, portals.script_object_mode(p.key, rec), p.subtile, false))
                             }).collect();
                             // Also include operated objects owned by `door_pick` (e.g. Horadric Orifice rec 152).
                             if !rows.iter().any(|r| r.1 == target) {
                                 let door_picks: Vec<_> = self.pointer.doors_mut().pickables().map(|p| p.key).collect();
                                 let door_live = self.pointer.doors_mut().live();
                                 offered.extend(door_picks);
-                                rows.extend(door_live);
+                                rows.extend(door_live.into_iter().map(door_row));
                             }
                             (offered, rows)
                         } else {
-                            (self.pointer.doors_mut().pickables().map(|p| p.key).collect(), self.pointer.doors_mut().live())
+                            (self.pointer.doors_mut().pickables().map(|p| p.key).collect(), self.pointer.doors_mut().live().into_iter().map(door_row).collect())
                         };
                         if tries == 0 && by_record {
                             let rows: Vec<_> = live.iter().filter(|r| r.1 == target).map(|r| (r.0.guid, r.2, r.3, offered.contains(&r.0))).collect();
                             eprintln!("boss lvl={lvl} action={action} rec={target} hero={here:?}: live (guid, mode, at, offered) {rows:?}");
                         }
                         let cand = live.into_iter()
-                            .filter(|&(key, rec, mode, _, is_door)| if by_record { rec == target && offered.contains(&key) } else { is_door == want_door && mode == 0 })
+                            .filter(|&(key, rec, mode, _, is_door)| if by_record { rec == target && offered.contains(&key) } else { is_door == want_door && mode == Known(0) })
                             .min_by(|a, b| dist(a.3).total_cmp(&dist(b.3)));
                         match cand {
                             Some((key, rec, mode, pt, _)) => {
@@ -7801,7 +7803,7 @@ impl Network {
                                     if action == 12 {
                                         crate::portal_pick::set_script_hover(None);
                                         self.pointer.object_input.set_script(None);
-                                        (format!("BossNav press object rec={rec} guid={} mode={mode} at {pt:?} (d={d:.1})", key.guid),
+                                        (format!("BossNav press object rec={rec} guid={} mode={mode:?} at {pt:?} (d={d:.1})", key.guid),
                                             self.on_action(Action::OperateStash { object: key }))
                                     } else {
                                         if by_record {
@@ -7814,7 +7816,7 @@ impl Network {
                                             eprintln!("trapdoor hover {key:?}: own frame {} regions, region {own_r:?}; published frame {} regions, region {pub_r:?}",
                                                 own.regions.len(), publ.regions.len());
                                         }
-                                        (format!("BossNav hover object rec={rec} guid={} mode={mode} at {pt:?} (d={d:.1})", key.guid), Ok(true))
+                                        (format!("BossNav hover object rec={rec} guid={} mode={mode:?} at {pt:?} (d={d:.1})", key.guid), Ok(true))
                                     }
                                 } else {
                                     let dest = (pt[0].round().clamp(0., 65535.) as u16, pt[1].round().clamp(0., 65535.) as u16);
