@@ -167,6 +167,102 @@ fn hostile_relation_before_party_departure_withholds_fallback_in_both_directions
 }
 
 #[test]
+fn unallied_live_peer_never_uses_party_name_or_stale_seam_point() {
+    use d2_gs::party_roster::NO_PARTY;
+
+    let identity = WorldIdentity { act: 0, area: 26, seed: 7 };
+    let plan = [("left".into(), [0, 0, 8, 8]), ("right".into(), [8, 0, 8, 8])];
+    let peer = live_peer();
+    // Cover a remote departure, another party, and the local player's departure.
+    for (player, party_id) in [(PEER, NO_PARTY), (PEER, 4), (LOCAL, NO_PARTY)] {
+        let (mut wire, mut world) = paired();
+        let roster = party_feed::view(&world.party, None).unwrap();
+        let old = wire.confirmed_automap_view(Some(identity), Some(27), Some(&roster)).unwrap();
+        assert_eq!(old.points[&PEER], (26, [4010, 5010]));
+        let assign = |party| WorldEvent::Roster(RosterPacket::PartyAssign { player, party });
+        apply(&mut wire, &mut world, assign(party_id), &[]);
+        // A missing relationship and explicit zero flags are distinct roster states.
+        for flags in [None, Some(0), Some(relation::HOSTILE), Some(0)] {
+            if let Some(flags) = flags {
+                let relation = RosterPacket::Relation { from: PEER, to: LOCAL, flags };
+                apply(&mut wire, &mut world, WorldEvent::Roster(relation), &[]);
+            }
+            let now = party_feed::view_with_areas(&world.party, None, |_| Some(26)).unwrap();
+            assert_eq!(now.members[0].flags_to_you, flags);
+            assert_eq!(now.members[0].area, None);
+            assert!(!now.aim_ally(PEER));
+            assert!(party::bind_view(&old, identity, 27, &now, &plan).is_none());
+            assert!(wire.confirmed_automap_view(Some(identity), Some(27), Some(&now)).is_none());
+            let hostile = flags == Some(relation::HOSTILE);
+            for show in [false, true] {
+                let (icons, ids) = party::live_other_icons_with_show(&peer, 1., Some(LOCAL), Some(&now), show, project);
+                let labels = party::other_player_plan_labels(&peer, 1., Some(&now), show, project);
+                assert_eq!(ids, [PEER]);
+                assert_eq!(icons.len(), 1);
+                assert_eq!(icons[0].plan_hd, [20., 20.]);
+                assert_eq!(icons[0].frame, if hostile { party::FRAME_HOSTILE } else { party::FRAME_NEUTRAL });
+                if hostile {
+                    assert_eq!(labels, [([20., 20.], "Peer".to_owned(), party::PlayerLabelKind::Hostile)]);
+                } else {
+                    assert!(labels.is_empty());
+                }
+            }
+        }
+        apply(&mut wire, &mut world, assign(3), &[]);
+        let restored = party_feed::view(&world.party, None).unwrap();
+        assert!(restored.aim_ally(PEER));
+        assert!(party::bind_view(&old, identity, 27, &restored, &plan).is_none());
+        assert!(wire.confirmed_automap_view(Some(identity), Some(27), Some(&restored)).is_none());
+    }
+}
+
+#[test]
+fn dead_peer_in_view_cannot_restore_an_old_party_cross_or_name() {
+    use crate::play::movement::others::OtherLife;
+
+    let grid = seam();
+    let layers = PartyLayers::parse(b"Id\tAct\tLayer\n26\t0\t1\n27\t0\t1\n");
+    let visible = |id, hd| layers.allows(&grid, 27, Some([80., 20.]), None, id, hd);
+    let (mut wire, mut world) = paired();
+    let mut tracker = OthersTracker::default();
+    let items = crate::live_items::LiveItems::new(None);
+    let assigned = WorldEvent::PlayerAssigned {
+        id: PEER,
+        name: b"Peer".to_vec(),
+        class: 1,
+        position: Position { x: 4015, y: 5010 },
+    };
+    tracker.observe(&assigned, Some(LOCAL), false, &|_| None, 0);
+    apply(&mut wire, &mut world, assigned, &[]);
+    for (mode, life, expected) in [(0x09, 0, OtherLife::Dead), (0x07, 100, OtherLife::Alive)] {
+        let raw = d2_gs::d2gs_messages::ServerOwnerLayout::PlayerHit(s2c::PlayerHit {
+            unit_type: 0, unit_id: PEER, hit_class: mode, x: 4015, y: 5010, hit_type: 0, life,
+        }).encode();
+        let (event, n) = decode_world_typed(&raw).unwrap().unwrap();
+        assert_eq!(n, raw.len());
+        tracker.observe(&event, Some(LOCAL), false, &|_| None, 1);
+        apply(&mut wire, &mut world, event, &raw);
+        let peers = tracker.publish(&items, false);
+        assert_eq!(peers.units[0].0.life, expected);
+        let roster = party_feed::view(&world.party, None).unwrap();
+        let (live, ids) = party::live_other_icons(&peers, 2., Some(LOCAL), Some(&roster), project);
+        let names = party::other_player_plan_labels(&peers, 2., Some(&roster), true, project);
+        if expected == OtherLife::Dead {
+            assert!(live.is_empty() && names.is_empty());
+        } else {
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].frame, party::FRAME_PARTY);
+            assert_eq!(live[0].plan_hd, [30., 20.]);
+            assert_eq!(names, [([30., 20.], "Peer".to_owned(), party::PlayerLabelKind::Party)]);
+        }
+        // The last roster position remains valid for a player outside the view.
+        assert_eq!(fallback(&wire, &roster, 27, &[], visible)[0].plan_hd, [20., 20.]);
+        assert!(fallback(&wire, &roster, 27, &ids, visible).is_empty(),
+            "a tracked player must suppress the roster point, even when the live marker is hidden");
+    }
+}
+
+#[test]
 #[ignore = "installed automap sprites and DX12 under gpu_run"]
 fn dx12_live_and_fallback_crosses_at_a_shared_layer_seam() {
     use d2r_ui::assets::{Files, GameReader};

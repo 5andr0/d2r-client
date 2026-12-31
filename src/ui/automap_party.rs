@@ -61,7 +61,7 @@ pub struct Frame<'a> {
     /// Current Show Party Members setting, supplied by the presentation owner.
     pub show: bool,
     pub points: &'a BTreeMap<u32, ConfirmedPoint>,
-    /// Players with a primary actor marker on this frame, if such a producer is present.
+    /// Players handled by the actor path on this frame, including deliberately hidden markers.
     pub primary_players: &'a [u32],
 }
 
@@ -138,6 +138,9 @@ pub(super) fn live_other_icons_with_show(
                 continue;
             }
         } else if unit.life == OtherLife::Dead {
+            // A dead player still in view has no live cross or name. Do not
+            // restore either from the last off-screen roster position.
+            primary.push(unit.id);
             continue;
         } else {
             let member = roster.and_then(|r| r.members.iter().find(|m| m.player == unit.id));
