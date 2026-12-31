@@ -340,6 +340,135 @@ fn other_players_casts_stop_the_unit_and_hold_the_cast_pose() {
 
 #[cfg(feature = "world")]
 #[test]
+fn mirrored_blades_level_stays_with_its_peer_assignment_and_cast() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe = |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    let assign = || WorldEvent::PlayerAssigned {
+        id: 9, name: b"Peer".to_vec(), class: 7, position: at(12, 36),
+    };
+    let packet = |cast: CastPacket| {
+        let bytes = cast.encode();
+        let (parsed, used) = d2_gs::skill_casts::parse_cast(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        WorldEvent::Cast(parsed)
+    };
+    let point = |queued, level| packet(CastPacket::AtPoint {
+        queued, unit_type: 0, unit_id: 9, skill: 392, level, x: 40, y: 36, item_effect: 0,
+    });
+    let items = crate::live_items::LiveItems::new(None);
+    let start = std::time::Instant::now();
+    let cast = |view: &OthersView| {
+        let drawn = view.players(start, start + std::time::Duration::from_millis(80));
+        let [peer] = drawn.as_slice() else { panic!("expected one peer") };
+        assert_eq!(peer.id, 9);
+        match peer.pose {
+            OtherPlayerPose::Cast { skill: 392, serial, level, .. } => Some((peer.generation, serial, level)),
+            _ => None,
+        }
+    };
+    observe(&mut t, assign(), 0);
+    observe(&mut t, point(false, 5), 10);
+    let first = t.publish(&items, false);
+    observe(&mut t, point(true, 20), 20);
+    assert_eq!(cast(&t.publish(&items, false)), Some((1, 1, Some(5))));
+    observe(&mut t, packet(CastPacket::OnUnit {
+        queued: false, unit_type: 0, unit_id: 9, skill: 392, level: 15,
+        target_type: 1, target_id: 77, item_effect: 0,
+    }), 30);
+    t.resolve_cast_targets(&|kind, id| (kind == 1 && id == 77).then_some([14., 40.]));
+    assert_eq!(cast(&t.publish(&items, false)), Some((1, 2, Some(15))));
+    assert_eq!(cast(&first), Some((1, 1, Some(5))));
+    observe(&mut t, assign(), 40);
+    assert_eq!(cast(&t.publish(&items, false)), None);
+    observe(&mut t, point(false, 0), 50);
+    assert_eq!(cast(&t.publish(&items, false)), Some((2, 3, None)));
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn echo_peer_point_and_unit_pose_preserve_owner() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe =
+        |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    observe(
+        &mut t,
+        WorldEvent::PlayerAssigned {
+            id: 8,
+            name: b"Local".to_vec(),
+            class: 7,
+            position: at(40, 36),
+        },
+        0,
+    );
+    observe(
+        &mut t,
+        WorldEvent::PlayerAssigned {
+            id: 9,
+            name: b"Other".to_vec(),
+            class: 7,
+            position: at(12, 36),
+        },
+        0,
+    );
+    t.local_point = Some([40., 36.]);
+    let start = std::time::Instant::now();
+    let items = crate::live_items::LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        let players = v.players(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(players.len(), 1);
+        assert_eq!((players[0].id, players[0].class), (9, 7));
+        players[0].pose
+    };
+    let point = |unit_id, queued| {
+        WorldEvent::Cast(CastPacket::AtPoint {
+            queued,
+            unit_type: 0,
+            unit_id,
+            skill: 388,
+            level: 1,
+            x: 40,
+            y: 36,
+            item_effect: 0,
+        })
+    };
+    observe(&mut t, point(9, true), 10);
+    observe(&mut t, point(8, false), 20);
+    assert!(matches!(sample(&mut t, 21), OtherPlayerPose::Loco(_)));
+    observe(&mut t, point(9, false), 30);
+    let OtherPlayerPose::Cast {
+        skill: 388,
+        serial: 1,
+        target_hd: Some(target),
+        ..
+    } = sample(&mut t, 31)
+    else {
+        panic!("missing Echoing Strike point pose")
+    };
+    assert_eq!(target, crate::world_feed::ground_hd([40., 36.]));
+    observe(
+        &mut t,
+        WorldEvent::Cast(CastPacket::OnUnit {
+            queued: false,
+            unit_type: 0,
+            unit_id: 9,
+            skill: 388,
+            level: 1,
+            target_type: 0,
+            target_id: 8,
+            item_effect: 0,
+        }),
+        40,
+    );
+    assert!(
+        matches!(sample(&mut t,41),OtherPlayerPose::Cast{skill:388,serial:2,target_hd:Some(p),..} if p==target)
+    );
+}
+
+#[cfg(feature = "world")]
+#[test]
 fn same_ms_peer_cast_and_stop_follow_receipt_order_without_losing_a_short_cast() {
     use d2r_render::world_frame::OtherPlayerPose;
     let mut t = OthersTracker::default();

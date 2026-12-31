@@ -119,6 +119,8 @@ struct PendingUnitMove {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OtherCast {
     pub skill: u32,
+    /// Effective level carried by this exact player cast.
+    pub level: u8,
     /// Counts the unit's casts (a new value plays the clip again).
     pub serial: u32,
     /// Lane ms of the packet.
@@ -564,11 +566,11 @@ impl OthersTracker {
                     _ => None,
                 };
                 let unit = target.is_none().then_some((*target_type, *target_id));
-                self.cast(*unit_id, u32::from(*skill), target, unit, now);
+                self.cast(*unit_id, u32::from(*skill), *level, target, unit, now);
             }
             WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, level, x, y, .. }) => {
                 d2r_render::shapeshift::note_cast_level(*unit_id, *skill, *level);
-                self.cast(*unit_id, *skill, Some([f32::from(*x), f32::from(*y)]), None, now);
+                self.cast(*unit_id, *skill, *level, Some([f32::from(*x), f32::from(*y)]), None, now);
             }
             WorldEvent::Position { unit_type: 0, id, position } => {
                 if let Some(u) = self.units.get_mut(id) {
@@ -674,7 +676,7 @@ impl OthersTracker {
     }
 
     /// A cast of unit `id` (module note of [`OtherCast`]): the unit stops at its drawn point and casts.
-    fn cast(&mut self, id: u32, skill: u32, target: Option<[f32; 2]>, target_unit: Option<(u8, u32)>, now: u64) {
+    fn cast(&mut self, id: u32, skill: u32, level: u8, target: Option<[f32; 2]>, target_unit: Option<(u8, u32)>, now: u64) {
         let Some(u) = self.units.get_mut(&id).filter(|u| u.corpse_of.is_none() && u.life == OtherLife::Alive) else { return };
         let serial = {
             let s = self.cast_serials.entry(id).or_insert(0);
@@ -683,7 +685,7 @@ impl OthersTracker {
         };
         Self::place(u, u.path.at(now as f64), now);
         u.holds_cast = true;
-        u.cast = Some(OtherCast { skill, serial, at_ms: now, target, target_unit });
+        u.cast = Some(OtherCast { skill, level, serial, at_ms: now, target, target_unit });
         self.bump();
     }
 
@@ -977,6 +979,7 @@ impl OthersView {
                     OtherPose::Cast(c) => OtherPlayerPose::Cast {
                         skill: c.skill,
                         serial: c.serial,
+                        level: (c.level != 0).then_some(c.level),
                         target_hd: c.target.map(crate::world_feed::ground_hd),
                         stand: HeroMotion { mode: engine(standing), rate: 1. },
                         rates,

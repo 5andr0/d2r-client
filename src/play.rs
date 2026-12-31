@@ -739,6 +739,20 @@ fn warlock_skill(session: SkillSession, rules: Option<&SkillRequirementsTable>, 
     session.allows_class(Some(7)) && rules.and_then(|r| r.get(skill).ok()).is_some_and(|r| r.class == Some(7))
 }
 
+#[cfg(feature = "world")]
+fn warlock_effect_level(guard: &crate::casts::CastGuard, world: &ClientWorld, session: SkillSession, skill: u16) -> Option<u8> {
+    if !session.allows_class(Some(7)) {
+        return None;
+    }
+    let state = world.skills.skill(skill)?;
+    if matches!(&state.bonus, Bonus::Unreported)
+        && let Some(level) = guard.planned_level(skill)
+    {
+        return Some(level);
+    }
+    crate::casts::exact_level(&world.skills, skill)
+}
+
 /// Only a current 0x21 can veto an equipped grant. A zero hard rank in 0x94 or a stale
 /// bonus still allows the item fallback. Stat 204 has its own source and rank.
 fn own_grant_allowed(world: &ClientWorld, rules: Option<&SkillRequirementsTable>, session: SkillSession, skill: u16) -> bool {
@@ -4250,7 +4264,14 @@ impl Network {
         // Record the confirmed level for every local cast. Ring speed (do func 25) and arrow, bolt
         // and blade counts depend on it.
         #[cfg(feature = "world")]
-        d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), crate::casts::exact_level(&world.skills, planned.skill));
+        {
+            let level = if planned.skill == 392 {
+                warlock_effect_level(&self.casts, world, SkillSession::current(), planned.skill)
+            } else {
+                crate::casts::exact_level(&world.skills, planned.skill)
+            };
+            d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), level);
+        }
         // Echoing Strike (388) calc5 scales projectile count from Mirrored Blades (392) hard points.
         #[cfg(feature = "world")]
         if planned.skill == 388 {
@@ -4258,7 +4279,13 @@ impl Network {
                 d2_gs::skill_packets::HardRank::Known(r) => Some(r),
                 _ => None,
             });
-            d2r_render::world_frame::note_local_skill_level(392, mb_hard);
+            d2r_render::world_frame::note_echo_synergy(mb_hard);
+        }
+        // Enhanced Entropy is passive. Its effective level sets the cloud
+        // duration and never arrives as a separate local cast.
+        #[cfg(feature = "world")]
+        if planned.skill == 399 {
+            d2r_render::world_frame::note_local_skill_level(397, warlock_effect_level(&self.casts, world, SkillSession::current(), 397));
         }
         // Pass the typed target so Enchant swirls appear on the selected mercenary or ally.
         #[cfg(feature = "world")]
