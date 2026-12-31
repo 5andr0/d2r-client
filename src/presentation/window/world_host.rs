@@ -2892,6 +2892,9 @@ impl Gfx {
                     frame_dump::finish();
                 }
                 d2r_render::world_limits::heartbeat_beat();
+                if let Some((scene, _)) = world.host.bestiary_scene() {
+                    scene.idle_upkeep_for_legacy_2d();
+                }
                 d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
