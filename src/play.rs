@@ -947,12 +947,24 @@ fn retire_overlays_before_event(
     mut queue: impl FnMut(crate::wire::unit_overlay_visual::OverlayCommand),
 ) {
     use crate::wire::unit_overlay_visual::{OverlayCommand, overlay_recipient};
-    if let WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) = event
-        && let Some(owner) = overlay_recipient(
-            (unit.unit_type, unit.id.0), world, |id| players.units.get(&id).map(|p| p.generation),
-        )
-    {
-        queue(OverlayCommand::Retire(owner));
+    // Movement drops the old generation before the state store emits Clear.
+    // Capture it now so a held overlay cannot be offered to the next scene.
+    let mut retire = |unit| {
+        if let Some(owner) = overlay_recipient(unit, world, |id| players.units.get(&id).map(|p| p.generation)) {
+            queue(OverlayCommand::Retire(owner));
+        }
+    };
+    match event {
+        WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) => retire((unit.unit_type, unit.id.0)),
+        WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) if Some(*player) != world.player_id => {
+            retire((0, *player));
+        }
+        WorldEvent::UnloadComplete | WorldEvent::ActLoaded { .. } => {
+            for &id in players.units.keys() {
+                retire((0, id));
+            }
+        }
+        _ => {}
     }
 }
 
