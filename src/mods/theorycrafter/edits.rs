@@ -27,6 +27,8 @@ pub enum Place {
     /// A body location, 1 to 12.
     Worn(u32),
     Belt(u32),
+    /// A body location of the mercenary. Items there can be changed, copied and deleted.
+    Mercenary(u32),
 }
 
 const SLOTS: [(&str, u32); 12] = [
@@ -35,9 +37,16 @@ const SLOTS: [(&str, u32); 12] = [
 ];
 
 impl Place {
-    /// `"auto"`, `"inventory"`, `"stash"`, `"cube"`, `"inventory 3,2"`, `"belt 4"` or a worn slot such as `"head"`.
+    /// `"auto"`, `"inventory"`, `"stash"`, `"cube"`, `"inventory 3,2"`, `"belt 4"`, a worn slot such as `"head"`
+    /// or the mercenary's, such as `"mercenary head"`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim().to_ascii_lowercase();
+        if let Some(slot) = text.strip_prefix("mercenary ") {
+            return match Self::parse(slot)? {
+                Self::Worn(loc) => Ok(Self::Mercenary(loc)),
+                _ => Err(format!("unknown place '{text}'")),
+            };
+        }
         let digits: Vec<u32> = text.split(|c: char| !c.is_ascii_digit()).filter_map(|p| p.parse().ok()).collect();
         let word: String = text.split(|c: char| c.is_ascii_digit() || c == ',' || c == '(').next().unwrap_or("").trim().into();
         let page = match word.as_str() {
@@ -93,6 +102,7 @@ impl Place {
             Self::At { page: p, x, y } => format!("{} {x},{y}", page(p)),
             Self::Worn(loc) => SLOTS.iter().find(|s| s.1 == loc).map_or_else(|| format!("slot {loc}"), |s| s.0.into()),
             Self::Belt(slot) => format!("belt {slot}"),
+            Self::Mercenary(loc) => format!("mercenary {}", Self::Worn(loc).describe()),
         }
     }
 }
@@ -250,6 +260,7 @@ fn put(items: &mut Vec<SavedItem>, mut new: SavedItem, place: Place, data: &Data
             place
         }
         Place::Belt(_) => return Err("put belt items into the inventory".into()),
+        Place::Mercenary(_) => return Err("give it to the mercenary in the game".into()),
     };
     let item = &mut new.item;
     (item.mode, item.body_loc, item.x, item.y, item.page) = match found {
@@ -284,8 +295,20 @@ fn stash_gold(data: &Data, level: i64) -> i64 {
     rule.min(data.hero_limit(STASH_GOLD))
 }
 
+/// The list of the save with the items of this place.
+fn items_at(c: &mut Character, place: Place) -> Result<&mut Vec<SavedItem>, String> {
+    match place {
+        Place::Mercenary(_) => c.items.mercenary.as_mut().and_then(Option::as_mut).ok_or_else(|| "the mercenary has no items".into()),
+        _ => Ok(&mut c.items.player),
+    }
+}
+
 fn find(items: &[SavedItem], target: &Target) -> Result<usize, String> {
-    let exact = items.iter().position(|i| Place::of(&i.item) == Some(target.place) && i.item.code_str() == target.code);
+    let place = match target.place {
+        Place::Mercenary(loc) => Place::Worn(loc),
+        place => place,
+    };
+    let exact = items.iter().position(|i| Place::of(&i.item) == Some(place) && i.item.code_str() == target.code);
     if let Some(i) = exact {
         return Ok(i);
     }
@@ -535,8 +558,9 @@ fn apply_one(data: &Data, c: &mut Character, edit: &Edit, builds: &dyn Builds) -
             Ok(warned(format!("Created {count}{} ({})", spec_name(spec, data), at.describe()), &builder))
         }
         Edit::Modify { target, spec } => {
-            let i = find(&c.items.player, target)?;
-            let old = c.items.player.remove(i);
+            let items = items_at(c, target.place)?;
+            let i = find(items, target)?;
+            let old = items.remove(i);
             let mut new = builder.modify(&old, spec)?;
             let at = Place::of(&old.item).unwrap_or(Place::Auto);
             new.socketed.iter_mut().for_each(|s| s.item.format = old.item.format);
@@ -545,19 +569,20 @@ fn apply_one(data: &Data, c: &mut Character, edit: &Edit, builds: &dyn Builds) -
             }
             if item_size(data, &new.item) == item_size(data, &old.item) || matches!(at, Place::Worn(_)) {
                 super::build::place_like(&mut new.item, &old.item);
-                c.items.player.insert(i, new);
-            } else if put(&mut c.items.player, new.clone(), at, data, has_expansion).is_err() {
-                put(&mut c.items.player, new, Place::Auto, data, has_expansion)?;
+                items.insert(i, new);
+            } else if put(items, new.clone(), at, data, has_expansion).is_err() {
+                put(items, new, Place::Auto, data, has_expansion)?;
             }
             Ok(warned(edit.describe(data).replacen("Change", "Changed", 1), &builder))
         }
         Edit::Delete { target } => {
-            let i = find(&c.items.player, target)?;
-            c.items.player.remove(i);
+            let items = items_at(c, target.place)?;
+            items.remove(find(items, target)?);
             Ok(edit.describe(data).replacen("Delete", "Deleted", 1))
         }
         Edit::Copy { target, place } => {
-            let copy = c.items.player[find(&c.items.player, target)?].clone();
+            let items = items_at(c, target.place)?;
+            let copy = items[find(items, target)?].clone();
             put(&mut c.items.player, copy, *place, data, has_expansion)?;
             Ok(edit.describe(data).replacen("Copy", "Copied", 1))
         }

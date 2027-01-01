@@ -11,7 +11,8 @@
 //!
 //! The Controls page of the options shows them below the game's commands, and [`d2r_ui::bindings::mod_keys`] decides
 //! which command a contested key belongs to. A key press and its release go to the mod's hook
-//! `mod:<mod id>.hotkey` as `{"hotkey": "reset", "pressed": true}`. Prompts for Clanker with a hotkey are listed as
+//! `mod:<mod id>.hotkey` as `{"hotkey": "reset", "pressed": true}`. A command with `on_item = true` works on the item
+//! under the cursor, whose unit id the press has as `item`. Prompts for Clanker with a hotkey are listed as
 //! commands of their mod too.
 
 use std::collections::BTreeMap;
@@ -37,6 +38,8 @@ pub enum Target<'c> {
     Voice,
     /// Opens or closes the editor.
     Editor,
+    /// Opens the item under the cursor in the editor.
+    EditItem,
     /// Starts a talk with this prompt of the mod.
     Talk(&'c str),
     /// The mod itself is told.
@@ -48,6 +51,7 @@ pub fn target(command: &ModCommand) -> Target<'_> {
         (clanker::MOD_ID, "open") => Target::Clanker,
         (clanker::MOD_ID, "talk") => Target::Voice,
         (super::theorycrafter::MOD_ID, "open") => Target::Editor,
+        (super::theorycrafter::MOD_ID, "edit-item") => Target::EditItem,
         (_, id) => id.strip_prefix(TALK).map_or(Target::Hook, Target::Talk),
     }
 }
@@ -59,13 +63,15 @@ pub fn parse(mod_id: &str, mod_name: &str, manifest: &str) -> Result<Vec<ModComm
     let mut out: Vec<ModCommand> = Vec::new();
     for (i, v) in all.list("hotkeys", LIMIT)?.iter().enumerate() {
         let mut s = Section::of(format!("hotkeys[{i}]"), v)?;
+        let on_item = s.flag("on_item", false)?;
         let command = ModCommand {
+            on_item,
             mod_id: mod_id.into(),
             mod_name: mod_name.into(),
             id: s.name("id")?,
             title: s.needed("title", 60)?,
             help: s.text("description", SHORT_LIMIT)?,
-            default: s.combo("key")?,
+            default: s.combo("key", on_item)?,
         };
         s.end()?;
         if out.iter().any(|c| c.id == command.id) {
@@ -95,6 +101,7 @@ pub fn commands(manifests: &[Manifest]) -> (Vec<ModCommand>, Vec<(String, String
                 title: prompt.title.clone(),
                 help: prompt.description.clone(),
                 default: prompt.hotkey,
+                on_item: false,
             });
         }
     }
@@ -106,10 +113,13 @@ pub fn hook(mod_id: &str) -> String {
     format!("mod:{}.hotkey", mod_id.replace('.', "-"))
 }
 
-/// Tells a mod that the key of its command went down or up. The error says that nothing listens.
-pub fn tell(hooks: &HookRegistry, command: &ModCommand, pressed: bool) -> Result<(), String> {
+/// Tells a mod that the key of its command went down or up, and on which item. The error says that nothing listens.
+pub fn tell(hooks: &HookRegistry, command: &ModCommand, pressed: bool, item: Option<u32>) -> Result<(), String> {
     let hook = hook(&command.mod_id);
     let mut payload = json!({ "hotkey": command.id, "pressed": pressed });
+    if let Some(item) = item {
+        payload["item"] = item.into();
+    }
     let report = hooks.dispatch_json(&hook, &mut payload);
     super::record_dispatch_errors(&report);
     if report.invoked == 0 && report.errors.is_empty() {
@@ -187,10 +197,14 @@ title = "Show the count"
         let commands = parse("kill-counter", "Kill Counter", MANIFEST).unwrap();
         assert_eq!(commands.iter().map(|c| (c.id.as_str(), c.default)).collect::<Vec<_>>(), [("reset", Combo::parse("Ctrl+F10")), ("show", None)]);
         assert!(commands.iter().all(|c| target(c) == Target::Hook));
+        let on_item = MANIFEST.replace("key = \"Ctrl+F10\"", "key = \"Ctrl+Mouse2\"\non_item = true");
+        let commands = parse("kill-counter", "", &on_item).unwrap();
+        assert_eq!((commands[0].on_item, commands[0].default), (true, Combo::parse("Ctrl+Mouse2")));
         assert!(parse("plain", "", "id = \"plain\"").unwrap().is_empty());
         for (old, new, reason) in [
             ("key = \"Ctrl+F10\"", "key = \"Ctrl+\"", "hotkeys[0] key is no key"),
             ("key = \"Ctrl+F10\"", "key = \"Escape\"", "is no key"),
+            ("key = \"Ctrl+F10\"", "key = \"Ctrl+Mouse2\"", "needs on_item = true"),
             ("key = \"Ctrl+F10\"", "keys = \"F10\"", "hotkeys[0] keys is not known"),
             ("id = \"show\"", "id = \"reset\"", "is used twice"),
             ("id = \"show\"", "id = \"talk/x\"", "may have only letters"),
@@ -206,7 +220,7 @@ title = "Show the count"
     fn the_bundled_mods_have_their_commands() {
         let all: Vec<ModCommand> = [(clanker::MOD_ID, clanker::BUNDLED_MANIFEST_TOML), (super::super::theorycrafter::MOD_ID, super::super::theorycrafter::BUNDLED_MANIFEST_TOML)]
             .into_iter().flat_map(|(id, toml)| parse(id, id, toml).unwrap()).collect();
-        assert_eq!(all.iter().map(target).collect::<Vec<_>>(), [Target::Clanker, Target::Voice, Target::Editor]);
+        assert_eq!(all.iter().map(target).collect::<Vec<_>>(), [Target::Clanker, Target::Voice, Target::Editor, Target::EditItem]);
         // None of them takes a key that the game or another one of them uses by default.
         let game: Vec<Input> = crate::ui::skill_keys::client_defaults().slots.iter().flatten().flatten().copied().collect();
         let slots = ModKeys::default().resolve(&all, &game);
@@ -217,16 +231,16 @@ title = "Show the count"
     fn a_mod_hears_of_its_keys_and_a_silent_one_is_named() {
         let hooks = HookRegistry::new();
         let command = parse("kill.counter", "", MANIFEST).unwrap().remove(0);
-        assert!(tell(&hooks, &command, true).unwrap_err().contains("mod:kill-counter.hotkey"));
+        assert!(tell(&hooks, &command, true, None).unwrap_err().contains("mod:kill-counter.hotkey"));
         let heard = Arc::new(Mutex::new(Vec::new()));
         let log = heard.clone();
         hooks.register_json("mod:kill-counter.hotkey", "kill.counter", Phase::Replace, 0, move |v: &mut Value| {
             log.lock().unwrap().push(v.to_string());
             HookFlow::Continue
         });
-        tell(&hooks, &command, true).unwrap();
-        tell(&hooks, &command, false).unwrap();
-        assert_eq!(*heard.lock().unwrap(), [r#"{"hotkey":"reset","pressed":true}"#, r#"{"hotkey":"reset","pressed":false}"#]);
+        tell(&hooks, &command, true, Some(7)).unwrap();
+        tell(&hooks, &command, false, None).unwrap();
+        assert_eq!(*heard.lock().unwrap(), [r#"{"hotkey":"reset","item":7,"pressed":true}"#, r#"{"hotkey":"reset","pressed":false}"#]);
     }
 
     #[test]

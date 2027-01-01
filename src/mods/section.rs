@@ -50,13 +50,17 @@ impl<'v> Section<'v> {
         if fits { Ok(name) } else { Err(self.wrong(key, "may have only letters, digits, _ and -")) }
     }
 
-    /// A key such as `Ctrl+F9`.
-    pub fn combo(&mut self, key: &'static str) -> Result<Option<Combo>, String> {
+    /// A key such as `Ctrl+F9`. Only a command `on_item` can have the right mouse button.
+    pub fn combo(&mut self, key: &'static str, on_item: bool) -> Result<Option<Combo>, String> {
         let text = self.text(key, 40)?;
         if text.is_empty() {
             return Ok(None);
         }
-        Combo::parse(&text).map(Some).ok_or_else(|| self.wrong(key, "is no key such as Ctrl+F9"))
+        let combo = Combo::parse(&text).ok_or_else(|| self.wrong(key, "is no key such as Ctrl+F9"))?;
+        if !combo.fits(on_item) {
+            return Err(self.wrong(key, "needs on_item = true for the right mouse button"));
+        }
+        Ok(Some(combo))
     }
 
     pub fn flag(&mut self, key: &'static str, default: bool) -> Result<bool, String> {

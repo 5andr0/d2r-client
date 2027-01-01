@@ -502,12 +502,18 @@ id = "reset"                # letters, digits, _ and -
 title = "Reset the Count"   # the name in Options > Controls
 description = "The number of kills starts at zero"   # optional, shown as a tooltip
 key = "Ctrl+F10"            # optional default key; without one the player chooses
+on_item = false             # optional; true: the command works on the item under the cursor
 ```
 
 They appear in **Options > Controls** below the game's commands, under the mod's name, with two keys each like every
-other command. Keys can have Ctrl, Shift and Alt, and the extra mouse buttons are `Mouse3` to `Mouse5`. Escape, the two
-main mouse buttons, the wheel and modifiers alone are not possible. A mistake in the list is shown on the mod in the
+other command. Keys can have Ctrl, Shift and Alt, and the extra mouse buttons are `Mouse3` to `Mouse5`. Escape, the left
+mouse button, the wheel and modifiers alone are not possible. A mistake in the list is shown on the mod in the
 Mods panel.
+
+A command with `on_item = true` works only while the cursor is on an item: in the inventory, worn, in the stash, the cube
+or the belt, or worn by the mercenary. Its press has the item's unit id as `item`. Beside an item its key does what it
+does without the mod, so such a command can also have the right mouse button: `Mouse2`, `Ctrl+Mouse2`, `Shift+Mouse2`.
+A plain right click on an item that it uses, such as a potion, still uses it.
 
 The hook `mod:<mod id>.hotkey`, with dots of the id written as `-`, gets `{"hotkey": "reset", "pressed": true}` and,
 when the key goes up, the same with `false`. Every press gets one release, also when the window loses the focus. Keys do

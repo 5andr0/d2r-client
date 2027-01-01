@@ -34,8 +34,10 @@ pub(super) struct Scene<'a> {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
-    /// The item under the cursor in an open item panel, while nothing else uses the right button there.
+    /// The item under the cursor in a panel or the belt, while nothing is carried, traded or sold.
     pub item: Option<u32>,
+    /// Shift and a right click show the next worn item to compare with.
+    pub compares: bool,
 }
 
 /// The left button for a mod's window, which takes it before the game does.

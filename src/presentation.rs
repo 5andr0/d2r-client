@@ -122,6 +122,8 @@ pub struct Snapshot {
     pub stat_point_offers: [Option<d2_gs::ui_commands::StatPointOffer>; 4],
     /// None: the panel shows the bag and the equipment slots without items.
     pub inventory: Option<Arc<InventoryView>>,
+    /// The weapon set that is not in use, at the body locations 11 and 12. No panel draws it.
+    pub other_weapons: Arc<Vec<ItemView>>,
     /// Item ID and arrival in each occupied hand, retained across coalesced window updates.
     pub hand_arrivals: [Option<(u32, u64)>; 2],
     /// Item ID and arrival in each occupied body location (1..=10), retained across coalesced window updates.
@@ -2010,6 +2012,7 @@ pub fn offline_snapshot() -> Snapshot {
         // The offline preview has no other players.
         others: None,
         local_worn: None, // The offline preview wears nothing
+        other_weapons: Arc::default(),
         local_worn_revision: 0,
         worn_colours: None,
         target,

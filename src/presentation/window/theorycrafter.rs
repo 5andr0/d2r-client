@@ -57,6 +57,11 @@ impl Window {
         self.reset_pointer();
     }
 
+    pub(super) fn open_item(&mut self, item: &view::Item) {
+        self.panel.open_item(item);
+        self.reset_pointer();
+    }
+
     /// Takes an event before the game sees it.
     pub(super) fn capture(&mut self, event: &WindowEvent, scene: &Scene<'_>) -> bool {
         if !hub().enabled() {
@@ -93,17 +98,6 @@ impl Window {
                 }
                 if *button == MouseButton::Left && self.button.is_some_and(|r| r.contains(scene.cursor)) {
                     self.toggle();
-                    return true;
-                }
-                let settings = hub().settings();
-                if *button == MouseButton::Right && settings.right_click && !scene.ctrl && !scene.shift && !scene.alt
-                    && hub().hosted().is_some()
-                    && let Some(item) = scene.item.and_then(|id| view::items(scene.snapshot).into_iter().find(|i| i.id == id))
-                    // Right click already uses these. The editor's own list opens them.
-                    && !item.usable
-                {
-                    self.panel.open_item(&item);
-                    self.reset_pointer();
                     return true;
                 }
                 false

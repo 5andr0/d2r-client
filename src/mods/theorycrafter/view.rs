@@ -32,6 +32,8 @@ pub struct Item {
     pub usable: bool,
     /// The server's id of the item.
     pub id: u32,
+    /// Its installed picture.
+    pub art: Option<String>,
 }
 
 fn known<T: Clone>(field: &HoverField<T>) -> Option<T> {
@@ -79,6 +81,7 @@ impl Item {
             set_bonuses: lists.map(|l| l.sets.iter().map(|s| values(&s.1)).collect()).unwrap_or_default(),
             usable: view.usable,
             id: view.id,
+            art: view.art.clone(),
         })
     }
 
@@ -87,7 +90,7 @@ impl Item {
     }
 }
 
-/// Everything known: worn and carried items always, stash and cube while they are open.
+/// Everything known: what the hero and the mercenary wear and carry always, stash and cube while they are open.
 pub fn items(s: &Snapshot) -> Vec<Item> {
     let mut out = Vec::new();
     let mut add = |views: &[ItemView], page| out.extend(views.iter().filter_map(|v| Item::of(v, page)));
@@ -100,9 +103,23 @@ pub fn items(s: &Snapshot) -> Vec<Item> {
     if let Some(v) = &s.cube {
         add(&v.items, PAGE_CUBE);
     }
+    add(&s.other_weapons, PAGE_INVENTORY);
+    let at = |view: &ItemView, place| Item::of(view, PAGE_INVENTORY).map(|i| Item { place, ..i });
+    if let Some(belt) = &s.belt {
+        let slot = |view: &ItemView| belt.items.iter().find(|i| i.id == view.id).map(|i| Place::Belt(i.slot.into()));
+        out.extend(belt.tips.iter().filter_map(|v| at(v, slot(v)?)));
+    }
+    if let Some(hireling) = &s.hireling {
+        out.extend(hireling.equipment.iter().filter_map(|v| match v.location {
+            Location::Equipment(slot) => at(v, Place::Mercenary(slot.into())),
+            _ => None,
+        }));
+    }
     out.sort_by_key(|i| match i.place {
         Place::Worn(slot) => (0, slot, 0),
         Place::At { page, x, y } => (page, y, x),
+        Place::Belt(slot) => (7, slot, 0),
+        Place::Mercenary(slot) => (8, slot, 0),
         _ => (9, 0, 0),
     });
     out

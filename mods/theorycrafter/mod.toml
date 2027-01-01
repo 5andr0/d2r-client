@@ -18,6 +18,13 @@ title = "Open the Editor"
 description = "Items, hero, monsters and damage"
 key = "Ctrl+Shift+E"
 
+[[hotkeys]]
+id = "edit-item"
+title = "Edit Hovered Item"
+description = "Right click with or without Ctrl, Shift and Alt, or a key"
+key = "Mouse2"
+on_item = true
+
 [[clanker.prompts]]
 id = "hero-check"
 title = "Check my hero"

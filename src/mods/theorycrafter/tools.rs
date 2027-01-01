@@ -170,9 +170,9 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "hero_items",
-        description: "Items worn and carried, with their stats and the 'at' that edit tools take.",
+        description: "Items worn and carried by the hero and worn by the mercenary, with their stats and the 'at' that edit tools take.",
         writes: false,
-        schema: || object(json!({ "where": { "type": "string", "enum": ["worn", "inventory", "stash", "cube", "all"] } }), &[]),
+        schema: || object(json!({ "where": { "type": "string", "enum": ["worn", "inventory", "stash", "cube", "belt", "mercenary", "all"] } }), &[]),
         run: |hub, v| {
             let wanted = text(v, "where").unwrap_or("all");
             let (data, snapshot) = (hub.data()?, hub.snapshot()?);

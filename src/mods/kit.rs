@@ -200,6 +200,17 @@ impl Kit<'_, '_> {
         clicked
     }
 
+    /// An installed picture as large as fits into `r`. False when there is none.
+    pub fn picture(&mut self, sheet: &str, r: Rect, tint: Color) -> bool {
+        let Some(sheet) = self.ui.sheet(sheet) else { return false };
+        let size = [sheet.frame_w as f32, sheet.h as f32];
+        let fit = (r.w / size[0]).min(r.h / size[1]);
+        let (w, h) = (size[0] * fit, size[1] * fit);
+        let at = self.px(rect(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h));
+        self.ui.image_in(&sheet, 0, at, tint);
+        true
+    }
+
     /// Buttons side by side as wide as their labels, wrapped into `width`. Returns the clicked index and the height.
     pub fn chips(&mut self, name: &str, x: f32, y: f32, width: f32, labels: &[&str], chosen: impl Fn(usize) -> bool) -> (Option<usize>, f32) {
         let (mut at, mut clicked) = ([x, y], None);

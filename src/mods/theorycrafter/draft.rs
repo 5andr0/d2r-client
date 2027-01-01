@@ -228,7 +228,7 @@ mod tests {
 
     fn ring(quality: &'static str) -> view::Item {
         view::Item {
-            place: Place::Worn(6), name: "Test Ring".into(), base: "Ring".into(), code: "rin".into(), quality, level: Some(50), ethereal: false,
+            place: Place::Worn(6), name: "Test Ring".into(), base: "Ring".into(), code: "rin".into(), quality, level: Some(50), ethereal: false, art: None,
             identified: true, sockets: None, defense: None, durability: None, quantity: None, stats: vec![stat(0, 10), stat(48, 5), stat(49, 9)],
             set_bonuses: Vec::new(), usable: false, id: 1,
         }

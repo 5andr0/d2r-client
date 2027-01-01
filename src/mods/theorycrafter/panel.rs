@@ -18,6 +18,7 @@ use super::edits::{Edit, PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, class_ski
 use super::hub::hub;
 use super::kb::{self, Hit, Kind};
 use super::{tools, view};
+use d2r_ui::inventory::icon_sheet;
 use crate::mods::clanker;
 use crate::mods::clanker::ai::clanker as worker;
 use crate::mods::clanker::chat::{Speaker, chat};
@@ -62,6 +63,15 @@ enum Source {
     Carried,
     Of(Kind),
 }
+
+/// The worn items as the inventory lays them out: slot, its name while it is empty, and the box in cells.
+const WORN: [(u32, &str, [f32; 4]); 12] = [
+    (1, "Head", [4.0, 0.0, 2.0, 2.0]), (2, "Amulet", [6.5, 1.0, 1.0, 1.0]), (3, "Armor", [4.0, 2.2, 2.0, 3.0]),
+    (4, "Weapon", [0.0, 0.0, 2.0, 4.0]), (5, "Shield", [8.0, 0.0, 2.0, 4.0]), (6, "Ring", [2.5, 5.4, 1.0, 1.0]),
+    (7, "Ring", [6.5, 5.4, 1.0, 1.0]), (8, "Belt", [4.0, 5.4, 2.0, 1.0]), (9, "Boots", [8.0, 4.4, 2.0, 2.0]),
+    (10, "Gloves", [0.0, 4.4, 2.0, 2.0]), (11, "Weapon", [10.8, 0.8, 2.0, 4.0]), (12, "Shield", [13.0, 0.8, 2.0, 4.0]),
+];
+const WORN_CELLS: [f32; 2] = [15.0, 6.4];
 
 const SOURCES: [(Source, &str); 5] = [
     (Source::Carried, "My items"), (Source::Of(Kind::Base), "Bases"), (Source::Of(Kind::Unique), "Uniques"),
@@ -400,21 +410,61 @@ impl Panel {
             return;
         }
         let wanted = norm(&query);
-        let items: Vec<_> = view::items(snapshot).into_iter().filter(|i| norm(&format!("{} {}", i.name, i.base)).contains(&wanted)).collect();
+        let all = view::items(snapshot);
         let chosen = self.draft.as_ref().and_then(|d| d.target.as_ref()).map(|t| t.id);
+        let (worn, h) = Self::worn(k, rect(r.x, y, r.w, 0.0), &all, chosen);
+        y += h + 12.0;
+        // The list has what the picture does not show, and a search finds everything.
+        let listed = |i: &&view::Item| !wanted.is_empty() || !matches!(i.place, Place::Worn(_));
+        let items: Vec<_> = all.iter().filter(listed).filter(|i| norm(&format!("{} {}", i.name, i.base)).contains(&wanted)).collect();
         let mut picked = None;
         k.list("carried", rect(r.x, y, r.w, r.bottom() - y), 88.0, items.len(), |k, i, row| {
-            let item = &items[i];
+            let item = items[i];
             if k.row(&format!("carried/{i}"), row, i, &item.name, &format!("{}, {}", item.place.describe(), item.base), quality_color(item.quality), chosen == Some(item.id)) {
                 picked = Some(i);
             }
         });
         if items.is_empty() {
-            k.label(rect(r.x + 20.0, y + 10.0, r.w - 60.0, LINE), "No items. Open the stash to edit it.", MUTED);
+            let text = if wanted.is_empty() { "Nothing carried. Open the stash to edit it." } else { "Nothing found." };
+            k.label(rect(r.x + 20.0, y + 10.0, r.w - 60.0, LINE), text, MUTED);
         }
-        if let Some(i) = picked {
-            self.draft = Some(Draft::of(&items[i]));
+        if let Some(item) = picked.map(|i| items[i]).or(worn) {
+            self.draft = Some(Draft::of(item));
         }
+    }
+
+    /// The worn items with their pictures. Returns the clicked one and the height.
+    fn worn<'i>(k: &mut Kit, r: Rect, items: &'i [view::Item], chosen: Option<u32>) -> (Option<&'i view::Item>, f32) {
+        let cell = (r.w / WORN_CELLS[0]).min(66.0);
+        let left = r.x + (r.w - cell * WORN_CELLS[0]) * 0.5;
+        let (mut picked, mut named) = (None, None);
+        for (slot, empty, [x, y, w, h]) in WORN {
+            let area = rect(left + x * cell, r.y + y * cell, w * cell, h * cell);
+            let Some(item) = items.iter().find(|i| i.place == Place::Worn(slot)) else {
+                k.frame(area, PANE, BORDER);
+                k.label_as(area, empty, 24.0, MUTED, HAlign::Center);
+                continue;
+            };
+            let (clicked, hovered) = k.clicked(&format!("worn/{slot}"), area, true);
+            let here = chosen == Some(item.id);
+            k.frame(area, if here { SELECTED } else if hovered { HOVER } else { PANE }, if here { SELECTED_BORDER } else { BORDER });
+            let tint = [1.0, 1.0, 1.0, if item.ethereal { 0.6 } else { 1.0 }];
+            let sheet = item.art.as_deref().map(|art| icon_sheet(art).unwrap_or(art));
+            if !sheet.is_some_and(|s| k.picture(s, rect(area.x + 3.0, area.y + 3.0, area.w - 6.0, area.h - 6.0), tint)) {
+                k.label_as(area, &item.name, 24.0, quality_color(item.quality), HAlign::Center);
+            }
+            if clicked {
+                picked = Some(item);
+            }
+            if hovered || here && named.is_none() {
+                named = Some(item);
+            }
+        }
+        k.label_as(rect(left + 10.8 * cell, r.y, 4.2 * cell, 0.7 * cell), "Other weapons", 26.0, MUTED, HAlign::Center);
+        let y = r.y + WORN_CELLS[1] * cell + 4.0;
+        let (text, color) = named.map_or(("Click an item to change it.", MUTED), |i| (i.name.as_str(), quality_color(i.quality)));
+        k.label_as(rect(r.x, y, r.w, LINE), text, SIZE, color, HAlign::Center);
+        (picked, y + LINE - r.y)
     }
 
     fn pick_list(&mut self, k: &mut Kit, r: Rect, data: &Data, picking: Picking) {
@@ -1141,16 +1191,16 @@ impl Panel {
         let mut y = r.y;
         k.title(rect(r.x, y, half, 56.0), "EDITOR");
         y += 64.0;
-        k.label(rect(r.x, y, half * 0.5, 58.0), "Open this window", TEXT);
-        let key = hotkeys::label(super::MOD_ID, "open");
-        k.label(rect(r.x + half * 0.5, y, half * 0.5, 58.0), key.as_deref().unwrap_or("No key"), LIGHT);
-        y += 54.0;
+        for (id, text) in [("open", "Open this window"), ("edit-item", "Open the item under the cursor")] {
+            k.label(rect(r.x, y, half * 0.6, 58.0), text, TEXT);
+            k.label(rect(r.x + half * 0.6, y, half * 0.4, 58.0), hotkeys::label(super::MOD_ID, id).as_deref().unwrap_or("No key"), LIGHT);
+            y += 54.0;
+        }
         k.label(rect(r.x, y, half, 44.0), "Change it in Options > Controls.", MUTED);
         y += 58.0;
-        for (key, label, value) in [("right", "Right click on an item opens it here", s.right_click), ("numbers", "Damage numbers in the world", s.numbers), ("meter", "Damage meter on the screen", s.meter)] {
+        for (key, label, value) in [("numbers", "Damage numbers in the world", s.numbers), ("meter", "Damage meter on the screen", s.meter)] {
             if k.check(&format!("set/{key}"), rect(r.x, y, half, LINE), label, value) {
                 hub().change_settings(|s| match key {
-                    "right" => s.right_click = !s.right_click,
                     "numbers" => s.numbers = !s.numbers,
                     _ => s.meter = !s.meter,
                 });

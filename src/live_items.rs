@@ -715,6 +715,7 @@ pub struct LiveItems {
     equip_arrivals: HashMap<u32, u64>,
     view: Option<(u64, Arc<InventoryView>)>,
     belt_view: Option<(u64, Arc<BeltView>)>,
+    other_weapons: Option<(u64, Arc<Vec<ItemView>>)>,
     ignored: u64,
 }
 
@@ -784,6 +785,7 @@ impl LiveItems {
             equip_arrivals: HashMap::new(),
             view: None,
             belt_view: None,
+            other_weapons: None,
             ignored: 0,
         }
     }
@@ -2085,6 +2087,28 @@ impl LiveItems {
         }
         let view = Arc::new(InventoryView { size: self.bag, items });
         self.view = Some((self.revision, view.clone()));
+        view
+    }
+
+    /// The character's weapon set that is not in use (`bodylocs.txt` rows 11 and 12), cached until the next change.
+    pub fn other_weapons(&mut self) -> Arc<Vec<ItemView>> {
+        if let Some((rev, view)) = &self.other_weapons
+            && *rev == self.revision
+        {
+            return view.clone();
+        }
+        let mut worn: Vec<_> = self.items.values().filter(|i| self.is_local(i)).filter_map(|i| match i.place {
+            Place::Equipped(slot @ 11..=12) => Some((slot, i.id)),
+            _ => None,
+        }).collect();
+        worn.sort_unstable();
+        let mut notes = Vec::new();
+        let view: Vec<_> = worn.into_iter().filter_map(|(slot, id)| self.resolve_view(&self.items[&id], Location::Equipment(slot), &mut notes)).collect();
+        for note in notes {
+            self.note(note);
+        }
+        let view = Arc::new(view);
+        self.other_weapons = Some((self.revision, view.clone()));
         view
     }
 

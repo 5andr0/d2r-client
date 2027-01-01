@@ -395,7 +395,7 @@ fn parse_prompt(mut s: Section<'_>) -> Result<Prompt, String> {
         chat: s.flag("chat", true)?,
         inventory: s.flag("inventory", false)?,
         screen: s.flag("screen", false)?,
-        hotkey: s.combo("hotkey")?,
+        hotkey: s.combo("hotkey", false)?,
     };
     s.end()?;
     // The player goes on writing after the last word.

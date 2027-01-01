@@ -20,6 +20,8 @@ pub struct Press {
     pub hotkey: String,
     /// False for the release. Every press gets one.
     pub pressed: bool,
+    /// The unit id of the item under the cursor, for the press of a command with `on_item = true`.
+    pub item: Option<u32>,
 }
 
 /// Listens to the hook for keys. Call it from `init`.
@@ -30,8 +32,12 @@ pub fn listen(mod_id: &str) -> bool {
 
 fn parse(payload: &str) -> Option<Press> {
     let payload = Json::parse(payload)?;
+    let item = match payload.get("item") {
+        Some(Json::Number(id)) => Some(*id as u32),
+        _ => None,
+    };
     match (payload.get("hotkey")?, payload.get("pressed")?) {
-        (Json::Text(hotkey), Json::Bool(pressed)) => Some(Press { hotkey: hotkey.clone(), pressed: *pressed }),
+        (Json::Text(hotkey), Json::Bool(pressed)) => Some(Press { hotkey: hotkey.clone(), pressed: *pressed, item }),
         _ => None,
     }
 }
@@ -79,7 +85,8 @@ mod tests {
 
     #[test]
     fn a_key_is_read_from_its_payload() {
-        assert_eq!(parse(r#"{"hotkey":"reset","pressed":true}"#), Some(Press { hotkey: "reset".into(), pressed: true }));
+        assert_eq!(parse(r#"{"hotkey":"reset","pressed":true}"#), Some(Press { hotkey: "reset".into(), pressed: true, item: None }));
+        assert_eq!(parse(r#"{"hotkey":"mark","item":7,"pressed":true}"#).unwrap().item, Some(7));
         assert_eq!(parse(r#"{"hotkey":"reset"}"#), None);
         assert_eq!(parse(r#"{"hotkey":1,"pressed":true}"#), None);
         assert_eq!(invoke(7, 0, 0, |_| panic!("not a key")), 0);

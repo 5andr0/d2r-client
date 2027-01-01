@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use d2_save::character::{self, Character};
+use d2_items::item_codec::MODE_BELT;
+use d2_save::character::{self, Character, SavedItem};
 use d2r_ui::ui::Input;
 use serde_json::{Value, json};
 
@@ -243,6 +244,79 @@ fn installed_items_can_be_changed_copied_and_deleted() {
 }
 
 #[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_items_can_be_changed_on_the_mercenary_and_in_the_belt() {
+    let mut seen = [0, 0];
+    for (name, bytes) in saves() {
+        let (data, c) = read(&bytes);
+        let level = |i: &SavedItem| i.item.ext.as_ref().map(|e| e.ilvl);
+        for item in c.items.mercenary.iter().flatten().flatten().filter(|i| i.item.ext.is_some()) {
+            let Some(Place::Worn(slot)) = Place::of(&item.item) else { panic!("{name}: a mercenary only wears items") };
+            let target = || edits::Target { place: Place::Mercenary(slot), code: item.item.code_str() };
+            let worn = |c: &Character| c.items.mercenary.clone().flatten().unwrap_or_default();
+            let after = applied(&data, &bytes, &[Edit::Modify { target: target(), spec: json!({ "ilvl": 77 }) }]);
+            let changed = worn(&after).into_iter().find(|i| i.item.body_loc == slot).unwrap();
+            assert_eq!((level(&changed), worn(&after).len()), (Some(77), worn(&c).len()), "{name}");
+            assert_eq!(after.items.player, c.items.player, "{name}");
+            let after = applied(&data, &bytes, &[Edit::Delete { target: target() }]);
+            assert_eq!(worn(&after).len() + 1, worn(&c).len(), "{name}");
+            seen[0] += 1;
+        }
+        if let Some(item) = c.items.player.iter().find(|i| i.item.mode == MODE_BELT) {
+            let target = edits::Target { place: Place::of(&item.item).unwrap(), code: item.item.code_str() };
+            let after = applied(&data, &bytes, &[Edit::Delete { target }]);
+            assert_eq!(after.items.player.len() + 1, c.items.player.len(), "{name}");
+            seen[1] += 1;
+        }
+    }
+    eprintln!("{} items of mercenaries, {} belts", seen[0], seen[1]);
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
+/// Gives the hero of a picture things to wear and to carry.
+fn dress(snapshot: &mut Snapshot) {
+    use crate::presentation::{BeltItemView, BeltView, HirelingView, HoverQuality, InventoryView, ItemHover, ItemView};
+    use d2r_ui::inventory::Location;
+    let catalog = d2r_assets::item_catalog::ItemCatalog::load(d2r_assets::gamefiles::require(), "enUS");
+    let mut next = 0;
+    let mut item = |code: &str, label: &str, quality, location| {
+        next += 1;
+        let entry = catalog.resolve(&d2r_assets::item_catalog::ItemCode::new(code).unwrap()).unwrap();
+        let hover = ItemHover { base_code: Some(code.into()), base_name: entry.display_name.clone(), quality: Some(quality), ..Default::default() };
+        ItemView { id: next, label: label.into(), size: [1, 1], location, art: entry.base_icon.hd.path().map(str::to_owned), usable: false, hover }
+    };
+    use HoverQuality::{Magic, Normal, Rare, Set, Unique};
+    let worn = [
+        (1, "uap", "Harlequin Crest", Unique), (2, "amu", "Tal Rasha's Adjudication", Set), (3, "uui", "Enigma", Unique), (4, "wnd", "Plague Song", Rare),
+        (5, "uit", "Spirit", Unique), (6, "rin", "The Stone of Jordan", Unique), (8, "ulc", "Arachnid Mesh", Unique), (9, "xlb", "Waterwalk", Unique), (10, "xtg", "Magefist", Unique),
+    ];
+    let mut items: Vec<_> = worn.into_iter().map(|(slot, code, name, q)| item(code, name, q, Location::Equipment(slot))).collect();
+    items.push(item("cm3", "Shimmering Grand Charm of Vita", Magic, Location::Bag { column: 9, row: 0 }));
+    items.push(item("box", "Horadric Cube", Normal, Location::Bag { column: 0, row: 0 }));
+    snapshot.inventory = Some(Arc::new(InventoryView { size: [10, 4], items }));
+    snapshot.other_weapons = Arc::new(vec![item("crs", "Call to Arms", Unique, Location::Equipment(11)), item("uit", "Spirit", Unique, Location::Equipment(12))]);
+    let potion = item("rvl", "Full Rejuvenation Potion", Normal, Location::Bag { column: 1, row: 0 });
+    let slot = BeltItemView { id: potion.id, slot: 1, label: potion.label.clone(), art: None };
+    snapshot.belt = Some(Arc::new(BeltView { equipped: None, items: vec![slot], tips: vec![potion] }));
+    snapshot.hireling = Some(Arc::new(HirelingView { equipment: vec![item("7s8", "Infinity", Unique, Location::Equipment(4))], ..Default::default() }));
+}
+
+#[test]
+#[ignore = "needs the installed game"]
+fn installed_worn_items_are_listed_by_their_place() {
+    let mut snapshot = Snapshot::default();
+    dress(&mut snapshot);
+    let places: Vec<_> = view::items(&snapshot).iter().map(|i| i.place.describe()).collect();
+    assert_eq!(places, [
+        "head", "amulet", "armor", "weapon", "shield", "ring1", "belt", "boots", "gloves", "swap weapon", "swap shield",
+        "inventory 0,0", "inventory 9,0", "belt 1", "mercenary weapon",
+    ]);
+    for (item, place) in view::items(&snapshot).iter().zip(&places) {
+        assert_eq!(Place::parse(place).unwrap(), item.place);
+    }
+}
+
+#[test]
 #[ignore = "needs the installed game"]
 fn installed_knowledge_answers() {
     let data = Data::for_edition(3).unwrap();
@@ -299,7 +373,9 @@ fn installed_panel_pictures() {
         }
     };
     let mut panel = Panel::default();
-    panel.show(Tab::Items);
+    dress(&mut snapshot);
+    panel.open_item(view::items(&snapshot).iter().find(|i| i.place == Place::Worn(1)).unwrap());
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-worn");
     panel.source = Source::Of(Kind::Unique);
     panel.draft = Some(Draft::new(json!({ "unique": "Harlequin Crest" })));
     shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-unique");
@@ -414,7 +490,7 @@ fn installed_controls_list_the_commands_of_mods() {
     let (commands, slots) = overlay.options.mod_keys();
     let works: Vec<_> = commands.iter().zip(&slots).map(|(c, pair)| (c.title.as_str(), pair[0].works())).collect();
     assert_eq!(works, [
-        ("Open Clanker", true), ("Hold to Talk", true), ("Open the Editor", true), ("Reset the Count", true),
+        ("Open Clanker", true), ("Hold to Talk", true), ("Open the Editor", true), ("Edit Hovered Item", true), ("Reset the Count", true),
         ("Roll the Dice", false), ("Large Map", false),
     ]);
     overlay.open(Screen::Options);

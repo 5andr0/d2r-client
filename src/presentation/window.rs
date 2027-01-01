@@ -1040,6 +1040,8 @@ struct UiState {
     clanker: clanker::Window,
     theorycrafter: theorycrafter::Window,
     mod_hotkeys: mod_hotkeys::Hotkeys,
+    /// The item under the cursor in the last drawn frame: in a panel, worn by the mercenary or in the belt.
+    item_below: Option<u32>,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -3948,6 +3950,7 @@ impl App {
             clanker: Default::default(),
             theorycrafter: Default::default(),
             mod_hotkeys: Default::default(),
+            item_below: None,
             #[cfg(d2r_world_host)]
             loot: Default::default(),
             #[cfg(d2r_world_host)]
@@ -7187,6 +7190,12 @@ impl App {
             .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten());
+        ui.item_below = legacy_res.as_ref().and_then(|r| r.hovered_item.map(|h| h.item_id))
+            .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
+            .or_else(|| ui.stash.is_open().then(|| ui.stash.hovered_item()).flatten())
+            .or_else(|| ui.cube.is_open().then(|| ui.cube.hovered_item()).flatten())
+            .or_else(|| ui.hireling.hovered_item())
+            .or_else(|| belt_hover.map(|h| h.item_id));
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -12571,11 +12580,6 @@ impl App {
                 self.redraw();
                 return;
             }
-            let item = [
-                ui.panel.is_open().then(|| ui.panel.hovered_item()),
-                ui.stash.is_open().then(|| ui.stash.hovered_item()),
-                ui.cube.is_open().then(|| ui.cube.hovered_item()),
-            ];
             let scene = clanker::Scene {
                 snapshot: &ui.snapshot,
                 playing: ui.overlay.screen == Screen::Closed && self.stop_intent.is_none() && !self.shared.ended(),
@@ -12585,9 +12589,10 @@ impl App {
                 ctrl: ui.ctrl,
                 shift: ui.shift,
                 alt: ui.alt,
-                // A carried item or a trade gives the right button another meaning.
-                item: item.into_iter().flatten().flatten().next()
-                    .filter(|_| ui.snapshot.cursor_item.is_none() && !ui.vendor.is_open() && !ui.trade.ui_flag),
+                // A carried item, a shop, a trade or a scroll in use gives the buttons another meaning.
+                item: ui.item_below.filter(|_| ui.snapshot.cursor_item.is_none() && ui.snapshot.item_targeting.is_none()
+                    && !ui.vendor.is_open() && !ui.trade.ui_flag),
+                compares: ui.quick.compare_cycle_shown,
             };
             if ui.mod_hotkeys.press(&event, &scene, &mut ui.overlay.options, &mut ui.clanker, &mut ui.theorycrafter)
                 || !prior_hold && (ui.clanker.capture(&event, &scene) || ui.theorycrafter.capture(&event, &scene))
@@ -12957,6 +12962,14 @@ impl App {
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                // In the key list it clears a key or becomes one.
+                if state == ElementState::Pressed && controls_capture_polish_on()
+                    && let Some((ui, gfx)) = self.ui.as_mut().zip(self.gfx.as_ref())
+                    && ui.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(2), ui.cursor, gfx.config.width, gfx.config.height)
+                {
+                    self.redraw();
+                    return;
+                }
                 if let Some(ui) = self.ui.as_mut() {
                     let down = state == ElementState::Pressed;
                     if MousePress::record(&mut ui.mouse_presses, MouseButton::Right, ui.sorc.right_down, down, ui.cursor, ui.shift) {

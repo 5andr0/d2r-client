@@ -8,15 +8,13 @@ use crate::mods::files::{self, write_file};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// A right click on an item that has no use of its own opens it in the editor.
-    pub right_click: bool,
     pub numbers: bool,
     pub meter: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { right_click: true, numbers: true, meter: true }
+        Self { numbers: true, meter: true }
     }
 }
 
@@ -37,7 +35,7 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "right_click": self.right_click, "numbers": self.numbers, "meter": self.meter })
+        json!({ "numbers": self.numbers, "meter": self.meter })
     }
 
     /// Missing and unreadable values keep their default.
@@ -45,7 +43,6 @@ impl Settings {
         let d = Self::default();
         let on = |key: &str, default| v.get(key).and_then(Value::as_bool).unwrap_or(default);
         Self {
-            right_click: on("right_click", d.right_click),
             numbers: on("numbers", d.numbers),
             meter: on("meter", d.meter),
         }

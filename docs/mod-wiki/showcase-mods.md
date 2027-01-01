@@ -34,6 +34,7 @@ config overrides through `d2r_host.dispatch_hook`:
 
 `[[hotkeys]]` in `mod.toml` lists commands with a default key. They appear in Options > Controls below the
 game's commands. The hook `mod:<mod id>.hotkey` gets `{"hotkey", "pressed"}` for each press and release. A
+command with `on_item = true` works on the item under the cursor and may use the right mouse button (`Mouse2`). A
 default key never takes a key away from the game or from a mod that was there first. See `docs/modding.md`.
 
 ## `clanker`
@@ -57,7 +58,7 @@ Edits items and the hero and shows damage numbers and a damage log in a private 
 - **Parts:** a native client plugin and the Wasm module `server.wasm`, which reports applied damage from the
   hooks `server.combat.hit` and `server.unit.killed` in the log of the local game server.
 - **Scope:** private local games only. Joined games and realms are never changed.
-- **Default hotkey:** `Ctrl+Shift+E` opens the editor.
+- **Default hotkeys:** `Ctrl+Shift+E` opens the editor, a right click on an item opens that item.
 
 The user guide is `docs/theorycrafter.md`.
 
