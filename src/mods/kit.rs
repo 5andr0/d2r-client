@@ -1,4 +1,4 @@
-//! Small widgets of the editor panel, in layout units relative to the panel.
+//! Small widgets for the windows of mods, in layout units relative to the panel.
 
 use std::collections::HashMap;
 
@@ -74,6 +74,22 @@ pub struct Kit<'k, 'u> {
     pub pressed: bool,
 }
 
+/// Keys that a mod's window takes besides text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Escape,
+    Enter,
+    Backspace { word: bool },
+}
+
+/// Width, height, origin in pixels and scale of a mod's window.
+pub fn window_area(ui: &Ui<'_>, size: [u32; 2]) -> (f32, f32, [f32; 2], f32) {
+    let scale = ui.px(1.0);
+    let screen = [size[0] as f32 / scale, size[1] as f32 / scale];
+    let (w, h) = ((screen[0] - 60.0).min(3500.0), (screen[1] - 60.0).min(2040.0));
+    (w, h, [(screen[0] - w) * 0.5 * scale, (screen[1] - h) * 0.5 * scale], scale)
+}
+
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(x, y, w, h)
 }
@@ -99,6 +115,22 @@ fn scroll_parts() -> ScrollParts {
 impl Kit<'_, '_> {
     fn px(&self, r: Rect) -> Rect {
         Rect::new(self.origin[0] + r.x * self.scale, self.origin[1] + r.y * self.scale, r.w * self.scale, r.h * self.scale)
+    }
+
+    /// The frame of a mod's window with its tabs. Returns a chosen tab, and whether the window is to close.
+    pub fn window(&mut self, w: f32, h: f32, title: &str, tabs: &[&str], current: Option<usize>) -> (Option<usize>, bool) {
+        self.frame(rect(0.0, 0.0, w, h), PANE, BORDER);
+        self.fill(rect(3.0, 3.0, w - 6.0, 84.0), HEADER);
+        self.title(rect(36.0, 3.0, 520.0, 84.0), title);
+        let (mut x, mut chosen) = (600.0, None);
+        for (i, label) in tabs.iter().enumerate() {
+            let width = self.width(label, SIZE) + 60.0;
+            if self.chip(&format!("tab/{label}"), rect(x, 16.0, width, 58.0), label, current == Some(i), true) {
+                chosen = Some(i);
+            }
+            x += width + 10.0;
+        }
+        (chosen, self.button("close", rect(w - 76.0, 16.0, 58.0, 58.0), "X", true))
     }
 
     pub fn fill(&mut self, r: Rect, color: Color) {
@@ -149,7 +181,7 @@ impl Kit<'_, '_> {
 
     pub fn clicked(&mut self, name: &str, r: Rect, enabled: bool) -> (bool, bool) {
         let r = self.px(r);
-        let resp = self.ui.interact(id(&["theorycrafter", name]), r, enabled);
+        let resp = self.ui.interact(id(&["mods", name]), r, enabled);
         (resp.clicked, resp.hovered)
     }
 
@@ -284,9 +316,9 @@ impl Kit<'_, '_> {
         let content = count as f32 * row_height * self.scale;
         if self.w.to_end.as_deref() == Some(name) {
             self.w.to_end = None;
-            self.ui.st.scroll.insert(id(&[&format!("theorycrafter/{name}")]), (content - view_px.h).max(0.0));
+            self.ui.st.scroll.insert(id(&[&format!("mods/{name}")]), (content - view_px.h).max(0.0));
         }
-        let offset = self.ui.scroll(&format!("theorycrafter/{name}"), &parts, view_px, content, bar_px) / self.scale;
+        let offset = self.ui.scroll(&format!("mods/{name}"), &parts, view_px, content, bar_px) / self.scale;
         self.ui.push_clip(view_px);
         let first = (offset / row_height) as usize;
         let last = count.min(((offset + inner.h) / row_height).ceil() as usize);

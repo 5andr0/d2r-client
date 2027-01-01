@@ -141,7 +141,7 @@ fn start(key: &str, total: u64, work: impl FnOnce(&str) -> Result<(), String> + 
         b.transfers.insert(key.into(), Transfer { step: "Connecting", total, ..Default::default() });
     }
     let name = key.to_string();
-    let spawned = std::thread::Builder::new().name("theorycrafter download".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("assistant download".into()).spawn(move || {
         let done = work(&name);
         let mut b = board();
         match done {
@@ -442,7 +442,7 @@ pub fn find(text: &str) -> Result<Option<PathBuf>, String> {
         }
         (b.searching, b.found) = (true, None);
     }
-    let spawned = std::thread::Builder::new().name("theorycrafter model search".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("assistant model search".into()).spawn(move || {
         let url = format!("https://huggingface.co/api/models/{repo}/tree/{}?recursive=true", escape(&revision));
         let found = read_small(&url, &[]).and_then(|bytes| {
             let list = serde_json::from_slice(&bytes).map_err(|_| "Hugging Face sent no file list.".to_string())?;
@@ -526,7 +526,7 @@ impl Server {
         let child = command.spawn().map_err(|e| format!("Whisper does not start: {e}"))?;
         #[cfg(windows)]
         if let Err(e) = crate::stablepath::end_with_this_process(&child) {
-            eprintln!("theorycrafter: whisper-server is not bound to this process: {e}");
+            eprintln!("assistant: whisper-server is not bound to this process: {e}");
         }
         let mut server = Self { child, port, path, key };
         let end = Instant::now() + Duration::from_secs(90);
@@ -545,7 +545,7 @@ impl Server {
     }
 
     fn recognize(&self, wav: &[u8], names: &str, language: &str, wait: Duration) -> Result<String, String> {
-        const BOUNDARY: &str = "theorycrafter-4b1f6c02d7";
+        const BOUNDARY: &str = "assistant-4b1f6c02d7";
         let mut body = Vec::with_capacity(wav.len() + 1024);
         for (name, value) in [("response_format", "json"), ("temperature", "0.0"), ("language", language), ("prompt", names)] {
             body.extend(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
@@ -667,5 +667,57 @@ mod tests {
         for name in ["", "../settings.json", "a/b.bin", ".."] {
             assert!(model_path(name).is_none(), "{name}");
         }
+    }
+
+    /// The downloads work, a stopped one leaves nothing behind, and the downloaded program understands a recording.
+    #[test]
+    #[ignore = "downloads 90 MB"]
+    fn whisper_is_downloaded_and_understands_speech() {
+        use crate::mods::assistant::settings::{Engine, Settings, Speech};
+        use crate::mods::assistant::{voice::Recording, whisper};
+        use std::time::{Duration, Instant};
+        let wait = |key: &str| {
+            let begun = Instant::now();
+            while let Some(t) = whisper::transfer(key) {
+                if let Some(e) = t.failed {
+                    return Err(e);
+                }
+                assert!(begun.elapsed() < Duration::from_secs(90), "{key} takes too long: {} of {}", t.done, t.total);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        };
+        let program = &whisper::PROGRAMS[0];
+        program.download();
+        wait(program.key()).unwrap();
+        assert!(program.installed());
+        let big = whisper::MODELS.iter().max_by_key(|m| m.size).unwrap();
+        whisper::download_model(big);
+        std::thread::sleep(Duration::from_millis(1500));
+        whisper::cancel(big.file);
+        wait(big.file).unwrap();
+        assert!(whisper::model_path(big.file).is_none());
+        // The same file through the search for other models.
+        whisper::find("https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin").unwrap();
+        while whisper::transferring() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let remote = whisper::found().unwrap().unwrap().remove(0);
+        whisper::download_remote(&remote);
+        wait(&remote.file()).unwrap();
+        assert_eq!(whisper::other_models().len(), 1);
+
+        let settings = Settings { speech: Speech::Whisper, engine: Engine::Processor, whisper_model: remote.file(), ..Default::default() };
+        assert_eq!(whisper::missing(&settings), None);
+        let recording = Recording::play(std::env::var_os("THEORYCRAFTER_SPOKEN").expect("THEORYCRAFTER_SPOKEN").into()).unwrap();
+        let (mut server, mut live) = (None, Vec::new());
+        let text = whisper::listen(&mut server, &settings, &recording.sound, "Diablo II.", &mut |t| live.push(t.to_string())).unwrap();
+        println!("live: {live:#?}\nend: {text}");
+        assert!(!live.is_empty() && text.to_lowercase().contains("monsters"), "{text}");
+        drop(server);
+        whisper::remove_model(&remote.file()).unwrap();
+        program.remove().unwrap();
+        let left: Vec<_> = std::fs::read_dir(whisper::home().unwrap()).unwrap().flatten().flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>()).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

@@ -1,4 +1,4 @@
-//! The state the game window, the local game worker, the assistant and the tool server share.
+//! The state the game window, the local game worker and the tools share.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use super::damage::{Log, Message, UNIT_MONSTER, UNIT_PLAYER};
 use super::data::Data;
 use super::edits::{Edit, Outcome};
 use super::settings::Settings;
+use crate::mods::assistant::chat::{Speaker, chat};
 use crate::presentation::Snapshot;
 
 /// How long a tool waits for the game server.
@@ -39,24 +40,6 @@ pub struct Queued {
     pub edit: Edit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Speaker {
-    Player,
-    /// The recognizer's own words, where names in them were put right.
-    Heard,
-    Assistant,
-    /// A tool the assistant used.
-    Tool,
-    Notice,
-    Problem,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Line {
-    pub speaker: Speaker,
-    pub text: String,
-}
-
 #[derive(Default)]
 struct State {
     settings: Settings,
@@ -66,9 +49,6 @@ struct State {
     say: VecDeque<String>,
     log: Log,
     snapshot: Option<(Instant, Arc<Snapshot>)>,
-    lines: VecDeque<Line>,
-    /// Lines the chat window has not shown yet.
-    fresh: VecDeque<Line>,
 }
 
 pub struct Hub {
@@ -113,7 +93,7 @@ impl Hub {
             s.settings.clone()
         };
         if let Err(e) = settings.save() {
-            self.line(Speaker::Problem, format!("The settings were not saved: {e}"));
+            chat().line(Speaker::Problem, format!("The settings were not saved: {e}"));
         }
     }
 
@@ -180,7 +160,7 @@ impl Hub {
     pub fn applied(&self, done: &[Queued], outcomes: &[Outcome]) {
         self.lock().queue.retain(|q| !done.iter().any(|d| d.id == q.id));
         for o in outcomes {
-            self.line(if o.ok { Speaker::Notice } else { Speaker::Problem }, o.text.clone());
+            chat().line(if o.ok { Speaker::Notice } else { Speaker::Problem }, o.text.clone());
         }
     }
 
@@ -248,33 +228,6 @@ impl Hub {
     pub fn log<T>(&self, read: impl FnOnce(&mut Log) -> T) -> T {
         read(&mut self.lock().log)
     }
-
-    // The conversation with the assistant.
-
-    pub fn line(&self, speaker: Speaker, text: impl Into<String>) {
-        let line = Line { speaker, text: text.into() };
-        if line.text.trim().is_empty() {
-            return;
-        }
-        let mut s = self.lock();
-        if s.lines.len() >= 400 {
-            s.lines.pop_front();
-        }
-        s.fresh.push_back(line.clone());
-        s.lines.push_back(line);
-    }
-
-    pub fn lines(&self) -> Vec<Line> {
-        self.lock().lines.iter().cloned().collect()
-    }
-
-    pub fn clear_lines(&self) {
-        self.lock().lines.clear();
-    }
-
-    pub fn take_fresh(&self) -> Vec<Line> {
-        self.lock().fresh.drain(..).collect()
-    }
 }
 
 #[cfg(test)]
@@ -306,9 +259,8 @@ mod tests {
         assert_eq!(reply.recv().unwrap(), Err("the game ended".into()));
         // The queue outlives the game: it is applied when the character is opened again.
         assert_eq!(hub.edits_for("Mira").len(), 1);
-        hub.applied(&waiting, &[Outcome { ok: true, text: "done".into() }]);
+        hub.applied(&waiting, &[Outcome { ok: true, text: "the edit is done".into() }]);
         assert!(hub.queued().is_empty());
-        assert_eq!(hub.take_fresh().len(), 1);
-        assert!(hub.take_fresh().is_empty());
+        assert!(chat().lines().iter().any(|l| l.text == "the edit is done"));
     }
 }

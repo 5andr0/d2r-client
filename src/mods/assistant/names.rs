@@ -1,14 +1,10 @@
 //! Names of the game for speech recognition: a word list for the recognizer, and a correction of what it misheard.
 //!
 //! Speech models know few of the game's names and write what sounds alike ("tall russia amulet"). The correction
-//! compares runs of words with every installed name by sound and by letters. Ordinary words are left alone.
+//! compares runs of words with every name the mods know by sound and by letters. Ordinary words are left alone.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
-
-use super::data::{Data, norm};
-use super::view;
-use crate::presentation::Snapshot;
+use std::sync::{Arc, Mutex};
 
 /// Words of everyday speech and of orders to the assistant. Alone they are never taken for a misheard name.
 const ORDINARY: &str = "a able about above act add after again against ago ahead all almost alone along already also always am an and another any \
@@ -26,14 +22,26 @@ strength strong stuff super sure sword take talk tell ten than thank thanks that
 through time times to today together tomorrow too took top total town travel try turn twelve twenty two under unique until up upgrade us use used using value very wait walk want \
 was watch way we weapon wear well went were what when where which while who whole why will win with without work works world worse worst would wrong year yes yet you your";
 
-/// Words that are no names but belong to the game.
-const TERMS: [&str; 6] = ["Runeword", "Breakpoint", "Ethereal", "Waypoint", "Resistances", "Hellforge"];
+/// Lowercase letters and digits only, for forgiving name matches.
+pub fn norm(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
 
-/// The names asked for most, in the order the recognizer gets them.
-const FAVOURITES: [&str; 18] = [
-    "Harlequin Crest", "Stone of Jordan", "Arachnid Mesh", "Enigma", "Tal Rasha", "Infinity", "Call to Arms", "Mephisto", "Andariel", "Spirit",
-    "War Traveler", "Mara's Kaleidoscope", "Chance Guards", "Griffon's Eye", "Herald of Zakarum", "Annihilus", "Hellfire Torch", "Arcane Sanctuary",
-];
+/// The single letters to add, drop or change until `a` is `b`.
+pub fn distance(a: &str, b: &str) -> u32 {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<u32> = (0..=b.len() as u32).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i as u32 + 1;
+        for (j, y) in b.iter().enumerate() {
+            let changed = diagonal + u32::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[b.len()]
+}
 
 struct Entry {
     name: String,
@@ -98,24 +106,11 @@ fn sound(letters: &str) -> String {
 
 fn likeness(a: &str, b: &str) -> f32 {
     let longest = a.chars().count().max(b.chars().count()).max(1);
-    1.0 - super::kb::distance(a, b) as f32 / longest as f32
+    1.0 - distance(a, b) as f32 / longest as f32
 }
 
 impl Names {
-    pub fn of(data: &Data) -> Self {
-        let items = data.uniques.iter().chain(&data.set_items).filter(|u| u.enabled).map(|u| &u.name);
-        let names = items
-            .chain(data.runewords.iter().map(|r| &r.name))
-            .chain(data.sets.iter().map(|s| &s.name))
-            .chain(data.skills.values().map(|s| &s.name))
-            .chain(data.monsters.iter().filter(|m| m.enabled).map(|m| &m.name))
-            .chain(data.levels.iter().map(|l| &l.name))
-            .chain(data.classes.iter().map(|c| &c.name))
-            .chain(data.bases.values().filter(|b| b.spawnable || b.quest).map(|b| &b.name));
-        Self::from_list(&TERMS.into_iter().chain(names.map(String::as_str)).collect::<Vec<_>>())
-    }
-
-    fn from_list(names: &[&str]) -> Self {
+    pub fn from_list(names: &[&str]) -> Self {
         let mut me = Self { entries: Vec::new(), exact: HashMap::new(), words: HashSet::new(), ordinary: ORDINARY.split_whitespace().collect() };
         for name in names {
             me.add(name, false);
@@ -137,11 +132,16 @@ impl Names {
         me
     }
 
-    /// The names of the running game, made once for each edition.
-    pub fn current(data: &Arc<Data>) -> Arc<Self> {
-        static MADE: OnceLock<Mutex<HashMap<u8, Arc<Names>>>> = OnceLock::new();
-        let made = MADE.get_or_init(Mutex::default);
-        made.lock().unwrap_or_else(|e| e.into_inner()).entry(data.edition).or_insert_with(|| Arc::new(Self::of(data))).clone()
+    /// The names of all mods, made once for each set of lists.
+    pub fn current(lists: &[Arc<Vec<String>>]) -> Arc<Self> {
+        static MADE: Mutex<Option<(Vec<Arc<Vec<String>>>, Arc<Names>)>> = Mutex::new(None);
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((of, names)) = made.as_ref() && of.len() == lists.len() && of.iter().zip(lists).all(|(a, b)| Arc::ptr_eq(a, b) || a == b) {
+            return names.clone();
+        }
+        let names = Arc::new(Self::from_list(&lists.iter().flat_map(|l| l.iter().map(String::as_str)).collect::<Vec<_>>()));
+        *made = Some((lists.to_vec(), names.clone()));
+        names
     }
 
     fn add(&mut self, name: &str, part: bool) {
@@ -281,33 +281,6 @@ impl Names {
 
 pub fn joined(pieces: &[Piece]) -> String {
     pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ")
-}
-
-/// The names likely to be said now, the likeliest first: favourites, the hero's items, monsters around, the class's
-/// skills, then runewords, uniques and sets.
-pub fn likely(data: &Data, snapshot: Option<&Snapshot>) -> Vec<String> {
-    let installed: HashSet<String> = data
-        .uniques
-        .iter()
-        .chain(&data.set_items)
-        .map(|u| &u.name)
-        .chain(data.runewords.iter().map(|r| &r.name))
-        .chain(data.monsters.iter().map(|m| &m.name))
-        .chain(data.levels.iter().map(|l| &l.name))
-        .map(|n| norm(n))
-        .collect();
-    let mut names: Vec<String> = FAVOURITES.iter().filter(|f| installed.contains(&norm(f)) || **f == "Tal Rasha").map(|f| f.to_string()).collect();
-    if let Some(s) = snapshot {
-        names.extend(view::items(s).into_iter().filter(|i| i.identified && i.quality != "normal").map(|i| i.name).take(12));
-        names.extend(view::monsters(s)["monsters"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(str::to_string)).take(8));
-        names.extend(data.skills.values().filter(|k| s.hud.class.is_some() && k.class == s.hud.class).map(|k| k.name.clone()));
-    }
-    names.extend(data.runewords.iter().map(|r| r.name.clone()));
-    names.extend(data.uniques.iter().filter(|u| u.enabled).map(|u| u.name.clone()));
-    names.extend(data.sets.iter().map(|s| s.name.clone()));
-    let mut seen = HashSet::new();
-    names.retain(|n| !n.trim().is_empty() && !n.chars().any(char::is_control) && seen.insert(norm(n)));
-    names
 }
 
 /// As many of the names as fit in `letters`.

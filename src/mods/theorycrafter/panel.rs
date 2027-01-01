@@ -1,4 +1,4 @@
-//! The editor window: items, hero, monsters, damage, assistant and settings.
+//! The editor window: items, hero, monsters, damage and settings.
 //!
 //! It only fills in what the tools and edits take; `tools` and `edits` check every value.
 
@@ -9,27 +9,22 @@ use d2r_ui::text::HAlign;
 use d2r_ui::ui::{Input, Ui, UiState};
 use serde_json::{Value, json};
 
-use super::ai::{Ask, assistant};
 use super::calc::{DIFFICULTIES, monster_life, time_to_kill};
 use super::damage::{ELEMENTS, Fight, Message, UNIT_MONSTER};
 use super::data::{Data, LEGACY};
 use super::describe::property_text;
 use super::draft::{Draft, Preview};
 use super::edits::{Edit, PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, class_skills};
-use super::hub::{Speaker, hub};
+use super::hub::hub;
 use super::kb::{self, Hit, Kind};
-use super::kit::*;
-use super::settings::{Engine, Hotkey, Provider, Speech};
-use super::speech::{Phase, voice};
-use super::{names, secret, tools, view, whisper};
+use super::{tools, view};
+use crate::mods::assistant;
+use crate::mods::assistant::ai::assistant as worker;
+use crate::mods::assistant::chat::{Speaker, chat};
+use crate::mods::assistant::names::norm;
+use crate::mods::hotkey::Hotkey;
+use crate::mods::kit::*;
 use crate::presentation::Snapshot;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Escape,
-    Enter,
-    Backspace { word: bool },
-}
 
 /// What the window has to do for the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,14 +40,12 @@ pub enum Tab {
     Hero,
     Monsters,
     Damage,
-    Assistant,
-    Voice,
     Settings,
 }
 
-pub const TABS: [(Tab, &str); 7] = [
+pub const TABS: [(Tab, &str); 5] = [
     (Tab::Items, "Items"), (Tab::Hero, "Hero"), (Tab::Monsters, "Monsters"), (Tab::Damage, "Damage"),
-    (Tab::Assistant, "Assistant"), (Tab::Voice, "Voice"), (Tab::Settings, "Settings"),
+    (Tab::Settings, "Settings"),
 ];
 
 /// Item classes as groups of item types.
@@ -125,12 +118,9 @@ pub struct Panel {
     players: i64,
     areas: bool,
     builds: Vec<String>,
-    /// Waits for a key for the open (true) or talk (false) hotkey.
-    binding: Option<bool>,
+    /// Waits for a key for the hotkey.
+    binding: bool,
     status: Arc<Mutex<Option<(bool, String)>>>,
-    seen_lines: usize,
-    /// The chosen row of the model list.
-    model: String,
 }
 
 impl Default for Panel {
@@ -138,8 +128,8 @@ impl Default for Panel {
         Self {
             open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
             found: Found::default(), picking: None, draft: None, preview: (String::new(), Ok(Preview::default())), place: 0, hero: HeroForm::default(),
-            monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(), binding: None,
-            status: Arc::default(), seen_lines: 0, model: String::new(),
+            monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(), binding: false,
+            status: Arc::default(),
         }
     }
 }
@@ -190,7 +180,7 @@ impl Panel {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.binding = None;
+        self.binding = false;
         self.picking = None;
         self.widgets.focus = None;
         self.state.clear_overlay_interaction();
@@ -214,7 +204,7 @@ impl Panel {
 
     pub fn key(&mut self, key: Key) {
         match key {
-            Key::Escape if self.binding.take().is_some() => {}
+            Key::Escape if std::mem::take(&mut self.binding) => {}
             Key::Escape if self.widgets.focus.take().is_some() => {}
             Key::Escape if self.picking.take().is_some() => {}
             Key::Escape => self.close(),
@@ -225,12 +215,12 @@ impl Panel {
 
     /// Takes the next key as a hotkey while the settings wait for one.
     pub fn bind(&mut self, hotkey: Hotkey) -> bool {
-        if self.binding.is_none() {
+        if !self.binding {
             return false;
         }
         if !Hotkey::is_modifier(hotkey.key) {
-            let open = self.binding.take() == Some(true);
-            hub().change_settings(|s| if open { s.open = hotkey } else { s.talk = hotkey });
+            self.binding = false;
+            hub().change_settings(|s| s.open = hotkey);
         }
         true
     }
@@ -255,31 +245,29 @@ impl Panel {
         });
     }
 
+    /// Starts a talk with one of the mod's prompts.
+    fn ask(&self, prompt: &str, values: &[(&str, String)]) {
+        let values = values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        if let Err(e) = assistant::launch(super::MOD_ID, prompt, &values) {
+            self.say(Err(e));
+        }
+    }
+
     fn queue(&self, edit: Edit) {
         self.say(tools::queued(hub(), edit).map(|v| format!("Waiting for the next game: {}", v["queued"].as_str().unwrap_or(""))));
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, size: [u32; 2], input: &Input, snapshot: &Snapshot) -> Option<Wish> {
-        let scale = ui.px(1.0);
-        let screen = [size[0] as f32 / scale, size[1] as f32 / scale];
-        let (w, h) = ((screen[0] - 60.0).min(3500.0), (screen[1] - 60.0).min(2040.0));
-        let origin = [(screen[0] - w) * 0.5 * scale, (screen[1] - h) * 0.5 * scale];
+        let (w, h, origin, scale) = window_area(ui, size);
         let mut widgets = std::mem::take(&mut self.widgets);
         let mut k = Kit { ui, w: &mut widgets, origin, scale, pressed: input.pressed };
         let mut wish = None;
-        k.frame(rect(0.0, 0.0, w, h), PANE, BORDER);
-        k.fill(rect(3.0, 3.0, w - 6.0, 84.0), HEADER);
-        k.title(rect(36.0, 3.0, 520.0, 84.0), "THEORYCRAFTER");
-        let mut x = 600.0;
-        for (tab, label) in TABS {
-            let width = k.width(label, SIZE) + 60.0;
-            if k.chip(&format!("tab/{label}"), rect(x, 16.0, width, 58.0), label, self.tab == tab, true) {
-                self.tab = tab;
-                self.picking = None;
-            }
-            x += width + 10.0;
+        let (chosen, close) = k.window(w, h, "THEORYCRAFTER", &TABS.map(|t| t.1), TABS.iter().position(|t| t.0 == self.tab));
+        if let Some(i) = chosen {
+            self.tab = TABS[i].0;
+            self.picking = None;
         }
-        if k.button("close", rect(w - 76.0, 16.0, 58.0, 58.0), "X", true) {
+        if close {
             self.close();
         }
         let body = rect(24.0, 104.0, w - 48.0, h - 104.0 - 96.0);
@@ -292,8 +280,6 @@ impl Panel {
                 Tab::Hero => self.hero(&mut k, body, &data, snapshot),
                 Tab::Monsters => self.monsters(&mut k, body, &data, snapshot),
                 Tab::Damage => self.damage(&mut k, body, &data),
-                Tab::Assistant => self.assistant(&mut k, body),
-                Tab::Voice => self.voice(&mut k, body, &data, snapshot),
                 Tab::Settings => self.settings(&mut k, body),
             },
         }
@@ -331,6 +317,8 @@ impl Panel {
         let area = rect(r.x, r.y, right - r.x - 20.0, r.h);
         match status {
             Some((ok, text)) => k.label(area, &text, if ok { GOOD } else { BAD }),
+            None if worker().busy() => k.label(area, "The assistant is thinking...", MUTED),
+            None if let Some(answer) = chat().lines().iter().rev().find(|l| l.speaker == Speaker::Assistant) => k.label(area, &answer.text.replace('\n', " "), TEXT),
             None if hub().hosted().is_none() => k.label(area, "Changes work only in a private local game. You can look around here.", MUTED),
             None => k.label(area, "Changes apply when you enter the game again. The save is backed up.", MUTED),
         }
@@ -427,8 +415,8 @@ impl Panel {
             }
             return;
         }
-        let wanted = super::data::norm(&query);
-        let items: Vec<_> = view::items(snapshot).into_iter().filter(|i| super::data::norm(&format!("{} {}", i.name, i.base)).contains(&wanted)).collect();
+        let wanted = norm(&query);
+        let items: Vec<_> = view::items(snapshot).into_iter().filter(|i| norm(&format!("{} {}", i.name, i.base)).contains(&wanted)).collect();
         let chosen = self.draft.as_ref().and_then(|d| d.target.as_ref()).map(|t| t.id);
         let mut picked = None;
         k.list("carried", rect(r.x, y, r.w, r.bottom() - y), 88.0, items.len(), |k, i, row| {
@@ -756,7 +744,7 @@ impl Panel {
         if self.preview.0 != key {
             self.preview = (key, draft.preview(data));
         }
-        let buttons = 3.0 * 66.0 + LINE + 20.0;
+        let buttons = 4.0 * 66.0 + LINE + 20.0;
         let text = rect(r.x, r.y + 64.0, r.w, r.h - 64.0 - buttons);
         // A change is compared with the item as it is, a new item with the one worn in its place.
         let worn = match (&draft.target, draft.base(data)) {
@@ -833,6 +821,13 @@ impl Panel {
             if k.button("do/drop", rect(r.x, y, r.w, 58.0), if can_drop { "Drop one now, random rolls" } else { "Exact items come with the next game" }, can_drop) {
                 self.run("create_item", json!({ "item": spec, "when": "now" }), "Dropped next to the hero");
             }
+        }
+        y += 66.0;
+        if k.button("do/ask", rect(r.x, y, r.w, 58.0), "Ask the assistant about it", ready)
+            && let Ok(p) = &self.preview.1
+        {
+            let kind = if p.name == p.base { String::new() } else { format!(" ({})", p.base) };
+            self.ask("item", &[("item", format!("{}{kind}: {}", p.name, p.lines.join("; ")))]);
         }
         if let Some(i) = chosen {
             self.place = i;
@@ -911,6 +906,14 @@ impl Panel {
                 self.run("hero_command", json!({ "action": action }), "Done");
             }
         }
+        y += 2.0 * 66.0 + 18.0;
+        k.title(rect(r.x, y, third, 56.0), "ASK THE ASSISTANT");
+        y += 64.0;
+        for (i, (label, prompt)) in [("Check my hero", "hero-check"), ("Plan a build", "build-plan")].into_iter().enumerate() {
+            if k.button(&format!("hero/ask/{prompt}"), rect(r.x + i as f32 * (half + 10.0), y, half, 58.0), label, true) {
+                self.ask(prompt, &[]);
+            }
+        }
         // Skills.
         let x = r.x + third + 20.0;
         k.title(rect(x, r.y, third, 56.0), "SKILL POINTS");
@@ -933,7 +936,7 @@ impl Panel {
         let x = r.x + 2.0 * (third + 20.0);
         k.title(rect(x, r.y, third, 56.0), "SPEEDS AND RESISTANCES");
         let mut lines: Vec<(String, Color)> = view::speeds(data, s).into_iter().map(|(speed, bonus, frames, next)| {
-            let next = next.map_or(" (fastest)".into(), |n| format!(", next at {n}"));
+            let next = next.map_or(" (fastest)".into(), |(bonus, frames)| format!(", {frames} at {bonus}%"));
             (format!("{} {bonus}: {} frames{next}", speed.label(), frames.unwrap_or(0)), TEXT)
         }).collect();
         for (name, value) in ["Fire", "Cold", "Lightning", "Poison"].into_iter().zip(view::resistances(s)) {
@@ -1097,7 +1100,10 @@ impl Panel {
         let mut victims: Vec<_> = session.by_victim.iter().collect();
         victims.sort_by(|a, b| b.1.total_cmp(a.1));
         let rows: Vec<_> = victims.into_iter().map(|(c, d)| (format!("{}: {}", name(*c), thousands(d.round() as i64)), TEXT)).collect();
-        k.lines("victims", rect(r.x, y, half, (r.bottom() - 70.0 - y).max(0.0)), &rows);
+        k.lines("victims", rect(r.x, y, half, (r.bottom() - 136.0 - y).max(0.0)), &rows);
+        if k.button("damage/ask", rect(r.x, r.bottom() - 124.0, half, 58.0), "Ask the assistant to explain my damage", fight.hits > 0) {
+            self.ask("damage", &[]);
+        }
         let third = (half - 20.0) / 3.0;
         if k.button("damage/reset", rect(r.x, r.bottom() - 58.0, third, 58.0), "Start again", true) {
             hub().log(|log| log.clear());
@@ -1143,321 +1149,20 @@ impl Panel {
         y + 40.0
     }
 
-    // Assistant.
-
-    fn assistant(&mut self, k: &mut Kit, r: Rect) {
-        let settings = hub().settings();
-        let busy = assistant().busy();
-        let providers = [Provider::Codex, Provider::Claude];
-        let labels: Vec<_> = providers.iter().map(|p| p.title()).collect();
-        let (chosen, _) = k.chips("provider", r.x, r.y, r.w * 0.4, &labels, |i| providers[i] == settings.provider);
-        if let Some(i) = chosen && providers[i] != settings.provider {
-            hub().change_settings(|s| s.provider = providers[i]);
-            assistant().renew();
-        }
-        let hint = format!("Hold {} and speak. In the chat, start a line with ? to ask.", settings.talk.text());
-        k.label_as(rect(r.x + r.w * 0.4, r.y, r.w * 0.6, LINE), &hint, 30.0, MUTED, HAlign::Right);
-        let mut lines: Vec<(String, Color)> = Vec::new();
-        for l in hub().lines() {
-            let (who, color) = match l.speaker {
-                Speaker::Player => ("You: ", LIGHT),
-                Speaker::Assistant => ("", TEXT),
-                Speaker::Heard => ("   heard: ", MUTED),
-                Speaker::Tool => ("   uses ", MUTED),
-                Speaker::Notice => ("", GOOD),
-                Speaker::Problem => ("", BAD),
-            };
-            lines.extend(k.wrapped(&format!("{who}{}", l.text), r.w - 100.0).into_iter().map(|t| (t, color)));
-        }
-        if lines.is_empty() {
-            for t in [
-                "Ask about items, skills, monsters, breakpoints or your hero, or have things made:",
-                "   Spawn ten zombies and give me a perfect Shako.",
-                "   What does my next cast rate breakpoint need?",
-                "   How long does Baal take in hell with eight players at my damage?",
-                "The assistant uses your Codex or Claude Code login and can only use the tools of this mod.",
-            ] {
-                lines.push((t.into(), MUTED));
-            }
-        }
-        if busy {
-            lines.push(("...".into(), MUTED));
-        }
-        let view = rect(r.x, r.y + 66.0, r.w, r.h - 66.0 - 76.0);
-        if lines.len() != self.seen_lines {
-            // New lines are at the end: a large offset is cut to the end by the list.
-            self.seen_lines = lines.len();
-            k.scroll_to_end("conversation");
-        }
-        k.lines("conversation", view, &lines);
-        let y = r.bottom() - 60.0;
-        k.field("ask", rect(r.x, y, r.w - 660.0, 60.0), "Ask or order something");
-        let entered = k.submitted("ask");
-        if k.button("ask/send", rect(r.right() - 645.0, y, 205.0, 60.0), "Send", !busy) || entered && !busy {
-            let text = k.w.value("ask").trim().to_string();
-            if !text.is_empty() {
-                assistant().ask(Ask::Text(text));
-                k.w.set("ask", "");
-            }
-        }
-        if k.button("ask/stop", rect(r.right() - 430.0, y, 205.0, 60.0), "Stop", busy) {
-            assistant().stop();
-        }
-        if k.button("ask/new", rect(r.right() - 215.0, y, 215.0, 60.0), "New talk", true) {
-            assistant().renew();
-            hub().clear_lines();
-        }
-    }
-
-    // Voice.
-
-    fn voice(&mut self, k: &mut Kit, r: Rect, data: &Data, snapshot: &Snapshot) {
-        let s = hub().settings();
-        let half = (r.w - 60.0) * 0.5;
-        let x = r.x + half + 60.0;
-        let mut y = r.y;
-        k.title(rect(r.x, y, half, 56.0), "WHO WRITES DOWN YOUR WORDS");
-        y += 60.0;
-        let choices = [
-            (Speech::CodexLive, "Codex, while you speak", "Needs a Codex login. Experimental."),
-            (Speech::Codex, "Codex, after you speak", "Needs a Codex login."),
-            (Speech::Whisper, "Whisper on this computer", "Needs the downloads on the right. Nothing you say leaves the computer."),
-        ];
-        for (i, (speech, title, note)) in choices.into_iter().enumerate() {
-            let row = rect(r.x, y, half, 84.0);
-            if k.row(&format!("speech/{i}"), row, i, title, note, if s.speech == speech { LIGHT } else { TEXT }, s.speech == speech) && s.speech != speech {
-                hub().change_settings(|s| s.speech = speech);
-                voice().renew();
-            }
-            y += 86.0;
-        }
-        y += 14.0;
-        for (key, label, on) in [("check", "Show me the words before they are sent", s.check_words), ("names", "Put misheard game names right", s.fix_names)] {
-            if k.check(&format!("voice/{key}"), rect(r.x, y, half, LINE), label, on) {
-                hub().change_settings(|s| if key == "check" { s.check_words = !s.check_words } else { s.fix_names = !s.fix_names });
-            }
-            y += LINE + 8.0;
-        }
-        y += 12.0;
-        k.title(rect(r.x, y, half, 56.0), "TRY IT");
-        y += 60.0;
-        k.label(rect(r.x, y, half, LINE), &format!("Hold {} and speak. On this tab nothing is sent.", s.talk.text()), TEXT);
-        y += LINE + 6.0;
-        let last = voice().view().last;
-        let (text, heard) = (names::joined(&last), super::speech::heard(&last));
-        let written = if last.is_empty() { "Your words appear here.".to_string() } else { text };
-        let box_height = 214.0;
-        k.frame(rect(r.x, y, half, box_height), PANE, BORDER);
-        for (i, line) in k.wrapped(&written, half - 40.0).into_iter().take(2).enumerate() {
-            k.label(rect(r.x + 18.0, y + 8.0 + i as f32 * 44.0, half - 30.0, 44.0), &line, if last.is_empty() { MUTED } else { LIGHT });
-        }
-        if let Some(heard) = heard {
-            for (i, line) in k.wrapped(&format!("Heard: {heard}"), half - 40.0).into_iter().take(2).enumerate() {
-                k.label(rect(r.x + 18.0, y + 104.0 + i as f32 * 44.0, half - 30.0, 44.0), &line, MUTED);
-            }
-        }
-        y += box_height + 24.0;
-        k.title(rect(r.x, y, half, 56.0), "OTHER DICTATION");
-        y += 60.0;
-        for line in k.wrapped("Claude Desktop's Quick write, or any other dictation, puts your words on the clipboard. Paste them on the Assistant tab with Ctrl+V. Give it these names so that it knows them:", half) {
-            k.label(rect(r.x, y, half, 44.0), &line, MUTED);
-            y += 44.0;
-        }
-        y += 8.0;
-        if k.button("voice/copy", rect(r.x, y, 520.0, 58.0), "Copy game names", true) {
-            let list: Vec<_> = names::likely(data, Some(snapshot)).into_iter().take(200).collect();
-            self.say(crate::loot::store::set_clipboard_text(&list.join("\n")).map(|()| format!("{} names are on the clipboard.", list.len())));
-        }
-        self.whisper(k, rect(x, r.y, half, r.h), &s);
-    }
-
-    fn whisper(&mut self, k: &mut Kit, r: Rect, s: &super::settings::Settings) {
-        let mut y = r.y;
-        k.title(rect(r.x, y, r.w, 56.0), "WHISPER PROGRAM");
-        y += 60.0;
-        let engines = [(Engine::Processor, "Processor"), (Engine::Nvidia, "NVIDIA graphics card"), (Engine::Own, "My own")];
-        let (chosen, height) = k.chips("engine", r.x, y, r.w, &engines.map(|e| e.1), |i| engines[i].0 == s.engine);
-        if let Some(i) = chosen && engines[i].0 != s.engine {
-            hub().change_settings(|s| s.engine = engines[i].0);
-            voice().renew();
-        }
-        y += height + 10.0;
-        match whisper::PROGRAMS.iter().find(|p| p.engine == s.engine) {
-            Some(p) => {
-                let note = if !cfg!(windows) {
-                    "The downloads are for Windows. Choose your own program.".to_string()
-                } else if p.engine == Engine::Nvidia && !whisper::nvidia_present() {
-                    "This computer has no NVIDIA driver.".into()
-                } else {
-                    format!("{} to download, {} on the disk.", bytes(p.size), bytes(p.unpacked))
-                };
-                let usable = cfg!(windows) && (p.engine != Engine::Nvidia || whisper::nvidia_present());
-                match self.transfer(k, rect(r.x, y, r.w, 58.0), p.key(), &note, p.installed(), usable) {
-                    Some(true) => p.download(),
-                    Some(false) => {
-                        voice().renew();
-                        self.say(p.remove().map(|()| "The program was removed.".into()));
-                    }
-                    None => {}
-                }
-            }
-            None => {
-                if let Some(path) = self.setting(k, rect(r.x, y, r.w, 58.0), "voice/program", "Path of whisper-server", &s.whisper_path, "a build for your graphics card") {
-                    hub().change_settings(|s| s.whisper_path = path);
-                    voice().renew();
-                }
-            }
-        }
-        y += 70.0;
-        k.title(rect(r.x, y, r.w, 56.0), "SPEECH MODEL");
-        y += 60.0;
-        // One row for each model that can be had or is there, with its key, size and note.
-        let mut rows: Vec<(String, String, String, u64)> =
-            whisper::MODELS.iter().map(|m| (m.file.to_string(), m.title.to_string(), m.note.to_string(), m.size)).collect();
-        rows.extend(whisper::other_models().into_iter().map(|(file, size)| (file.clone(), file, "your own choice".into(), size)));
-        if std::path::Path::new(&s.whisper_model).is_absolute() {
-            rows.push((s.whisper_model.clone(), s.whisper_model.clone(), "a file of yours".into(), 0));
-        }
-        let found = whisper::found();
-        let remotes = found.iter().flatten().flatten().filter(|m| !rows.iter().any(|r| r.0 == m.file())).cloned().collect::<Vec<_>>();
-        rows.extend(remotes.iter().map(|m| (m.file(), m.path.clone(), "found on Hugging Face".into(), m.size)));
-        if !rows.iter().any(|r| r.0 == self.model) {
-            self.model = if s.whisper_model.is_empty() { "ggml-base.bin".into() } else { s.whisper_model.clone() };
-        }
-        let bottom = 3.0 * 68.0 + 76.0;
-        let view = rect(r.x, y, r.w, r.bottom() - y - bottom);
-        let mut pick = None;
-        k.list("models", view, 52.0, rows.len(), |k, i, at| {
-            let (key, title, note, size) = &rows[i];
-            let there = whisper::model_path(key).is_some();
-            let used = there && *key == s.whisper_model;
-            let state = if used { "in use".into() } else if there { "downloaded".into() } else { bytes(*size) };
-            let color = if used { GOOD } else if there { LIGHT } else { TEXT };
-            if k.row(&format!("model/{key}"), at, i, title, &format!("{note}, {state}"), color, self.model == *key) {
-                pick = Some(key.clone());
-            }
-        });
-        if let Some(key) = pick {
-            self.model = key;
-        }
-        y = view.bottom() + 12.0;
-        let key = self.model.clone();
-        let there = whisper::model_path(&key).is_some();
-        let used = key == s.whisper_model;
-        let row = rect(r.x, y, r.w - if there { 285.0 } else { 0.0 }, 58.0);
-        let title = rows.iter().find(|r| r.0 == key).map_or("", |r| &r.1).to_string();
-        match self.transfer(k, row, &key, &title, there, true) {
-            Some(true) => match (whisper::MODELS.iter().find(|m| m.file == key), remotes.iter().find(|m| m.file() == key)) {
-                (Some(m), _) => whisper::download_model(m),
-                (_, Some(m)) => whisper::download_remote(m),
-                _ => {}
-            },
-            Some(false) => {
-                voice().renew();
-                self.say(whisper::remove_model(&key).map(|()| "The model was removed.".into()));
-            }
-            None => {}
-        }
-        if there && k.button("model/use", rect(r.right() - 270.0, y, 270.0, 58.0), if used { "In use" } else { "Use" }, !used) {
-            hub().change_settings(|s| (s.whisper_model, s.speech) = (key.clone(), Speech::Whisper));
-            voice().renew();
-        }
-        y += 76.0;
-        let side = 270.0;
-        k.field("voice/custom", rect(r.x, y, r.w - side - 10.0, 58.0), "Other model: owner/repository, a link or a .bin file");
-        let entered = k.submitted("voice/custom");
-        if k.button("voice/find", rect(r.right() - side, y, side, 58.0), "Find", true) || entered {
-            match whisper::find(k.w.value("voice/custom")) {
-                Ok(Some(path)) => {
-                    let path = path.to_string_lossy().into_owned();
-                    self.model = path.clone();
-                    hub().change_settings(|s| (s.whisper_model, s.speech) = (path, Speech::Whisper));
-                    voice().renew();
-                }
-                Ok(None) => {}
-                Err(e) => self.say(Err(e)),
-            }
-        }
-        if let Some(Err(e)) = &found {
-            k.label_as(rect(r.x, y - 26.0, r.w, 24.0), e, 24.0, BAD, HAlign::Left);
-        }
-        y += 68.0;
-        let stored = secret::present();
-        k.secret_field("voice/token", rect(r.x, y, r.w - side - 10.0, 58.0), if stored { "A Hugging Face token is stored" } else { "Hugging Face token, only for models that ask for it" });
-        let typed = !k.w.value("voice/token").trim().is_empty();
-        let entered = k.submitted("voice/token") && typed;
-        if k.button("voice/token/save", rect(r.right() - side, y, side, 58.0), if stored && !typed { "Forget" } else { "Save" }, stored || typed) || entered {
-            if typed {
-                self.say(secret::store(k.w.value("voice/token")).map(|()| "The token is stored encrypted and sent only to huggingface.co.".into()));
-                k.w.set("voice/token", "");
-            } else {
-                secret::remove();
-                self.say(Ok("The token was deleted.".into()));
-            }
-        }
-        y += 68.0;
-        if let Some(language) = self.setting(k, rect(r.x, y, r.w, 58.0), "voice/language", "Language of your speech", &s.language, "any, recognized by itself") {
-            hub().change_settings(|s| s.language = language.to_lowercase().chars().filter(char::is_ascii_lowercase).take(3).collect());
-        }
-    }
-
-    /// A label and a text field for one setting. Returns the new text after a change.
-    fn setting(&self, k: &mut Kit, r: Rect, name: &str, label: &str, value: &str, hint: &str) -> Option<String> {
-        k.label(rect(r.x, r.y, r.w * 0.4, r.h), label, TEXT);
-        let had = k.w.focus.as_deref() == Some(name);
-        if !had {
-            k.w.set(name, value);
-        }
-        k.field(name, rect(r.x + r.w * 0.4, r.y, r.w * 0.6, r.h), hint);
-        if k.submitted(name) {
-            k.w.focus = None;
-        }
-        let typed = k.w.value(name).trim().to_string();
-        (had && typed != value).then_some(typed)
-    }
-
-    /// One thing to download with its state and button. True: download it. False: remove it.
-    fn transfer(&self, k: &mut Kit, r: Rect, key: &str, note: &str, there: bool, usable: bool) -> Option<bool> {
-        let side = 270.0;
-        let text = rect(r.x, r.y, r.w - side - 16.0, r.h);
-        let button = rect(r.right() - side, r.y, side, r.h);
-        match whisper::transfer(key) {
-            Some(t) if t.failed.is_none() => {
-                let part = (t.done as f32 / t.total.max(1) as f32).clamp(0.0, 1.0);
-                k.frame(text, PANE, BORDER);
-                k.fill(rect(text.x + 3.0, text.y + 3.0, (text.w - 6.0) * part, text.h - 6.0), SELECTED);
-                k.label(rect(text.x + 14.0, text.y, text.w - 20.0, text.h), &format!("{}, {} of {}", t.step, bytes(t.done), bytes(t.total)), LIGHT);
-                if k.button(&format!("{key}/cancel"), button, "Cancel", true) {
-                    whisper::cancel(key);
-                }
-                None
-            }
-            state => {
-                let failed = state.and_then(|t| t.failed);
-                k.label(text, failed.as_deref().unwrap_or(note), if failed.is_some() { BAD } else if there { GOOD } else { TEXT });
-                let label = if there { "Remove" } else if failed.is_some() { "Try again" } else { "Download" };
-                k.button(&format!("{key}/get"), button, label, there || usable).then_some(!there)
-            }
-        }
-    }
-
     // Settings.
 
     fn settings(&mut self, k: &mut Kit, r: Rect) {
         let s = hub().settings();
         let half = (r.w - 60.0) * 0.5;
         let mut y = r.y;
-        k.title(rect(r.x, y, half, 56.0), "KEYS");
+        k.title(rect(r.x, y, half, 56.0), "EDITOR");
         y += 64.0;
-        for (open, label, hotkey) in [(true, "Open this window", s.open), (false, "Hold to talk", s.talk)] {
-            k.label(rect(r.x, y, half * 0.5, 58.0), label, TEXT);
-            let waits = self.binding == Some(open);
-            if k.chip(&format!("bind/{open}"), rect(r.x + half * 0.5, y, half * 0.5, 58.0), &if waits { "Press the keys".into() } else { hotkey.text() }, waits, true) {
-                self.binding = Some(open);
-                k.w.focus = None;
-            }
-            y += 68.0;
+        k.label(rect(r.x, y, half * 0.5, 58.0), "Open this window", TEXT);
+        if k.chip("bind", rect(r.x + half * 0.5, y, half * 0.5, 58.0), &if self.binding { "Press the keys".into() } else { s.open.text() }, self.binding, true) {
+            self.binding = true;
+            k.w.focus = None;
         }
+        y += 68.0;
         for (key, label, value) in [("right", "Right click on an item opens it here", s.right_click), ("numbers", "Damage numbers in the world", s.numbers), ("meter", "Damage meter on the screen", s.meter)] {
             if k.check(&format!("set/{key}"), rect(r.x, y, half, LINE), label, value) {
                 hub().change_settings(|s| match key {
@@ -1469,128 +1174,11 @@ impl Panel {
             y += LINE + 10.0;
         }
         y += 20.0;
-        k.title(rect(r.x, y, half, 56.0), "OTHER PROGRAMS");
-        y += 64.0;
-        k.label(rect(r.x, y, half * 0.5, 56.0), "MCP port, 0 is off", TEXT);
-        if let Some(v) = k.number("set/port", rect(r.x + half * 0.5, y, half * 0.5, 56.0), s.external_port.into(), [0, 65_535], 1) {
-            hub().change_settings(|s| s.external_port = v as u16);
-        }
-        y += 66.0;
-        let text = if s.external_port == 0 {
-            "With a port, Codex, Claude or another program outside the game can use the same tools.".to_string()
-        } else {
-            let token = super::settings::directory().map_or_else(String::new, |d| d.join("mcp-token.txt").display().to_string());
-            format!("Address http://127.0.0.1:{}/mcp with the header Authorization: Bearer and the token in {token}. It starts with the mod.", s.external_port)
-        };
-        for line in k.wrapped(&text, half) {
-            k.label(rect(r.x, y, half, 44.0), &line, MUTED);
-            y += 44.0;
-        }
-        let x = r.x + half + 60.0;
-        let mut y = r.y;
-        k.title(rect(x, y, half, 56.0), "ASSISTANT");
-        y += 64.0;
-        for (key, label, value, hint) in [
-            ("codex_model", "Codex model", &s.codex_model, "the voice model"), ("voice_model", "Model for voice", &s.voice_model, ""),
-            ("claude_model", "Claude model", &s.claude_model, "your default"), ("codex_path", "Codex program", &s.codex_path, "found by itself"),
-            ("claude_path", "Claude program", &s.claude_path, "found by itself"),
-        ] {
-            k.label(rect(x, y, half * 0.35, 56.0), label, TEXT);
-            let name = format!("set/{key}");
-            let had = k.w.focus.as_deref() == Some(&name);
-            if !had {
-                k.w.set(&name, value.clone());
-            }
-            k.field(&name, rect(x + half * 0.35, y, half * 0.65, 56.0), hint);
-            if k.submitted(&name) {
-                k.w.focus = None;
-            }
-            let typed = k.w.value(&name).trim().to_string();
-            if had && typed != *value {
-                hub().change_settings(|s| match key {
-                    "codex_model" => s.codex_model = typed,
-                    "voice_model" => s.voice_model = typed,
-                    "claude_model" => s.claude_model = typed,
-                    "codex_path" => s.codex_path = typed,
-                    _ => s.claude_path = typed,
-                });
-                assistant().renew();
-                voice().renew();
-            }
-            y += 66.0;
-        }
-        if k.check("set/api", rect(x, y, half, LINE), "Use an API key from the environment instead of the login", s.api_key) {
-            hub().change_settings(|s| s.api_key = !s.api_key);
-            assistant().renew();
-        }
+        k.label(rect(r.x, y, half, LINE), &format!("The assistant has its own window and settings: {}", chat().settings().open.text()), MUTED);
         y += LINE + 16.0;
         if hub().hosted().is_some_and(|h| h.edition == LEGACY) {
-            k.label(rect(x, y + 20.0, half, LINE), "This character has a 1.14d save: its smaller limits are used.", GOLD);
+            k.label(rect(r.x, y, half, LINE), "This character has a 1.14d save: its smaller limits are used.", GOLD);
         }
-    }
-}
-
-/// A size in the units of download pages.
-fn bytes(n: u64) -> String {
-    match n {
-        1_000_000_000.. => format!("{:.1} GB", n as f64 / 1e9),
-        10_000_000.. => format!("{:.0} MB", n as f64 / 1e6),
-        _ => format!("{:.1} MB", n as f64 / 1e6),
-    }
-}
-
-/// The spoken words in the middle of the screen while they are written, and for the check before they are sent.
-pub fn words_box(ui: &mut Ui<'_>, size: [u32; 2]) {
-    let v = voice().view();
-    if v.phase == Phase::Idle {
-        return;
-    }
-    let scale = ui.px(1.0);
-    let screen = [size[0] as f32 / scale, size[1] as f32 / scale];
-    let width = (screen[0] - 200.0).min(2000.0);
-    let mut widgets = Widgets::default();
-    let mut k = Kit { ui, w: &mut widgets, origin: [(screen[0] - width) * 0.5 * scale, 0.0], scale, pressed: false };
-    // Words in order with their colour; names that were put right stand out.
-    let words: Vec<(String, Color)> = if v.phase == Phase::Check {
-        format!("{}_", v.edited).split_whitespace().map(|w| (w.to_string(), LIGHT)).collect()
-    } else {
-        v.words.iter().flat_map(|p| p.text.split_whitespace().map(|w| (w.to_string(), if p.heard.is_some() { GOLD } else { LIGHT }))).collect()
-    };
-    const BIG: f32 = 44.0;
-    let space = k.width("n n", BIG) - 2.0 * k.width("n", BIG);
-    let mut lines: Vec<Vec<(f32, String, Color)>> = vec![Vec::new()];
-    let mut at = 0.0;
-    for (word, color) in words {
-        let w = k.width(&word, BIG);
-        if at + w > width - 80.0 && at > 0.0 {
-            lines.push(Vec::new());
-            at = 0.0;
-        }
-        lines.last_mut().expect("starts with one line").push((at, word, color));
-        at += w + space;
-    }
-    // The end of a long speech stays in sight.
-    let lines = &lines[lines.len().saturating_sub(5)..];
-    let heard = super::speech::heard(&v.words);
-    let head = match v.phase {
-        Phase::Check if assistant().busy() => "The assistant still answers. Enter sends this when it is done, Escape drops it.",
-        Phase::Check => "Enter sends this, Escape drops it. You can change it first.",
-        Phase::Listening => "Listening...",
-        _ => "Writing the last words...",
-    };
-    let notes = [Some(v.note.clone()).filter(|n| !n.is_empty()), heard.map(|h| format!("Heard: {h}"))];
-    let notes: Vec<String> = notes.into_iter().flatten().collect();
-    let height = 64.0 + lines.len() as f32 * 58.0 + notes.len() as f32 * 44.0 + 20.0;
-    let y = screen[1] * 0.78 - height;
-    k.frame(rect(0.0, y, width, height), PANE, if v.phase == Phase::Check { SELECTED_BORDER } else { BORDER });
-    k.label_as(rect(40.0, y + 8.0, width - 80.0, 48.0), head, 32.0, if v.phase == Phase::Listening { GOOD } else { MUTED }, HAlign::Left);
-    for (i, line) in lines.iter().enumerate() {
-        for (x, word, color) in line {
-            k.label_as(rect(40.0 + x, y + 60.0 + i as f32 * 58.0, width - 60.0 - x, 58.0), word, BIG, *color, HAlign::Left);
-        }
-    }
-    for (i, note) in notes.iter().enumerate() {
-        k.label_as(rect(40.0, y + 64.0 + lines.len() as f32 * 58.0 + i as f32 * 44.0, width - 80.0, 44.0), note, 30.0, MUTED, HAlign::Left);
     }
 }
 

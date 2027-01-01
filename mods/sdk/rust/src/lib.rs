@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod assistant;
 pub mod binary;
 pub mod packets;
 pub mod sdk;

@@ -151,7 +151,7 @@ pub fn weapon_class(data: &Data, code: &str) -> (String, i64) {
 }
 
 /// Speed bonuses with the frames they give.
-pub fn speeds(data: &Data, s: &Snapshot) -> Vec<(Speed, u32, Option<u32>, Option<u32>)> {
+pub fn speeds(data: &Data, s: &Snapshot) -> Vec<(Speed, u32, Option<u32>, Option<(u32, u32)>)> {
     let Some(class) = s.hud.class.and_then(|c| data.classes.get(usize::from(c))) else { return Vec::new() };
     let Some(anim) = AnimData::installed() else { return Vec::new() };
     let weapon = items(s).into_iter().find(|i| i.place == Place::Worn(4) && data.item_is(&i.code, "weap"));
@@ -167,7 +167,7 @@ pub fn speeds(data: &Data, s: &Snapshot) -> Vec<(Speed, u32, Option<u32>, Option
         let bonus = total(s, data, stat).unwrap_or(0).max(0) as u32;
         let steps = breakpoints(anim, class, kind, &token, speed)?;
         let (now, next) = position(&steps, bonus);
-        Some((kind, bonus, now.map(|n| n.1), next.map(|n| n.0)))
+        Some((kind, bonus, now.map(|n| n.1), next))
     })
     .collect()
 }
@@ -195,7 +195,7 @@ pub fn status(data: &Data, s: &Snapshot) -> Value {
         "left_skill": { "name": skill(hud.left_skill), "damage": s.attack_damages[0], "attack_rating": s.attack_ratings[0] },
         "right_skill": { "name": skill(hud.right_skill), "damage": s.attack_damages[1], "attack_rating": s.attack_ratings[1] },
         "magic_find": total(s, data, "item_magicbonus"),
-        "speeds": speeds(data, s).into_iter().map(|(k, bonus, frames, next)| json!({ "bonus_name": k.label(), "bonus": bonus, "frames": frames, "next_at": next })).collect::<Vec<_>>(),
+        "speeds": speeds(data, s).into_iter().map(|(k, bonus, frames, next)| json!({ "bonus_name": k.label(), "bonus": bonus, "frames": frames, "next_step": next.map(|(bonus, frames)| json!({ "bonus": bonus, "frames": frames })) })).collect::<Vec<_>>(),
         "skill_ranks": skills, "gold": s.gold, "area": area.map(|l| &l.name), "in_town": s.hero_town,
         "difficulty": s.difficulty.and_then(|d| DIFFICULTIES.get(d)),
     })

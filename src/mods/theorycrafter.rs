@@ -1,4 +1,4 @@
-//! Theorycrafter: an item and hero editor, damage numbers and log, and an assistant with game tools.
+//! Theorycrafter: an item and hero editor, damage numbers and log, and game tools for the assistant.
 //!
 //! The mod has two parts. This native plugin holds the tables, the tools and the shared state; the window draws
 //! them (`presentation/window/theorycrafter.rs`) and the local game worker carries them out. The Wasm module
@@ -6,7 +6,6 @@
 //!
 //! Nothing works outside a private local game: see [`hub::Hosted`].
 
-pub mod ai;
 pub mod build;
 pub mod calc;
 pub mod damage;
@@ -16,25 +15,20 @@ pub mod draft;
 pub mod edits;
 pub mod hub;
 pub mod kb;
-pub mod kit;
-pub mod mcp;
-pub mod names;
 pub mod panel;
-#[cfg(windows)]
-pub mod realtime;
-pub mod secret;
 pub mod settings;
-pub mod speech;
 pub mod tools;
 pub mod view;
-pub mod voice;
-pub mod whisper;
+pub mod words;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use d2_mod::{ModContext, ModError, ModManifest, ModPlugin, ModResult, PluginMetadata};
 
-use hub::{Speaker, hub};
+use crate::mods::assistant::extensions::{Extension, Runner, Tool, extensions};
+use crate::mods::files::write_file;
+use hub::hub;
 
 pub const MOD_ID: &str = "theorycrafter";
 pub const VERSION: &str = "0.1.0";
@@ -72,17 +66,13 @@ impl ModPlugin for TheorycrafterPlugin {
             install_server_part(&dir, true).map_err(ModError::Plugin)?;
         }
         hub().set_enabled(true);
-        let port = hub().settings().external_port;
-        if port != 0 && let Err(e) = mcp::external(port) {
-            hub().line(Speaker::Problem, format!("The MCP server for other programs is off: {e}"));
-        }
+        extensions().register(MOD_ID, extension());
         Ok(())
     }
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
         hub().set_enabled(false);
-        ai::assistant().renew();
-        speech::voice().renew();
+        extensions().remove(MOD_ID);
         if let Some(dir) = crate::mods_ui::current_config().effective_dir() {
             install_server_part(&dir, false).map_err(ModError::Plugin)?;
         }
@@ -90,15 +80,37 @@ impl ModPlugin for TheorycrafterPlugin {
     }
 }
 
-/// The game server reads mods only from the mods directory and only the `enabled` value of their manifests.
+/// What the mod gives the assistant. Its prompts are in the manifest.
+fn extension() -> Extension {
+    let tools = tools::TOOLS.iter().map(|t| Tool {
+        name: t.name.into(),
+        description: t.description.into(),
+        schema: t.schema(),
+        writes: t.writes,
+        // The tables can be read anywhere. What needs the hero says so itself.
+        online: !t.writes,
+        run: Runner::Native(Arc::new(|arguments| tools::call(hub(), t.name, arguments))),
+    });
+    Extension {
+        title: "Theorycrafter".into(),
+        instructions: tools::INSTRUCTIONS.into(),
+        tools: tools.collect(),
+        prompts: Vec::new(),
+        words: Some(Arc::new(|| words::words(hub()))),
+    }
+}
+
+/// The game server reads mods only from the mods directory and only the `enabled` value of their manifests. It has no
+/// assistant, so its copy does not ask for one.
 fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
     let dir = mods.join(MOD_ID);
-    let manifest = if on { BUNDLED_MANIFEST_TOML.replace("enabled = false", "enabled = true") } else { BUNDLED_MANIFEST_TOML.to_string() };
+    let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"assistant\"]", "dependencies = []");
+    let manifest = if on { manifest.replace("enabled = false", "enabled = true") } else { manifest };
     for (name, bytes) in [("server.wasm", SERVER_MODULE), ("mod.toml", manifest.as_bytes())] {
         let path = dir.join(name);
         let present = std::fs::read(&path).ok();
         if present.as_deref() != Some(bytes) && (on || present.is_some()) {
-            settings::write_file(&path, bytes)?;
+            write_file(&path, bytes)?;
         }
     }
     Ok(())
@@ -136,7 +148,7 @@ impl BuildFiles {
 
 impl edits::Builds for BuildFiles {
     fn store(&self, name: &str, save: &[u8]) -> Result<(), String> {
-        settings::write_file(&self.0.join(format!("{}.d2s", build_name(name)?)), save)
+        write_file(&self.0.join(format!("{}.d2s", build_name(name)?)), save)
     }
 
     fn load(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -199,10 +211,25 @@ mod tests {
         for on in [true, false, true] {
             install_server_part(&mods, on).unwrap();
             let text = std::fs::read_to_string(mods.join(MOD_ID).join("mod.toml")).unwrap();
-            assert_eq!(ModManifest::parse_toml(&text).unwrap().enabled, on);
+            let manifest = ModManifest::parse_toml(&text).unwrap();
+            assert!(manifest.enabled == on && manifest.dependencies.is_empty(), "the server has no assistant");
         }
         assert_eq!(std::fs::read(mods.join(MOD_ID).join("server.wasm")).unwrap(), SERVER_MODULE);
         std::fs::remove_dir_all(mods).unwrap();
+    }
+
+    #[test]
+    fn the_assistant_gets_every_tool_and_prompt() {
+        assert_eq!(bundled_manifest().unwrap().dependencies, [crate::mods::assistant::MOD_ID]);
+        let all = crate::mods::assistant::extensions::Extensions::default();
+        all.register(MOD_ID, extension());
+        let declared = crate::mods::assistant::extensions::Manifest { mod_id: MOD_ID.into(), name: "Theorycrafter".into(), toml: BUNDLED_MANIFEST_TOML.into() };
+        assert_eq!(all.declare(vec![declared]), []);
+        assert_eq!(all.tools().len(), tools::TOOLS.len());
+        assert!(all.tools().iter().all(|t| t.name.len() <= 50));
+        for prompt in ["hero-check", "build-plan", "damage", "item"] {
+            assert!(all.prompt(MOD_ID, prompt).is_some(), "{prompt}");
+        }
     }
 
     #[test]

@@ -1,59 +1,32 @@
-//! The theorycrafter mod in the game window: its editor panel, hotkeys, voice key, chat lines and damage numbers.
+//! The theorycrafter mod in the game window: its editor panel, hotkey and damage numbers.
 use std::collections::HashMap;
 use std::time::Instant;
 
 use d2r_ui::inventory::{InventoryLayout, panel_rect};
 use d2r_ui::overlay::FrameOut;
 use d2r_ui::text::{HAlign, VAlign};
-use d2r_ui::ui::{UiState, id};
+use d2r_ui::ui::UiState;
 
-use super::super::{chat_window::ChatWindow, message_log::MessageLogPresenter, world_view::{FrameBounds, actor_of_supplier}};
+use super::super::world_view::{FrameBounds, actor_of_supplier};
+use super::assistant::{Pointer, Scene, panel_key, side_button};
 use super::{Action, ElementState, Input, Key, MouseButton, NamedKey, Overlay, Snapshot, Ui, WindowEvent};
 use d2r_ui::draw::Rect;
-use crate::mods::theorycrafter::ai::assistant;
+use crate::mods::kit::{self, style};
 use crate::mods::theorycrafter::damage::{FLOAT_TIME, UNIT_PLAYER};
-use crate::mods::theorycrafter::hub::{Speaker, hub};
-use crate::mods::theorycrafter::kit::{self, style};
+use crate::mods::theorycrafter::hub::hub;
 use crate::mods::theorycrafter::panel::{self, Panel, Wish, element_color, thousands};
-use crate::mods::theorycrafter::settings::Hotkey;
-use crate::mods::theorycrafter::speech::{Phase, voice};
 use crate::mods::theorycrafter::view;
-use crate::mods::theorycrafter::voice::Recording;
-use crate::loot::store::clipboard_text;
 use crate::wire::commands::WireCommand;
-use winit::event::KeyEvent;
-
-const KEY_V: u16 = 0x56;
-
-/// What the window knows when an event arrives.
-pub(super) struct Scene<'a> {
-    pub snapshot: &'a Snapshot,
-    /// No menu covers the game.
-    pub playing: bool,
-    /// A chat line or another text field takes the keys.
-    pub typing: bool,
-    pub cursor: [f32; 2],
-    pub vk: Option<u16>,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    /// The item under the cursor in an open item panel, while nothing else uses the right button there.
-    pub item: Option<u32>,
-}
 
 #[derive(Default)]
 pub(super) struct Window {
     panel: Panel,
-    pointer: Input,
+    pointer: Pointer,
     widgets: UiState,
     /// The button beside the open inventory, in pixels.
     button: Option<Rect>,
     /// Where each hit unit was drawn last: a killed one is not drawn any more.
     seen: HashMap<u32, [f32; 2]>,
-    /// The voice key is held down.
-    talking: bool,
-    /// A recording in place of the microphone, for test drivers.
-    playing: bool,
 }
 
 impl Window {
@@ -62,7 +35,7 @@ impl Window {
     }
 
     fn reset_pointer(&mut self) {
-        self.pointer = Input::default();
+        self.pointer = Pointer::default();
         self.widgets.clear_overlay_interaction();
     }
 
@@ -84,113 +57,44 @@ impl Window {
         self.reset_pointer();
     }
 
-    fn talk(&mut self, on: bool) {
-        if self.talking == on {
-            return;
-        }
-        self.talking = on;
-        if on {
-            voice().begin(Recording::start(), self.tries_voice());
-        } else {
-            self.playing = false;
-            voice().end();
-        }
-    }
-
-    /// The Voice tab shows what was understood and sends nothing.
-    fn tries_voice(&self) -> bool {
-        self.panel.is_open() && self.panel.tab() == panel::Tab::Voice
-    }
-
-    /// Speaks a sound file with the voice key held until its end.
-    pub(super) fn speak(&mut self, file: std::path::PathBuf) {
-        (self.talking, self.playing) = (true, true);
-        voice().begin(Recording::play(file), self.tries_voice());
-    }
-
-    /// The keys that edit the words before they are sent.
-    fn check_key(event: &KeyEvent, ctrl: bool, alt: bool, vk: Option<u16>) {
-        match event.logical_key.as_ref() {
-            Key::Named(NamedKey::Escape) if !event.repeat => voice().decide(false),
-            Key::Named(NamedKey::Enter) if !event.repeat => voice().decide(true),
-            Key::Named(NamedKey::Backspace) => voice().backspace(ctrl),
-            _ if ctrl && !alt && vk == Some(KEY_V) => voice().typed(&clipboard_text().unwrap_or_default()),
-            Key::Character(_) | Key::Named(NamedKey::Space) if ctrl == alt => voice().typed(event.text.as_deref().unwrap_or("")),
-            _ => {}
-        }
-    }
-
     /// Takes an event before the game sees it.
     pub(super) fn capture(&mut self, event: &WindowEvent, scene: &Scene<'_>) -> bool {
         if !hub().enabled() {
             return false;
         }
         if !scene.playing {
-            self.talk(false);
             self.panel.close();
             return false;
         }
         match event {
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-                let settings = hub().settings();
                 if event.state == ElementState::Released {
-                    // The voice key itself ends the recording, in whatever order its modifiers are released.
-                    if self.talking && scene.vk == Some(settings.talk.key) {
-                        self.talk(false);
-                    }
                     return false;
                 }
-                let pressed = scene.vk.map(|key| Hotkey { ctrl: scene.ctrl, shift: scene.shift, alt: scene.alt, key });
                 if *is_synthetic {
                     return self.is_open();
                 }
+                let pressed = scene.hotkey();
                 if let Some(hotkey) = pressed && self.is_open() && !event.repeat && event.logical_key != Key::Named(NamedKey::Escape) && self.panel.bind(hotkey) {
                     return true;
                 }
-                if !scene.typing && pressed.is_some_and(|p| settings.talk == p) {
-                    self.talk(true);
-                    return true;
-                }
-                if !scene.typing && pressed.is_some_and(|p| settings.open == p) {
+                if !scene.typing && pressed.is_some_and(|p| hub().settings().open == p) {
                     if !event.repeat {
                         self.toggle();
                     }
                     return true;
                 }
-                if !scene.typing && voice().phase() == Phase::Check {
-                    Self::check_key(event, scene.ctrl, scene.alt, scene.vk);
-                    return true;
-                }
                 if !self.is_open() {
                     return false;
                 }
-                match event.logical_key.as_ref() {
-                    _ if scene.ctrl && !scene.alt && scene.vk == Some(KEY_V) => {
-                        if let Ok(text) = clipboard_text() {
-                            self.panel.typed(&text);
-                        }
-                    }
-                    Key::Named(NamedKey::Escape) if !event.repeat => self.panel.key(panel::Key::Escape),
-                    Key::Named(NamedKey::Enter) if !event.repeat => self.panel.key(panel::Key::Enter),
-                    Key::Named(NamedKey::Backspace) => self.panel.key(panel::Key::Backspace { word: scene.ctrl }),
-                    // AltGr is Ctrl and Alt together and types characters.
-                    Key::Character(_) | Key::Named(NamedKey::Space) if scene.ctrl == scene.alt => {
-                        if let Some(text) = event.text.as_deref() {
-                            self.panel.typed(text);
-                        }
-                    }
-                    _ => {}
-                }
+                let panel = std::cell::RefCell::new(&mut self.panel);
+                panel_key(event, scene, |key| panel.borrow_mut().key(key), |text| panel.borrow_mut().typed(text));
                 true
             }
             WindowEvent::MouseInput { button, state, .. } => {
                 let down = *state == ElementState::Pressed;
                 if self.is_open() {
-                    if *button == MouseButton::Left {
-                        self.pointer.pressed |= down && !self.pointer.down;
-                        self.pointer.released |= !down && self.pointer.down;
-                        self.pointer.down = down;
-                    }
+                    self.pointer.button(*button, down);
                     // A button held since before the panel opened must still be released in the game.
                     return down;
                 }
@@ -215,7 +119,6 @@ impl Window {
                 false
             }
             WindowEvent::Focused(false) => {
-                self.talk(false);
                 self.reset_pointer();
                 false
             }
@@ -227,48 +130,33 @@ impl Window {
         }
     }
 
-    /// Sends what tools asked for as typed commands and shows the assistant's lines in the chat.
-    pub(super) fn exchange(&mut self, snapshot: &Snapshot, now: Instant, log: &mut MessageLogPresenter, chat: &mut ChatWindow) -> Option<Action> {
+    /// Sends what tools asked for as typed commands.
+    pub(super) fn exchange(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Action> {
         if !hub().enabled() {
             return None;
         }
         hub().publish(snapshot, now);
-        for line in hub().take_fresh() {
-            let (text, color) = match line.speaker {
-                Speaker::Player => (format!("You: {}", line.text), kit::LIGHT),
-                Speaker::Assistant => (line.text, [0.55, 0.80, 1.0, 1.0]),
-                Speaker::Notice => (line.text, kit::GOOD),
-                Speaker::Problem => (line.text, kit::BAD),
-                Speaker::Heard => (format!("Heard: {}", line.text), kit::MUTED),
-                Speaker::Tool => continue,
-            };
-            for part in text.lines().filter(|l| !l.trim().is_empty()) {
-                log.push_local(part, 4);
-                chat.push_local(part, color);
-            }
-        }
         let command = hub().take_say()?;
         let text = crate::wire::commands::ChatMessage::new(&command).ok()?;
         Some(Action::Wire(WireCommand::Say { text }))
     }
 
-    /// Draws the numbers, the meter and the panel. True in the second place: save and leave the game.
+    /// The lower end of the button beside the inventory, in pixels.
+    pub(super) fn button_end(&self) -> Option<f32> {
+        self.button.map(|r| r.bottom())
+    }
+
+    /// Draws the numbers, the meter and the panel, which stays hidden while another window `covers` it. True in the
+    /// second place: save and leave the game.
     pub(super) fn frame(
         &mut self, overlay: &mut Overlay, input: &Input, [w, h]: [u32; 2], snapshot: &Snapshot, bounds: Option<&FrameBounds>,
-        inventory: Option<&InventoryLayout>, now: Instant,
+        inventory: Option<&InventoryLayout>, covers: bool, now: Instant,
     ) -> Option<(FrameOut, bool)> {
         if !hub().enabled() {
             return None;
         }
-        let input = Input {
-            pressed: std::mem::take(&mut self.pointer.pressed),
-            released: std::mem::take(&mut self.pointer.released),
-            down: self.pointer.down,
-            ..input.clone()
-        };
-        if self.playing && voice().run_out() {
-            self.talk(false);
-        }
+        let input = self.pointer.take(input);
+        let shown = self.panel.is_open() && !covers;
         let mut ui = Ui::new(&overlay.assets, &mut overlay.fonts, &input, &mut self.widgets, w, h);
         let scale = ui.px(1.0);
         let settings = hub().settings();
@@ -310,27 +198,18 @@ impl Window {
             let r = Rect::new(40.0 * scale, h as f32 * 0.30, 900.0 * scale, 50.0 * scale);
             ui.text(&text, &style(34.0, kit::LIGHT).align(HAlign::Left, VAlign::Center), r);
         }
-        if assistant().busy() && !self.panel.is_open() && voice().phase() == Phase::Idle {
-            let r = Rect::new(w as f32 * 0.5 - 500.0 * scale, h as f32 * 0.70, 1000.0 * scale, 50.0 * scale);
-            ui.text("The assistant is thinking...", &style(38.0, kit::MUTED).align(HAlign::Center, VAlign::Center), r);
-        }
         self.button = None;
         if let Some(layout) = inventory && !self.panel.is_open() && hub().hosted().is_some() {
             let beside = panel_rect(&ui, layout);
             let size = [170.0 * scale, 60.0 * scale];
             let r = Rect::new(beside.x - size[0] - 6.0 * scale, beside.y + 12.0 * scale, size[0], size[1]);
-            let hovered = r.contains(input.cursor);
-            ui.fill(r, if hovered { kit::SELECTED_BORDER } else { kit::BORDER });
-            ui.fill(Rect::new(r.x + 3.0 * scale, r.y + 3.0 * scale, r.w - 6.0 * scale, r.h - 6.0 * scale), if hovered { kit::HOVER } else { kit::HEADER });
-            ui.text("EDIT", &style(34.0, kit::GOLD).align(HAlign::Center, VAlign::Center), r);
-            let _ = ui.interact(id(&["theorycrafter", "edit"]), r, true);
+            side_button(&mut ui, r, "EDIT", "theorycrafter/edit", input.cursor);
             self.button = Some(r);
         }
-        let wish = self.panel.is_open().then(|| self.panel.draw(&mut ui, [w, h], &input, snapshot)).flatten();
-        panel::words_box(&mut ui, [w, h]);
+        let wish = shown.then(|| self.panel.draw(&mut ui, [w, h], &input, snapshot)).flatten();
         let (list, sounds, _) = ui.finish();
-        if !self.panel.is_open() && self.pointer.down {
-            self.pointer = Input::default();
+        if !self.panel.is_open() {
+            self.pointer = Pointer::default();
         }
         let leave = wish == Some(Wish::LeaveGame);
         if leave {
@@ -341,6 +220,6 @@ impl Window {
 
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
-        hub().enabled() && (self.is_open() || self.talking || voice().phase() != Phase::Idle || assistant().busy() || hub().log(|log| !log.floaters.is_empty()))
+        hub().enabled() && (self.is_open() || hub().log(|log| !log.floaters.is_empty()))
     }
 }

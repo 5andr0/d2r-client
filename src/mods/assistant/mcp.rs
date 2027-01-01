@@ -1,4 +1,4 @@
-//! The mod's tools as an MCP server on the loopback interface (Streamable HTTP, one JSON reply per request).
+//! The tools of all mods as an MCP server on the loopback interface (Streamable HTTP, one JSON reply per request).
 //!
 //! Every request needs the bearer token. Requests that carry an `Origin` are refused, so no web page can use the
 //! server, and only loopback `Host` names are answered.
@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::hub::{Hub, hub};
-use super::tools::{self, INSTRUCTIONS, TOOLS};
+use super::chat::chat;
+use super::extensions::{Extensions, extensions};
 
-pub const SERVER_NAME: &str = "theorycrafter";
+pub const SERVER_NAME: &str = "d2r";
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const BODY_LIMIT: usize = 1 << 20;
 const CONNECTION_LIMIT: usize = 16;
@@ -38,10 +38,10 @@ pub(super) fn random_token() -> String {
         .collect()
 }
 
-fn listen(port: u16, token: String, hub: &'static Hub) -> std::io::Result<Endpoint> {
+fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Result<Endpoint> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
     let endpoint = Endpoint { url: format!("http://127.0.0.1:{}/mcp", listener.local_addr()?.port()), token: token.clone() };
-    std::thread::Builder::new().name("theorycrafter mcp".into()).spawn(move || {
+    std::thread::Builder::new().name("assistant mcp".into()).spawn(move || {
         static OPEN: AtomicUsize = AtomicUsize::new(0);
         for stream in listener.incoming().flatten() {
             if OPEN.load(Ordering::Relaxed) >= CONNECTION_LIMIT {
@@ -49,8 +49,8 @@ fn listen(port: u16, token: String, hub: &'static Hub) -> std::io::Result<Endpoi
             }
             OPEN.fetch_add(1, Ordering::Relaxed);
             let token = token.clone();
-            let served = std::thread::Builder::new().name("theorycrafter mcp client".into()).spawn(move || {
-                let _ = serve(&stream, &token, hub);
+            let served = std::thread::Builder::new().name("assistant mcp client".into()).spawn(move || {
+                let _ = serve(&stream, &token, tools);
                 OPEN.fetch_sub(1, Ordering::Relaxed);
             });
             if served.is_err() {
@@ -64,7 +64,7 @@ fn listen(port: u16, token: String, hub: &'static Hub) -> std::io::Result<Endpoi
 /// The server the in-game assistant uses: a free port and a token of this process.
 pub fn local() -> Result<Endpoint, String> {
     static LOCAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
-    LOCAL.get_or_init(|| listen(0, random_token(), hub()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
+    LOCAL.get_or_init(|| listen(0, random_token(), extensions()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
 }
 
 /// The server for programs outside the game. Its token stays the same, so that a program is connected only once.
@@ -76,11 +76,11 @@ pub fn external(port: u16) -> Result<Endpoint, String> {
             Ok(t) if t.trim().len() >= 32 => t.trim().to_string(),
             _ => {
                 let token = random_token();
-                super::settings::write_file(&path, token.as_bytes())?;
+                crate::mods::files::write_file(&path, token.as_bytes())?;
                 token
             }
         };
-        listen(port, token, hub()).map_err(|e| format!("port {port}: {e}"))
+        listen(port, token, extensions()).map_err(|e| format!("port {port}: {e}"))
     };
     EXTERNAL.get_or_init(start).clone()
 }
@@ -144,13 +144,13 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     Ok(Some(request))
 }
 
-fn serve(stream: &TcpStream, token: &str, hub: &Hub) -> std::io::Result<()> {
+fn serve(stream: &TcpStream, token: &str, tools: &Extensions) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(20)))?;
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream);
     while let Some(request) = read_request(&mut reader)? {
-        let (status, body) = answer(&request, token, hub);
+        let (status, body) = answer(&request, token, tools);
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
         if !body.is_empty() {
@@ -170,7 +170,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn answer(request: &Request, token: &str, hub: &Hub) -> (&'static str, Option<Value>) {
+fn answer(request: &Request, token: &str, tools: &Extensions) -> (&'static str, Option<Value>) {
     let host = request.header("host").unwrap_or("").rsplit_once(':').map_or("", |h| h.0);
     if request.header("origin").is_some() || !matches!(host, "127.0.0.1" | "localhost") {
         return ("403 Forbidden", None);
@@ -186,7 +186,7 @@ fn answer(request: &Request, token: &str, hub: &Hub) -> (&'static str, Option<Va
         return ("400 Bad Request", Some(failure(&Value::Null, -32700, "not JSON")));
     };
     match message.get("id") {
-        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(hub, &message, id))),
+        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id))),
         _ => ("202 Accepted", None),
     }
 }
@@ -196,29 +196,29 @@ fn failure(id: &Value, code: i32, text: &str) -> Value {
 }
 
 /// One JSON-RPC request.
-pub fn reply(hub: &Hub, message: &Value, id: &Value) -> Value {
+pub fn reply(tools: &Extensions, message: &Value, id: &Value) -> Value {
     let params = message.get("params").unwrap_or(&Value::Null);
     let result = match message["method"].as_str().unwrap_or("") {
         "initialize" => {
             let wanted = params["protocolVersion"].as_str().unwrap_or("");
             let version = VERSIONS.iter().find(|v| **v == wanted).unwrap_or(&VERSIONS[1]);
             json!({ "protocolVersion": version, "capabilities": { "tools": {} },
-                "serverInfo": { "name": SERVER_NAME, "version": super::VERSION }, "instructions": INSTRUCTIONS })
+                "serverInfo": { "name": SERVER_NAME, "version": super::VERSION }, "instructions": super::ai::instructions() })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": TOOLS.iter().map(|t| json!({
-            "name": t.name, "description": t.description, "inputSchema": t.schema(), "annotations": { "readOnlyHint": !t.writes, "openWorldHint": false },
+        "tools/list" => json!({ "tools": tools.tools().into_iter().map(|t| json!({
+            "name": t.name, "description": t.tool.description, "inputSchema": t.tool.schema, "annotations": { "readOnlyHint": !t.tool.writes, "openWorldHint": false },
         })).collect::<Vec<_>>() }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            if !TOOLS.iter().any(|t| t.name == name) {
+            if !tools.tools().iter().any(|t| t.name == name) {
                 return failure(id, -32602, "no such tool");
             }
             let empty = json!({});
-            let called = if hub.enabled() {
-                tools::call(hub, name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty))
+            let called = if chat().enabled() {
+                tools.call(d2_mod::global_hooks(), name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty), crate::mods::private_game())
             } else {
-                Err("the theorycrafter mod is switched off".into())
+                Err("the Assistant mod is switched off".into())
             };
             let (text, error) = match called {
                 Ok(v) => (v.to_string(), false),
@@ -234,6 +234,8 @@ pub fn reply(hub: &Hub, message: &Value, id: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::extensions::{Extension, Runner, Tool};
+    use std::sync::Arc;
 
     fn post(endpoint: &Endpoint, extra: &str, body: &str) -> (String, String) {
         let address = endpoint.url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
@@ -245,9 +247,17 @@ mod tests {
         (head.lines().next().unwrap().to_string(), body.to_string())
     }
 
+    fn tools() -> &'static Extensions {
+        let tools = Box::leak(Box::<Extensions>::default());
+        let tool = Tool { name: "count".into(), description: "Counts.".into(), schema: json!({ "type": "object", "properties": {} }), writes: true, online: true,
+            run: Runner::Native(Arc::new(|_| Err("no".into()))) };
+        tools.register("test-mod", Extension { tools: vec![tool], ..Default::default() });
+        tools
+    }
+
     #[test]
     fn only_the_token_opens_the_server_and_web_pages_stay_out() {
-        let endpoint = listen(0, random_token(), hub()).unwrap();
+        let endpoint = listen(0, random_token(), tools()).unwrap();
         let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
         let token = format!("Authorization: Bearer {}\r\n", endpoint.token);
         assert!(post(&endpoint, "", list).0.contains("401"));
@@ -257,16 +267,17 @@ mod tests {
         assert!(status.contains("200"), "{status}");
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["id"], 7);
-        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), TOOLS.len());
+        assert_eq!(body["result"]["tools"][0]["name"], "test_mod_count");
+        assert_eq!(body["result"]["tools"][0]["annotations"]["readOnlyHint"], false);
         assert!(post(&endpoint, &token, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0.contains("202"));
     }
 
     #[test]
     fn a_failing_tool_is_a_result_the_assistant_can_read() {
-        let called = reply(hub(), &json!({ "method": "tools/call", "params": { "name": "kill_monsters" } }), &json!(1));
+        let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": "test_mod_count" } }), &json!(1));
         assert_eq!(called["result"]["isError"], true);
-        assert_eq!(reply(hub(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1))["error"]["code"], -32602);
-        let hello = reply(hub(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1));
+        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1))["error"]["code"], -32602);
+        let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1));
         assert_eq!(hello["result"]["protocolVersion"], VERSIONS[1]);
     }
 

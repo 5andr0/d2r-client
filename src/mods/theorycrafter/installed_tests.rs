@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::mods::theorycrafter::edits::{self, Builds};
+use crate::mods::theorycrafter::{MOD_ID, extension, words};
 use crate::mods::theorycrafter::hub::Hosted;
 
 /// Builds in memory.
@@ -287,12 +288,10 @@ fn installed_panel_pictures() {
     snapshot.gold = Some(412_000);
     hub().set_hosted(Some(Hosted { character: "Preview".into(), edition: 3 }));
     let (w, h) = (1920u32, 1080u32);
-    let mut shoot = |panel: &mut Panel, name: &str| {
+    let mut shoot = |draw: &mut dyn FnMut(&mut d2r_ui::ui::Ui<'_>), name: &str| {
         // The second frame has the sizes the first one measured.
         for _ in 0..2 {
-            let out = overlay.custom(&Input::default(), w, h, |u| {
-                panel.draw(u, [w, h], &Input::default(), &snapshot);
-            });
+            let out = overlay.custom(&Input::default(), w, h, |u| draw(u));
             let mut rgba = vec![0u8; (w * h * 4) as usize];
             d2r_ui::draw::raster(&out.list, overlay.glyphs(), &mut rgba, w, h);
             std::fs::write(dir.join(format!("{name}.rgba")), &rgba).unwrap();
@@ -303,10 +302,10 @@ fn installed_panel_pictures() {
     panel.show(Tab::Items);
     panel.source = Source::Of(Kind::Unique);
     panel.draft = Some(Draft::new(json!({ "unique": "Harlequin Crest" })));
-    shoot(&mut panel, "items-unique");
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-unique");
     panel.source = Source::Of(Kind::Runeword);
     panel.draft = Some(Draft::new(json!({ "code": "uui", "runeword": "Enigma" })));
-    shoot(&mut panel, "items-runeword");
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-runeword");
     let affix = |prefix: bool, name: &str| {
         let list = if prefix { &data.prefixes } else { &data.suffixes };
         list.iter().filter(|a| a.name == name && data.fits("amu", &a.include, &a.exclude)).map(|a| a.id).next_back().unwrap_or_else(|| panic!("{name}"))
@@ -315,23 +314,31 @@ fn installed_panel_pictures() {
     rare.add_stat(data.stat_id("strength").unwrap() as u16, 0, 30);
     panel.draft = Some(rare);
     panel.picking = Some(Picking::Affix { prefix: true, slot: 1 });
-    shoot(&mut panel, "items-affix");
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-affix");
     hub().queue(Edit::Create { spec: json!({ "unique": "Harlequin Crest" }), place: Place::Auto }).unwrap();
-    for (tab, name) in [(Tab::Hero, "hero"), (Tab::Monsters, "monsters"), (Tab::Damage, "damage"), (Tab::Assistant, "assistant"), (Tab::Voice, "voice"), (Tab::Settings, "settings")] {
+    for (tab, name) in [(Tab::Hero, "hero"), (Tab::Monsters, "monsters"), (Tab::Damage, "damage"), (Tab::Settings, "settings")] {
         panel.show(tab);
         if tab == Tab::Monsters {
             panel.monster = data.monster("Baal").map(|m| m.id);
         }
-        if tab == Tab::Assistant {
-            for (who, text) in [
-                (Speaker::Player, "How much cast rate do I need for the next step?"), (Speaker::Tool, "breakpoints"),
-                (Speaker::Assistant, "This is a sample answer to show the layout."),
-            ] {
-                hub().line(who, text);
-            }
-        }
-        shoot(&mut panel, name);
+        shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, name);
     }
+    // The assistant with what this mod gives it.
+    use crate::mods::assistant::{chat, extensions, panel as talk};
+    extensions::extensions().register(MOD_ID, extension());
+    chat::chat().begin(Some(chat::Topic { title: "Check my hero".into(), instructions: String::new() }));
+    for (who, text) in [
+        (Speaker::Player, "How much cast rate do I need for the next step?"), (Speaker::Tool, "breakpoints"),
+        (Speaker::Assistant, "This is a sample answer to show the layout."),
+    ] {
+        chat::chat().line(who, text);
+    }
+    let mut assistant = talk::Panel::default();
+    for (tab, name) in [(talk::Tab::Chat, "chat"), (talk::Tab::Voice, "voice"), (talk::Tab::Settings, "assistant-settings")] {
+        assistant.show(tab);
+        shoot(&mut |u| assistant.draw(u, [w, h], &Input::default()), name);
+    }
+    extensions::extensions().remove(MOD_ID);
     hub().set_hosted(None);
 }
 
@@ -339,9 +346,9 @@ fn installed_panel_pictures() {
 #[test]
 #[ignore = "needs the installed game files"]
 fn installed_names_are_put_right() {
-    use crate::mods::theorycrafter::names::{Names, joined};
+    use crate::mods::assistant::names::{Names, joined};
     for edition in [LEGACY, 3] {
-        let names = Names::of(&Data::for_edition(edition).unwrap());
+        let names = Names::current(&[Arc::new(words::all(&Data::for_edition(edition).unwrap()))]);
         let mut wrong = Vec::new();
         for (heard, want) in [
             ("give me a harlekin crest", "Harlequin Crest"),
@@ -377,56 +384,4 @@ fn installed_names_are_put_right() {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
-}
-
-/// The downloads work, a stopped one leaves nothing behind, and the downloaded program understands a recording.
-#[test]
-#[ignore = "downloads 90 MB"]
-fn whisper_is_downloaded_and_understands_speech() {
-    use crate::mods::theorycrafter::settings::{Engine, Settings, Speech};
-    use crate::mods::theorycrafter::{voice::Recording, whisper};
-    use std::time::{Duration, Instant};
-    let wait = |key: &str| {
-        let begun = Instant::now();
-        while let Some(t) = whisper::transfer(key) {
-            if let Some(e) = t.failed {
-                return Err(e);
-            }
-            assert!(begun.elapsed() < Duration::from_secs(90), "{key} takes too long: {} of {}", t.done, t.total);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    };
-    let program = &whisper::PROGRAMS[0];
-    program.download();
-    wait(program.key()).unwrap();
-    assert!(program.installed());
-    let big = whisper::MODELS.iter().max_by_key(|m| m.size).unwrap();
-    whisper::download_model(big);
-    std::thread::sleep(Duration::from_millis(1500));
-    whisper::cancel(big.file);
-    wait(big.file).unwrap();
-    assert!(whisper::model_path(big.file).is_none());
-    // The same file through the search for other models.
-    whisper::find("https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.bin").unwrap();
-    while whisper::transferring() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let remote = whisper::found().unwrap().unwrap().remove(0);
-    whisper::download_remote(&remote);
-    wait(&remote.file()).unwrap();
-    assert_eq!(whisper::other_models().len(), 1);
-
-    let settings = Settings { speech: Speech::Whisper, engine: Engine::Processor, whisper_model: remote.file(), ..Default::default() };
-    assert_eq!(whisper::missing(&settings), None);
-    let recording = Recording::play(std::env::var_os("THEORYCRAFTER_SPOKEN").expect("THEORYCRAFTER_SPOKEN").into()).unwrap();
-    let (mut server, mut live) = (None, Vec::new());
-    let text = whisper::listen(&mut server, &settings, &recording.sound, "Diablo II.", &mut |t| live.push(t.to_string())).unwrap();
-    println!("live: {live:#?}\nend: {text}");
-    assert!(!live.is_empty() && text.to_lowercase().contains("monsters"), "{text}");
-    drop(server);
-    whisper::remove_model(&remote.file()).unwrap();
-    program.remove().unwrap();
-    let left: Vec<_> = std::fs::read_dir(whisper::home().unwrap()).unwrap().flatten().flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>()).collect();
-    assert!(left.is_empty(), "{left:?}");
 }

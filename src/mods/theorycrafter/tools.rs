@@ -1,4 +1,4 @@
-//! The tools the assistant and other programs use over MCP. The editor panel calls the same functions.
+//! The tools the mod gives the assistant. The editor panel calls the same functions.
 
 use serde_json::{Map, Value, json};
 
@@ -8,10 +8,12 @@ use super::damage::{ELEMENTS, Fight};
 use super::data::Data;
 use super::describe::{item_text, stat_texts};
 use super::edits::{self, Edit, Place, Target, spec_name};
-use super::hub::{Hub, Speaker};
+use super::hub::Hub;
 use super::kb::{self, Kind};
 use super::view;
 use crate::cast_sounds::AnimData;
+use crate::mods::assistant::chat::{Speaker, chat};
+use crate::mods::assistant::names::norm;
 
 pub struct Tool {
     pub name: &'static str,
@@ -29,13 +31,10 @@ impl Tool {
 }
 
 /// What the assistant is told besides the tool descriptions.
-pub const INSTRUCTIONS: &str = "You are the theorycrafting assistant inside a Diablo II: Resurrected client. The player speaks or types \
-to you while playing, so answer in one to three short plain sentences without markdown. Use the tools for everything you do or look up: \
-the tables hold the exact data of this installation, so never answer numbers, drop facts or item properties from memory. \
-Names are English table names; speech recognition misspells them, so search when a name is not found and take the obvious match. \
+pub const INSTRUCTIONS: &str = "The tables hold the exact data of this installation. \
+Names are English table names; search when a name is not found and take the obvious match. \
 create_item without a place drops a simple item at once; exact stats, edits of carried items and hero changes are written to the save and \
-appear when the player leaves and re-enters the game, so say that when a result says it is queued. \
-Do what was asked and nothing beyond it. Ask only when a request is truly ambiguous.";
+appear when the player leaves and re-enters the game, so say that when a result says it is queued.";
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
@@ -425,8 +424,8 @@ fn target(hub: &Hub, wanted: &str) -> Result<Target, String> {
     if let Ok(place) = Place::parse(wanted) {
         return items.iter().find(|i| i.place == place).map(view::Item::target).ok_or_else(|| format!("no item at {wanted}"));
     }
-    let named = super::data::norm(wanted);
-    let matches: Vec<_> = items.iter().filter(|i| [&i.name, &i.base].into_iter().any(|n| super::data::norm(n) == named)).collect();
+    let named = norm(wanted);
+    let matches: Vec<_> = items.iter().filter(|i| [&i.name, &i.base].into_iter().any(|n| norm(n) == named)).collect();
     match matches.as_slice() {
         [one] => Ok(one.target()),
         [] => Err(format!("the hero carries no '{wanted}'")),
@@ -526,7 +525,7 @@ fn breakpoints(hub: &Hub, v: &Value) -> Result<Value, String> {
     let steps = calc::breakpoints(anim, class, speed, &weapon, weapon_speed).ok_or("no such animation")?;
     let reached = int(v, "bonus").map(|b| {
         let (now, next) = calc::position(&steps, b.max(0) as u32);
-        json!({ "bonus": b, "frames": now.map(|s| s.1), "next_at": next.map(|s| s.0) })
+        json!({ "bonus": b, "frames": now.map(|s| s.1), "next_step": next.map(|s| json!({ "bonus": s.0, "frames": s.1 })) })
     });
     Ok(json!({
         "class": class.name, "bonus_name": speed.label(), "steps": steps.iter().map(|(b, f)| json!({ "bonus": b, "frames": f })).collect::<Vec<_>>(),
@@ -579,8 +578,8 @@ pub fn export_log(hub: &Hub) -> Result<String, String> {
     let csv = hub.log(|log| log.csv(|class| u32::try_from(class).ok().and_then(|c| data.monsters.iter().find(|m| m.id == c)).map_or_else(|| class.to_string(), |m| m.name.clone())));
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let path = super::settings::directory().ok_or("no data directory")?.join("logs").join(format!("damage-{stamp}.csv"));
-    super::settings::write_file(&path, csv.as_bytes())?;
-    hub.line(Speaker::Notice, format!("Damage log: {}", path.display()));
+    crate::mods::files::write_file(&path, csv.as_bytes())?;
+    chat().line(Speaker::Notice, format!("Damage log: {}", path.display()));
     Ok(path.display().to_string())
 }
 

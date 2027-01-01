@@ -349,7 +349,7 @@ fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str,
 /// Applies what the theorycrafter mod queued for this character to its save file. A failure leaves the save as it is,
 /// and the game starts with it.
 fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> (LocalCharacter, Vec<u8>) {
-    use theorycrafter::hub::{Speaker, hub};
+    use crate::mods::assistant::chat::{Speaker, chat};
     let Some(edited) = theorycrafter::edited_save(&c.row.name, c.native_edition.unwrap_or(theorycrafter::data::LEGACY), &save) else {
         return (c, save);
     };
@@ -367,7 +367,7 @@ fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> (LocalCharacter, Vec<u
             (c, bytes)
         }
         Err(e) => {
-            hub().line(Speaker::Problem, format!("The waiting changes were not applied: {e}"));
+            chat().line(Speaker::Problem, format!("The waiting changes were not applied: {e}"));
             (c, save)
         }
     }
@@ -504,6 +504,7 @@ impl<L: server::Launch> Tcpip<L> {
         let local = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
         let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
         let reply = self.hand_over(game, &c, save, local, Some(run));
+        crate::mods::set_private_game(!choice.public);
         if editable {
             let edition = c.native_edition.unwrap_or(theorycrafter::data::LEGACY);
             theorycrafter::hub::hub().set_hosted(Some(theorycrafter::hub::Hosted { character: c.row.name.clone(), edition }));
@@ -729,6 +730,7 @@ impl<L: server::Launch> Tcpip<L> {
     /// keeps the retired sink long enough to verify the selected row on rescan.
     fn finish(&mut self) -> (Vec<String>, Option<OpenRun>) {
         let Some(mut run) = self.game.take() else { return (Vec::new(), None) };
+        crate::mods::set_private_game(false);
         theorycrafter::hub::hub().set_hosted(None);
         // a game the window never started has no save to wait for and no player in its server
         let started = !open::is_pending(&run.sink);

@@ -60,6 +60,8 @@ winit = "=0.30.13"
 pollster = "=0.4.0"
 serde = { version = "=1.0.229", features = ["derive"], optional = true }
 serde_json = "=1.0.154"
+# The `[assistant]` section of mod manifests; the version and features d2-mod reads manifests with.
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 # fx-stage: the stage's scene format, table names and control channel, shared with the dev tool d2r-stage-server
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
@@ -98,11 +100,11 @@ libc = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); cookie_check/ownership_check: Win32_System_Registry (MachineGuid/ACCOUNT_TS) + Win32_Storage_FileSystem (GetVolumeInformationW); sorceress: Win32_UI_Input_KeyboardAndMouse
 
-# Microphone of the theorycrafter mod; the version d2r-audio plays with.
+# Microphone of the assistant mod; the version d2r-audio plays with.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = { version = "=0.18.2", default-features = false }
 
-# Live voice input of the theorycrafter mod over WebRTC, with the cryptography of Windows.
+# Live voice input of the assistant mod over WebRTC, with the cryptography of Windows.
 [target.'cfg(windows)'.dependencies]
 str0m = { version = "=0.26.0", default-features = false, features = ["wincrypto"] }
 

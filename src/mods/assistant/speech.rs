@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use super::ai::{Ask, Codex, assistant};
-use super::hub::{Speaker, hub};
+use super::chat::{Speaker, chat};
+use super::extensions::extensions;
 use super::names::{self, Names, Piece};
 use super::settings::{Provider, Settings, Speech};
 use super::voice::{Recording, Sound};
@@ -63,8 +64,8 @@ pub fn voice() -> &'static Voice {
     static VOICE: OnceLock<Voice> = OnceLock::new();
     VOICE.get_or_init(|| {
         let (tx, rx) = channel();
-        if let Err(e) = std::thread::Builder::new().name("theorycrafter speech".into()).spawn(move || work(&rx)) {
-            hub().line(Speaker::Problem, format!("Voice input cannot start: {e}"));
+        if let Err(e) = std::thread::Builder::new().name("assistant speech".into()).spawn(move || work(&rx)) {
+            chat().line(Speaker::Problem, format!("Voice input cannot start: {e}"));
         }
         Voice { talks: Mutex::new(tx), view: Mutex::default(), recording: Mutex::new(None) }
     })
@@ -102,7 +103,7 @@ impl Voice {
             }
             Err(e) => {
                 self.lock().phase = Phase::Idle;
-                hub().line(Speaker::Problem, e);
+                chat().line(Speaker::Problem, e);
             }
         }
     }
@@ -185,7 +186,7 @@ fn work(messages: &Receiver<Message>) {
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 if let Err(e) = done {
-                    hub().line(Speaker::Problem, e);
+                    chat().line(Speaker::Problem, e);
                 }
                 let mut v = me.lock();
                 if v.phase != Phase::Check {
@@ -200,11 +201,10 @@ fn work(messages: &Receiver<Message>) {
 }
 
 fn recognize(tools: &mut Recognizers, talk: &Talk) -> Result<(), String> {
-    let settings = hub().settings();
-    let data = hub().data()?;
-    let snapshot = hub().snapshot().ok();
-    let likely = names::likely(&data, snapshot.as_deref());
-    let known = settings.fix_names.then(|| Names::current(&data));
+    let settings = chat().settings();
+    let (lists, words) = extensions().words();
+    let likely = words.likely;
+    let known = settings.fix_names.then(|| Names::current(&lists));
     let pieces = |text: &str| match &known {
         Some(k) => k.correct(text),
         None => vec![Piece { text: text.to_string(), heard: None }],
@@ -213,7 +213,7 @@ fn recognize(tools: &mut Recognizers, talk: &Talk) -> Result<(), String> {
     let text = match settings.speech {
         Speech::Whisper => {
             voice().note("Loading the speech model. The first time takes up to a minute.");
-            whisper::listen(&mut tools.whisper, &settings, &talk.sound, &format!("Diablo II. Spawn monsters, create items. {}.", names::within(&likely, WHISPER_NAMES)), &mut live)?
+            whisper::listen(&mut tools.whisper, &settings, &talk.sound, &format!("Diablo II. {} {}.", words.orders, names::within(&likely, WHISPER_NAMES)), &mut live)?
         }
         Speech::CodexLive => {
             voice().note("Connecting...");
@@ -221,7 +221,7 @@ fn recognize(tools: &mut Recognizers, talk: &Talk) -> Result<(), String> {
                 Ok(text) => text,
                 Err(e) => {
                     tools.codex = None;
-                    hub().line(Speaker::Problem, format!("Live words failed: {e} The recording is sent instead."));
+                    chat().line(Speaker::Problem, format!("Live words failed: {e} The recording is sent instead."));
                     return after_release(tools, &settings, &likely, talk, &pieces);
                 }
             }

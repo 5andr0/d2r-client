@@ -3,12 +3,17 @@
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
+pub mod assistant;
+pub mod files;
+pub mod hotkey;
+pub mod kit;
 pub mod ragdoll_physics;
 pub mod theorycrafter;
 pub mod wasm_host;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -309,6 +314,7 @@ pub fn register_client_builtins(manager: &mut ModManager) {
     manager.builtins_mut().register(theorycrafter::MOD_ID, || {
         Box::new(theorycrafter::TheorycrafterPlugin)
     });
+    manager.builtins_mut().register(assistant::MOD_ID, || Box::new(assistant::AssistantPlugin));
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -332,47 +338,105 @@ fn apply_bundled_env_override(manifest: &mut ModManifest) {
     }
 }
 
-fn register_bundled_showcase_mods(
-    manager: &mut ModManager,
-    persisted: &crate::mods_ui::PersistedModsState,
-    wanted: &mut Vec<(i32, String)>,
-    load_errors: &mut Vec<(String, String)>,
-) {
+/// A manifest that is read but not registered yet.
+struct FoundMod {
+    manifest: ModManifest,
+    dir: Option<PathBuf>,
+    toml: String,
+}
+
+/// Applies the player's switches and load order and the environment to a manifest.
+fn found_mod(mut manifest: ModManifest, dir: Option<PathBuf>, toml: String, persisted: &crate::mods_ui::PersistedModsState) -> FoundMod {
+    bind_client_plugin_if_needed(&mut manifest, Some(&toml));
+    if let Some(&flag) = persisted.enabled.get(&manifest.id) {
+        manifest.enabled = flag;
+    }
+    if let Some(&order) = persisted.load_order.get(&manifest.id) {
+        manifest.load_order = order;
+    }
+    apply_bundled_env_override(&mut manifest);
+    FoundMod { manifest, dir, toml }
+}
+
+/// Adds the mods that come with the client, unless the mods directory has its own copy.
+fn add_bundled_mods(found: &mut Vec<FoundMod>, persisted: &crate::mods_ui::PersistedModsState, load_errors: &mut Vec<(String, String)>) {
     let bundled = [
         (ragdoll_physics::MOD_ID, ragdoll_physics::BUNDLED_MANIFEST_TOML, ragdoll_physics::bundled_manifest()),
+        (assistant::MOD_ID, assistant::BUNDLED_MANIFEST_TOML, assistant::bundled_manifest()),
         (theorycrafter::MOD_ID, theorycrafter::BUNDLED_MANIFEST_TOML, theorycrafter::bundled_manifest()),
     ];
     for (mod_id, toml, manifest) in bundled {
-        if manager.statuses().iter().any(|s| s.id.as_str() == mod_id) {
+        let copy = found.iter().position(|f| f.manifest.id == mod_id);
+        // The copy of this one is written by the client for the game server and lacks what only the client has.
+        if copy.is_some() && mod_id != theorycrafter::MOD_ID {
             continue;
         }
-        let mut manifest = match manifest {
-            Ok(manifest) => manifest,
-            Err(err) => {
-                load_errors.push((mod_id.to_owned(), err.to_string()));
-                continue;
-            }
-        };
-        bind_client_plugin_if_needed(&mut manifest, Some(toml));
-        if let Some(&flag) = persisted.enabled.get(&manifest.id) {
-            manifest.enabled = flag;
-        }
-        if let Some(&order) = persisted.load_order.get(&manifest.id) {
-            manifest.load_order = order;
-        }
-        apply_bundled_env_override(&mut manifest);
-        let id = manifest.id.clone();
-        let is_wanted = manifest.enabled;
-        let order = manifest.load_order;
-        match manager.register_manifest(manifest, None) {
-            Ok(_) => {
-                if is_wanted {
-                    wanted.push((order, id));
+        match manifest {
+            Ok(mut manifest) => {
+                if let Some(i) = copy {
+                    manifest.enabled = found.remove(i).manifest.enabled;
                 }
+                found.push(found_mod(manifest, None, toml.to_owned(), persisted));
             }
+            Err(err) => load_errors.push((mod_id.to_owned(), err.to_string())),
+        }
+    }
+}
+
+/// Switches on what the wanted mods depend on. A dependency the player has switched off stays off.
+fn want_dependencies(found: &mut [FoundMod], persisted: &crate::mods_ui::PersistedModsState) {
+    loop {
+        let needed: Vec<String> = found.iter().filter(|f| f.manifest.enabled).flat_map(|f| f.manifest.dependencies.clone()).collect();
+        let next = found.iter_mut().find(|f| {
+            !f.manifest.enabled && needed.contains(&f.manifest.id) && persisted.enabled.get(&f.manifest.id) != Some(&false)
+        });
+        match next {
+            Some(f) => f.manifest.enabled = true,
+            None => return,
+        }
+    }
+}
+
+/// Registers the manifests and switches the wanted ones on.
+fn register_and_activate(manager: &mut ModManager, found: Vec<FoundMod>, load_errors: &mut Vec<(String, String)>) -> Vec<PluginId> {
+    let mut wanted: Vec<(i32, String)> = Vec::new();
+    for FoundMod { manifest, dir, .. } in found {
+        let (id, is_wanted, order) = (manifest.id.clone(), manifest.enabled, manifest.load_order);
+        match manager.register_manifest(manifest, dir) {
+            Ok(_) if is_wanted => wanted.push((order, id)),
+            Ok(_) => {}
             Err(err) => load_errors.push((id, err.to_string())),
         }
     }
+    activate_wanted_resilient(manager, wanted, load_errors)
+}
+
+/// The manifest texts of all registered mods, for the assistant.
+static MANIFEST_TEXTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Tells the assistant what the mods that are switched on now declare for it. Call it after every change of them.
+pub fn sync_assistant() {
+    let texts = MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let manifests = with_manager(|manager| {
+        manager.enabled_metadata().into_iter().filter_map(|m| {
+            let toml = texts.get(m.id.as_str())?.clone();
+            Some(assistant::extensions::Manifest { mod_id: m.id.as_str().to_owned(), name: m.name, toml })
+        }).collect()
+    });
+    for (mod_id, error) in assistant::extensions::extensions().declare(manifests.unwrap_or_default()) {
+        record_mod_runtime_error(&mod_id, error);
+    }
+}
+
+static PRIVATE_GAME: AtomicBool = AtomicBool::new(false);
+
+/// This client hosts the running game for itself alone.
+pub fn private_game() -> bool {
+    PRIVATE_GAME.load(Ordering::Relaxed)
+}
+
+pub fn set_private_game(on: bool) {
+    PRIVATE_GAME.store(on, Ordering::Relaxed);
 }
 
 /// Initializes the process-wide client [`ModManager`] from `config`.
@@ -429,25 +493,13 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     manager.set_net_sender(crate::play::mod_net::global_sender());
     register_client_builtins(&mut manager);
 
-    let (mut discovered_count, mut enabled, mut load_errors) = if dir_exists {
-        discover_and_enable_resilient(&mut manager, &mods_dir, &persisted)?
-    } else {
-        (0usize, Vec::new(), Vec::new())
-    };
-    let mut bundled_wanted = Vec::new();
-    let before_bundled = manager.statuses().len();
-    register_bundled_showcase_mods(&mut manager, &persisted, &mut bundled_wanted, &mut load_errors);
-    if manager.statuses().len() > before_bundled {
-        discovered_count += manager.statuses().len() - before_bundled;
-    }
-    if !bundled_wanted.is_empty() {
-        let extra = activate_wanted_resilient(&mut manager, bundled_wanted, &mut load_errors);
-        for id in extra {
-            if !enabled.contains(&id) {
-                enabled.push(id);
-            }
-        }
-    }
+    let mut load_errors = Vec::new();
+    let mut found = if dir_exists { read_manifests(&mods_dir, &persisted, &mut load_errors)? } else { Vec::new() };
+    add_bundled_mods(&mut found, &persisted, &mut load_errors);
+    want_dependencies(&mut found, &persisted);
+    let discovered_count = found.len() + load_errors.len();
+    *MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = found.iter().map(|f| (f.manifest.id.clone(), f.toml.clone())).collect();
+    let enabled = register_and_activate(&mut manager, found, &mut load_errors);
     for (mod_id, err) in load_errors {
         record_mod_load_error(&mod_id, err);
     }
@@ -471,82 +523,51 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
         );
     }
 
-    let mut slot = CLIENT_MOD_MANAGER
+    *CLIENT_MOD_MANAGER
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *slot = Some(manager);
+        .unwrap_or_else(|e| e.into_inner()) = Some(manager);
+    sync_assistant();
     Ok(enabled)
 }
 
 /// Discovers mods in `mods_dir`, applies persisted `enabled` and `load_order` overrides onto each
 /// manifest prior to registration, and activates healthy mods in deterministic topological order
 /// while isolating individual manifest, Wasm, dependency, or conflict failures.
+#[cfg(test)]
 pub(crate) fn discover_and_enable_resilient(
     manager: &mut ModManager,
     mods_dir: &Path,
     persisted: &crate::mods_ui::PersistedModsState,
 ) -> ModResult<(usize, Vec<PluginId>, Vec<(String, String)>)> {
+    let mut load_errors = Vec::new();
+    let found = read_manifests(mods_dir, persisted, &mut load_errors)?;
+    let count = found.len() + load_errors.len();
+    let enabled = register_and_activate(manager, found, &mut load_errors);
+    Ok((count, enabled, load_errors))
+}
+
+/// Reads the manifest of every mod directory. One that cannot be read is an error of that mod alone.
+fn read_manifests(mods_dir: &Path, persisted: &crate::mods_ui::PersistedModsState, load_errors: &mut Vec<(String, String)>) -> ModResult<Vec<FoundMod>> {
     let mut subdirs: Vec<PathBuf> = std::fs::read_dir(mods_dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
     subdirs.sort();
-
-    let mut discovered_count = 0usize;
-    let mut load_errors: Vec<(String, String)> = Vec::new();
-    let mut wanted: Vec<(i32, String)> = Vec::new();
-
+    let mut found = Vec::new();
     for dir in subdirs {
         let manifest_path = dir.join("mod.toml");
         if !manifest_path.is_file() {
             continue;
         }
-        discovered_count += 1;
-        let folder_name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "unknown-mod".to_owned());
-
-        let raw_toml = match std::fs::read_to_string(&manifest_path) {
-            Ok(s) => s,
-            Err(err) => {
-                load_errors.push((folder_name, err.to_string()));
-                continue;
-            }
-        };
-        let mut manifest = match ModManifest::parse_toml(&raw_toml) {
-            Ok(m) => m,
-            Err(err) => {
-                load_errors.push((folder_name, err.to_string()));
-                continue;
-            }
-        };
-        bind_client_plugin_if_needed(&mut manifest, Some(&raw_toml));
-        if let Some(&flag) = persisted.enabled.get(&manifest.id) {
-            manifest.enabled = flag;
-        }
-        if let Some(&order) = persisted.load_order.get(&manifest.id) {
-            manifest.load_order = order;
-        }
-        apply_bundled_env_override(&mut manifest);
-        let id = manifest.id.clone();
-        let is_wanted = manifest.enabled;
-        let order = manifest.load_order;
-
-        match manager.register_manifest(manifest, Some(dir)) {
-            Ok(_) => {
-                if is_wanted {
-                    wanted.push((order, id));
-                }
-            }
-            Err(err) => {
-                load_errors.push((id, err.to_string()));
-            }
+        let folder_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "unknown-mod".to_owned());
+        let read = std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())
+            .and_then(|toml| ModManifest::parse_toml(&toml).map(|m| (m, toml)).map_err(|e| e.to_string()));
+        match read {
+            Ok((manifest, toml)) => found.push(found_mod(manifest, Some(dir), toml, persisted)),
+            Err(err) => load_errors.push((folder_name, err)),
         }
     }
-
-    let enabled = activate_wanted_resilient(manager, wanted, &mut load_errors);
-    Ok((discovered_count, enabled, load_errors))
+    Ok(found)
 }
 
 fn activate_wanted_resilient(
@@ -620,6 +641,8 @@ pub fn shutdown(reason: &str) {
         manager.disable_all();
         wasm_host::deregister_host_services(manager.hooks());
     }
+    drop(slot);
+    sync_assistant();
 }
 
 /// Runs `f` against the active client [`ModManager`], if initialized.

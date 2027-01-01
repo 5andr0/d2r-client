@@ -7,7 +7,8 @@ use d2_items::item_codec::*;
 use d2_save::character::SavedItem;
 use serde_json::{Value, json};
 
-use super::data::{Affix, Base, Data, Named, PropRoll, PropertyGroup, Runeword, norm};
+use super::data::{Affix, Base, Data, Named, PropRoll, PropertyGroup, Runeword};
+use crate::mods::assistant::names::norm;
 
 /// Splitmix64, seeded from the operating system or from a fixed value.
 pub struct Rng(u64);

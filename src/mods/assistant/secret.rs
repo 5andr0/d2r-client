@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use super::settings::{directory, write_file};
+use super::settings::directory;
+use crate::mods::files::write_file;
 
 fn file() -> Option<PathBuf> {
     Some(directory()?.join("huggingface-token.bin"))
@@ -42,7 +43,7 @@ pub fn remove() {
 fn crypt(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
     use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
-    const PURPOSE: &[u8] = b"d2r-client theorycrafter huggingface token";
+    const PURPOSE: &[u8] = b"d2r-client assistant huggingface token";
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() };
     let purpose = CRYPT_INTEGER_BLOB { cbData: PURPOSE.len() as u32, pbData: PURPOSE.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };

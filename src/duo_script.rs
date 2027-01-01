@@ -25,7 +25,7 @@
 //! | `Loot on/off` | request permission change through the Party screen's hardcore loot action |
 //! | `AwaitParty in/out/invited/inviting` | the roster: one party / not / the partner invited us (state 2) / we invited (4) |
 //! | `AwaitRelation to/from hostile/squelch/loot on/off` | the published flags toward / from the partner |
-//! | `Say T`, `Whisper T`, `Overhead T` | the typed line (`T`, `/w <partner> T`, `!T`) was sent; `Say ?T` asks the theorycrafter assistant |
+//! | `Say T`, `Whisper T`, `Overhead T` | the typed line (`T`, `/w <partner> T`, `!T`) was sent; `Say ?T` asks the assistant |
 //! | `AwaitLog T`, `NoLog T` | a message log line holds `T` / none did until the timeout |
 //! | `AwaitOverhead T` | the partner's unit shows an overhead text holding `T` |
 //! | `NoOverhead T` | no overhead text of the partner's unit held `T` until the timeout (fails at the first one) |
@@ -43,8 +43,9 @@
 //! | `GoldDelta N` | the carried gold moved by `N` (signed) since `Mark` |
 //! | `Received`, `Gave` | the partner's offered code / our offered item came / went since `Mark` |
 //! | `Kept` | our trade page is empty and the character holds at least as many of the offered code as at `Mark` |
-//! | `Panel party/inventory` | the window toggled that panel; an editor tab (`items` and so on) opens, or closes when it is shown |
-//! | `Talk FILE` | the WAV file (16 kHz, 16 bit, mono) was given to the editor as if it was spoken with the voice key held |
+//! | `Panel party/inventory` | the window toggled that panel; a tab of the editor (`items` and so on) or the assistant (`chat`, `voice`, `assistant-settings`) opens, or closes when it is shown |
+//! | `Talk FILE` | the WAV file (16 kHz, 16 bit, mono) was given to the assistant as if it was spoken with the voice key held |
+//! | `Launch MOD PROMPT` | the assistant started the talk of that mod, as its button does |
 //! | `Shot NAME` | the next presented frame was written to the dump folder (`D2R_DUO_SCRIPT_DUMP`); never fails |
 //! | `Select right/left SKILL` | the server confirmed SKILL in that hand (the window's skill select; sent again every [`RESELECT_MS`]) |
 //! | `Cast right/left TARGET [N [EVERY_MS]]` | N casts (default 1, every [`CAST_EVERY_MS`]) went to the window's cast path; TARGET: `partner`, `self` (at the hero's own subtile), `monster` (the nearest living hostile monster within [`HUNT_RANGE`]; waits for one), `point DX DY` (from the hero) |
@@ -121,9 +122,10 @@ pub fn game_script(path: PathBuf, game: u32) -> PathBuf {
 pub static PANEL_TOGGLE: AtomicU16 = AtomicU16::new(0);
 pub const PANEL_PARTY: u16 = 1;
 pub const PANEL_INVENTORY: u16 = 2;
-/// The bit of the theorycrafter editor's first tab; the other tabs follow.
+/// The bit of the theorycrafter editor's first tab; its other tabs and those of the assistant follow.
 pub const PANEL_EDITOR: u16 = 4;
-pub const EDITOR_TABS: [&str; 7] = ["items", "hero", "monsters", "damage", "assistant", "voice", "settings"];
+pub const EDITOR_TABS: [&str; 5] = ["items", "hero", "monsters", "damage", "settings"];
+pub const ASSISTANT_TABS: [&str; 3] = ["chat", "voice", "assistant-settings"];
 /// The recording the script wants spoken, taken by the next drawn frame.
 pub static TALK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -246,6 +248,7 @@ pub enum Verb {
     Kept,
     Panel(u16),
     Talk(String),
+    Launch(String, String),
     Shot(String),
     /// tcpip-mp 1212: skills, casts, monsters, experience, the partner's states and rates, the recorder.
     Select { left: bool, skill: u16 },
@@ -421,13 +424,14 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                 Verb::Panel(match args[0] {
                     "party" => PANEL_PARTY,
                     "inventory" => PANEL_INVENTORY,
-                    w => match EDITOR_TABS.iter().position(|t| *t == w) {
+                    w => match EDITOR_TABS.iter().chain(&ASSISTANT_TABS).position(|t| *t == w) {
                         Some(tab) => PANEL_EDITOR << tab,
-                        None => return Err(err(format!("Panel: party, inventory or an editor tab, not {w:?}"))),
+                        None => return Err(err(format!("Panel: party, inventory, an editor or an assistant tab, not {w:?}"))),
                     },
                 })
             }
             "Talk" => { want(1)?; Verb::Talk(args[0].to_string()) }
+            "Launch" => { want(2)?; Verb::Launch(args[0].to_string(), args[1].to_string()) }
             "Shot" => { want(1)?; Verb::Shot(args[0].to_string()) }
             "Select" => {
                 want(2)?;
@@ -1039,20 +1043,23 @@ impl DuoScript {
                 let flags = if *from_partner { p.flags_from } else { p.flags_to };
                 (if flags.is_some_and(|f| (f & *bit != 0) == *on) { Pass(format!("flags {flags:?}")) } else { Wait }, None)
             }
-            // The chat box gives such a line to the theorycrafter assistant.
+            // The chat box gives such a line to the assistant.
             Verb::Say(t) if t.starts_with('?') => {
-                use crate::mods::theorycrafter::ai;
+                use crate::mods::assistant::ai;
                 ai::assistant().ask(ai::Ask::Text(t[1..].trim().to_string()));
                 (Pass("asked the assistant".into()), None)
             }
             Verb::Say(t) | Verb::Whisper(t) | Verb::Overhead(t) => {
-                let Some(p) = partner else { return (Fail("no partner".into()), None) };
+                let name = partner.map_or("", |p| p.name.as_str());
+                if name.is_empty() && matches!(step.verb, Verb::Whisper(_)) {
+                    return (Fail("no partner".into()), None);
+                }
                 let typed = match step.verb {
                     Verb::Say(_) => t.clone(),
-                    Verb::Whisper(_) => format!("/w {} {t}", p.name),
+                    Verb::Whisper(_) => format!("/w {name} {t}"),
                     _ => format!("!{t}"),
                 };
-                match parse_line(&typed, |name| name.eq_ignore_ascii_case(&p.name)) {
+                match parse_line(&typed, |n| n.eq_ignore_ascii_case(name)) {
                     Ok(ChatLine::Send(command)) => once(&mut self.run, Some(Action::Wire(command)), format!("typed {typed:?}")),
                     other => (Fail(format!("typed {typed:?} sends nothing: {other:?}")), None),
                 }
@@ -1160,6 +1167,10 @@ impl DuoScript {
                 let (was, is) = (self.marked_held.get(&code).copied().unwrap_or(0), facts.held.get(&code).copied().unwrap_or(0));
                 (if facts.ours.is_empty() && is >= was { Pass(format!("{code}: {was} -> {is}")) } else { Wait }, None)
             }
+            Verb::Launch(mod_id, prompt) => match crate::mods::assistant::launch(mod_id, prompt, &Default::default()) {
+                Ok(()) => (Pass(String::new()), None),
+                Err(e) => (Fail(e), None),
+            },
             Verb::Talk(file) => {
                 *TALK.lock().unwrap_or_else(|e| e.into_inner()) = Some(file.into());
                 (Pass(String::new()), None)

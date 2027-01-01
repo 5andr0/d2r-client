@@ -1,4 +1,4 @@
-//! The assistant: Codex or Claude Code as a child process that uses the mod's tools.
+//! The assistant: Codex or Claude Code as a child process that uses the tools of the player's mods.
 //!
 //! Both programs run with the player's own login (ChatGPT or claude.ai subscription). An API key in the environment is
 //! removed for them unless the player allows it. Neither gets a shell, files or the player's other MCP servers: the
@@ -7,19 +7,36 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use super::hub::{Speaker, hub};
+use super::chat::{Speaker, chat};
+use super::extensions::extensions;
 use super::mcp::{self, SERVER_NAME};
-use super::settings::{Provider, Settings, directory, write_file};
-use super::tools::INSTRUCTIONS;
+use super::settings::{Provider, Settings, directory};
+use crate::mods::files::write_file;
 
-const TOKEN_ENV: &str = "D2R_THEORYCRAFTER_TOKEN";
+/// What the assistant is told besides the texts of the mods.
+const INSTRUCTIONS: &str = "You are the assistant inside a Diablo II: Resurrected client. The player speaks or types to you while \
+playing, so answer in one to three short plain sentences without markdown. Your tools come from the mods the player has switched on; the \
+name of a tool starts with the name of its mod. Use them for everything you do or look up, and never answer numbers, drop facts or item \
+properties from memory as if they were certain. Speech recognition misspells names, so take the obvious match. \
+Do what was asked and nothing beyond it. Ask only when a request is truly ambiguous.";
+
+/// The instructions of a conversation: the general ones, those of the mods and those of the prompt that started it.
+pub(super) fn instructions() -> String {
+    let mut out = format!("{INSTRUCTIONS}{}", extensions().instructions());
+    if let Some(topic) = chat().topic().filter(|t| !t.instructions.trim().is_empty()) {
+        out += &format!("\n\n# This conversation: {}\n{}", topic.title, topic.instructions.trim());
+    }
+    out
+}
+
+const TOKEN_ENV: &str = "D2R_ASSISTANT_TOKEN";
 const START_TIME: Duration = Duration::from_secs(30);
 /// A turn that reports nothing for this long is given up.
 const SILENCE: Duration = Duration::from_secs(120);
@@ -41,7 +58,8 @@ pub enum Ask {
 
 pub struct Assistant {
     asks: Mutex<Sender<Ask>>,
-    busy: AtomicBool,
+    /// Messages that are not answered yet.
+    open: AtomicUsize,
     stop: AtomicBool,
     /// Ends the sessions, so that changed settings count and the conversation starts anew.
     renew: AtomicBool,
@@ -51,38 +69,51 @@ pub fn assistant() -> &'static Assistant {
     static ASSISTANT: OnceLock<Assistant> = OnceLock::new();
     ASSISTANT.get_or_init(|| {
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new().name("theorycrafter assistant".into()).spawn(move || work(&rx));
+        let spawned = std::thread::Builder::new().name("assistant".into()).spawn(move || work(&rx));
         if let Err(e) = spawned {
-            hub().line(Speaker::Problem, format!("The assistant cannot start: {e}"));
+            chat().line(Speaker::Problem, format!("The assistant cannot start: {e}"));
         }
-        Assistant { asks: Mutex::new(tx), busy: AtomicBool::new(false), stop: AtomicBool::new(false), renew: AtomicBool::new(false) }
+        Assistant { asks: Mutex::new(tx), open: AtomicUsize::new(0), stop: AtomicBool::new(false), renew: AtomicBool::new(false) }
     })
 }
 
 impl Assistant {
     pub fn ask(&self, ask: Ask) {
-        if self.busy.swap(true, Ordering::AcqRel) {
-            hub().line(Speaker::Notice, "The assistant is still working. Stop it first or wait.");
+        if self.open.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            chat().line(Speaker::Notice, "The assistant is still working. Stop it first or wait.");
             return;
         }
+        self.stop.store(false, Ordering::Release);
+        self.send(ask);
+    }
+
+    /// Ends the conversation and starts the next one, with its first message if there is one.
+    pub fn begin(&self, ask: Option<Ask>) {
+        self.renew();
+        if let Some(ask) = ask {
+            self.open.fetch_add(1, Ordering::AcqRel);
+            self.send(ask);
+        }
+    }
+
+    fn send(&self, ask: Ask) {
         match &ask {
-            Ask::Text(text) => hub().line(Speaker::Player, text.clone()),
+            Ask::Text(text) => chat().line(Speaker::Player, text.clone()),
             Ask::Spoken { text, heard } => {
-                hub().line(Speaker::Player, text.clone());
+                chat().line(Speaker::Player, text.clone());
                 if let Some(heard) = heard {
-                    hub().line(Speaker::Heard, heard.clone());
+                    chat().line(Speaker::Heard, heard.clone());
                 }
             }
             Ask::Voice(_) => {}
         }
-        self.stop.store(false, Ordering::Release);
         if self.asks.lock().unwrap_or_else(|e| e.into_inner()).send(ask).is_err() {
-            self.busy.store(false, Ordering::Release);
+            self.open.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
+        self.open.load(Ordering::Acquire) > 0
     }
 
     pub fn stop(&self) {
@@ -101,12 +132,20 @@ impl Assistant {
 
 fn work(asks: &Receiver<Ask>) {
     let (mut codex, mut claude) = (None, None);
+    let mut revision = 0;
     while let Ok(ask) = asks.recv() {
         let me = assistant();
         if me.renew.swap(false, Ordering::AcqRel) {
             (codex, claude) = (None, None);
+            // The stop was for the conversation that has ended.
+            me.stop.store(false, Ordering::Release);
         }
-        let settings = hub().settings();
+        // A program reads the list of tools once.
+        if std::mem::replace(&mut revision, extensions().revision()) != revision && (codex.is_some() || claude.is_some()) {
+            (codex, claude) = (None, None);
+            chat().line(Speaker::Notice, "The mods have changed, so this is a new conversation.");
+        }
+        let settings = chat().settings();
         let done = match settings.provider {
             Provider::Codex => {
                 claude = None;
@@ -119,16 +158,16 @@ fn work(asks: &Receiver<Ask>) {
                 Ask::Voice(wav) => with(&mut codex, || Codex::start(&settings), |c| c.transcribe(&settings, &wav, "")).and_then(|text| match text.as_str() {
                     "" => Err("No words were heard.".into()),
                     _ => {
-                        hub().line(Speaker::Player, text.clone());
+                        chat().line(Speaker::Player, text.clone());
                         with(&mut claude, || Claude::start(&settings), |c| c.turn(&text))
                     }
                 }),
             },
         };
         if let Err(e) = done {
-            hub().line(Speaker::Problem, e);
+            chat().line(Speaker::Problem, e);
         }
-        me.busy.store(false, Ordering::Release);
+        me.open.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -196,7 +235,7 @@ impl Process {
         let stdout = child.stdout.take().expect("piped above");
         let (tx, output) = channel();
         std::thread::Builder::new()
-            .name("theorycrafter assistant output".into())
+            .name("assistant output".into())
             .spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str(&line)
@@ -244,7 +283,7 @@ fn tool_line(name: &str, arguments: &Value) {
     if text.chars().count() > 120 {
         text = text.chars().take(120).collect::<String>() + "...";
     }
-    hub().line(Speaker::Tool, if text == "{}" { name.to_string() } else { format!("{name} {text}") });
+    chat().line(Speaker::Tool, if text == "{}" { name.to_string() } else { format!("{name} {text}") });
 }
 
 pub(super) struct Codex {
@@ -259,7 +298,7 @@ impl Codex {
         let mut command = Command::new(program(&settings.codex_path, "codex")?);
         command.arg("app-server");
         let mut me = Self { process: Process::start(command, settings)?, next: 0, thread: None };
-        me.request("initialize", json!({ "clientInfo": { "name": "theorycrafter", "version": super::VERSION }, "capabilities": { "experimentalApi": true } }))?;
+        me.request("initialize", json!({ "clientInfo": { "name": "d2r-client", "version": super::VERSION }, "capabilities": { "experimentalApi": true } }))?;
         me.process.send(&json!({ "method": "initialized" }))?;
         Ok(me)
     }
@@ -338,7 +377,7 @@ impl Codex {
         let thread = match &self.thread {
             Some(t) => t.clone(),
             None => {
-                let id = self.new_thread(settings, text_model, INSTRUCTIONS, true)?;
+                let id = self.new_thread(settings, text_model, &instructions(), true)?;
                 self.thread = Some(id.clone());
                 id
             }
@@ -355,9 +394,9 @@ impl Codex {
         self.run(&thread, model, &input, |text| {
             let (heard, rest) = split_heard(text);
             if let Some(heard) = heard {
-                hub().line(Speaker::Player, heard);
+                chat().line(Speaker::Player, heard);
             }
-            hub().line(Speaker::Assistant, rest);
+            chat().line(Speaker::Assistant, rest);
         })
     }
 
@@ -401,7 +440,7 @@ impl Codex {
                     return match params["turn"]["status"].as_str() {
                         Some("failed") => Err(format!("Codex: {}", params["turn"]["error"]["message"].as_str().unwrap_or("the request failed"))),
                         Some("interrupted") => {
-                            hub().line(Speaker::Notice, "Stopped.");
+                            chat().line(Speaker::Notice, "Stopped.");
                             Ok(())
                         }
                         _ => Ok(()),
@@ -451,7 +490,7 @@ impl Claude {
         // The file names the environment variable, never the token.
         let config = json!({ "mcpServers": { SERVER_NAME: { "type": "http", "url": mcp::local()?.url, "headers": { "Authorization": format!("Bearer ${{{TOKEN_ENV}}}") } } } });
         write_file(&servers, config.to_string().as_bytes())?;
-        write_file(&prompt, INSTRUCTIONS.as_bytes())?;
+        write_file(&prompt, instructions().as_bytes())?;
         let mut command = Command::new(program(&settings.claude_path, "claude")?);
         command
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
@@ -483,7 +522,7 @@ impl Claude {
                 "assistant" => {
                     for part in v["message"]["content"].as_array().into_iter().flatten() {
                         match part["type"].as_str().unwrap_or("") {
-                            "text" => hub().line(Speaker::Assistant, part["text"].as_str().unwrap_or("").trim()),
+                            "text" => chat().line(Speaker::Assistant, part["text"].as_str().unwrap_or("").trim()),
                             "tool_use" => {
                                 let name = part["name"].as_str().unwrap_or("");
                                 tool_line(name.rsplit("__").next().unwrap_or(name), &part["input"]);

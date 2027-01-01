@@ -16,6 +16,8 @@ use d2_tables::table::Table;
 use d2r_ui::item_stat_lines::{SkillNames, StatText};
 use serde_json::Value;
 
+use crate::mods::assistant::names::norm;
+
 /// The tables [`Data`] keeps for raw row lookups.
 pub const TABLES: [&str; 35] = [
     "itemstatcost", "itemtypes", "weapons", "armor", "misc", "properties", "propertygroups", "uniqueitems", "setitems", "sets", "runes",
@@ -279,11 +281,6 @@ pub struct Data {
     pub stat_text: StatText,
     pub skill_names: SkillNames,
     pub save: TxtSaveTables,
-}
-
-/// Lowercase letters and digits only, for forgiving name matches.
-pub fn norm(text: &str) -> String {
-    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 /// Removes the gender markers and colour codes of installed names.

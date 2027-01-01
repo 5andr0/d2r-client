@@ -492,10 +492,20 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ---
 
+## Assistant Tools & Prompts (`[assistant]`)
+
+With the bundled `assistant` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt
+templates and buttons that open a talk with a prepared prompt. Tools are declared in `mod.toml` and carried out by
+the hook `mod:<mod id>.assistant`; `mod:assistant.ask` opens a talk. See [assistant.md](assistant.md#for-mod-authors)
+and the example [`mods/sdk/examples/rust-assistant-tools`](../mods/sdk/examples/rust-assistant-tools/).
+
+---
+
 ## Bundled Mod: Theorycrafter (`theorycrafter`)
 
-An item and hero editor, damage numbers and log, and a voice and chat assistant for private local games. It shows
-how a native plugin and a server Wasm module work together. See [theorycrafter.md](theorycrafter.md).
+An item and hero editor with damage numbers and a damage log for private local games. It shows how a native plugin
+and a server Wasm module work together, and how a mod gives the assistant tools. See
+[theorycrafter.md](theorycrafter.md).
 
 ---
 

@@ -3,7 +3,8 @@
 use serde_json::{Map, Value, json};
 
 use super::calc::{self, DIFFICULTIES};
-use super::data::{Affix, Data, Family, Named, PropRoll, norm};
+use super::data::{Affix, Data, Family, Named, PropRoll};
+use crate::mods::assistant::names::{distance, norm};
 use super::describe::property_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,22 +139,6 @@ fn rune_names(data: &Data, codes: &[String]) -> String {
 
 fn texts(data: &Data, code: &str, props: &[PropRoll]) -> Vec<String> {
     props.iter().map(|p| property_text(data, code, p)).collect()
-}
-
-/// The single letters to add, drop or change until `a` is `b`.
-pub(super) fn distance(a: &str, b: &str) -> u32 {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<u32> = (0..=b.len() as u32).collect();
-    for (i, x) in a.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i as u32 + 1;
-        for (j, y) in b.iter().enumerate() {
-            let changed = diagonal + u32::from(x != *y);
-            diagonal = row[j + 1];
-            row[j + 1] = changed.min(row[j] + 1).min(diagonal + 1);
-        }
-    }
-    row[b.len()]
 }
 
 /// How far mistyped or misheard `words` are from words of `name`; none if one is like no word of it.

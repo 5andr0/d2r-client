@@ -9,7 +9,8 @@ use d2_save::layout::char_stats::CharStat;
 use serde_json::Value;
 
 use super::build::{Builder, Roll, flag, int, text};
-use super::data::{Data, LEGACY, norm};
+use super::data::{Data, LEGACY};
+use crate::mods::assistant::names::norm;
 
 pub const PAGE_INVENTORY: u32 = 1;
 pub const PAGE_CUBE: u32 = 4;
