@@ -133,11 +133,29 @@ impl OpeningInput {
     }
 }
 
+/// A bag widget identifies an item by ID, which can be reused during a click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SaleRecipient {
+    actor: crate::monster_view::ActorKey,
+    opened: u32,
+    item_id: u32,
+    spawn: u32,
+}
+
+impl SaleRecipient {
+    fn from_offer(view: &VendorView, item_id: u32) -> Option<Self> {
+        let offer = view.trade_offer.as_ref()?;
+        let &(_, spawn) = offer.items.iter().find(|(id, _)| *id == item_id)?;
+        Some(Self { actor: offer.actor, opened: view.opened, item_id, spawn })
+    }
+}
+
 /// The window's shop state (module note).
 #[derive(Default)]
 pub struct VendorPresenter {
     /// None: the installed layout could not be read (logged); the shop stays closed.
     layout: Option<VendorLayout>,
+    sale_press: Option<SaleRecipient>,
     panel: VendorPanel,
     shown: Option<(u32, u32)>,
     opening_input: OpeningInput,
@@ -284,6 +302,7 @@ impl VendorPresenter {
 
     fn follow_open(&mut self, shown: Option<(u32, u32)>) {
         self.drop_press = false;
+        self.sale_press = None;
         self.shown = shown;
         self.panel.set_open(shown.is_some());
         self.opening_input = if shown.is_some() { OpeningInput::FirstDraw } else { OpeningInput::Ready };
@@ -514,6 +533,7 @@ impl VendorPresenter {
         input: VendorInput,
         stale_release: bool,
     ) -> Option<VendorAction> {
+        let prior_sale = self.sale_press.take();
         self.opening_blocked = self.opening_input.blocks(u.input);
         let Some(v) = self.shown_view(view) else { return None };
         self.sync_pending(v);
@@ -539,6 +559,25 @@ impl VendorPresenter {
         let drop_sale = self.drop_sale(v, live && over && u.input.pressed);
         self.panel.block_input(blocked || self.opening_blocked);
         let action = self.panel.draw_with_grid_release_guard(u, layout, &frame, input, stale_release);
+        // Bind only the drawn Ctrl press. A refresh may invalidate it, never retarget it.
+        let recipient = if u.input.pressed {
+            match self.panel.hovered() {
+                Some(VendorHover::Inventory { item_id }) if live && self.panel.takes_inventory_clicks(input) => {
+                    SaleRecipient::from_offer(v, item_id)
+                }
+                _ => None,
+            }
+        } else {
+            prior_sale.filter(|r| SaleRecipient::from_offer(v, r.item_id) == Some(*r))
+        };
+        let action = action.filter(|a| match a {
+            VendorAction::Sell { item_id, .. } => recipient.is_some_and(|r| r.item_id == *item_id),
+            _ => true,
+        });
+        // A masked release still ends the gesture. A stale release belongs to an older press.
+        if u.input.down && (!u.input.released || stale_release) {
+            self.sale_press = recipient;
+        }
         self.panel.block_input(blocked);
         let action = self.store_click(action, drop_sale, u.input);
         if let Some((l, inv)) = inventory.filter(|_| cursor && !self.opening_blocked)
