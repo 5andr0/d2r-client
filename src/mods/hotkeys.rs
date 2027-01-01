@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
-use d2_mod::HookRegistry;
+use d2_mod::{HookReceipt, HookRegistry};
 use d2r_ui::bindings::mod_keys::{self, Combo, ModCommand, Slot};
 use serde_json::{Value, json};
 
@@ -129,19 +129,25 @@ pub fn hook(mod_id: &str) -> String {
     format!("mod:{}.hotkey", mod_id.replace('.', "-"))
 }
 
-/// Tells a mod that the key of its command went down or up, and on which item. The error says that nothing listens.
-pub fn tell(hooks: &HookRegistry, command: &ModCommand, pressed: bool, item: Option<u32>) -> Result<(), String> {
+/// Keep the callbacks actually reached, including a cancelling or failing callback.
+pub fn press(hooks: &HookRegistry, command: &ModCommand, item: Option<u32>) -> Result<HookReceipt, String> {
     let hook = hook(&command.mod_id);
-    let mut payload = json!({ "hotkey": command.id, "pressed": pressed });
+    let mut payload = json!({ "hotkey": command.id, "pressed": true });
     if let Some(item) = item {
         payload["item"] = item.into();
     }
-    let report = hooks.dispatch_json(&hook, &mut payload);
+    let (report, receipt) = hooks.dispatch_json_with_receipt(&hook, &mut payload);
     super::record_dispatch_errors(&report);
     if report.invoked == 0 && report.errors.is_empty() {
         return Err(format!("the mod {} does not listen to its hook {hook}", command.mod_id));
     }
-    Ok(())
+    Ok(receipt)
+}
+
+/// An empty or expired receipt has no recipient. Never broadcast a fallback release.
+pub fn release(hooks: &HookRegistry, command: &ModCommand, receipt: &HookReceipt) {
+    let mut payload = json!({ "hotkey": command.id, "pressed": false });
+    super::record_dispatch_errors(&hooks.dispatch_json_to(receipt, &mut payload));
 }
 
 static LABELS: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
@@ -251,16 +257,33 @@ title = "Show the count"
     fn a_mod_hears_of_its_keys_and_a_silent_one_is_named() {
         let hooks = HookRegistry::new();
         let command = parse("kill.counter", "", MANIFEST).unwrap().remove(0);
-        assert!(tell(&hooks, &command, true, None).unwrap_err().contains("mod:kill-counter.hotkey"));
+        assert!(press(&hooks, &command, None).unwrap_err().contains("mod:kill-counter.hotkey"));
         let heard = Arc::new(Mutex::new(Vec::new()));
         let log = heard.clone();
         hooks.register_json("mod:kill-counter.hotkey", "kill.counter", Phase::Replace, 0, move |v: &mut Value| {
             log.lock().unwrap().push(v.to_string());
             HookFlow::Continue
         });
-        tell(&hooks, &command, true, Some(7)).unwrap();
-        tell(&hooks, &command, false, None).unwrap();
+        let receipt = press(&hooks, &command, Some(7)).unwrap();
+        release(&hooks, &command, &receipt);
         assert_eq!(*heard.lock().unwrap(), [r#"{"hotkey":"reset","item":7,"pressed":true}"#, r#"{"hotkey":"reset","pressed":false}"#]);
+    }
+
+    #[test]
+    fn a_listener_reporting_an_error_still_gets_its_release() {
+        let hooks = HookRegistry::new();
+        let command = parse("error-observer", "", MANIFEST).unwrap().remove(0);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        let handle = hooks.register_serialized(hook(&command.mod_id), "error-observer", Phase::Replace, 0, move |bytes| {
+            let value: Value = serde_json::from_slice(bytes).unwrap();
+            log.lock().unwrap().push(value["pressed"].as_bool().unwrap());
+            Err("test callback error".to_owned())
+        });
+        let receipt = press(&hooks, &command, None).unwrap();
+        assert_eq!(receipt.handles(), &[handle]);
+        release(&hooks, &command, &receipt);
+        assert_eq!(*heard.lock().unwrap(), [true, false]);
     }
 
     #[test]

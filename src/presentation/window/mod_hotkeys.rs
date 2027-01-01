@@ -63,10 +63,24 @@ fn still(snapshot: &Snapshot, drawn: &view::Item) -> Option<view::Item> {
     view::item(snapshot, drawn.id).filter(|now| drawn.stayed(now))
 }
 
+struct Held {
+    source: Source,
+    command: ModCommand,
+    since: u64,
+    receipt: Option<d2_mod::HookReceipt>,
+}
+
+impl Held {
+    fn hook_up(&self) {
+        if let Some(receipt) = &self.receipt && mod_keys::since(&self.command) == Some(self.since) {
+            hotkeys::release(d2_mod::global_hooks(), &self.command, receipt);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Hotkeys {
-    /// With the revision since which the command was on offer when it was pressed.
-    held: Vec<(Source, ModCommand, u64)>,
+    held: Vec<Held>,
     /// The list of commands that was looked through for waiting keys.
     revision: u64,
     /// Mods that do not listen to their keys.
@@ -75,32 +89,30 @@ pub(super) struct Hotkeys {
 }
 
 impl Hotkeys {
-    fn tell(&mut self, command: &ModCommand, pressed: bool, item: Option<u32>) {
-        if let Err(e) = hotkeys::tell(d2_mod::global_hooks(), command, pressed, item) && pressed && self.silent.insert(command.mod_id.clone()) {
-            crate::mods::record_mod_runtime_error(&command.mod_id, &e);
-            self.notes.push(format!("{}: {} did nothing, {e}.", command.mod_name, command.title));
+    fn tell_down(&mut self, source: Source, item: Option<u32>) {
+        let Some(held) = self.held.iter_mut().find(|h| h.source == source) else { return };
+        let command = &held.command;
+        match hotkeys::press(d2_mod::global_hooks(), command, item) {
+            Ok(receipt) => held.receipt = Some(receipt),
+            Err(e) if self.silent.insert(command.mod_id.clone()) => {
+                crate::mods::record_mod_runtime_error(&command.mod_id, &e);
+                self.notes.push(format!("{}: {} did nothing, {e}.", command.mod_name, command.title));
+            }
+            Err(_) => {}
         }
     }
 
     /// A voice key is held that counts.
     fn speaks(&self) -> bool {
-        self.held.iter().any(|(_, command, since)| target(command) == Target::Voice && mod_keys::since(command) == Some(*since))
+        self.held.iter().any(|h| target(&h.command) == Target::Voice && mod_keys::since(&h.command) == Some(h.since))
     }
 
-    fn up(&mut self, command: &ModCommand, since: u64, clanker: &mut clanker::Window) {
-        match target(command) {
+    fn up(&self, held: Held, clanker: &mut clanker::Window) {
+        match target(&held.command) {
             // The key can be lost while it is held, and another one speaks since.
             Target::Voice if self.speaks() => {}
             Target::Voice => clanker.talk(false),
-            _ => self.hook_up(command, since),
-        }
-    }
-
-    /// Tells a mod of the release. One that was switched off meanwhile has lost its listener, and when it is on again
-    /// it knows nothing of the press.
-    fn hook_up(&mut self, command: &ModCommand, since: u64) {
-        if target(command) == Target::Hook && mod_keys::since(command) == Some(since) {
-            self.tell(command, false, None);
+            _ => held.hook_up(),
         }
     }
 
@@ -113,16 +125,16 @@ impl Hotkeys {
                 None => return false,
             },
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
-                for (_, command, since) in std::mem::take(&mut self.held) {
-                    self.up(&command, since, clanker);
+                for held in std::mem::take(&mut self.held) {
+                    self.up(held, clanker);
                 }
                 return false;
             }
             _ => return false,
         };
-        let Some(at) = self.held.iter().position(|h| h.0 == source) else { return false };
-        let (_, command, since) = self.held.remove(at);
-        self.up(&command, since, clanker);
+        let Some(at) = self.held.iter().position(|h| h.source == source) else { return false };
+        let held = self.held.remove(at);
+        self.up(held, clanker);
         true
     }
 
@@ -134,7 +146,7 @@ impl Hotkeys {
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 let source = Source::Key(event.physical_key);
                 if event.repeat {
-                    return self.held.iter().any(|h| h.0 == source);
+                    return self.held.iter().any(|h| h.source == source);
                 }
                 (source, scene.vk.map(Input::Key))
             }
@@ -174,7 +186,7 @@ impl Hotkeys {
                 editor.toggle();
             }
             Target::Talk(prompt) => clanker::Window::start(&command.mod_id, prompt),
-            Target::Hook => self.tell(&command, true, item.filter(|_| command.on_item).map(|i| i.id)),
+            Target::Hook => self.tell_down(source, item.filter(|_| command.on_item).map(|i| i.id)),
         }
         true
     }
@@ -190,8 +202,8 @@ impl Hotkeys {
         // The mod can be switched off since the keys were read.
         let since = mod_keys::since(&command)?;
         // A lost release must not leave it twice.
-        self.held.retain(|h| h.0 != source);
-        self.held.push((source, command.clone(), since));
+        self.held.retain(|h| h.source != source);
+        self.held.push(Held { source, command: command.clone(), since, receipt: None });
         Some(command)
     }
 
@@ -220,8 +232,8 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        for (_, command, since) in std::mem::take(&mut self.held) {
-            self.hook_up(&command, since);
+        for held in std::mem::take(&mut self.held) {
+            held.hook_up();
         }
     }
 }
@@ -303,12 +315,25 @@ mod tests {
         assert_eq!(keys.down(source, combo("Ctrl+F10"), &mut options, |_, _| false), None);
         assert!(keys.held.is_empty(), "a press that the game keeps has no release here");
         assert_eq!(keys.down(source, combo("Ctrl+F10"), &mut options, |_, exact| exact), Some(command.clone()));
-        keys.tell(&command, true, None);
-        keys.tell(&command, true, None);
+        keys.tell_down(source, None);
+        keys.tell_down(source, None);
         assert_eq!(keys.notes.len(), 1, "a mod without a listener is named once");
-        // Losing the focus ends it, and the later release belongs to nobody.
+        // A listener arriving after the unobserved press must not hear an isolated release.
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        let hooks = d2_mod::global_hooks();
+        let handle = hooks.register_json(&hotkeys::hook(&command.mod_id), "late-observer", d2_mod::Phase::Replace, 0, move |v| {
+            log.lock().unwrap().push(v["pressed"].as_bool().unwrap());
+            d2_mod::HookFlow::Continue
+        });
+        assert!(keys.held.iter().any(|h| h.source == source));
         keys.release(&WindowEvent::Focused(false), &mut clanker);
         assert!(keys.held.is_empty());
+        assert_eq!(keys.down(source, combo("Ctrl+F10"), &mut options, |_, exact| exact), Some(command.clone()));
+        keys.tell_down(source, None);
+        keys.release(&WindowEvent::Occluded(true), &mut clanker);
+        hooks.deregister(handle);
+        assert_eq!(*heard.lock().unwrap(), [true, false]);
         mod_keys::install(&store, Vec::new()).unwrap();
         assert_eq!(keys.down(source, combo("Ctrl+F10"), &mut options, |_, _| true), None, "the mod is switched off");
     }
@@ -334,8 +359,8 @@ mod tests {
         let source = Source::Key(PhysicalKey::Code(KeyCode::F10));
         let (mut keys, mut clanker) = (Hotkeys::default(), clanker::Window::default());
         let mut press = |keys: &mut Hotkeys| {
-            let command = keys.down(source, combo("Ctrl+F10"), &mut options, |_, _| true).unwrap();
-            keys.tell(&command, true, None);
+            keys.down(source, combo("Ctrl+F10"), &mut options, |_, _| true).unwrap();
+            keys.tell_down(source, None);
         };
         // Another mod is switched on while the key is held.
         press(&mut keys);
@@ -360,6 +385,99 @@ mod tests {
         install(&[]);
         d2_mod::global_hooks().deregister_plugin("release-test");
     }
+
+    #[derive(Clone, Copy)]
+    enum Change {
+        Add,
+        Replace,
+        KeepOne,
+        Cancel,
+    }
+
+    fn check_recipients(change: Change) {
+        use d2_mod::{HookFlow, Phase};
+        use std::sync::Arc;
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let command = |id: &str, key: &str| ModCommand {
+            mod_id: "held-observers".into(), mod_name: "Observers".into(), id: id.into(), title: id.into(),
+            help: String::new(), default: Some(combo(key)), on_item: false,
+        };
+        let a = command("a", "Ctrl+Alt+Mouse4");
+        let b = command("b", "Ctrl+Alt+Mouse5");
+        let store = Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+        mod_keys::install(&store, vec![a.clone(), b.clone()]).unwrap();
+        let mut options = Options::new(store.clone());
+        let mut keys = Hotkeys::default();
+        let mut clanker = clanker::Window::default();
+        let hooks = d2_mod::global_hooks();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let listen = |plugin: &'static str, label: &'static str, cancel: bool| {
+            let log = heard.clone();
+            hooks.register_json(hotkeys::hook(&a.mod_id), plugin, Phase::Replace, 0, move |v| {
+                let down = v["pressed"].as_bool().unwrap();
+                log.lock().unwrap().push((label, v["hotkey"].as_str().unwrap().to_owned(), down));
+                if cancel && down { HookFlow::Cancel } else { HookFlow::Continue }
+            })
+        };
+        let old = listen("owner", "old", matches!(change, Change::Cancel));
+        let peer = matches!(change, Change::KeepOne | Change::Cancel).then(|| listen("peer", "peer", false));
+        let mut press = |keys: &mut Hotkeys, source, expected: &ModCommand| {
+            let got = keys.down(source, expected.default.unwrap(), &mut options, |_, exact| exact).unwrap();
+            assert_eq!(&got, expected);
+            keys.tell_down(source, None);
+        };
+        press(&mut keys, Source::Mouse(4), &a);
+        if matches!(change, Change::Replace | Change::KeepOne) {
+            assert!(hooks.deregister(old));
+        }
+        let new = match change {
+            Change::Cancel => None,
+            Change::Add => Some(listen("later", "new", false)),
+            _ => Some(listen("owner", "new", false)),
+        };
+        if matches!(change, Change::KeepOne) {
+            // Same hook, two overlapping sources with different recipients.
+            press(&mut keys, Source::Mouse(5), &b);
+        }
+        let up = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(), state: ElementState::Released, button: MouseButton::Back,
+        };
+        match change {
+            Change::Replace => { keys.release(&WindowEvent::Focused(false), &mut clanker); }
+            Change::Cancel => { keys.release(&WindowEvent::Occluded(true), &mut clanker); }
+            _ => {
+                assert!(keys.release(&up, &mut clanker));
+                assert!(!keys.release(&up, &mut clanker));
+            }
+        }
+        drop(keys);
+        for handle in [Some(old), peer, new].into_iter().flatten() {
+            hooks.deregister(handle);
+        }
+        mod_keys::install(&store, Vec::new()).unwrap();
+        let expected = match change {
+            Change::Add | Change::Cancel => vec![("old", "a", true), ("old", "a", false)],
+            Change::Replace => vec![("old", "a", true)],
+            Change::KeepOne => vec![
+                ("old", "a", true), ("peer", "a", true), ("peer", "b", true), ("new", "b", true),
+                ("peer", "a", false), ("peer", "b", false), ("new", "b", false),
+            ],
+        };
+        let expected: Vec<_> = expected.into_iter().map(|(who, id, down)| (who, id.to_owned(), down)).collect();
+        assert_eq!(*heard.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_late_second_listener_misses_the_old_release() { check_recipients(Change::Add); }
+
+    #[test]
+    fn a_replacement_with_the_same_plugin_id_misses_the_old_release() { check_recipients(Change::Replace); }
+
+    #[test]
+    fn surviving_listeners_keep_their_own_releases() { check_recipients(Change::KeepOne); }
+
+    #[test]
+    fn a_cancelling_listener_gets_the_release_but_a_skipped_one_does_not() { check_recipients(Change::Cancel); }
 
     #[test]
     fn a_click_means_the_item_that_was_drawn() {
