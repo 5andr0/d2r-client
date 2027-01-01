@@ -186,6 +186,8 @@ pub struct Frontend {
     pub busy: bool,
     /// a realm message over any screen (errors, the closed session)
     pub notice: Option<Modal>,
+    // Only a failure reported for this generation explains its disconnected return.
+    game_notice_for: Option<GameGeneration>,
     private_play: Option<PrivatePlay>,
     // Creator preference survives returns, roster changes and switching between Play and Host.
     terror_zones: bool,
@@ -261,6 +263,7 @@ impl Default for Frontend {
             games_seen: 0,
             busy: true,
             notice: None,
+            game_notice_for: None,
             private_play: None,
             terror_zones: true,
             realm_zones: realm_zones::State::new(crate::ruleset::realm_terror_zones()),
@@ -710,7 +713,10 @@ impl Frontend {
                 // A failed join shows in the join panel
                 match self.tcpip_join.as_mut() {
                     Some((panel, _)) => panel.state = JoinState::Failed(e),
-                    None => self.notice = Some(Modal::message(e)),
+                    None => {
+                        self.game_notice_for = None;
+                        self.notice = Some(Modal::message(e));
+                    }
                 }
             }
             Reply::Closed(reason, cause) => {
@@ -809,6 +815,12 @@ impl Frontend {
         Some(committed)
     }
 
+    #[cfg(any(test, d2r_world_host))]
+    fn game_failure_notice(&mut self, message: String) {
+        self.game_notice_for = self.return_fence.active().map(|key| key.generation);
+        self.notice = Some(Modal::message(message));
+    }
+
     /// The window/check ended the exact game whose ticket it previously received.
     pub fn game_ended(&mut self, generation: GameGeneration, connected: bool) {
         self.game_ended_with_preview_act(generation, connected, None);
@@ -817,8 +829,8 @@ impl Frontend {
     fn game_ended_with_preview_act(&mut self, generation: GameGeneration, connected: bool, confirmed_act: Option<ConfirmedAct>) {
         let Some(game) = self.return_fence.end(generation) else { return };
         self.joined = None;
-        // A specific notice (a D2GS 0xB4 refusal, L3sess) replaces the generic Cannot Connect modal.
-        self.join_wait = (!connected && self.notice.is_none()).then_some(JoinModal::CannotConnect);
+        let explained = self.game_notice_for.take() == Some(generation);
+        self.join_wait = (!connected && !explained).then_some(JoinModal::CannotConnect);
         self.queue = None;
         self.busy = true;
         self.outbox.retain(|cmd| !matches!(cmd, Cmd::GameEnded { .. } | Cmd::ListGames | Cmd::GameDetails(_) |

@@ -1,5 +1,5 @@
 //! One gameplay controller on the realm window. Only this adapter sees both generations.
-use super::{App, Gfx, JoinedGame, Modal, Screen};
+use super::{App, Gfx, JoinedGame, Screen};
 use super::native_lifecycle::{Game as WitnessGame, Request, Trace};
 use super::return_fence::GameKey;
 use super::checked_handoff::{self, Handoff, SurfaceKey, SurfaceOwner};
@@ -258,7 +258,7 @@ impl Embedded {
         }
         if let Err(error) = network_start {
             if app.front.screen != Screen::Closed {
-                app.front.notice = Some(Modal::message(error.to_string()));
+                app.front.game_failure_notice(error.to_string());
             }
             if let Some(receipt) = absent {
                 self.network_closed(app, receipt);
@@ -448,7 +448,7 @@ impl Embedded {
                     if let Some(error) = failure
                         && app.front.screen != Screen::Closed
                     {
-                        app.front.notice = Some(Modal::message(super::refusals::localize_text(&app.overlay.assets, &error)));
+                        app.front.game_failure_notice(super::refusals::localize_text(&app.overlay.assets, &error));
                     }
                     self.event(app, id, Event::NetworkDrained);
                 }
@@ -523,7 +523,7 @@ impl Embedded {
             if let Some(reason) = reason
                 && app.front.screen != Screen::Closed
             {
-                app.front.notice = Some(Modal::message(super::refusals::localize_text(&app.overlay.assets, &reason)));
+                app.front.game_failure_notice(super::refusals::localize_text(&app.overlay.assets, &reason));
             }
             self.event(app, id, Event::PresenterFailed);
             return;
@@ -568,7 +568,7 @@ impl Embedded {
                 } else {
                     if app.front.screen != Screen::Closed {
                         // a 0xB4 end before attachment arrives as the presenter's end reason
-                        app.front.notice = Some(Modal::message(super::refusals::localize_text(&app.overlay.assets, &error)));
+                        app.front.game_failure_notice(super::refusals::localize_text(&app.overlay.assets, &error));
                     }
                     self.event(app, id, Event::PresenterFailed);
                 }
@@ -614,7 +614,7 @@ impl Embedded {
                         && app.front.screen != Screen::Closed
                     {
                         // a 0xB4 end arrives encoded (`play::server_end_reason`, L3sess)
-                        app.front.notice = Some(Modal::message(super::refusals::localize_text(&app.overlay.assets, &reason)));
+                        app.front.game_failure_notice(super::refusals::localize_text(&app.overlay.assets, &reason));
                     }
                     // End only after the network owner joins its task.
                     self.event(app, id, Event::PresenterFailed);
@@ -622,7 +622,7 @@ impl Embedded {
                 RenderEvent::StopRequested(RenderStop::RendererFailed(error)) => {
                     self.active.as_mut().expect("active handoff").exit = GameExit::default();
                     if app.front.screen != Screen::Closed {
-                        app.front.notice = Some(Modal::message(error));
+                        app.front.game_failure_notice(error);
                     }
                     self.event(app, id, Event::PresenterFailed);
                 }
