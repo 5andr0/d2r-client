@@ -402,6 +402,7 @@ export class BinReader {
 
   readBytes(): Uint8Array {
     const len = <i32>this.readU16();
+    if (len > this.remaining) unreachable();
     const slice = this.bytes.subarray(this.pos, this.pos + len);
     this.pos += len;
     return slice;
@@ -449,6 +450,7 @@ export class BinWriter {
   writeF64(v: f64): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
 
   writeBytes(bytes: Uint8Array): void {
+    if (bytes.byteLength > 0xffff) unreachable();
     this.writeU16(<u16>bytes.byteLength);
     this.ensure(bytes.byteLength);
     this.buf.set(bytes, this.pos);

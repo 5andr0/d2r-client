@@ -2563,6 +2563,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "",
             "  readBytes(): Uint8Array {",
             "    const len = <i32>this.readU16();",
+            "    if (len > this.remaining) unreachable();",
             "    const slice = this.bytes.subarray(this.pos, this.pos + len);",
             "    this.pos += len;",
             "    return slice;",
@@ -2610,6 +2611,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "  writeF64(v: f64): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }",
             "",
             "  writeBytes(bytes: Uint8Array): void {",
+            "    if (bytes.byteLength > 0xffff) unreachable();",
             "    this.writeU16(<u16>bytes.byteLength);",
             "    this.ensure(bytes.byteLength);",
             "    this.buf.set(bytes, this.pos);",
@@ -4997,6 +4999,22 @@ class ModSdkGeneratorTests(unittest.TestCase):
         self.assertIn("pub mod automap {", rs_packets)
         self.assertIn("pub struct AutomapOverlayPayload {", rs_packets)
         self.assertIn("pub struct FindPathPayload {", rs_packets)
+
+    def test_assemblyscript_byte_lengths_are_checked_before_use(self) -> None:
+        host = self.outputs[Path("mods/sdk/ts/assemblyscript/d2r_host.ts")]
+        with self.subTest(method="writeBytes"):
+            self.assertIn(
+                "if (bytes.byteLength > 0xffff) unreachable();\n"
+                "    this.writeU16(<u16>bytes.byteLength);",
+                host,
+            )
+        with self.subTest(method="readBytes"):
+            self.assertIn(
+                "const len = <i32>this.readU16();\n"
+                "    if (len > this.remaining) unreachable();\n"
+                "    const slice = this.bytes.subarray(",
+                host,
+            )
 
     def test_generated_files_use_lf_and_no_trailing_cr(self) -> None:
         for rel, content in self.outputs.items():
