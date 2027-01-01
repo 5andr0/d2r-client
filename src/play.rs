@@ -10279,6 +10279,7 @@ impl PlayNetwork {
                     std::time::Instant::now(),
                 );
                 net.tick();
+                crate::mods::devtools::link::link().tick(std::time::Instant::now());
                 // Drain queued outbound C2S 0xEC ModMessage frames from the active ModNetSender.
                 if net
                     .session
@@ -10557,6 +10558,7 @@ impl PlayNetwork {
                 );
                 if published.as_ref() != Some(&key) {
                     let inventory = world.items.view();
+                    let other_weapons = world.items.other_weapons();
                     let bag_move_births = Some(inventory.items.iter().filter_map(|view| {
                         let player = world.player_id?;
                         let item = world.items.get(view.id)?;
@@ -10586,6 +10588,7 @@ impl PlayNetwork {
                         equip_arrivals: inventory.equip_arrivals(&world.items),
                         stash_unequip_refusal,
                         inventory: Some(inventory),
+                        other_weapons,
                         bag_belt_cursor_empty: confirmed_cursor == d2_gs::item_commands::Cursor::Empty,
                         bag_move_births,
                         gold: confirmed_gold(&world.hud.attributes, 14),

@@ -673,6 +673,7 @@ mod tests {
                     sink,
                     selected: selected.clone(),
                     hosted: None,
+                    edited: None,
                 }),
             };
             let (tx, rx) = mpsc::channel();

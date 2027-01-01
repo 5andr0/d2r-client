@@ -200,6 +200,10 @@ use super::npc_menu::NpcMenuPresenter;
 mod initial_placement;
 mod occlusion;
 mod chronicle;
+mod clanker;
+mod devtools;
+mod mod_hotkeys;
+mod theorycrafter;
 #[cfg(d2r_world_host)]
 mod loot_filter;
 #[cfg(d2r_world_host)]
@@ -742,8 +746,9 @@ fn same_place(a: PanelKind, b: PanelKind) -> bool {
 }
 
 /// The game's key bindings for `character` (module note); the layers taken are printed under the UI trace.
-fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
+pub(crate) fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
     let keys = game_keys::default_saved_games_dir().map(|d| GameKeys::load(&d, character)).unwrap_or_default();
+    crate::ui::skill_keys::keep_key_file(&keys);
     if trace {
         for n in &keys.notes {
             eprintln!("d2r-client ui: keys: {n}");
@@ -1033,6 +1038,12 @@ struct GroundSample {
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
+    clanker: clanker::Window,
+    theorycrafter: theorycrafter::Window,
+    devtools: devtools::Window,
+    mod_hotkeys: mod_hotkeys::Hotkeys,
+    /// The item under the cursor in the last drawn frame: in a panel, worn by the mercenary or in the belt.
+    item_below: Option<crate::mods::theorycrafter::view::Item>,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -2442,6 +2453,8 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
+        self.clanker = Default::default();
+        self.theorycrafter.reset();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
         self.tree = SkillTreePanel::default();
@@ -2642,6 +2655,8 @@ impl UiState {
                     self.terror_shake = Default::default();
                 }
                 self.chronicle = Default::default();
+                self.clanker = Default::default();
+                self.theorycrafter.reset();
                 self.belt_pointer = BeltPointer::default();
                 self.close_gold();
                 self.tree = SkillTreePanel::default();
@@ -3934,6 +3949,11 @@ impl App {
         ui_window.cursor.set_legacy_mode(initial_legacy_active);
         Ok(UiState {
             chronicle: Default::default(),
+            clanker: Default::default(),
+            theorycrafter: Default::default(),
+            devtools: Default::default(),
+            mod_hotkeys: Default::default(),
+            item_below: None,
             #[cfg(d2r_world_host)]
             loot: Default::default(),
             #[cfg(d2r_world_host)]
@@ -5028,7 +5048,8 @@ impl App {
         let legacy_screen = ui.overlay.screen;
         let raw_input = input.clone();
         let speech_options_input = (ui.overlay.screen != Screen::Closed).then(|| input.clone()); // The menu, Options and Bestiary screens
-        let input = if speech_options_input.is_some() {
+        let mod_window_open = speech_options_input.is_none() && (ui.theorycrafter.is_open() || ui.clanker.is_open());
+        let input = if speech_options_input.is_some() || mod_window_open {
             Input { cursor: [-1., -1.], dt: input.dt, ..Default::default() }
         } else {
             input
@@ -7172,6 +7193,14 @@ impl App {
             .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten());
+        let item_below = legacy_res.as_ref().and_then(|r| r.hovered_item.map(|h| h.item_id))
+            .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
+            .or_else(|| ui.stash.is_open().then(|| ui.stash.hovered_item()).flatten())
+            .or_else(|| ui.cube.is_open().then(|| ui.cube.hovered_item()).flatten())
+            .or_else(|| ui.hireling.hovered_item())
+            .or_else(|| belt_hover.map(|h| h.item_id));
+        // As it is drawn: until the next click its id can mean another item.
+        ui.item_below = item_below.and_then(|id| crate::mods::theorycrafter::view::item(&ui.snapshot, id));
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -9137,6 +9166,36 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
+        let commands = ui.devtools.follow(&ui.snapshot);
+        ui.theorycrafter.publish(&ui.snapshot, commands, now);
+        ui.devtools.exchange(&mut ui.message_log, &mut ui.chat_window);
+        if !ui.snapshot.hud.character_name.is_empty() {
+            // The character's own key file is loaded.
+            let windows = ui.clanker.is_open() || ui.theorycrafter.is_open();
+            ui.mod_hotkeys.exchange(&mut ui.overlay, windows, &mut ui.message_log, &mut ui.chat_window);
+        }
+        ui.clanker.exchange(&mut ui.message_log, &mut ui.chat_window);
+        if speech_options_input.is_none() {
+            // Clanker's window lies over the editor.
+            let covers = ui.clanker.is_open();
+            let below = if covers { Input { cursor: [-1., -1.], dt: raw_input.dt, ..Default::default() } } else { raw_input.clone() };
+            let inventory = ui.layout.as_ref().filter(|_| ui.panel.is_open() && !legacy_active);
+            if let Some((frame, leave)) = ui.theorycrafter.frame(&mut ui.overlay, &below, [w, h], &ui.snapshot, world_bounds.as_ref(), inventory, covers, now) {
+                out.list.quads.extend(frame.list.quads);
+                out.sounds.extend(frame.sounds);
+                ui.legacy_quit_requested |= leave;
+            }
+            let editing = ui.theorycrafter.is_open();
+            let places = clanker::Places {
+                inventory: inventory.filter(|_| !editing),
+                below: ui.theorycrafter.button_end(),
+                screen: !editing && !ui_panel_sides(ui).0,
+            };
+            if let Some(frame) = ui.clanker.frame(&mut ui.overlay, &raw_input, [w, h], &places) {
+                out.list.quads.extend(frame.list.quads);
+                out.sounds.extend(frame.sounds);
+            }
+        }
         if !legacy_active
             && let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten()
         { // Show Clock
@@ -9447,6 +9506,8 @@ impl App {
             || ui.moves.wants_frames() || !ui.mouse_presses.is_empty() || pointer_moved_after_press
             || ui.ui.quick.active()
             || ui.message_log.has_fading_lines()
+            || ui.theorycrafter.animates()
+            || ui.clanker.animates()
             || ui.chat_window.has_fading_lines(ui.chat_box.is_open(), ui.trade.ui_flag, ui.message_log.is_expanded())
             || ui.snapshot.movement.is_some_and(|m| m.moving)
         {
@@ -10009,7 +10070,9 @@ impl App {
                 match ui.chat_box.key(super::chat_box::ChatKey::Enter, &roster) {
                     super::chat_box::ChatOutcome::Send(action) => {
                         eprintln!("hand: ChatSend -> {action:?}");
-                        let _ = self.actions.send(action);
+                        if !ui.devtools.takes(&action) {
+                            let _ = self.actions.send(action);
+                        }
                     }
                     other => eprintln!("hand: ChatSend -> {other:?}"),
                 }
@@ -12507,6 +12570,11 @@ impl App {
                 self.redraw();
                 return;
             }
+            // The release of a mod's key also counts while a menu is open.
+            if ui.mod_hotkeys.release(&event, &mut ui.clanker) {
+                self.redraw();
+                return;
+            }
             // Capture before the physical press can create a bag sample, ground edge or cast.
             if ui.overlay.screen != Screen::Pause {
                 ui.chronicle.force_close();
@@ -12516,6 +12584,26 @@ impl App {
                 button: MouseButton::Right, state: ElementState::Released, ..
             });
             if !prior_hold && ui.chronicle.capture(&event) {
+                self.redraw();
+                return;
+            }
+            let scene = clanker::Scene {
+                snapshot: &ui.snapshot,
+                playing: ui.overlay.screen == Screen::Closed && self.stop_intent.is_none() && !self.shared.ended(),
+                typing: text_input_owns_keys(ui),
+                cursor: ui.cursor,
+                vk: if let WindowEvent::KeyboardInput { event, .. } = &event { key_vk(event) } else { None },
+                ctrl: ui.ctrl,
+                shift: ui.shift,
+                alt: ui.alt,
+                // A carried item, a shop, a trade or a scroll in use gives the buttons another meaning.
+                item: ui.item_below.as_ref().filter(|_| ui.snapshot.cursor_item.is_none() && ui.snapshot.item_targeting.is_none()
+                    && !ui.vendor.is_open() && !ui.trade.ui_flag),
+                compares: ui.quick.compare_cycle_shown,
+            };
+            if ui.mod_hotkeys.press(&event, &scene, &mut ui.overlay.options, &mut ui.clanker, &mut ui.theorycrafter)
+                || !prior_hold && (ui.clanker.capture(&event, &scene) || ui.theorycrafter.capture(&event, &scene))
+            {
                 self.redraw();
                 return;
             }
@@ -12792,8 +12880,8 @@ impl App {
                     ui.alt = m.state().alt_key();
                     // Notify Options Controls key capture when Shift is released so Shift-alone
                     // bindings complete cleanly instead of staying stuck in capture mode.
-                    if controls_capture_polish_on() && ui.overlay.screen == Screen::Options {
-                        ui.overlay.options.capture_shift_held(ui.shift);
+                    if controls_capture_polish_on() {
+                        ui.overlay.options.capture_modifiers(ui.ctrl, ui.shift, ui.alt);
                     }
                     if ui.trace_presses && old != (ui.ctrl, ui.shift) {
                         ui.trace_input("window-modifiers", format_args!("before={old:?} ctrl={} shift={}", ui.ctrl, ui.shift));
@@ -12845,6 +12933,7 @@ impl App {
                     ui.show_items_keys.clear();
                     ui.bestiary_pointer.clear_keys();
                     ui.overlay.options.cancel_capture();
+                    ui.overlay.options.capture_modifiers(false, false, false);
                     #[cfg(d2r_world_host)]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
@@ -12880,6 +12969,14 @@ impl App {
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                // In the key list it clears a key or becomes one.
+                if state == ElementState::Pressed && controls_capture_polish_on()
+                    && let Some((ui, gfx)) = self.ui.as_mut().zip(self.gfx.as_ref())
+                    && ui.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(2), ui.cursor, gfx.config.width, gfx.config.height)
+                {
+                    self.redraw();
+                    return;
+                }
                 if let Some(ui) = self.ui.as_mut() {
                     let down = state == ElementState::Pressed;
                     if MousePress::record(&mut ui.mouse_presses, MouseButton::Right, ui.sorc.right_down, down, ui.cursor, ui.shift) {
@@ -13254,7 +13351,9 @@ impl App {
                     }
                     match outcome {
                         Some(ChatOutcome::Send(action)) => {
-                            let _ = self.actions.send(action);
+                            if !ui.devtools.takes(&action) {
+                                let _ = self.actions.send(action);
+                            }
                             self.redraw();
                             return;
                         }
@@ -13580,7 +13679,16 @@ impl App {
                 if duo_panels != 0 && let Some(ui) = self.ui.as_mut() {
                     if duo_panels & crate::duo_script::PANEL_PARTY != 0 { ui.toggle_party(); }
                     if duo_panels & crate::duo_script::PANEL_INVENTORY != 0 { ui.toggle_inventory(); }
+                    for tab in (0..crate::duo_script::EDITOR_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << t) != 0) {
+                        ui.theorycrafter.show_tab(tab, &ui.snapshot);
+                    }
+                    for tab in (0..crate::duo_script::CLANKER_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << (crate::duo_script::EDITOR_TABS.len() + t)) != 0) {
+                        ui.clanker.show_tab(tab);
+                    }
                     eprintln!("duo: panels {duo_panels:#04b}: party open {}", ui.party.is_open());
+                }
+                if let Some(file) = crate::duo_script::TALK.lock().unwrap_or_else(|e| e.into_inner()).take() && let Some(ui) = self.ui.as_mut() {
+                    ui.clanker.speak(file);
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };

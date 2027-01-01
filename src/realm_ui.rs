@@ -1548,6 +1548,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     overlay.assets.set_large_font(false);
     // the game client's restriction (presentation window): the options window offers only what the client applies
     overlay.options.restrict_to_npc_speech();
+    crate::presentation::window::load_keys(None, false); // The Controls page shows conflicts with them
     crate::ui::menu::configure_realm(&mut overlay); // Every page with the client's notes
     let layouts = Layouts::load(&overlay.assets)?;
     let friend_auth = (o.server.clone(), classic.clone());
@@ -3183,9 +3184,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.shift = m.state().shift_key();
-                if self.overlay.screen == OverlayScreen::Options {
-                    self.overlay.options.capture_shift_held(self.shift);
-                }
+                self.overlay.options.capture_modifiers(m.state().control_key(), self.shift, m.state().alt_key());
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");

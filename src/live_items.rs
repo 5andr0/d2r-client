@@ -133,7 +133,7 @@ use d2_items::items::{
 };
 
 use crate::presentation::{
-    BeltItemView, BeltView, CursorItemView, HoverCount, HoverEarOwner, HoverField, HoverQuality, HoverSocketItem, HoverSocketSlot, HoverSockets,
+    BeltItemView, BeltView, CursorItemView, HoverAffixes, HoverCount, HoverEarOwner, HoverField, HoverQuality, HoverSocketItem, HoverSocketSlot, HoverSockets,
     HoverStat, HoverStatLists, InventoryView, ItemHover, ItemView, Location, MoveRequest, NameStatus,
 };
 
@@ -681,6 +681,8 @@ pub struct LiveItems {
     /// Complete headers whose name or table-dependent tail could not be decoded.
     /// Decoded tails (including native shared storage) carry their own level.
     header_levels: HashMap<u32, (u32, u8)>,
+    /// The spawn and the prefix and suffix slots of rare and crafted items, from the last quality data.
+    affix_slots: HashMap<u32, (u32, [(Option<u16>, Option<u16>); 3])>,
     /// Display-only 0x7D receipts keyed by item ID, with the receiving spawn.
     tooltip_broken: HashMap<u32, (u32, bool)>,
     /// Socket index from the wire column. Placement assigns x in insertion order, starting at zero, with y = 0.
@@ -715,6 +717,7 @@ pub struct LiveItems {
     equip_arrivals: HashMap<u32, u64>,
     view: Option<(u64, Arc<InventoryView>)>,
     belt_view: Option<(u64, Arc<BeltView>)>,
+    other_weapons: Option<(u64, Arc<Vec<ItemView>>)>,
     ignored: u64,
 }
 
@@ -765,6 +768,7 @@ impl LiveItems {
             bag: BAG,
             items: HashMap::new(),
             header_levels: HashMap::new(),
+            affix_slots: HashMap::new(),
             tooltip_broken: HashMap::new(),
             socket_index: HashMap::new(),
             socket_refresh: None,
@@ -784,6 +788,7 @@ impl LiveItems {
             equip_arrivals: HashMap::new(),
             view: None,
             belt_view: None,
+            other_weapons: None,
             ignored: 0,
         }
     }
@@ -1455,7 +1460,13 @@ impl LiveItems {
             (InstanceTail::NotDecoded | InstanceTail::Unresolved(_), None) if retain_tail => false,
             _ => self.header_levels.remove(&id).is_some(),
         };
-        let changed = previous.as_ref() != Some(&item) || level_changed;
+        let slots_changed = match bits.quality_data.as_ref() {
+            Some(QualityData::Rare { affixes, .. }) => self.affix_slots.insert(id, (spawn, *affixes)) != Some((spawn, *affixes)),
+            // A packet without quality data, such as a move, leaves the slots while the quality is the same.
+            None if previous.as_ref().is_some_and(|p| p.quality == quality) => false,
+            _ => self.affix_slots.remove(&id).is_some(),
+        };
+        let changed = previous.as_ref() != Some(&item) || level_changed || slots_changed;
         let custody_changed = previous.as_ref().is_some_and(|p| p.holder != holder)
             || !self.has_tooltip_custody(&item);
         let tooltip_changed = (flags.is_some() || changes_contents(packet.action) || custody_changed)
@@ -1679,6 +1690,7 @@ impl LiveItems {
             let Some(item) = self.items.remove(&id) else { continue };
             self.socket_index.remove(&id);
             self.header_levels.remove(&id);
+            self.affix_slots.remove(&id);
             self.tooltip_broken.remove(&id);
             self.absolute_item_stats.remove(&id);
             self.ground_arrivals.remove(&id);
@@ -1829,6 +1841,7 @@ impl LiveItems {
         self.inventory_loaded = false;
         self.items.clear();
         self.header_levels.clear();
+        self.affix_slots.clear();
         self.tooltip_broken.clear();
         self.socket_index.clear();
         self.absolute_item_stats.clear();
@@ -2085,6 +2098,28 @@ impl LiveItems {
         }
         let view = Arc::new(InventoryView { size: self.bag, items });
         self.view = Some((self.revision, view.clone()));
+        view
+    }
+
+    /// The character's weapon set that is not in use (`bodylocs.txt` rows 11 and 12), cached until the next change.
+    pub fn other_weapons(&mut self) -> Arc<Vec<ItemView>> {
+        if let Some((rev, view)) = &self.other_weapons
+            && *rev == self.revision
+        {
+            return view.clone();
+        }
+        let mut worn: Vec<_> = self.items.values().filter(|i| self.is_local(i)).filter_map(|i| match i.place {
+            Place::Equipped(slot @ 11..=12) => Some((slot, i.id)),
+            _ => None,
+        }).collect();
+        worn.sort_unstable();
+        let mut notes = Vec::new();
+        let view: Vec<_> = worn.into_iter().filter_map(|(slot, id)| self.resolve_view(&self.items[&id], Location::Equipment(slot), &mut notes)).collect();
+        for note in notes {
+            self.note(note);
+        }
+        let view = Arc::new(view);
+        self.other_weapons = Some((self.revision, view.clone()));
         view
     }
 
@@ -2793,6 +2828,22 @@ fn hover_of(
         rune_letters: None,
         ear_owner: item.ear_owner,
         set_membership: None,
+        affixes: hover_affixes(item, live),
+    }
+}
+
+/// The affix slots of an identified magic, rare or crafted item, once its quality data arrived.
+fn hover_affixes(item: &LiveItem, live: &LiveItems) -> Option<HoverAffixes> {
+    if !item.flags?.identified() {
+        return None;
+    }
+    match (item.quality?, item.names) {
+        (ItemQuality::Magic, WireNames::Magic { prefix, suffix }) => Some(HoverAffixes { prefixes: [prefix, 0, 0], suffixes: [suffix, 0, 0] }),
+        (ItemQuality::Rare | ItemQuality::Crafted, _) => {
+            let (_, slots) = live.affix_slots.get(&item.id).filter(|s| s.0 == item.spawn)?;
+            Some(HoverAffixes { prefixes: slots.map(|s| s.0.unwrap_or(0)), suffixes: slots.map(|s| s.1.unwrap_or(0)) })
+        }
+        _ => None,
     }
 }
 
@@ -4654,8 +4705,16 @@ Odd	odd	1	1	x
                 rune_letters: None,
                 ear_owner: None,
                 set_membership: None,
+                affixes: None,
             }
         );
+        let slots = [(Some(7), None), (None, Some(9)), (None, None)];
+        let rare = |flags| axe(153, ItemQuality::Rare, flags, Some(QualityData::Rare { names: Some((2, 1)), affixes: slots }), 1);
+        l.apply(&rare(F));
+        let affixes = |l: &mut LiveItems| l.view().items.iter().find(|i| i.id == 153).unwrap().hover.affixes;
+        assert_eq!(affixes(&mut l), Some(HoverAffixes { prefixes: [7, 0, 0], suffixes: [0, 9, 0] }));
+        l.apply(&rare(F & !ItemFlags::IDENTIFIED));
+        assert_eq!(affixes(&mut l), None, "an unidentified item keeps its secret");
         let unid = hover(151);
         assert_eq!((unid.quality, unid.identified, unid.base_name), (Some(HoverQuality::Unique), Some(false), None), "label is the base name already");
         assert_eq!(unid.name, NameStatus::Unidentified);

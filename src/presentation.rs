@@ -122,6 +122,8 @@ pub struct Snapshot {
     pub stat_point_offers: [Option<d2_gs::ui_commands::StatPointOffer>; 4],
     /// None: the panel shows the bag and the equipment slots without items.
     pub inventory: Option<Arc<InventoryView>>,
+    /// The weapon set that is not in use, at the body locations 11 and 12. No panel draws it.
+    pub other_weapons: Arc<Vec<ItemView>>,
     /// Item ID and arrival in each occupied hand, retained across coalesced window updates.
     pub hand_arrivals: [Option<(u32, u64)>; 2],
     /// Item ID and arrival in each occupied body location (1..=10), retained across coalesced window updates.
@@ -958,6 +960,16 @@ pub struct ItemHover {
     pub ear_owner: Option<HoverEarOwner>,
     /// Installed set roster for this identified item and confirmed local inventory.
     pub set_membership: Option<crate::set_membership::SetMembership>,
+    /// The affixes of an identified magic, rare or crafted item, as the server sent them.
+    pub affixes: Option<HoverAffixes>,
+}
+
+/// Affix slots with one-based rows of the installed magicprefix and magicsuffix tables; 0 is an empty slot. A magic
+/// item uses the first slot of each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoverAffixes {
+    pub prefixes: [u16; 3],
+    pub suffixes: [u16; 3],
 }
 
 /// Item-card bounds from installed bases and confirmed facts, including static potion explosions.
@@ -2024,6 +2036,7 @@ pub fn offline_snapshot() -> Snapshot {
         // The offline preview has no other players.
         others: None,
         local_worn: None, // The offline preview wears nothing
+        other_weapons: Arc::default(),
         local_worn_revision: 0,
         worn_colours: None,
         target,
