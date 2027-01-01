@@ -141,6 +141,21 @@ pub enum Screen {
     Closed,
 }
 
+// Only a deliberate choice on the checked window's live opening job may wait.
+// A roster has no durable incarnation ID. Invalidate on replacement even if all
+// displayed fields compare equal, and compare the remaining inputs at dispatch.
+#[derive(PartialEq, Eq)]
+struct StageChoice {
+    index: usize,
+    row: CharacterRow,
+    max: u8,
+    difficulty: u8,
+    account: String,
+    host: Option<(bool, u16)>,
+    zones: Option<[bool; 3]>,
+    preference: bool,
+}
+
 enum PrivatePlay {
     Picking(String),
     Starting(String),
@@ -180,6 +195,9 @@ pub struct Frontend {
     witness_roster: Option<GameGeneration>,
     return_fence: ReturnFence,
     stage_entry_blocked: bool,
+    stage_opening: bool,
+    stage_choice: Option<StageChoice>,
+    choice_frame_ready: bool,
     /// tcpip-mp 1212: games joined (`Reply::Joined`); the TCP/IP auto driver counts its games by it, since the select
     /// does not draw while the game runs.
     joined_count: u32,
@@ -251,6 +269,9 @@ impl Default for Frontend {
             witness_roster: None,
             return_fence: ReturnFence::default(),
             stage_entry_blocked: false,
+            stage_opening: false,
+            stage_choice: None,
+            choice_frame_ready: false,
             joined_count: 0,
             queue: None,
             join_wait: None,
@@ -499,7 +520,11 @@ impl Frontend {
         let Some(mode) = &mut self.select.tcpip else {
             return;
         };
-        let Ok(store) = settings.read() else { return };
+        let Ok(store) = settings.read() else {
+            // A deferred host must never start with cached visibility or port.
+            self.cancel_stage_choice();
+            return;
+        };
         let choice = tcpip::HostChoice::read(&store);
         mode.public = choice.public;
         self.tcpip_port = choice.port;
@@ -546,6 +571,17 @@ impl Frontend {
     }
 
     pub fn reply(&mut self, r: Reply) {
+        // Observe boundaries before login filtering and before another reply
+        // in this drain can restore the same account, row or receipt.
+        if matches!(&r, Reply::Account(_) | Reply::Characters(_) | Reply::OnlineEditions(_)
+            | Reply::RealmTerrorZones(_) | Reply::CharacterChosen | Reply::Joined(_)
+            | Reply::GameReturned(_) | Reply::Queued(_) | Reply::CreateCancelled
+            | Reply::Error(_) | Reply::Closed(..) | Reply::WarlockReady { .. }
+            // Looks can start a roster replacement in a separate worker drain.
+            | Reply::WarlockCreated { .. } | Reply::WarlockRefreshed { .. } | Reply::Looks(_))
+        {
+            self.cancel_stage_choice();
+        }
         let Some(r) = login::reply(self, r) else { return }; // A sign-in under way
         if self.screen == Screen::Closed {
             return;
@@ -661,6 +697,11 @@ impl Frontend {
             Reply::Error(e) => {
                 if self.screen == Screen::Create {
                     self.pending_created_name = None;
+                }
+                // A refused ChooseCharacter never entered Lobby. Its index is
+                // no longer pending and must not veto a later private Play.
+                if self.screen == Screen::Select {
+                    self.chosen = None;
                 }
                 self.finish_play_request();
                 self.busy = self.return_fence.returning() || self.warlock.waiting();
@@ -806,13 +847,76 @@ impl Frontend {
             (row.name == name && !(row.hardcore && row.dead)).then_some((i, *max)))
     }
 
+    fn stage_choice_for(&self, difficulty: u8) -> Option<StageChoice> {
+        let PrivatePlay::Picking(name) = self.private_play.as_ref()? else { return None };
+        let (index, max) = self.play_character(name)?;
+        let host = self.select.tcpip.map(|mode| (mode.public, self.tcpip_port));
+        let tab = if host.is_some() { RosterTab::Offline } else { RosterTab::Online };
+        if self.screen != Screen::Select || self.exit || self.login.is_some() || self.busy
+            || self.notice.is_some() || self.queue.is_some() || self.join_wait.is_some()
+            || self.joined.is_some() || self.return_fence.in_use() || self.tcpip_join.is_some()
+            || self.warlock.open() || self.warlock.waiting() || !self.host_events.is_empty()
+            || self.select.modal_open() || self.chosen.is_some() || self.select.selected != Some(index)
+            || self.select.roster() != tab
+            || self.is_row_rotw_locked(index) || !play_difficulty::eligible(difficulty, max)
+            || self.rows.iter().filter(|(row, _)| row.name.eq_ignore_ascii_case(name)).count() != 1
+        {
+            return None;
+        }
+        Some(StageChoice {
+            index, row: self.rows[index].0.clone(), max, difficulty, account: self.account.clone(),
+            host, zones: self.play_zone_mask(name), preference: self.terror_zones,
+        })
+    }
+
+    fn cancel_stage_choice(&mut self) {
+        if self.stage_choice.take().is_some() && matches!(self.private_play, Some(PrivatePlay::Picking(_))) {
+            self.private_play = None;
+        }
+        self.choice_frame_ready = false;
+    }
+
+    #[cfg(any(d2r_world_host, test))]
+    fn stage_entry(&mut self, blocked: bool, opening: bool) {
+        self.stage_entry_blocked = blocked;
+        self.stage_opening = blocked && opening;
+        if blocked && !opening {
+            if self.stage_choice.is_some() {
+                eprintln!("d2r-client realm: cancelled Play because the character stage did not open");
+            }
+            self.cancel_stage_choice();
+        }
+    }
+
+    // Called after draining worker replies, immediately before flushing commands.
+    // Wait for a real UI frame so Escape on adoption still belongs to the picker.
+    #[cfg(any(d2r_world_host, test))]
+    fn flush_stage_choice(&mut self) {
+        let Some(choice) = &self.stage_choice else { return };
+        let difficulty = choice.difficulty;
+        if self.stage_choice_for(difficulty).as_ref() != Some(choice) {
+            self.cancel_stage_choice();
+        } else if self.choice_frame_ready && !self.stage_entry_blocked {
+            self.stage_choice = None;
+            self.choice_frame_ready = false;
+            self.resolve_play_difficulty(Some(difficulty));
+        }
+    }
+
     fn resolve_play_difficulty(&mut self, difficulty: Option<u8>) {
         let Some(PrivatePlay::Picking(name)) = &self.private_play else { return };
         let Some(difficulty) = difficulty else {
+            self.cancel_stage_choice();
             self.private_play = None;
             return;
         };
-        if self.stage_entry_blocked { return; }
+        if self.stage_choice.is_some() { return; }
+        if self.stage_entry_blocked {
+            if self.stage_opening {
+                self.stage_choice = self.stage_choice_for(difficulty);
+            }
+            return;
+        }
         if !self.play_character(name).is_some_and(|(_, max)| play_difficulty::eligible(difficulty, max)) {
             return;
         }
@@ -856,6 +960,10 @@ impl Frontend {
     }
 
     pub fn on_select(&mut self, e: SelectEvent) {
+        if self.stage_choice.is_some() {
+            self.cancel_stage_choice();
+            return;
+        }
         // The TCP/IP roster supports local play, join, create, delete and convert; Lobby and Online tab switching are realm-only.
         let tcpip = self.select.tcpip.is_some();
         let realm_only = matches!(e, SelectEvent::Lobby(_) | SelectEvent::Roster(_));
@@ -1173,7 +1281,15 @@ impl Frontend {
         }
         let enter = keys.contains(&TextKey::Enter);
         let escape = keys.contains(&TextKey::Escape);
-        if !notice && let Some(PrivatePlay::Picking(name)) = &self.private_play {
+        if let Some(choice) = &self.stage_choice {
+            if escape || notice || self.stage_choice_for(choice.difficulty).as_ref() != Some(choice) {
+                self.cancel_stage_choice();
+            } else {
+                self.choice_frame_ready = !self.stage_entry_blocked;
+                // Don't borrow the worker's join_wait or expose its cancellation commands.
+                let _ = waiting::draw_join(ui, &l.join_modal, JoinModal::Wait, false);
+            }
+        } else if !notice && let Some(PrivatePlay::Picking(name)) = &self.private_play {
             match self.play_character(name) {
                 Some((_, max)) if !escape => {
                     let chosen = play_difficulty::draw(ui, &l.play_difficulty, max)
@@ -2021,7 +2137,7 @@ impl App {
         d2r_ui::gpu::retire_device(&gfx.device);
         drop(gfx);
         self.clear_handoff_input();
-        self.front.stage_entry_blocked = true;
+        self.front.stage_entry(true, false);
         if let Err(error) = self.stage.start_gateway_refresh() {
             self.error = Some(format!("gateway stage retirement: {error:?}"));
         }
@@ -2170,9 +2286,21 @@ impl App {
         }
     }
 
+    fn dispatch_reply(&mut self, reply: Reply) {
+        if self.overlay.screen == OverlayScreen::Closed && self.cinema.screen.is_none() {
+            self.front.reply_with_input(reply, &mut self.keys, &mut self.input);
+            return;
+        }
+        self.front.reply(reply);
+    }
+
     fn pump(&mut self) {
         if let Some(w) = login::take_worker(&mut self.front) {
+            if self.overlay.screen == OverlayScreen::Closed && self.cinema.screen.is_none() {
+                self.front.discard_selection_input(&mut self.keys, &mut self.input);
+            }
             self.front.detach_warlock();
+            self.front.cancel_stage_choice();
             self.worker = w; // Log In started the session
         }
         while let Some(r) = self.front.next_worker_reply(&self.worker) {
@@ -2185,7 +2313,7 @@ impl App {
             }
             let was_create = self.front.screen == Screen::Create;
             let creating = self.front.warlock.open() || self.front.warlock.waiting();
-            self.front.reply(r);
+            self.dispatch_reply(r);
             if creating && !self.front.warlock.open() && !self.front.warlock.waiting() {
                 self.keys.clear();
                 self.input.cut_cinema_gesture();
@@ -2256,6 +2384,20 @@ impl App {
             }
         }
         self.retire_hidden_character_audio();
+        #[cfg(d2r_world_host)]
+        if self.front.stage_choice.is_some() {
+            if self.error.is_some() || !no_game || self.render_lease.is_none()
+                || self.overlay.screen != OverlayScreen::Closed || self.cinema.screen.is_some()
+                || self.gateway_stage_window.is_some() || self.stage.gateway_update_needed(&self.front, crate::ruleset::rust_gateway())
+                || self.stage.opening() != self.front.stage_opening
+                || (!self.stage.opening() && (!self.stage.can_resume_choice() || realm_device_health(self.render_lease.as_ref()).is_err()))
+            {
+                self.front.cancel_stage_choice();
+            } else {
+                self.front.sync_tcpip(&self.overlay.options.store);
+                self.front.flush_stage_choice();
+            }
+        }
         let mut offline_lost = false;
         for cmd in self.front.outbox.drain(..) {
             if cmd.is_warlock() {
@@ -2282,7 +2424,7 @@ impl App {
             self.worker.send(cmd);
         }
         if offline_lost && let Some(closed) = self.front.offline_worker_lost() {
-            self.front.reply(closed);
+            self.dispatch_reply(closed);
         }
     }
 
@@ -2338,6 +2480,7 @@ impl App {
 
     #[cfg(d2r_world_host)]
     fn clear_handoff_input(&mut self) {
+        self.front.cancel_stage_choice();
         self.cinema.focus_lost();
         self.input = Pointer { cursor: self.input.cursor, ..Pointer::default() };
         self.keys.clear();
@@ -2361,7 +2504,8 @@ impl App {
         {
             self.stage_tick();
             if self.refresh_gateway_stage() { return; }
-            self.front.stage_entry_blocked = self.render_lease.is_some() && self.stage.gpu().is_none();
+            let leased = self.render_lease.is_some();
+            self.front.stage_entry(leased && !self.stage.is_open(), leased && self.stage.opening());
         }
         #[cfg(d2r_world_host)]
         if let Some(driver) = self.realm_loop.as_mut() {
@@ -2486,6 +2630,10 @@ impl App {
                 front.draw(ui, layouts, &screen_keys);
             }
         });
+        // A keyboard choice can start Wait while a button is still held.
+        if self.front.stage_choice.is_some() && !options_open && self.cinema.screen.is_none() {
+            self.input.cut_cinema_gesture();
+        }
         #[cfg(d2r_world_host)]
         if was_create && self.front.screen != Screen::Create {
             self.stage.leave_class_menu();
@@ -2608,7 +2756,7 @@ impl App {
         }
     }
 
-    fn key(&mut self, key: &Key, text: Option<&str>) {
+    fn key(&mut self, key: &Key, text: Option<&str>, repeat: bool) {
         let k = match key.as_ref() {
             Key::Named(NamedKey::Backspace) => Some(TextKey::Backspace),
             Key::Named(NamedKey::Delete) => Some(TextKey::Delete),
@@ -2630,10 +2778,90 @@ impl App {
             }
             return;
         }
-        match k {
-            Some(k) => self.keys.push(k),
-            None if self.front.warlock.open() => self.keys.extend(text.unwrap_or("").chars().map(TextKey::Char)),
-            None => self.keys.extend(text.unwrap_or("").chars().filter(|c| !c.is_control()).map(TextKey::Char)),
+        self.front.queue_key(&mut self.keys, k, text, repeat);
+    }
+}
+
+impl Frontend {
+    fn selection_input(&self) -> bool {
+        self.screen == Screen::Select && self.login.is_none() && self.tcpip_join.is_none()
+    }
+
+    fn roster_input(&self) -> bool {
+        self.selection_input() && self.notice.is_none() && self.queue.is_none() && self.join_wait.is_none()
+    }
+
+    fn disabled_selection(&self) -> bool {
+        self.roster_input() && (self.busy || self.return_fence.returning())
+    }
+
+    fn discard_selection_input(&self, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
+        if self.roster_input() {
+            keys.clear();
+            pointer.cut_cinema_gesture();
+        }
+    }
+
+    fn reply_with_input(&mut self, reply: Reply, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
+        let was_select = self.screen == Screen::Select;
+        self.before_selection_reply(&reply, keys, pointer);
+        self.reply(reply);
+        // Login, Create or Lobby can give way to Select between draws. Drop
+        // their queued input now, before the new screen receives its first key.
+        if !was_select && self.screen == Screen::Select {
+            keys.clear();
+            pointer.cut_cinema_gesture();
+        }
+    }
+
+    // Invalidate the old roster's input before reconciliation, even when
+    // Picking survives by name or the same button ID is still under the cursor.
+    fn before_selection_reply(&self, reply: &Reply, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
+        if matches!(reply, Reply::Account(_) | Reply::Looks(_) | Reply::OnlineEditions(_)
+            | Reply::Characters(_) | Reply::RealmTerrorZones(_) | Reply::WarlockRefreshed { .. }
+            | Reply::CharacterChosen | Reply::Closed(..))
+        {
+            self.discard_selection_input(keys, pointer);
+        }
+    }
+
+    // Decide ownership at receipt. A reply, failed poll or successful flush can
+    // remove Wait before the next acquired frame consumes the window queue.
+    fn queue_key(&mut self, keys: &mut Vec<TextKey>, key: Option<TextKey>, text: Option<&str>, repeat: bool) {
+        // A held activation cannot consent to a new layer. Navigation still
+        // repeats, and the Join panel and other text editors own their input.
+        if self.selection_input() && repeat && matches!(key, Some(TextKey::Enter | TextKey::Escape)) {
+            return;
+        }
+        if self.disabled_selection() {
+            return;
+        }
+        if self.stage_choice.is_some() {
+            if key == Some(TextKey::Escape) {
+                self.cancel_stage_choice();
+            }
+            return;
+        }
+        match key {
+            Some(k) => keys.push(k),
+            None if self.selection_input() && repeat => keys.extend(text.unwrap_or("").chars()
+                .filter(|c| !c.is_control() && !matches!(c.to_ascii_lowercase(), 'n' | 'm' | 'h')).map(TextKey::Char)),
+            None if self.warlock.open() => keys.extend(text.unwrap_or("").chars().map(TextKey::Char)),
+            None => keys.extend(text.unwrap_or("").chars().filter(|c| !c.is_control()).map(TextKey::Char)),
+        }
+    }
+
+    fn selection_focus_lost(&mut self, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
+        // A roster key can arrive after Characters and before stage_entry
+        // samples the first frame. Losing focus revokes that gesture too.
+        self.discard_selection_input(keys, pointer);
+        self.cancel_stage_choice();
+    }
+
+    fn selection_left(&self, pointer: &mut Pointer, state: ElementState) {
+        pointer.left(state);
+        if self.stage_choice.is_some() || self.disabled_selection() {
+            pointer.cut_cinema_gesture();
         }
     }
 }
@@ -2793,6 +3021,7 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
+                self.front.cancel_stage_choice();
                 #[cfg(d2r_world_host)]
                 if let (Some(trace), Some(gfx)) = (self.witness.as_mut(), self.gfx.as_ref()) {
                     if trace.close_requested(&gfx.window) { return; }
@@ -2824,6 +3053,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => crate::display::track_cursor(&mut self.input.cursor, &event),
             WindowEvent::Focused(false) => {
+                self.front.selection_focus_lost(&mut self.keys, &mut self.input);
                 if let Some(g) = self.gfx.as_mut() {
                     g.window_state.on_focused_event(&g.window, false, Instant::now());
                 }
@@ -2851,7 +3081,7 @@ impl ApplicationHandler<Wake> for App {
                     if let Some(g) = self.gfx.as_ref() {
                         let _ = self.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(2), self.input.cursor, g.config.width, g.config.height);
                     }
-                } else {
+                } else if self.front.stage_choice.is_none() {
                     self.front.lobby_ext.right_click = Some(self.input.cursor);
                 }
             }
@@ -2878,7 +3108,9 @@ impl ApplicationHandler<Wake> for App {
                     && self.gfx.as_ref().is_some_and(|g| {
                         self.overlay.mouse_input(d2r_ui::bindings::Input::Mouse(1), self.input.cursor, g.config.width, g.config.height)
                     });
-                if !swallowed {
+                if !swallowed && self.overlay.screen == OverlayScreen::Closed && self.cinema.screen.is_none() {
+                    self.front.selection_left(&mut self.input, state);
+                } else if !swallowed {
                     self.input.left(state);
                 }
             }
@@ -2899,7 +3131,7 @@ impl ApplicationHandler<Wake> for App {
                         d2r_ui::bindings::Input::WheelDown
                     };
                     self.overlay.options.capture_key(input);
-                } else {
+                } else if self.front.stage_choice.is_none() || self.overlay.screen != OverlayScreen::Closed {
                     self.input.wheel += notches;
                 }
             }
@@ -2922,7 +3154,7 @@ impl ApplicationHandler<Wake> for App {
                     if matches!(&event.logical_key, Key::Named(NamedKey::F5))
                         && !event.repeat && self.overlay.screen == OverlayScreen::Closed
                         && self.cinema.screen.is_none() && !self.intro.active()
-                        && self.front.refresh_warlocks()
+                        && self.front.stage_choice.is_none() && self.front.refresh_warlocks()
                     {
                         self.keys.clear();
                         self.input.cut_cinema_gesture();
@@ -2931,7 +3163,7 @@ impl ApplicationHandler<Wake> for App {
                     if matches!(&event.logical_key, Key::Named(NamedKey::Enter)) && self.front.warlock.ignore_enter(event.repeat) {
                         return;
                     }
-                    self.key(&event.logical_key, event.text.as_deref());
+                    self.key(&event.logical_key, event.text.as_deref(), event.repeat);
                 }
             }
             WindowEvent::RedrawRequested => self.draw(),
@@ -4070,6 +4302,7 @@ mod tests {
         assert!(matches!(f.outbox.pop(), Some(Cmd::ListGames)));
         f.reply(Reply::Error("refused".into()));
         assert!(!f.busy && f.notice.is_some());
+        assert_eq!(f.chosen, Some(1));
         f.notice = None;
         f.reply(joined_fixture(GameTicket { address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2, game_name: "g".into(), character: Some(("Cd".into(), 1)) }));
         assert_eq!(f.screen, Screen::InGame);

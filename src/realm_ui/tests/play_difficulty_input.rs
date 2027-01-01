@@ -146,6 +146,17 @@ fn play_and_difficulty_use_separate_input_frames() {
     let mut direct = private(0);
     click(&mut direct, play);
     assert_host(&direct, 0);
+
+    let mut deferred = private(2);
+    stage_frame(&mut deferred, true);
+    click(&mut deferred, play);
+    assert_picking(&deferred);
+    click(&mut deferred, normal);
+    assert!(deferred.stage_choice.is_some() && deferred.outbox.is_empty());
+    stage_frame(&mut deferred, false);
+    frame(&mut deferred, &idle, &[]);
+    deferred.flush_stage_choice();
+    assert_host(&deferred, 0);
 }
 
 #[test]
@@ -229,5 +240,549 @@ fn fresh_host_join_and_lobby_filter_input() {
             [Cmd::Lobby(LobbyCmd::Filter { difficulty, search })]
                 if usize::from(*difficulty) == i && search.is_empty()));
         online.outbox.clear();
+    }
+}
+
+// Model the checked window's opening and adopted frames without starting a GPU job.
+fn stage_frame(front: &mut Frontend, opening: bool) {
+    front.stage_entry(opening, opening);
+}
+
+#[test]
+#[ignore = "requires installed D2R CASC assets for the realm UI"]
+fn opening_stage_keeps_only_the_deliberate_choice() {
+    use TextKey::{Char, Enter, Escape};
+    let reader = GameReader::new().unwrap();
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let layouts = Layouts::load(&assets).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let idle = Input { cursor: [-1., -1.], dt: 1. / 60., ..Input::default() };
+    let mut frame = |front: &mut Frontend, opening, keys: &[TextKey]| {
+        stage_frame(front, opening);
+        let mut ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080);
+        front.draw(&mut ui, &layouts, keys);
+        let _ = ui.finish();
+        front.flush_stage_choice();
+    };
+
+    let mut f = private(2);
+    frame(&mut f, true, &[Enter, Enter]);
+    assert_picking(&f);
+    frame(&mut f, false, &[]);
+    assert_picking(&f);
+    frame(&mut f, false, &[Escape]);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+
+    let mut f = private(2);
+    frame(&mut f, true, &[Enter]);
+    frame(&mut f, true, &[Char('n')]);
+    frame(&mut f, true, &[Escape]);
+    frame(&mut f, false, &[]);
+    assert!(f.private_play.is_none() && !f.exit && f.outbox.is_empty());
+
+    for cancel in [true, false] {
+        let mut f = private(2);
+        frame(&mut f, true, &[Enter]);
+        assert_picking(&f);
+        frame(&mut f, true, &[Char('m')]);
+        for _ in 0..3 {
+            frame(&mut f, true, &[]);
+            assert!(!f.busy && f.outbox.is_empty());
+        }
+        let keys: &[TextKey] = if cancel { &[Escape] } else { &[] };
+        frame(&mut f, false, keys);
+        frame(&mut f, false, &[]);
+        if cancel {
+            assert!(f.private_play.is_none() && !f.exit && f.outbox.is_empty());
+        } else {
+            assert_host(&f, 1);
+        }
+    }
+
+    let mut f = private(0);
+    frame(&mut f, true, &[Enter]);
+    assert!(f.outbox.is_empty());
+    frame(&mut f, false, &[]);
+    assert_host(&f, 0);
+}
+
+fn waiting(mut f: Frontend) -> Frontend {
+    use crate::realm_ui::SelectEvent;
+    stage_frame(&mut f, true);
+    f.on_select(SelectEvent::Play(1));
+    f.resolve_play_difficulty(Some(1));
+    assert!(f.stage_choice.is_some() && f.outbox.is_empty() && !f.busy);
+    f
+}
+
+fn adopted(f: &mut Frontend) {
+    stage_frame(f, false);
+    f.choice_frame_ready = true;
+    f.flush_stage_choice();
+}
+
+#[test]
+fn opening_stage_revalidates_before_flushing_once() {
+    use crate::realm_ui::{RosterTab, SelectEvent, worker};
+    let mut f = waiting(select(Frontend::default(), 2));
+    f.resolve_play_difficulty(Some(2));
+    f.flush_stage_choice();
+    stage_frame(&mut f, false);
+    f.flush_stage_choice();
+    assert!(f.outbox.is_empty());
+    adopted(&mut f);
+    f.flush_stage_choice();
+    assert!(matches!(f.outbox.as_slice(), [Cmd::PlayPrivate { character, difficulty: 1, .. }] if character == "Second"));
+
+    let mut f = waiting(select(Frontend::tcpip(true, 4500), 2));
+    adopted(&mut f);
+    assert!(matches!(f.outbox.as_slice(),
+        [Cmd::HostTcpip { character, difficulty: 1, public: true, port: 4500, .. }] if character == "Second"));
+
+    let changes: &[fn(&mut Frontend)] = &[
+        |f| f.reply(Reply::Characters(f.rows.clone())),
+        |f| f.reply(Reply::Characters(vec![row("First")])),
+        |f| f.reply(Reply::Characters(vec![f.rows[1].clone(), row("First")])),
+        |f| f.reply(Reply::Account(f.account.clone())),
+        |f| f.reply(Reply::Closed("gone".into(), worker::CloseCause::Other)),
+        |f| f.reply(Reply::Error("refused".into())),
+        |f| f.reply(Reply::CreateCancelled),
+        |f| f.reply(Reply::Looks(vec![])),
+        |f| f.on_select(SelectEvent::SetPublic(true)),
+        |f| f.account = "other".into(),
+        |f| f.notice = Some(crate::realm_ui::Modal::message("fixture")),
+        |f| f.join_wait = Some(crate::realm_ui::JoinModal::Wait),
+        |f| f.return_fence = crate::realm_ui::ReturnFence::Active(crate::realm_ui::GameKey {
+            generation: worker::GameGeneration::fixture(1),
+            destination: worker::ReturnTo::CharacterSelect,
+        }),
+        |f| f.reply(Reply::RealmTerrorZones(vec![])),
+        |f| f.select.selected = Some(0),
+        |f| f.select.set_roster(RosterTab::Online),
+        |f| f.select.tcpip = None,
+        |f| f.select.tcpip.as_mut().unwrap().public = true,
+        |f| f.tcpip_port += 1,
+        |f| f.terror_zones = !f.terror_zones,
+        |f| f.rows.push(row("SECOND")),
+        |f| f.rows[1].1 = 0,
+        |f| f.rows[1].0.class += 1,
+        |f| { f.rows[1].0.hardcore = true; f.rows[1].0.dead = true; },
+        |f| f.screen = Screen::Lobby,
+        |f| f.exit = true,
+        |f| f.busy = true,
+        |f| f.queue = Some((0., None)),
+        |f| f.stage_entry(true, false),
+        |f| f.resolve_play_difficulty(None),
+    ];
+    for (case, change) in changes.iter().enumerate() {
+        let mut f = waiting(private(2));
+        change(&mut f);
+        adopted(&mut f);
+        assert!(f.stage_choice.is_none() && f.outbox.is_empty(), "case {case}");
+    }
+
+    let mut f = waiting(private(2));
+    f.stage_entry(true, false);
+    adopted(&mut f);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+    f.on_select(SelectEvent::Play(1));
+    f.resolve_play_difficulty(Some(0));
+    assert_host(&f, 0);
+}
+
+#[test]
+fn opening_stage_revokes_even_an_identical_zone_receipt_or_lost_channel() {
+    use crate::realm_ui::{SelectEvent, realm_zones, worker};
+    use std::sync::mpsc;
+    for replace in [true, false] {
+        let mut f = select(Frontend::default(), 2);
+        f.reply(Reply::Account("fixture".into()));
+        f.realm_zones = realm_zones::State::new(true);
+        let receipt = || Reply::RealmTerrorZones(vec![("First".into(), 0), ("Second".into(), 2)]);
+        f.reply(receipt());
+        f.terror_zones = true;
+        let mut f = waiting(f);
+        if replace {
+            f.reply(receipt());
+        }
+        adopted(&mut f);
+        if replace {
+            assert!(f.private_play.is_none() && f.outbox.is_empty());
+        } else {
+            assert!(matches!(f.outbox.as_slice(),
+                [Cmd::PlayPrivateZones { difficulty: 1, terror_zones: true, .. }]));
+        }
+    }
+
+    let (commands, _rx) = mpsc::channel();
+    let (tx, replies) = mpsc::channel();
+    let worker = worker::Worker { commands, replies, thread: None };
+    let mut f = waiting(private(2));
+    drop(tx);
+    assert!(f.next_worker_reply(&worker).is_none());
+    adopted(&mut f);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+
+    let mut f = private(1);
+    stage_frame(&mut f, true);
+    f.on_select(SelectEvent::Play(1));
+    f.resolve_play_difficulty(Some(2));
+    adopted(&mut f);
+    assert_picking(&f);
+}
+
+#[test]
+fn opening_stage_dispatch_owns_wait_events_until_revocation() {
+    use crate::realm_ui::{Pointer, SelectEvent};
+    use winit::event::ElementState::{Pressed, Released};
+    use TextKey::{Enter, Escape};
+
+    for key in [Enter, Escape] {
+        for boundary in 0..4 {
+            let mut f = waiting(private(2));
+            let mut keys = Vec::new();
+            let mut pointer = Pointer::default();
+            f.selection_left(&mut pointer, Pressed);
+            f.queue_key(&mut keys, Some(Enter), None, false);
+            f.queue_key(&mut keys, Some(key), None, false);
+            match boundary {
+                0 => f.reply(Reply::Characters(f.rows.clone())),
+                1 => f.stage_entry(true, false),
+                2 => f.selection_focus_lost(&mut keys, &mut pointer),
+                _ => f.reply(Reply::Error("refused".into())),
+            }
+            f.queue_key(&mut keys, Some(Enter), None, true);
+            f.queue_key(&mut keys, Some(Escape), None, true);
+            f.selection_left(&mut pointer, Released);
+            assert!(!pointer.down && !pointer.pressed && !pointer.released);
+            assert!(keys.is_empty() && f.stage_choice.is_none() && f.private_play.is_none());
+            adopted(&mut f);
+            assert!(!f.exit && f.outbox.is_empty());
+            assert_eq!(f.notice.is_some(), boundary == 3);
+            // The very next gesture belongs to the new layer, even before a redraw.
+            f.selection_left(&mut pointer, Pressed);
+            assert!(pointer.pressed && pointer.down);
+            f.selection_left(&mut pointer, Released);
+            assert!(pointer.released);
+            f.queue_key(&mut keys, Some(Enter), None, false);
+            assert_eq!(keys, [Enter]);
+        }
+    }
+
+    let mut keys = Vec::new();
+    let mut pointer = Pointer::default();
+    let mut f = private(2);
+    stage_frame(&mut f, true);
+    f.on_select(SelectEvent::Play(1));
+    f.queue_key(&mut keys, None, Some("m"), false);
+    assert_eq!(keys, [TextKey::Char('m')]);
+    f.selection_left(&mut pointer, Pressed);
+    f.selection_focus_lost(&mut keys, &mut pointer);
+    f.selection_left(&mut pointer, Released);
+    assert!(keys.is_empty() && !pointer.pressed && !pointer.released);
+    assert_picking(&f);
+
+    // A skipped acquire cannot flush, and Escape needs no subsequent draw.
+    let mut f = waiting(private(2));
+    stage_frame(&mut f, false);
+    f.flush_stage_choice();
+    assert!(f.stage_choice.is_some() && f.outbox.is_empty());
+    f.queue_key(&mut keys, Some(Escape), None, false);
+    f.queue_key(&mut keys, Some(Escape), None, true);
+    assert!(keys.is_empty() && f.private_play.is_none());
+    adopted(&mut f);
+    assert!(f.outbox.is_empty());
+}
+
+#[test]
+#[ignore = "requires installed D2R CASC assets for the realm UI"]
+fn opening_stage_dispatch_never_replays_wait_input_on_select_or_notice() {
+    use crate::realm_ui::Pointer;
+    use winit::event::ElementState::{Pressed, Released};
+    use TextKey::{Enter, Escape};
+    let reader = GameReader::new().unwrap();
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let layouts = Layouts::load(&assets).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let idle = Input { cursor: [-1., -1.], dt: 1. / 60., ..Input::default() };
+    let play = {
+        let ui = Ui::new(&assets, &mut fonts, &idle, &mut state, 1920, 1080);
+        center(&ui, layouts.menu.get("QuickPlayButton").unwrap())
+    };
+    let mut frame = |f: &mut Frontend, keys: &mut Vec<TextKey>, p: &mut Pointer| {
+        let input = Input {
+            cursor: p.cursor, down: p.down,
+            pressed: std::mem::take(&mut p.pressed),
+            released: std::mem::take(&mut p.released),
+            ..idle.clone()
+        };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let keys = std::mem::take(keys);
+        f.draw(&mut ui, &layouts, &keys);
+        let _ = ui.finish();
+    };
+    // A repeat between Account and Characters still belongs to sign-in.
+    // A fresh press after Characters must survive even before the first draw.
+    // Blur revokes that press even before stage_entry has run. After
+    // refocus a new physical press is needed, and must still work.
+    for (fresh, blur, repress) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut f = Frontend::default();
+        let mut keys = Vec::new();
+        let mut p = Pointer { cursor: play, ..Pointer::default() };
+        f.reply_with_input(Reply::Account("Test".into()), &mut keys, &mut p);
+        assert_eq!(f.screen, Screen::Connecting);
+        f.queue_key(&mut keys, Some(Enter), None, true);
+        f.selection_left(&mut p, Pressed);
+        assert!(!keys.is_empty() && p.down);
+        f.reply_with_input(Reply::Looks(Default::default()), &mut keys, &mut p);
+        f.reply_with_input(Reply::OnlineEditions(Vec::new()), &mut keys, &mut p);
+        f.reply_with_input(Reply::Characters(vec![row("First")]), &mut keys, &mut p);
+        assert_eq!(f.screen, Screen::Select);
+        f.selection_left(&mut p, Released);
+        assert!(keys.is_empty() && !p.pressed && !p.down && !p.released, "sign-in input leaked into Select");
+        if fresh {
+            f.queue_key(&mut keys, Some(Enter), None, false);
+        }
+        if blur {
+            f.selection_focus_lost(&mut keys, &mut p);
+            if repress {
+                f.queue_key(&mut keys, Some(Enter), None, false);
+            }
+        }
+        stage_frame(&mut f, true);
+        frame(&mut f, &mut keys, &mut p);
+        stage_frame(&mut f, false);
+        frame(&mut f, &mut keys, &mut p);
+        f.flush_stage_choice();
+        f.flush_stage_choice();
+        if (fresh && !blur) || repress {
+            assert!(matches!(f.outbox.as_slice(),
+                [Cmd::PlayPrivate { character, difficulty: 0, .. }] if character == "First"));
+        } else {
+            assert!(f.private_play.is_none() && f.stage_choice.is_none() && f.outbox.is_empty());
+        }
+    }
+
+    // A held Enter must not select Hell on the next acquired frame.
+    let mut keys = Vec::new();
+    let mut p = Pointer { cursor: play, ..Pointer::default() };
+    let mut f = private(2);
+    stage_frame(&mut f, true);
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    frame(&mut f, &mut keys, &mut p);
+    assert_picking(&f);
+    f.queue_key(&mut keys, Some(Enter), None, true);
+    f.queue_key(&mut keys, None, Some("nMH"), true);
+    frame(&mut f, &mut keys, &mut p);
+    assert!(f.stage_choice.is_none());
+    f.queue_key(&mut keys, None, Some("m"), false);
+    let replacement = Reply::Characters(f.rows.clone());
+    f.before_selection_reply(&replacement, &mut keys, &mut p);
+    f.reply(replacement);
+    frame(&mut f, &mut keys, &mut p);
+    assert_picking(&f);
+    assert!(f.stage_choice.is_none());
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    frame(&mut f, &mut keys, &mut p);
+    adopted(&mut f);
+    assert_host(&f, 2);
+
+    // UiState captured Play on the previous roster. The release must
+    // not click the same widget for a different hero.
+    let mut f = private(0);
+    stage_frame(&mut f, true);
+    f.selection_left(&mut p, Pressed);
+    frame(&mut f, &mut keys, &mut p);
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    let replacement = Reply::Characters(vec![row("First"), row("Other")]);
+    f.before_selection_reply(&replacement, &mut keys, &mut p);
+    f.reply(replacement);
+    f.selection_left(&mut p, Released);
+    assert!(keys.is_empty() && !p.released);
+    frame(&mut f, &mut keys, &mut p);
+    assert!(f.private_play.is_none() && f.stage_choice.is_none() && f.outbox.is_empty());
+
+    for key in [Enter, Escape] {
+        for replacement in [true, false] {
+            let mut f = private(0);
+            let mut keys = vec![Enter];
+            let mut p = Pointer { cursor: play, ..Pointer::default() };
+            stage_frame(&mut f, true);
+            frame(&mut f, &mut keys, &mut p);
+            assert!(f.stage_choice.is_some());
+            f.selection_left(&mut p, Pressed);
+            f.queue_key(&mut keys, Some(key), None, false);
+            if replacement {
+                f.reply(Reply::Characters(f.rows.clone()));
+            } else {
+                f.stage_entry(true, false);
+            }
+            f.selection_left(&mut p, Released);
+            stage_frame(&mut f, false);
+            for _ in 0..2 {
+                frame(&mut f, &mut keys, &mut p);
+                f.flush_stage_choice();
+                assert!(!f.exit && f.private_play.is_none() && f.stage_choice.is_none() && f.outbox.is_empty());
+            }
+            if replacement {
+                f.selection_left(&mut p, Pressed);
+                frame(&mut f, &mut keys, &mut p);
+                assert!(f.outbox.is_empty());
+                f.selection_left(&mut p, Released);
+            } else {
+                f.queue_key(&mut keys, Some(Enter), None, false);
+            }
+            frame(&mut f, &mut keys, &mut p);
+            assert_host(&f, 0);
+        }
+
+        let mut f = waiting(private(2));
+        let mut keys = Vec::new();
+        let mut p = Pointer { cursor: idle.cursor, ..Pointer::default() };
+        f.queue_key(&mut keys, Some(key), None, false);
+        f.selection_focus_lost(&mut keys, &mut p);
+        stage_frame(&mut f, false);
+        frame(&mut f, &mut keys, &mut p);
+        f.flush_stage_choice();
+        assert!(!f.exit && f.private_play.is_none() && f.stage_choice.is_none() && f.outbox.is_empty());
+        f.queue_key(&mut keys, Some(Enter), None, false);
+        frame(&mut f, &mut keys, &mut p);
+        assert_picking(&f);
+        f.queue_key(&mut keys, None, Some("m"), false);
+        frame(&mut f, &mut keys, &mut p);
+        assert_host(&f, 1);
+
+        let mut f = waiting(private(2));
+        stage_frame(&mut f, false);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(f.choice_frame_ready && f.outbox.is_empty());
+        f.queue_key(&mut keys, Some(key), None, false);
+        f.flush_stage_choice();
+        f.flush_stage_choice();
+        if key == Escape {
+            assert!(f.outbox.is_empty() && f.private_play.is_none());
+        } else {
+            assert_host(&f, 1);
+            f.outbox.clear();
+        }
+        f.reply(Reply::Error("refused".into()));
+        f.queue_key(&mut keys, Some(key), None, true);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(f.notice.is_some() && !f.exit && f.outbox.is_empty());
+        f.queue_key(&mut keys, Some(Escape), None, false);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(f.notice.is_none() && !f.exit);
+    }
+}
+
+#[test]
+fn opening_stage_dispatch_rejects_disabled_input_and_preserves_editing() {
+    use crate::realm_ui::{Pointer, SelectEvent};
+    use winit::event::ElementState::{Pressed, Released};
+    use TextKey::{Char, Down, Enter, Escape};
+    let mut f = select(Frontend::default(), 0);
+    stage_frame(&mut f, true);
+    f.select.selected = Some(0);
+    f.on_select(SelectEvent::Delete(0));
+    assert!(f.busy && matches!(f.outbox.pop(), Some(Cmd::DeleteCharacter(name)) if name == "First"));
+    let mut keys = Vec::new();
+    let mut p = Pointer::default();
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    f.selection_left(&mut p, Pressed);
+    assert!(keys.is_empty() && !p.down && !p.pressed);
+    let replacement = Reply::Characters(vec![row("Second")]);
+    f.before_selection_reply(&replacement, &mut keys, &mut p);
+    f.reply(replacement);
+    f.selection_left(&mut p, Released);
+    assert!(!f.busy && !p.released && keys.is_empty());
+    f.queue_key(&mut keys, Some(Down), None, true);
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    f.queue_key(&mut keys, Some(Enter), None, true);
+    f.queue_key(&mut keys, Some(Enter), None, false);
+    assert_eq!(keys, [Down, Enter, Enter]);
+    keys.clear();
+    let mut f = private(0);
+    f.on_select(SelectEvent::Join(1));
+    assert!(f.tcpip_join.is_some());
+    f.queue_key(&mut keys, None, Some("nhm"), true);
+    f.queue_key(&mut keys, Some(Escape), None, false);
+    assert_eq!(keys, [Char('n'), Char('h'), Char('m'), Escape]);
+}
+
+#[test]
+fn opening_stage_refused_lobby_allows_another_hero_to_play_once() {
+    use crate::realm_ui::SelectEvent;
+    let mut f = select(Frontend::default(), 2);
+    stage_frame(&mut f, true);
+    f.select.selected = Some(0);
+    f.on_select(SelectEvent::Lobby(0));
+    assert!(matches!(f.outbox.pop(), Some(Cmd::ChooseCharacter(name)) if name == "First"));
+    f.reply(Reply::Error("refused".into()));
+    assert!(f.notice.take().is_some() && !f.busy && f.chosen.is_none());
+    f.on_select(SelectEvent::Play(1));
+    f.resolve_play_difficulty(Some(1));
+    assert!(f.stage_choice.is_some() && f.outbox.is_empty());
+    adopted(&mut f);
+    f.flush_stage_choice();
+    assert!(matches!(f.outbox.as_slice(),
+        [Cmd::PlayPrivate { character, difficulty: 1, .. }] if character == "Second"));
+}
+
+#[test]
+fn opening_stage_rechecks_roster_and_zone_boundaries() {
+    use crate::realm_ui::{GameKey, ReturnFence, RosterTab, SelectEvent, realm_zones, worker};
+    let mut f = waiting(select(Frontend::default(), 2));
+    f.reply(Reply::Looks(vec![]));
+    adopted(&mut f);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+    f.reply(Reply::OnlineEditions(vec![]));
+    f.reply(Reply::Characters(f.rows.clone()));
+    adopted(&mut f);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+
+    let mut f = select(Frontend::default(), 2);
+    f.select.set_roster(RosterTab::Offline);
+    stage_frame(&mut f, true);
+    f.on_select(SelectEvent::Play(1));
+    assert!(f.stage_choice.is_none() && f.private_play.is_none() && f.outbox.is_empty());
+
+    let mut f = select(Frontend::default(), 2);
+    f.realm_zones = realm_zones::State::new(true);
+    stage_frame(&mut f, true);
+    f.on_select(SelectEvent::Play(1));
+    assert!(f.notice.is_some() && f.stage_choice.is_none() && f.outbox.is_empty());
+
+    let mut f = waiting(private(2));
+    f.return_fence = ReturnFence::Returning {
+        key: GameKey { generation: worker::GameGeneration::fixture(1), destination: worker::ReturnTo::CharacterSelect },
+        acknowledgement: None,
+    };
+    adopted(&mut f);
+    assert!(f.private_play.is_none() && f.outbox.is_empty());
+
+    if !crate::ruleset::rotw_available() {
+        let mut f = waiting(private(2));
+        f.offline_editions = vec![None, Some(d2_save::d2r::game_version::WARLOCK)];
+        adopted(&mut f);
+        assert!(f.private_play.is_none() && f.outbox.is_empty());
+    }
+
+    for preference in [true, false] {
+        let mut f = private(2);
+        f.terror_zones = preference;
+        f.reply(Reply::Looks(vec![worker::Look {
+            name: "Second".into(), class: 1, appearance: [0xff; 11], colors: [0xff; 11],
+            worn: Vec::new(), native_terror: Some([false, true, false]), confirmed_act: None,
+        }]));
+        let mut f = waiting(f);
+        adopted(&mut f);
+        assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { difficulty: 1, terror_zones, .. }] if *terror_zones == preference));
     }
 }
