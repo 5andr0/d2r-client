@@ -1096,6 +1096,8 @@ struct UiState {
     stash_dismissed: Option<(u32, u32)>,
     /// A local close of the open stash waits to be sent as [`Action::CloseStash`] (set once per server open).
     stash_close_requested: Option<u32>,
+    // A held binding must not dismiss a newly opened or restored stash.
+    stash_force_held: bool,
     /// The last traced placement verdict (inventory or stash panel, `D2R_CLIENT_UI_TRACE`), traced on change.
     placement_traced: Option<String>,
     /// The hireling panel (left place) with the snapshot's confirmed hireling (`super::hireling` note).
@@ -2489,6 +2491,7 @@ impl UiState {
         self.stash.set_open(false);
         self.stash_dismissed = None;
         self.stash_close_requested = None;
+        self.stash_force_held = false;
         self.stash.tabs.select(d2r_ui::stash_tabs::PERSONAL);
         self.message_log.set_expanded(false);
         self.chat_box.close();
@@ -4002,6 +4005,7 @@ impl App {
             stash: StashPanel::default(),
             stash_dismissed: None,
             stash_close_requested: None,
+            stash_force_held: false,
             placement_traced: None,
             hireling,
             party,
@@ -8256,12 +8260,14 @@ impl App {
         if press.free() && ui.waypoint.is_open() && super::waypoint::close_rules_on() {
             ui.waypoint.dismiss();
         }
+        let force_held = ui.moves.force_moving(&ui.keys, ui.ctrl, ui.shift);
+        let force_pressed = force_held && !ui.stash_force_held;
+        ui.stash_force_held = force_held;
         let stash_walk_dismissed = !ui.snapshot.shared_negotiated && stash_walk_dismisses(
             press,
             window_focused && secondary_pressed && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some(),
             window_focused && world_cursor.is_some() && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some()
-                && crate::casts::force_move_on()
-                && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
+                && crate::casts::force_move_on() && force_pressed,
             ui.stash.is_open(),
             carrying || carried_from.is_some() || ui.snapshot.cursor_item.is_some(),
             npc_menu_was || speech_options_input.is_some() || ui.overlay.screen != Screen::Closed

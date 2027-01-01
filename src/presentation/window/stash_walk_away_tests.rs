@@ -209,6 +209,12 @@ fn shared_stash_does_not_opt_into_personal_walk_away() {
     let ground = window.open_ground();
     let actions = window.press_left(ground);
     assert_stays_open(&mut window, &actions);
+    let mut window = Window::new(snapshot(true, false, true));
+    let actions = window.press_right(ground);
+    assert_stays_open(&mut window, &actions);
+    let mut window = Window::new(snapshot(true, false, true));
+    let actions = window.force_move(ground);
+    assert_stays_open(&mut window, &actions);
 }
 
 #[test]
@@ -233,6 +239,27 @@ fn force_move_over_open_ground_closes_the_stash_before_the_walk() {
     let ground = window.open_ground();
     let actions = window.force_move(ground);
     assert_walks_away(&mut window, &actions, is_walk);
+}
+
+#[test]
+#[ignore = "requires installed English UI and item panel layouts"]
+fn held_force_move_does_not_repeat_a_deferred_stash_close() {
+    let mut window = Window::new(snapshot(true, false, false));
+    let ground = window.open_ground();
+    let actions = window.force_move(ground);
+    assert_walks_away(&mut window, &actions, is_walk);
+
+    let mut deferred = snapshot(true, false, false);
+    Arc::make_mut(deferred.stash.as_mut().unwrap()).close_deferrals += 1;
+    window.ui().accept_snapshot(deferred);
+    let actions = window.draw();
+    assert_stays_open(&mut window, &actions);
+    let actions = window.draw();
+    assert_stays_open(&mut window, &actions);
+    window.ui().ctrl = false;
+    window.draw();
+    let actions = window.force_move(ground);
+    assert_eq!(actions.iter().filter(|a| is_close(a)).count(), 1);
 }
 
 #[test]
