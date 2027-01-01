@@ -446,7 +446,7 @@ fn paired_departure_case(check_party: bool, external: Option<SocketAddrV4>, leav
         if check_party {
             assert!(config.exe.is_absolute() && config.data_dir.is_absolute());
         }
-        let mut warm = Warm::new(Spawner(config, false), LOAD);
+        let mut warm = Warm::new(Spawner(config), LOAD);
         warm.start();
         let spec = HostSpec {
             bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
@@ -743,7 +743,7 @@ fn paired_departure_case(check_party: bool, external: Option<SocketAddrV4>, leav
 #[test]
 #[ignore = "live: needs D2R_TCPIP_LIVE_SERVER (d2-server.exe) and the installed D2R data"]
 fn live_warm_server_hosts_five_games_in_a_row() {
-    let mut warm = Warm::new(Spawner(live_config(), false), LOAD);
+    let mut warm = Warm::new(Spawner(live_config()), LOAD);
     warm.start();
     let pid = warm.server_pid().expect("server started");
     let mut times = Vec::new();
@@ -926,7 +926,7 @@ fn live_town_services_preserve_initial_inventory_across_charsi_larzuk_anya() {
         &crate::classic_tables::ClassicFiles::new(files),
         "enUS",
     ));
-    let mut warm = Warm::new(Spawner(live_config(), false), LOAD);
+    let mut warm = Warm::new(Spawner(live_config()), LOAD);
     warm.start();
     let dir = temp_dir("town-services");
 

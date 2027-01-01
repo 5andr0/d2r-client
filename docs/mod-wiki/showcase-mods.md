@@ -50,6 +50,17 @@ Connects Codex or Claude to the running game by chat or voice (`mods/clanker/`, 
 
 The guide for players and mod authors is `docs/clanker.md`.
 
+## `devtools`
+
+Commands for testing in a game that the player hosts (`mods/devtools/`, implementation in `src/mods/devtools/`):
+
+- **Parts:** a native client plugin and the Wasm module `server.wasm`, which passes requests from the mod's
+  channel to the host function [`world_command`](api-wasm-abi.md#running-game-commands-world_command).
+- **Message:** a request number (u32, little endian) and a JSON object, the same way back.
+- **Use:** the chat line, tools for `clanker`, and the GPU harness.
+
+The guide is `docs/devtools.md`.
+
 ## `theorycrafter`
 
 Edits items and the hero and shows damage numbers and a damage log in a private local game
@@ -163,5 +174,5 @@ export function d2r_mod_on_packet(dir: i32, opcode: u32, _peerId: u32, binPtr: i
 ```bash
 asc mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \
     -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \
-    --optimize --runtime minimal --exportRuntime
+    --optimize --runtime minimal --exportRuntime --use abort=
 ```

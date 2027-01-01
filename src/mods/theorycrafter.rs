@@ -28,6 +28,7 @@ use std::sync::Arc;
 use d2_mod::{ModContext, ModError, ModManifest, ModPlugin, ModResult, PluginMetadata};
 
 use crate::mods::clanker::extensions::{Extension, Runner, Tool, extensions};
+pub use crate::mods::files::digest;
 use crate::mods::files::write_file;
 use hub::hub;
 
@@ -104,62 +105,10 @@ fn extension(hub: &'static hub::Hub) -> Extension {
     }
 }
 
-/// The game server reads mods only from the mods directory and only the `enabled` value of their manifests. It has no
-/// Clanker, so its copy does not ask for one.
-///
-/// Only files that the client wrote itself are replaced, also those of another version of it. When one of them is
-/// somebody else's, nothing is written.
+/// The server has no Clanker, so its copy of the mod does not ask for one.
 fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
-    let dir = mods.join(MOD_ID);
-    let off_text = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
-    let on_text = off_text.replace("enabled = false", "enabled = true");
-    let record = dir.join(WRITTEN_FILES);
-    let mut written: Vec<String> = match read_present(&record)? {
-        Some(bytes) => String::from_utf8_lossy(&bytes).lines().map(|l| l.trim().to_string()).collect(),
-        None => Vec::new(),
-    };
-    let known = [SERVER_MODULE, off_text.as_bytes(), on_text.as_bytes(), BUNDLED_MANIFEST_TOML.as_bytes()];
-    let mut stale = Vec::new();
-    for (name, bytes) in [("server.wasm", SERVER_MODULE), ("mod.toml", if on { on_text.as_bytes() } else { off_text.as_bytes() })] {
-        let path = dir.join(name);
-        let present = read_present(&path)?;
-        if present.as_deref().is_some_and(|p| !known.contains(&p) && !written.contains(&digest(p))) {
-            return Err(format!("{} was changed or comes from somebody else, so it stays as it is. Move it away to use the one of the client.", path.display()));
-        }
-        if present.as_deref() != Some(bytes) && (on || present.is_some()) {
-            stale.push((path, bytes));
-        }
-    }
-    // First the record: a stop in between must not make the files look like somebody else's.
-    let before = written.len();
-    for (_, bytes) in &stale {
-        let hash = digest(bytes);
-        if !written.contains(&hash) {
-            written.push(hash);
-        }
-    }
-    if written.len() > before {
-        write_file(&record, (written.join("\n") + "\n").as_bytes())?;
-    }
-    stale.into_iter().try_for_each(|(path, bytes)| write_file(&path, bytes))
-}
-
-/// The SHA-256 of every file that a client wrote into the directory of the server part, one in each line.
-const WRITTEN_FILES: &str = "written-by-client.sha256";
-
-/// The SHA-256 in hexadecimal digits.
-pub fn digest(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// `None` only when there is no such file.
-fn read_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
+    crate::mods::files::install_server_part(mods, MOD_ID, &manifest, SERVER_MODULE, &[BUNDLED_MANIFEST_TOML.as_bytes()], on)
 }
 
 /// A build name that is safe as a file name.
@@ -276,6 +225,7 @@ impl Applied {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mods::files::WRITTEN_FILES;
     use edits::Builds;
 
     fn temp(name: &str) -> PathBuf {
@@ -381,7 +331,7 @@ mod tests {
             // The second look at the number is that of the hub: the game can end after the first.
             for now in [2, 1] {
                 for (tool, arguments) in [
-                    ("pending_changes", all_gone()), ("hero_command", serde_json::json!({ "action": "heal" })), ("hero_status", serde_json::json!({})),
+                    ("pending_changes", all_gone()), ("hero_status", serde_json::json!({})),
                     ("damage_report", serde_json::json!({})), ("damage_report", serde_json::json!({ "export": true })),
                     ("damage_report", serde_json::json!({ "export": true, "reset": true })), ("pending_changes", serde_json::json!({})),
                     ("damage_report", serde_json::json!({ "reset": true })),
@@ -390,7 +340,7 @@ mod tests {
                     assert!(error.contains("has ended"), "{tool}: {error}");
                 }
             }
-            assert!(hub.queued().len() == 1 && hub.take_commands().is_empty() && hub.game().take_say().is_none());
+            assert_eq!(hub.queued().len(), 1);
             edit();
             assert_eq!(call("pending_changes", all_gone(), 2, 2).unwrap()["cancelled"], 2);
             hub.set_hosted(None);

@@ -201,6 +201,7 @@ mod initial_placement;
 mod occlusion;
 mod chronicle;
 mod clanker;
+mod devtools;
 mod mod_hotkeys;
 mod theorycrafter;
 #[cfg(d2r_world_host)]
@@ -1039,6 +1040,7 @@ struct UiState {
     chronicle: chronicle::Window,
     clanker: clanker::Window,
     theorycrafter: theorycrafter::Window,
+    devtools: devtools::Window,
     mod_hotkeys: mod_hotkeys::Hotkeys,
     /// The item under the cursor in the last drawn frame: in a panel, worn by the mercenary or in the belt.
     item_below: Option<crate::mods::theorycrafter::view::Item>,
@@ -3949,6 +3951,7 @@ impl App {
             chronicle: Default::default(),
             clanker: Default::default(),
             theorycrafter: Default::default(),
+            devtools: Default::default(),
             mod_hotkeys: Default::default(),
             item_below: None,
             #[cfg(d2r_world_host)]
@@ -9163,9 +9166,9 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
-        if let Some(action) = ui.theorycrafter.exchange(&ui.snapshot, now) {
-            sent.push(action);
-        }
+        let commands = ui.devtools.follow(&ui.snapshot);
+        ui.theorycrafter.publish(&ui.snapshot, commands, now);
+        ui.devtools.exchange(&mut ui.message_log, &mut ui.chat_window);
         if !ui.snapshot.hud.character_name.is_empty() {
             // The character's own key file is loaded.
             let windows = ui.clanker.is_open() || ui.theorycrafter.is_open();
@@ -10067,7 +10070,9 @@ impl App {
                 match ui.chat_box.key(super::chat_box::ChatKey::Enter, &roster) {
                     super::chat_box::ChatOutcome::Send(action) => {
                         eprintln!("hand: ChatSend -> {action:?}");
-                        let _ = self.actions.send(action);
+                        if !ui.devtools.takes(&action) {
+                            let _ = self.actions.send(action);
+                        }
                     }
                     other => eprintln!("hand: ChatSend -> {other:?}"),
                 }
@@ -13346,7 +13351,9 @@ impl App {
                     }
                     match outcome {
                         Some(ChatOutcome::Send(action)) => {
-                            let _ = self.actions.send(action);
+                            if !ui.devtools.takes(&action) {
+                                let _ = self.actions.send(action);
+                            }
                             self.redraw();
                             return;
                         }

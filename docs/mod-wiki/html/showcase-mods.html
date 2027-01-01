@@ -123,6 +123,10 @@
 <p>Connects Codex or Claude to the running game by chat or voice (<code>mods/clanker/</code>, implementation in <code>src/mods/clanker/</code>). Other mods give it MCP tools, prompts and buttons with a <code>[clanker]</code> section in <code>mod.toml</code>:</p>
 <ul><li><strong>Tools:</strong> carried out by the hook <code>mod:&lt;mod id&gt;.clanker</code> with <code>{&quot;tool&quot;, &quot;arguments&quot;}</code>; the mod adds <code>&quot;result&quot;</code> or <code>&quot;error&quot;</code>.</li><li><strong>Prompts:</strong> buttons in the chat, beside the inventory or on the game screen, optional hotkeys in Options &gt; Controls, or the hook <code>mod:clanker.ask</code>.</li><li><strong>Example:</strong> <code>mods/sdk/examples/rust-clanker-tools</code>.</li><li><strong>Default hotkeys:</strong> <code>Ctrl+Shift+A</code> opens the window, <code>Ctrl+Shift+T</code> held listens.</li></ul>
 <p>The guide for players and mod authors is <code>docs/clanker.md</code>.</p>
+<h2 id="devtools"><code>devtools</code><a class="heading-anchor" href="#devtools" aria-label="Link to section">#</a></h2>
+<p>Commands for testing in a game that the player hosts (<code>mods/devtools/</code>, implementation in <code>src/mods/devtools/</code>):</p>
+<ul><li><strong>Parts:</strong> a native client plugin and the Wasm module <code>server.wasm</code>, which passes requests from the mod&#x27;s channel to the host function <a href="./api-wasm-abi.html#running-game-commands-world_command"><code>world_command</code></a>.</li><li><strong>Message:</strong> a request number (u32, little endian) and a JSON object, the same way back.</li><li><strong>Use:</strong> the chat line, tools for <code>clanker</code>, and the GPU harness.</li></ul>
+<p>The guide is <code>docs/devtools.md</code>.</p>
 <h2 id="theorycrafter"><code>theorycrafter</code><a class="heading-anchor" href="#theorycrafter" aria-label="Link to section">#</a></h2>
 <p>Edits items and the hero and shows damage numbers and a damage log in a private local game (<code>mods/theorycrafter/</code>, implementation in <code>src/mods/theorycrafter/</code>). It needs <code>clanker</code> and gives it tools:</p>
 <ul><li><strong>Parts:</strong> a native client plugin and the Wasm module <code>server.wasm</code>, which reports applied damage from the hooks <code>server.combat.hit</code> and <code>server.unit.killed</code> in the log of the local game server.</li><li><strong>Scope:</strong> private local games only. Joined games and realms are never changed.</li><li><strong>Default hotkeys:</strong> <code>Ctrl+Shift+E</code> opens the editor, a right click on an item opens that item.</li></ul>
@@ -186,7 +190,7 @@ export_wasm_mod!(init);</code></pre></div>
 }</code></pre></div>
 <div class="code-block"><span class="code-lang">bash</span><pre><code class="lang-bash"><span class="tok-kw">asc</span> mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \
     -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \
-    --optimize --runtime minimal --exportRuntime</code></pre></div>
+    --optimize --runtime minimal --exportRuntime --use abort=</code></pre></div>
       </article>
       <footer class="footer">
         <span>Generated deterministically from live protocol &amp; client sources via <code>tools/gen_mod_wiki.py</code></span>

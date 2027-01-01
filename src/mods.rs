@@ -4,6 +4,7 @@
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
 pub mod clanker;
+pub mod devtools;
 pub mod files;
 pub mod hotkeys;
 pub mod kit;
@@ -316,6 +317,7 @@ pub fn register_client_builtins(manager: &mut ModManager) {
         Box::new(theorycrafter::TheorycrafterPlugin)
     });
     manager.builtins_mut().register(clanker::MOD_ID, || Box::new(clanker::ClankerPlugin));
+    manager.builtins_mut().register(devtools::MOD_ID, || Box::new(devtools::DevToolsPlugin));
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -396,11 +398,12 @@ fn add_bundled_mods(found: &mut Vec<FoundMod>, persisted: &crate::mods_ui::Persi
         (ragdoll_physics::MOD_ID, ragdoll_physics::BUNDLED_MANIFEST_TOML, ragdoll_physics::bundled_manifest()),
         (clanker::MOD_ID, clanker::BUNDLED_MANIFEST_TOML, clanker::bundled_manifest()),
         (theorycrafter::MOD_ID, theorycrafter::BUNDLED_MANIFEST_TOML, theorycrafter::bundled_manifest()),
+        (devtools::MOD_ID, devtools::BUNDLED_MANIFEST_TOML, devtools::bundled_manifest()),
     ];
     for (mod_id, toml, manifest) in bundled {
         let copy = found.iter().position(|f| f.manifest.id == mod_id);
-        // The copy of this one is written by the client for the game server and lacks what only the client has.
-        if copy.is_some() && mod_id != theorycrafter::MOD_ID {
+        // The client writes the copies of these for the game server. They lack what only the client has.
+        if copy.is_some() && ![theorycrafter::MOD_ID, devtools::MOD_ID].contains(&mod_id) {
             continue;
         }
         match manifest {

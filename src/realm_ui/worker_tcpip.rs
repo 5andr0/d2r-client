@@ -24,9 +24,9 @@ use super::{Cmd, GameGeneration, JoinedGame, Reply, ReturnTo, ReturnedGame, Work
 use crate::open_game::{self as open, OpenGame, SaveSink, SinkReport};
 use crate::realm_ui::offline_roster::{self, LocalCharacter};
 use crate::realm_ui::refusals;
-use crate::realm_ui::tcpip::control::{Event, GameSpec, NativeCreator};
+use crate::realm_ui::tcpip::control::{GameSpec, NativeCreator};
 use crate::realm_ui::tcpip::{self as tcpip, HostChoice};
-use crate::mods::theorycrafter;
+use crate::mods::{devtools, theorycrafter};
 use crate::realm_ui::tcpip::server::{self, HostSpec, ServerConfig, Spawner, StopOutcome, StopPlan, Waiting, Warm};
 
 /// How long the worker waits for the leave save after the game ended (the network thread drains for 10 s).
@@ -104,7 +104,7 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("tcpip worker".into())
             .spawn(move || {
-                let warm = Warm::new(Spawner(config.clone(), false), config.ready_timeout);
+                let warm = Warm::new(Spawner(config.clone()), config.ready_timeout);
                 run(Tcpip { warm, saves, listed: Vec::new(), returns: GameReturns::default(), game: None }, cmd_rx, reply_tx)
             })
             .ok();
@@ -418,41 +418,9 @@ fn installed(file: &std::path::Path, save: &[u8], edited: Result<&[u8], &str>, i
     }
 }
 
-/// The theorycrafter mod's operations on the running local game, each waiting for the server's answer.
-#[derive(Default)]
-struct LiveCommands(Vec<(String, std::sync::mpsc::SyncSender<theorycrafter::hub::Reply>, std::time::Instant)>);
-
-impl LiveCommands {
-    /// How long the worker may sleep.
-    fn rest(&self) -> Duration {
-        let hub = theorycrafter::hub::hub();
-        Duration::from_millis(if !self.0.is_empty() { 15 } else if hub.enabled() && hub.hosted().is_some() { 50 } else { 250 })
-    }
-
-    fn pump<L: server::Launch>(&mut self, warm: &mut Warm<L>) {
-        for command in theorycrafter::hub::hub().take_commands() {
-            let mut body = command.body;
-            body["cmd"] = "debug".into();
-            match warm.command(body) {
-                Ok(id) => self.0.push((id, command.reply, std::time::Instant::now())),
-                Err(e) => drop(command.reply.try_send(Err(format!("the game server is gone: {e}")))),
-            }
-        }
-        self.0.retain(|(id, reply, sent)| {
-            let answer = warm.replies(id).into_iter().find_map(|event| match event {
-                Event::Other { event, fields, .. } if event == "debug" => Some(Ok(fields)),
-                Event::Error { code, message, .. } => Some(Err(format!("{message} ({code})"))),
-                _ => None,
-            });
-            match answer {
-                Some(answer) => {
-                    let _ = reply.try_send(answer);
-                    false
-                }
-                None => sent.elapsed() < Duration::from_secs(15),
-            }
-        });
-    }
+/// The mods of this client that have a part in the game server and are on.
+fn server_mods() -> Vec<&'static str> {
+    [(theorycrafter::hub::hub().enabled(), theorycrafter::MOD_ID), (devtools::link::link().enabled(), devtools::MOD_ID)].into_iter().filter(|m| m.0).map(|m| m.1).collect()
 }
 
 /// Recheck against the validated upload selected by choose(). The server makes
@@ -538,7 +506,7 @@ impl<L: server::Launch> Tcpip<L> {
                 Err(e) => return failure(e),
             };
         }
-        self.warm.allow_debug(editable, SHUTDOWN_WAIT);
+        self.warm.use_mods(server_mods(), SHUTDOWN_WAIT);
         let spec = host_spec(&c, difficulty, choice, terror_zones);
         let mut status = |w: Waiting| {
             let text = match w {
@@ -1183,18 +1151,16 @@ fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
     t.characters(&tx);
     if EMBEDDED {
         // tcpip-warm-server: the data load starts with the window, before the first Play or Host
-        t.warm.allow_debug(theorycrafter::hub::hub().enabled(), SHUTDOWN_WAIT);
+        t.warm.use_mods(server_mods(), SHUTDOWN_WAIT);
         t.warm.start();
     }
     let mut creator = create::Creator::default();
     creator.ready(&t, &tx);
-    let mut live = LiveCommands::default();
     loop {
-        match rx.recv_timeout(live.rest()) {
+        match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 t.warm.tick();
-                live.pump(&mut t.warm);
             }
             Ok(Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. }) if !EMBEDDED => {
                 let _ = tx.send(failure("This build has no embedded game; a TCP/IP game needs it."));

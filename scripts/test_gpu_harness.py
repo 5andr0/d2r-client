@@ -25,6 +25,7 @@ from scripts.gpu_harness import (
     colossal_jewels,
     colossal_summit,
     common,
+    devtools,
     diablo_clone,
     gateway_restart,
     heavy_armor_drift,
@@ -451,8 +452,8 @@ class HarnessModuleTests(unittest.TestCase):
             ]
         )
         debug_events = [
-            {"event": "debug", "ok": True, "level": 3},
-            {"event": "debug", "ok": True, "class": 5, "guid": 99},
+            {"op": "warp", "ok": True, "level": 3},
+            {"op": "spawn-monster", "ok": True, "class": 5, "guid": 99},
         ]
         res = mosaic_assassin.analyze_mosaic_log(log, debug_events)
         self.assertTrue(res["passed"], res)
@@ -487,8 +488,8 @@ class HarnessModuleTests(unittest.TestCase):
                 *[f"sound trace: started cue_{i} voice {i}" for i in range(25)],
             ]
         )
-        all_dbg = [{"event": "debug", "ok": True, "level": 3}] + [
-            {"event": "debug", "ok": True, "class": 9, "guid": 100 + i} for i in range(6)
+        all_dbg = [{"op": "warp", "ok": True, "level": 3}] + [
+            {"op": "spawn-monster", "ok": True, "class": 9, "guid": 100 + i} for i in range(6)
         ]
         all_res = mosaic_assassin.analyze_mosaic_log(all_log, all_dbg, all_stacks=True)
         self.assertTrue(all_res["passed"], all_res)
@@ -512,7 +513,7 @@ class HarnessModuleTests(unittest.TestCase):
             ]
         )
         # Cross-act warp returns ok=True with the pre-warp act/level before Act 5 finishes loading.
-        debug_events = [{"event": "debug", "ok": True, "act": 0, "level": 1}]
+        debug_events = [{"op": "warp", "ok": True, "act": 0, "level": 1}]
         res = colossal_summit.analyze_summit_log(log, debug_events)
         self.assertTrue(res["passed"], res)
         self.assertTrue(res["warped_colossal_summit"])
@@ -576,14 +577,54 @@ class HarnessModuleTests(unittest.TestCase):
         live_res = colossal_jewels.analyze_live_jewel_log(
             live_log,
             [
-                {"event": "debug", "ok": True, "code": "cjw", "guid": 55},
-                {"event": "debug", "ok": True, "code": "cjw", "guid": 56},
+                {"op": "spawn-item", "ok": True, "code": "cjw", "guid": 55},
+                {"op": "spawn-item", "ok": True, "code": "cjw", "guid": 56},
             ],
         )
         self.assertTrue(live_res["passed"], live_res)
         self.assertEqual(live_res["identified_count"], 2)
         self.assertEqual(live_res["valid_colossal_rows"], [422])
         self.assertEqual(live_res["rare_fallback_count"], 1)
+
+    def test_devtools_commands_go_through_the_client(self):
+        # A stand-in for the client: it logs like one and answers as `src/mods/devtools/stdio.rs` does.
+        stand_in = (
+            "import json, sys\n"
+            "print('level 1 ready', flush=True)\n"
+            "asked = 0\n"
+            "for line in sys.stdin:\n"
+            "    body = json.loads(line)\n"
+            "    number, op = body.pop('id'), body.pop('op')\n"
+            "    asked += op == 'ready'\n"
+            "    answer = {'id': number, 'op': op, 'ok': op != 'fly', **body}\n"
+            "    if op == 'ready': answer['commands'] = ['warp'] if asked > 1 else []\n"
+            "    if op == 'end': sys.exit(3)\n"
+            "    print('devtools: {broken', flush=True)\n"
+            "    print('devtools: ' + json.dumps(answer), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            mods = devtools.install(out / "mods")
+            manifest = (mods / "devtools" / "mod.toml").read_text(encoding="utf-8")
+            self.assertIn("enabled = true", manifest)
+            self.assertTrue((mods / "devtools" / "server.wasm").read_bytes().startswith(b"\0asm"))
+            self.assertEqual(devtools.client_env(mods)["D2R_DEVTOOLS_STDIN"], "1")
+            log = out / "client.log"
+            client = devtools.DevToolsClient([sys.executable, "-I", "-c", stand_in], log, cwd=out, env=common.base_env())
+            try:
+                self.assertEqual(client.wait_ready(10.0), ["warp"])
+                self.assertEqual(client.run("warp", level=3)["level"], 3)
+                with self.assertRaisesRegex(RuntimeError, "fly failed"):
+                    client.run("fly")
+                with self.assertRaisesRegex(RuntimeError, "the client ended"):
+                    client.run("end", timeout_s=10.0)
+                self.assertEqual(client.wait(timeout=10.0), 3)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait(timeout=10.0)
+                client.proc.stdin.close()
+            self.assertIn("level 1 ready", log.read_text(encoding="utf-8"))
 
     def test_harness_sources_contain_no_private_paths_or_lan_ips(self):
         harness_dir = ROOT / "scripts" / "gpu_harness"

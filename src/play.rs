@@ -10283,6 +10283,7 @@ impl PlayNetwork {
                     std::time::Instant::now(),
                 );
                 net.tick();
+                crate::mods::devtools::link::link().tick(std::time::Instant::now());
                 // Drain queued outbound C2S 0xEC ModMessage frames from the active ModNetSender.
                 if net
                     .session

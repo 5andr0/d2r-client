@@ -26,6 +26,7 @@ use crate::mods::clanker;
 use crate::mods::clanker::ai::clanker as worker;
 use crate::mods::clanker::chat::{Speaker, chat};
 use crate::mods::clanker::names::norm;
+use crate::mods::devtools::{self, link::{Session, link}};
 use crate::mods::hotkeys;
 use crate::mods::kit::*;
 use crate::presentation::Snapshot;
@@ -270,6 +271,8 @@ struct HeroForm {
 pub struct Panel {
     /// The game that the window shows: what the player does here is meant for it.
     game: Option<Game<'static>>,
+    /// The commands of the DevTools mod in that game.
+    commands: Option<Session<'static>>,
     open: bool,
     tab: Tab,
     widgets: Widgets,
@@ -295,7 +298,7 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            game: None, open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
+            game: None, commands: None, open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
             found: Found::default(), picking: None, draft: None, preview: (String::new(), Ok(Preview::default())), place: 0, hero: HeroForm::default(),
             monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(),
             status: Arc::default(),
@@ -331,8 +334,13 @@ pub fn thousands(n: i64) -> String {
 }
 
 impl Panel {
-    pub fn play(&mut self, game: Game<'static>) {
-        self.game = Some(game);
+    /// The game that the panel is about, and the commands that run in it.
+    pub fn play(&mut self, game: Game<'static>, commands: Session<'static>) {
+        (self.game, self.commands) = (Some(game), Some(commands));
+    }
+
+    fn commands(&self) -> Session<'static> {
+        self.commands.unwrap_or_else(|| link().session())
     }
 
     fn game(&self) -> Game<'static> {
@@ -393,11 +401,22 @@ impl Panel {
 
     /// Runs a tool on its own thread: it waits for the game server, the window must not.
     fn run(&self, tool: &'static str, arguments: Value, done: &'static str) {
-        let status = self.status.clone();
         // The player means this game, not the one that runs when the thread gets its turn.
         let game = self.game();
+        self.wait(move || tools::call(&game, tool, &arguments), done);
+    }
+
+    /// Runs a command of the DevTools mod.
+    fn command(&self, name: &'static str, arguments: Value, done: &'static str) {
+        let commands = self.commands();
+        self.wait(move || devtools::tools::call(commands, name, &arguments), done);
+    }
+
+    /// Shows a result when it comes.
+    fn wait(&self, work: impl FnOnce() -> Result<Value, String> + Send + 'static, done: &'static str) {
+        let status = self.status.clone();
         let _ = std::thread::Builder::new().name("theorycrafter action".into()).spawn(move || {
-            let result = match tools::call(&game, tool, &arguments) {
+            let result = match work() {
                 Ok(v) => (true, v.get("queued").and_then(Value::as_str).map_or_else(|| done.to_string(), |q| format!("Waiting for the next game: {q}"))),
                 Err(e) => (false, e),
             };
@@ -1086,8 +1105,10 @@ impl Panel {
             }
             y += 66.0;
             let spec = draft.finished();
-            let can_drop = ready && tools::droppable(data, &spec).is_some() && hub().hosted().is_some();
-            if k.button("do/drop", rect(r.x, y, r.w, 58.0), if can_drop { "Drop one now, random rolls" } else { "Exact items come with the next game" }, can_drop) {
+            let simple = ready && tools::droppable(data, &spec).is_some();
+            let can_drop = simple && self.commands().has("spawn-item");
+            let label = if can_drop { "Drop one now, random rolls" } else if simple { "Dropping it now needs DevTools" } else { "Exact items come with the next game" };
+            if k.button("do/drop", rect(r.x, y, r.w, 58.0), label, can_drop) {
                 self.run("create_item", json!({ "item": spec, "when": "now" }), "Dropped next to the hero");
             }
         }
@@ -1167,12 +1188,13 @@ impl Panel {
             self.queue(Edit::Hero(json!({ "reset_skills": true })));
         }
         y += 84.0;
-        k.title(rect(r.x, y, third, 56.0), "RIGHT NOW");
+        k.title(rect(r.x, y, third, 56.0), if self.commands().has("heal") { "RIGHT NOW" } else { "RIGHT NOW, WITH DEVTOOLS" });
         y += 64.0;
-        for (i, (label, action)) in [("Heal", "heal"), ("Respec", "respec"), ("God mode on", "god_on"), ("God mode off", "god_off")].into_iter().enumerate() {
+        let now = [("Heal", "heal", json!({})), ("Respec", "respec", json!({})), ("God mode on", "god", json!({ "on": true })), ("God mode off", "god", json!({ "on": false }))];
+        for (i, (label, op, arguments)) in now.into_iter().enumerate() {
             let x = r.x + (i % 2) as f32 * (half + 10.0);
-            if k.button(&format!("hero/now/{i}"), rect(x, y + (i / 2) as f32 * 66.0, half, 58.0), label, hub().hosted().is_some()) {
-                self.run("hero_command", json!({ "action": action }), "Done");
+            if k.button(&format!("hero/now/{i}"), rect(x, y + (i / 2) as f32 * 66.0, half, 58.0), label, self.commands().has(op)) {
+                self.command(op, arguments, "Done");
             }
         }
         y += 2.0 * 66.0 + 18.0;
@@ -1264,7 +1286,7 @@ impl Panel {
         }
         let x = r.x + left + 30.0;
         let w = r.right() - x;
-        let live = hub().hosted().is_some();
+        const HINT: &str = "Travel, spawn and kill need the DevTools mod in a game that you host.";
         let mut y = r.y;
         if self.areas {
             let Some(level) = self.level.and_then(|id| data.levels.iter().find(|l| l.id == id)) else {
@@ -1273,8 +1295,11 @@ impl Panel {
             };
             k.title(rect(x, y, w, 56.0), &level.name);
             k.label(rect(x, y + 64.0, w, LINE), &format!("Act {}, monster level {} / {} / {}", level.act, level.monster_level[0], level.monster_level[1], level.monster_level[2]), TEXT);
-            if k.button("travel", rect(x, y + 130.0, 420.0, 58.0), "Go there", live) {
-                self.run("travel", json!({ "area": level.id.to_string() }), "Arrived");
+            if k.button("travel", rect(x, y + 130.0, 420.0, 58.0), "Go there", self.commands().has("warp")) {
+                self.command("travel", json!({ "area": level.id.to_string() }), "Arrived");
+            }
+            if !self.commands().has("warp") {
+                k.label(rect(x, y + 200.0, w, LINE), HINT, MUTED);
             }
             return;
         }
@@ -1327,19 +1352,22 @@ impl Panel {
             }
             y += 70.0;
             let body = json!({ "monster": m.id.to_string(), "count": self.count, "distance": self.distance });
-            if k.button("monster/spawn", rect(x, y, third, 58.0), "Spawn", live) {
-                self.run("spawn_monsters", body.clone(), "Spawned");
+            if k.button("monster/spawn", rect(x, y, third, 58.0), "Spawn", self.commands().has("spawn-monster")) {
+                self.command("spawn_monsters", body.clone(), "Spawned");
             }
-            if k.button("monster/corpses", rect(x + third + 20.0, y, third, 58.0), "Spawn corpses", live) {
+            if k.button("monster/corpses", rect(x + third + 20.0, y, third, 58.0), "Spawn corpses", self.commands().has("spawn-corpse")) {
                 let mut body = body;
                 body["corpses"] = json!(true);
-                self.run("spawn_monsters", body, "Spawned");
+                self.command("spawn_monsters", body, "Spawned");
             }
         } else {
             k.label(rect(x, y, w, LINE), "Choose a monster to see its life and resistances and to spawn it.", MUTED);
         }
-        if k.button("monster/kill", rect(x, r.bottom() - 60.0, 560.0, 58.0), "Kill all monsters nearby", live) {
-            self.run("kill_monsters", json!({}), "Killed");
+        if !self.commands().has("killall") {
+            k.label(rect(x, r.bottom() - 120.0, w, LINE), HINT, MUTED);
+        }
+        if k.button("monster/kill", rect(x, r.bottom() - 60.0, 560.0, 58.0), "Kill all monsters nearby", self.commands().has("killall")) {
+            self.command("killall", json!({}), "Killed");
         }
     }
 

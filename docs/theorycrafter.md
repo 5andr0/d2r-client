@@ -51,10 +51,10 @@ apart.
 
 ### When a change arrives
 
-The game server owns a running character. Simple items (base and quality) drop beside the hero at once, and so do
-monsters and commands such as healing. Exact items and hero values wait in a list. **Apply: save and leave** ends
-the game; the changes are written when you enter it again. The client first copies the save to
-`<name>.d2s.edited.<time>.bak`. If one change fails, the others are still applied and the chat names the reason.
+The game server owns a running character. With the [DevTools](devtools.md) mod on, simple items (base and quality) drop
+beside the hero at once; spawning, travel and healing need it too. Exact items and hero values wait in a list.
+**Apply: save and leave** ends the game; the changes are written when you enter it again. The client first copies the
+save to `<name>.d2s.edited.<time>.bak`. If one change fails, the others are still applied and the chat names the reason.
 A save that another program changed in the meantime is left as it is, and the game does not start until you choose the
 character again: it would write the older state over the newer one. The check runs right before the file is replaced, but
 another program that writes in that very moment can still be overwritten; the backup is the state before the edit.
@@ -97,7 +97,7 @@ its folder from `D2R_CLASSIC_DIR`. Characters without the expansion get no expan
 ## With Clanker
 
 This mod needs the bundled [Clanker](clanker.md) mod and switches it on with itself. It gives Clanker its
-tools, so you can say "give me a perfect Shako", "spawn ten cows" or "how much cast rate to the next step?".
+tools, so you can say "give me a perfect Shako", "spawn ten cows" (with DevTools) or "how much cast rate to the next step?".
 
 These talks start with one click:
 
@@ -110,5 +110,7 @@ These talks start with one click:
 
 Tools, all with `theorycrafter_` in front: `search`, `lookup`, `table_rows`, `monster`, `experience`, `breakpoints`,
 `time_to_kill`, `hero_status`, `hero_items`, `preview_item`, `create_item`, `modify_item`, `copy_item`,
-`delete_item`, `edit_hero`, `builds`, `pending_changes`, `spawn_monsters`, `kill_monsters`, `nearby_monsters`,
-`hero_command`, `travel`, `damage_report`.
+`delete_item`, `edit_hero`, `builds`, `pending_changes`, `nearby_monsters`, `damage_report`.
+
+Everything that changes the running game, such as spawning, travel and healing, comes from the
+[DevTools](devtools.md) mod. Without it the editor still applies all changes between games.

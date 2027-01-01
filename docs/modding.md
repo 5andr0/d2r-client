@@ -92,6 +92,7 @@ load_order = 100              # Default: 0 (lower runs earlier; higher runs late
 enabled = true                # Default: true
 dependencies = []             # Mod IDs that must be enabled first (topologically sorted)
 conflicts = []                # Mod IDs that cannot be active at the same time
+# permissions = ["world.command"]   # Lets the Wasm module run game commands on the server (default: none)
 
 # Optional Tier 2 / Tier 3 attachments (may be combined freely with Tier 1 patches):
 # wasm_module = "mod.wasm"
@@ -210,6 +211,10 @@ with no WASI or JIT assumptions.
 | `log` | `(level: i32, ptr: i32, len: i32)` | Emits a UTF-8 log line (`0=Error, 1=Warn, 2=Info, 3=Debug`; max 8192 bytes). Level `0` (`Error`) is also captured in the client Mods panel runtime diagnostics. |
 | `read_asset` | `(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Reads base unhooked game asset bytes. Pass `out_cap = 0` to query required byte length; otherwise copies into `out_ptr` and returns bytes written (`-1` missing/unreadable asset, `-2` buffer too small, `-3` invalid memory/UTF-8). |
 | `dispatch_hook` | `(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Emits a custom inter-mod hook (`"mod:<namespace>.<event>"`) with UTF-8 JSON bytes. Pass `out_cap = 0` to query mutated length; otherwise writes into `out_ptr` and returns bytes written (`-1` invalid memory/UTF-8, `-2` buffer too small, `-3` memory write failed, `-4` invalid non-custom hook ID, `-5` recursion depth > 8). |
+| `world_command` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Runs a game command, a UTF-8 JSON object with `op`, for the host of the game. Needs `permissions = ["world.command"]`. Returns `0` queued, `-1` bad memory/length, `-3` second command in this callback, `-5` not permitted. See [Running game commands](#running-game-commands-worldcommand). |
+
+These are the imports for data hooks and game commands. The [Mod Wiki](mod-wiki/api-wasm-abi.md) lists all of them,
+including packets, mod messages and world queries.
 
 #### Guest Exports
 
@@ -221,6 +226,7 @@ with no WASI or JIT assumptions.
 | `d2r_mod_init` | `()` | Required; called once when enabled (register hooks here) |
 | `d2r_mod_shutdown` | `()` | Optional; called before disabling and deregistering hooks |
 | `d2r_mod_invoke` | `(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64` | Required when registering hooks; receives UTF-8 JSON payload |
+| `d2r_mod_on_world_reply` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Required when using `world_command`; receives the JSON result |
 
 #### `d2r_mod_invoke` Return Value Encoding (`i64`)
 
@@ -232,6 +238,24 @@ with no WASI or JIT assumptions.
   - Upper 32 bits: `out_ptr` (`u32`)
   - Lower 32 bits: `(cancel_bit << 31) | (out_len & 0x7FFF_FFFF)`
 
+### Running Game Commands (`world.command`)
+
+The server part of a Wasm mod can spawn monsters and items, move, heal and change the hero in a game that the
+player hosts:
+
+1. Put `permissions = ["world.command"]` at the top level of `mod.toml`. Each side reads only its own installed file.
+2. The client sends the mod a message on its own channel.
+3. In `d2r_mod_on_net_message`, the mod calls `world_command` with the sender of the message and, for example,
+   `{"op":"heal"}`.
+4. The server runs the command after the callback and passes the result to `d2r_mod_on_world_reply`.
+
+Guests, realm games and 1.14d connections are refused. A mod with this permission can change saved characters, so
+pass on only the commands your mod needs. Only Wasm modules can use it, not native plugins.
+
+The [Mod Wiki](mod-wiki/api-wasm-abi.md#running-game-commands-world_command) has the rules and the list of commands, the
+[SDK guide](modding-sdk.md#4-running-game-commands-world_command) has examples, and [DevTools](devtools.md) is a
+complete mod.
+
 ### Execution Limits, Fuel Metering & Error Isolation (`WasmLimits`)
 
 `wasmi` is a pure-Rust, MIT/Apache-2.0 WebAssembly interpreter (no LLVM, no JIT W^X pages, portable
@@ -241,7 +265,7 @@ bounds (`WasmLimits::default()`):
 | Limit | Default | Purpose |
 | --- | --- | --- |
 | `init_fuel` | `10_000_000` | Fuel budget for module start + `d2r_mod_init()` |
-| `fuel_per_call` | `5_000_000` | Fuel budget per `d2r_mod_invoke(...)` callback |
+| `fuel_per_call` | `5_000_000` | Fuel budget per `d2r_mod_invoke(...)`, `d2r_mod_on_net_message(...)`, `d2r_mod_on_packet(...)` or `d2r_mod_on_world_reply(...)` call |
 | `cleanup_fuel` | `250_000` | Fuel budget for `d2r_mod_shutdown()` and `d2r_mod_dealloc(...)` |
 | `max_memory_bytes` | `16 MiB` (`16 * 1024 * 1024`) | Maximum guest linear memory size |
 | `max_table_elements` | `10_000` | Maximum elements in guest function tables |

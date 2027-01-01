@@ -1049,6 +1049,8 @@ impl DuoScript {
                 ai::clanker().ask(ai::Ask::Text(t[1..].trim().to_string()));
                 (Pass("asked Clanker".into()), None)
             }
+            // A command of the DevTools mod, as the chat line takes it.
+            Verb::Say(t) if crate::mods::devtools::typed::take(t, crate::mods::devtools::link::link().session()) => (Pass("ran a DevTools command".into()), None),
             Verb::Say(t) | Verb::Whisper(t) | Verb::Overhead(t) => {
                 let name = partner.map_or("", |p| p.name.as_str());
                 if name.is_empty() && matches!(step.verb, Verb::Whisper(_)) {

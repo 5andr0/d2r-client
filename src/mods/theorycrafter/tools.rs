@@ -17,6 +17,8 @@ use super::view;
 use crate::cast_sounds::AnimData;
 use crate::mods::clanker::chat::{Speaker, chat};
 use crate::mods::clanker::names::norm;
+use crate::mods::devtools::link::link;
+use crate::mods::devtools::tools::drop_items;
 
 pub struct Tool {
     pub name: &'static str,
@@ -36,7 +38,7 @@ impl Tool {
 /// What Clanker is told besides the tool descriptions.
 pub const INSTRUCTIONS: &str = "The tables hold the exact data of this installation. \
 Names are English table names; search when a name is not found and take the obvious match. \
-create_item without a place drops a simple item at once; exact stats, edits of carried items and hero changes are written to the save and \
+create_item without a place drops a simple item at once when the DevTools mod is on; exact stats, edits of carried items and hero changes are written to the save and \
 appear when the player leaves and re-enters the game, so say that when a result says it is queued.";
 
 fn object(properties: Value, required: &[&str]) -> Value {
@@ -322,64 +324,11 @@ pub const TOOLS: &[Tool] = &[
         },
     },
     Tool {
-        name: "spawn_monsters",
-        description: "Spawns monsters around the hero. 'corpses' makes dead ones, for corpse skills.",
-        writes: true,
-        schema: || object(json!({
-            "monster": { "type": "string" }, "count": { "type": "integer", "minimum": 1, "maximum": 40 },
-            "distance": { "type": "integer", "minimum": 1, "maximum": 20, "description": "In tiles of a fifth of a room square, default 6" },
-            "corpses": { "type": "boolean" }
-        }), &["monster"]),
-        run: spawn_monsters,
-    },
-    Tool {
-        name: "kill_monsters",
-        description: "Kills every monster near the hero.",
-        writes: true,
-        schema: nothing,
-        run: |hub, _| said(hub, "/killall", "killing all monsters nearby"),
-    },
-    Tool {
         name: "nearby_monsters",
         description: "Monsters in sight of the hero with their life in percent.",
         writes: false,
         schema: nothing,
         run: |hub, _| Ok(view::monsters(&*hub.snapshot()?)),
-    },
-    Tool {
-        name: "hero_command",
-        description: "Acts on the running game at once: heal, god mode, add gold, raise the level, take back all stat and skill points.",
-        writes: true,
-        schema: || object(json!({
-            "action": { "type": "string", "enum": ["heal", "god_on", "god_off", "gold", "level", "respec"] },
-            "amount": { "type": "integer", "description": "For gold and level" }
-        }), &["action"]),
-        run: |hub, v| {
-            let amount = || int(v, "amount").filter(|n| *n > 0).ok_or("'amount' is missing");
-            let command = match need(v, "action")? {
-                "heal" => "/heal".into(),
-                "god_on" => "/god on".into(),
-                "god_off" => "/god off".into(),
-                "respec" => "/respec".into(),
-                "gold" => format!("/gold {}", amount()?),
-                "level" => format!("/level {}", amount()?.min(99)),
-                other => return Err(format!("unknown action '{other}'")),
-            };
-            said(hub, &command, "done")
-        },
-    },
-    Tool {
-        name: "travel",
-        description: "Moves the hero to an area.",
-        writes: true,
-        schema: || object(json!({ "area": { "type": "string" } }), &["area"]),
-        run: |hub, v| {
-            let data = hub.data()?;
-            let name = need(v, "area")?;
-            let level = data.level(name).ok_or_else(|| format!("no area '{name}', search for it first"))?;
-            live(hub, json!({ "op": "warp", "level": level.id }))?;
-            Ok(json!({ "arrived": level.name }))
-        },
     },
     Tool {
         name: "damage_report",
@@ -422,17 +371,6 @@ fn need<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn need_object<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
     v.get(key).filter(|o| o.is_object() || o.is_string()).ok_or_else(|| format!("'{key}' is missing"))
-}
-
-/// Runs a debug operation of the local server for the hosted hero.
-pub fn live(hub: &Game<'_>, mut body: Value) -> Result<Value, String> {
-    body["name"] = json!(hub.character()?);
-    hub.run(body)
-}
-
-fn said(hub: &Game<'_>, command: &str, done: &str) -> Result<Value, String> {
-    hub.say(command)?;
-    Ok(json!({ "result": done }))
 }
 
 /// Queues an edit after trying the item it makes, so that a mistake shows at once and not at the next join.
@@ -528,12 +466,13 @@ fn create_item(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     let spec = item_spec(v, "item")?;
     let when = text(v, "when").unwrap_or("auto");
     let drop = droppable(&data, spec);
-    if when != "next_game" && (when == "now" || text(v, "place").is_none()) {
+    let commands = link().session();
+    // Without DevTools nothing can be dropped, so the item comes with the next game.
+    if when == "now" || (when != "next_game" && text(v, "place").is_none() && commands.has("spawn-item")) {
         if let Some((code, quality, level)) = drop {
-            let count = int(spec, "count").unwrap_or(1).clamp(1, 40);
-            for _ in 0..count {
-                live(hub, json!({ "op": "spawn-item", "code": code, "quality": quality, "level": level }))?;
-            }
+            // The commands were taken first: when this game still runs now, they are those of this game.
+            hub.character()?;
+            let count = drop_items(commands, &code, quality, level, int(spec, "count").unwrap_or(1))?;
             return Ok(json!({ "dropped": spec_name(spec, &data), "count": count, "note": "on the ground next to the hero, with random rolls" }));
         }
         if when == "now" {
@@ -541,39 +480,6 @@ fn create_item(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
         }
     }
     queued(hub, Edit::Create { spec: spec.clone(), place: Place::parse(text(v, "place").unwrap_or("auto"))? })
-}
-
-/// Evenly spread offsets on rings around the hero.
-fn ring(index: i64, count: i64, distance: i64) -> (i64, i64) {
-    let angle = std::f64::consts::TAU * index as f64 / count.max(1) as f64;
-    let radius = (distance + 2 * (index % 2)) as f64;
-    ((radius * angle.cos()).round() as i64, (radius * angle.sin()).round() as i64)
-}
-
-pub fn spawn_monsters(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
-    let data = hub.data()?;
-    let name = need(v, "monster")?;
-    let monster = data.monster(name).ok_or_else(|| format!("no monster '{name}', search for it first"))?;
-    let count = int(v, "count").unwrap_or(1).clamp(1, 40);
-    let distance = int(v, "distance").unwrap_or(6).clamp(1, 20);
-    if flag(v, "corpses") == Some(true) {
-        live(hub, json!({ "op": "spawn-corpse", "class": monster.id, "dx": 2, "dy": 2, "count": count }))?;
-        return Ok(json!({ "spawned": monster.name, "corpses": count }));
-    }
-    let mut spawned = 0;
-    let mut problem = None;
-    for i in 0..count {
-        let (dx, dy) = ring(i, count, distance);
-        // A wall can block one spot; the others still count.
-        match live(hub, json!({ "op": "spawn-monster", "class": monster.id, "dx": dx, "dy": dy })) {
-            Ok(_) => spawned += 1,
-            Err(e) => problem = Some(e),
-        }
-    }
-    match (spawned, problem) {
-        (0, Some(e)) => Err(e),
-        (_, problem) => Ok(json!({ "spawned": monster.name, "count": spawned, "problem": problem })),
-    }
 }
 
 fn breakpoints(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
@@ -698,15 +604,6 @@ mod tests {
             for required in schema["required"].as_array().unwrap() {
                 assert!(properties.contains_key(required.as_str().unwrap()), "{}", t.name);
             }
-        }
-    }
-
-    #[test]
-    fn spawn_positions_keep_their_distance() {
-        for i in 0..12 {
-            let (x, y) = ring(i, 12, 6);
-            let d = ((x * x + y * y) as f64).sqrt();
-            assert!((5.0..9.0).contains(&d), "{i}: {d}");
         }
     }
 }

@@ -327,6 +327,7 @@ impl Drop for ModNetSessionGuard {
         self.sender.detach();
         if self.global {
             crate::play::mod_packets_bridge::clear_session_bridge_state();
+            crate::mods::devtools::link::link().ended();
         }
     }
 }

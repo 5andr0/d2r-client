@@ -1,13 +1,9 @@
 //! The state the game window, the local game worker and the tools share.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-
-use serde_json::Value;
 
 use super::damage::{Log, Message, UNIT_MONSTER, UNIT_PLAYER};
 use super::data::Data;
@@ -17,9 +13,6 @@ use super::settings::Settings;
 use crate::mods::NO_GAME;
 use crate::mods::clanker::chat::{Speaker, chat};
 use crate::presentation::Snapshot;
-
-/// How long a tool waits for the game server.
-const REPLY_TIME: Duration = Duration::from_secs(10);
 
 /// The private local game this client hosts, and its hero. Nothing else may be changed by the mod.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,14 +45,6 @@ impl Hosted {
     fn named(&self, other: &Self) -> bool {
         self.character.eq_ignore_ascii_case(&other.character)
     }
-}
-
-pub type Reply = Result<Value, String>;
-
-/// A debug operation for the local game server, without its request id.
-pub struct Command {
-    pub body: Value,
-    pub reply: SyncSender<Reply>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,8 +85,6 @@ struct State {
     settings: Settings,
     hosted: Option<Hosted>,
     queue: Vec<Queued>,
-    commands: VecDeque<Command>,
-    say: VecDeque<String>,
     log: Log,
     snapshot: Option<(Instant, Arc<Snapshot>)>,
 }
@@ -211,11 +194,6 @@ impl<'h> Game<'h> {
         Data::for_edition(edition)
     }
 
-    /// The next chat command for the window that shows this game.
-    pub fn take_say(&self) -> Option<String> {
-        self.running().ok()?.say.pop_front()
-    }
-
     /// The window that shows this game publishes what it draws. Others see it a few times a second.
     pub fn publish(&self, snapshot: &Snapshot, now: Instant) {
         let Ok(mut s) = self.running() else { return };
@@ -241,24 +219,6 @@ impl<'h> Game<'h> {
         let id = self.hub.next.fetch_add(1, Ordering::Relaxed);
         s.queue.push(Queued { id, hero, edit });
         Ok(id)
-    }
-
-    /// Sends an operation without waiting. The receiver yields its reply.
-    pub fn post(&self, body: Value) -> Result<Receiver<Reply>, String> {
-        let (reply, receiver) = sync_channel(1);
-        self.running()?.commands.push_back(Command { body, reply });
-        Ok(receiver)
-    }
-
-    /// Sends an operation and waits. Not for the window thread.
-    pub fn run(&self, body: Value) -> Reply {
-        self.post(body)?.recv_timeout(REPLY_TIME).map_err(|_| "the game server did not answer".to_string())?
-    }
-
-    /// Queues a development chat command such as `/heal`; the window sends it like typed chat.
-    pub fn say(&self, command: impl Into<String>) -> Result<(), String> {
-        self.running()?.say.push_back(command.into());
-        Ok(())
     }
 
     pub fn snapshot(&self) -> Result<Arc<Snapshot>, String> {
@@ -338,10 +298,6 @@ impl Hub {
         s.hosted = hosted;
         s.log.clear();
         s.snapshot = None;
-        s.say.clear();
-        for c in s.commands.drain(..) {
-            let _ = c.reply.try_send(Err("the game ended".into()));
-        }
     }
 
     /// The worker reports the digest of the save with which a game left the hero. Only for a game whose final save was
@@ -385,12 +341,6 @@ impl Hub {
         }
     }
 
-    // Live operations.
-
-    pub fn take_commands(&self) -> Vec<Command> {
-        self.lock().commands.drain(..).collect()
-    }
-
     // Damage.
 
     pub fn damage(&self, message: Message, now: Instant) {
@@ -418,8 +368,6 @@ mod tests {
         let hub = Hub::new();
         let game = hub.game();
         assert!(game.queue(Edit::Hero(json!({}))).is_err());
-        assert!(game.run(json!({})).is_err());
-        assert!(game.say("/heal").is_err());
         assert!(game.snapshot().is_err());
     }
 
@@ -436,26 +384,20 @@ mod tests {
         let hub = Hub::new();
         hub.set_hosted(hosted("Mira"));
         let old = hub.game();
-        old.say("/killall").unwrap();
         hub.set_hosted(None);
         hub.set_hosted(hosted("Mira"));
-        assert_eq!(hub.game().take_say(), None, "what waited ends with its game");
         let ended = "the game this was asked for has ended";
-        assert_eq!(old.say("/killall").unwrap_err(), ended);
-        assert_eq!(old.post(json!({})).unwrap_err(), ended);
         assert_eq!(old.queue(Edit::Hero(json!({}))).unwrap_err(), ended);
         assert_eq!(old.snapshot().unwrap_err(), ended);
-        assert!(hub.take_commands().is_empty() && hub.queued().is_empty());
+        assert!(hub.queued().is_empty());
         let new = hub.game();
-        new.say("/heal").unwrap();
         // The window of the old game draws its last frames.
         let mut last = Snapshot::default();
         last.hud.character_name = "Mira".into();
         old.publish(&last, Instant::now());
-        assert!(old.take_say().is_none() && new.snapshot().is_err(), "the hero has the same name");
+        assert!(new.snapshot().is_err(), "the hero has the same name");
         new.publish(&last, Instant::now());
         assert!(new.snapshot().is_ok());
-        assert_eq!(new.take_say().as_deref(), Some("/heal"));
         // Nor does it take back what was asked for in the new one.
         new.queue(Edit::Hero(json!({}))).unwrap();
         assert_eq!(old.cancel_all().unwrap_err(), ended);
@@ -467,50 +409,8 @@ mod tests {
         assert_eq!(old.confirm(1).unwrap_err(), ended);
         assert_eq!((hub.queued().len(), new.cancel_all()), (1, Ok(1)));
         // A game that follows without a report of the end is another one too.
-        new.say("/heal").unwrap();
         hub.set_hosted(hosted("Mira"));
-        assert!(new.say("/heal").is_err() && hub.game().take_say().is_none());
-    }
-
-    /// Many tools ask while the worker ends one game after the other: each request belongs to the game that runs, or
-    /// is refused, or its caller hears that the game ended.
-    #[test]
-    fn requests_race_with_the_end_of_games() {
-        let hub = Hub::new();
-        let asking = std::sync::atomic::AtomicUsize::new(4);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..500 {
-                        let game = hub.game();
-                        let _ = game.say(game.number.to_string());
-                        if let Ok(reply) = game.post(json!(game.number)) {
-                            let answer = reply.recv_timeout(Duration::from_secs(20)).expect("everyone gets an answer");
-                            assert!(answer == Ok(json!(game.number)) || answer == Err("the game ended".into()), "{answer:?}");
-                        }
-                    }
-                    asking.fetch_sub(1, Ordering::Release);
-                });
-            }
-            scope.spawn(|| {
-                let until = Instant::now() + Duration::from_secs(60);
-                let mut round = 0;
-                while asking.load(Ordering::Acquire) > 0 && Instant::now() < until {
-                    round += 1;
-                    hub.set_hosted(hosted("Mira").filter(|_| round % 3 != 0));
-                    let now = hub.game().number;
-                    for c in hub.take_commands() {
-                        assert_eq!(c.body, json!(now));
-                        let _ = c.reply.try_send(Ok(json!(now)));
-                    }
-                    while let Some(said) = hub.game().take_say() {
-                        assert_eq!(said, now.to_string());
-                    }
-                    std::thread::yield_now();
-                }
-                hub.set_hosted(None);
-            });
-        });
+        assert_eq!(new.queue(Edit::Hero(json!({}))).unwrap_err(), ended);
     }
 
     #[test]
@@ -711,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_wait_for_their_character_and_open_commands_end_with_the_game() {
+    fn edits_wait_for_their_character() {
         let _one = crate::mods::hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
         chat().set_enabled(true);
         let hub = Hub::new();
@@ -724,9 +624,7 @@ mod tests {
         hub.saved(hub.game().number, "start");
         let (waiting, _) = hub.edits_for(&hero("mira"));
         assert_eq!(waiting.iter().map(|q| q.id).collect::<Vec<_>>(), [first]);
-        let reply = hub.game().post(json!({ "op": "player" })).unwrap();
         hub.set_hosted(None);
-        assert_eq!(reply.recv().unwrap(), Err("the game ended".into()));
         // The queue outlives the game: it is applied when the character is opened again.
         assert_eq!(hub.edits_for(&hero("Mira")).0.len(), 1);
         hub.applied(&waiting, &[Outcome { ok: true, text: "the edit is done".into() }]);

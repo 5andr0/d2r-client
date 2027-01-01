@@ -9,19 +9,19 @@ use d2r_ui::ui::UiState;
 
 use super::super::world_view::{FrameBounds, actor_of_supplier};
 use super::clanker::{Pointer, Scene, panel_key, side_button};
-use super::{Action, ElementState, Input, MouseButton, Overlay, Snapshot, Ui, WindowEvent};
+use super::{ElementState, Input, MouseButton, Overlay, Snapshot, Ui, WindowEvent};
 use d2r_ui::draw::Rect;
+use crate::mods::devtools::link::Session;
 use crate::mods::kit::{self, style};
 use crate::mods::theorycrafter::damage::{FLOAT_TIME, UNIT_PLAYER};
 use crate::mods::theorycrafter::hub::{Game, hub};
 use crate::mods::theorycrafter::panel::{self, Panel, Wish, element_color, thousands};
 use crate::mods::theorycrafter::view;
-use crate::wire::commands::WireCommand;
 
 #[derive(Default)]
 pub(super) struct Window {
     /// The game that this window shows. Its last frames can come when the next game of the same hero runs already.
-    game: Option<Game<'static>>,
+    game: Option<(Game<'static>, Session<'static>)>,
     panel: Panel,
     pointer: Pointer,
     widgets: UiState,
@@ -41,7 +41,7 @@ impl Window {
         let game = self.game;
         *self = Self { game, ..Self::default() };
         if let Some(game) = game {
-            self.panel.play(game);
+            self.panel.play(game.0, game.1);
         }
     }
 
@@ -125,19 +125,17 @@ impl Window {
         }
     }
 
-    /// Sends what tools asked for as typed commands.
-    pub(super) fn exchange(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Action> {
+    /// Gives the tools what the game shows. `commands` are those of the same game.
+    pub(super) fn publish(&mut self, snapshot: &Snapshot, commands: Session<'static>, now: Instant) {
         if self.game.is_none() && !snapshot.hud.character_name.is_empty() {
-            // One look for both: what the window sends and what the panel asks for belong to the same game.
-            let game = hub().game();
+            // One look for both: what the window shows and what the panel asks for belong to the same game.
+            let game = (hub().game(), commands);
             self.game = Some(game);
-            self.panel.play(game);
+            self.panel.play(game.0, game.1);
         }
-        let game = self.game.filter(|_| hub().enabled())?;
-        game.publish(snapshot, now);
-        let command = game.take_say()?;
-        let text = crate::wire::commands::ChatMessage::new(&command).ok()?;
-        Some(Action::Wire(WireCommand::Say { text }))
+        if let Some((game, _)) = self.game.filter(|_| hub().enabled()) {
+            game.publish(snapshot, now);
+        }
     }
 
     /// The lower end of the button beside the inventory, in pixels.
@@ -159,7 +157,7 @@ impl Window {
         let mut ui = Ui::new(&overlay.assets, &mut overlay.fonts, &input, &mut self.widgets, w, h);
         let scale = ui.px(1.0);
         let settings = hub().settings();
-        let log = self.game.map(|game| game.log(|log| {
+        let log = self.game.map(|(game, _)| game.log(|log| {
             log.tick(now);
             (if settings.numbers { log.floaters.clone() } else { Default::default() }, settings.meter.then(|| log.fight.clone()))
         }));
@@ -220,6 +218,6 @@ impl Window {
 
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
-        hub().enabled() && (self.is_open() || self.game.is_some_and(|game| game.log(|log| !log.floaters.is_empty()).unwrap_or(false)))
+        hub().enabled() && (self.is_open() || self.game.is_some_and(|(game, _)| game.log(|log| !log.floaters.is_empty()).unwrap_or(false)))
     }
 }
