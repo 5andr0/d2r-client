@@ -1279,7 +1279,9 @@ impl WaitingEcho {
         let expected = &ticket.source;
         if now.saturating_duration_since(ticket.sent) >= std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS)
             || drawn.assignment != expected.assignment || drawn.placement != expected.placement
-            || drawn.hero != expected.hero
+            // Particle continuity can change without changing the cast placement.
+            || drawn.hero.world != expected.hero.world || drawn.hero.player != expected.hero.player
+            || drawn.hero.class != expected.hero.class || drawn.hero.position != expected.hero.position
         {
             return None;
         }
@@ -1301,6 +1303,7 @@ impl WaitingEcho {
 
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
+    hero_continuity: crate::connected_movement::HeroContinuity,
     waiting_echo: Option<WaitingEcho>,
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
     warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
@@ -2019,7 +2022,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, frame_item_casts: Vec::new(), last_other_players: Vec::new() };
+        let world = WorldView { hero_continuity: Default::default(), waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, frame_item_casts: Vec::new(), last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -3125,7 +3128,12 @@ impl Gfx {
             }
             drawn
         });
-        world.host.set_assigned_local_hero(drawn_hero, overlay_assignment.map(crate::world::SkillOwner::assignment));
+        let owner = overlay_assignment.map(crate::world::SkillOwner::assignment);
+        let pose = hero.zip(drawn_hero).map(|(confirmed, drawn)| (confirmed.local_reassign, drawn.ground_hd));
+        if world.hero_continuity.update(owner.filter(|&(id, _)| drawn_hero.is_some_and(|h| h.player == id)), pose) {
+            world.host.break_local_particle_trails();
+        }
+        world.host.set_assigned_local_hero(drawn_hero, owner);
         let peers = if peers_current { world.last_other_players.as_slice() } else { &[] };
         for (cast, staged) in item_casts {
             if current_item_caster(cast.caster, staged, drawn_hero.map(|h| h.player), overlay_assignment, peers) {
@@ -3381,6 +3389,7 @@ mod tests {
     #[test]
     fn echo_wait_preserves_the_sent_cast_only_for_the_same_placement_and_hands() {
         let hero = crate::connected_movement::ConfirmedHero {
+            local_reassign: 0,
             world: WorldIdentity { act: 0, area: 2, seed: 17 },
             player: 1, class: 7, position: Position { x: 5666, y: 5605 },
         };
@@ -3399,6 +3408,13 @@ mod tests {
         let drawn = || Some(source.clone());
         assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, now), Some(cast));
         assert!(pending.is_none());
+
+        // A stationary reassign keeps the same actor, position and hands.
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+        let mut reassigned = source.clone();
+        reassigned.hero.local_reassign += 1;
+        assert_eq!(poll(&mut pending, None, Some(reassigned), 12, false, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, true, now), None);
 
         // Both the actor and the last UI snapshot still agree on the dagger.
         let dagger = EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() };
