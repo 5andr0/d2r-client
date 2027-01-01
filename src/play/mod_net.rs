@@ -285,6 +285,8 @@ impl ModNetSessionGuard {
                 as Arc<dyn d2_mod::ModWorldBridge>,
         );
         crate::mods::sync_packet_masks();
+        // What was asked for before this connection belongs to no game, so it gets a number of its own first.
+        crate::mods::devtools::link::link().began();
         sender.attach(channels);
         Self {
             sender,

@@ -418,6 +418,82 @@ mod tests {
         assert_eq!(Guests::One("own".into()).still("own", Some(at(5))), Some(at(5)), "the game in which it was sent");
     }
 
+    /// A program outside the game sends its header while no game runs, and the rest when a game with others has begun.
+    /// That game offers the same tools. The test runs in a process of its own, because the connection, the tools and the
+    /// commands belong to the whole process.
+    #[test]
+    fn a_request_from_between_two_games_reaches_neither() {
+        use crate::mods::devtools::{MOD_ID, link::link};
+        use crate::play::mod_net::{ModNetSessionGuard, global_sender};
+        const ALONE: &str = "D2R_TEST_BETWEEN_GAMES";
+        if std::env::var_os(ALONE).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::clanker::mcp::tests::a_request_from_between_two_games_reaches_neither", "--nocapture"])
+                .env(ALONE, "1").output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            assert!(ran.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        struct Late<F: FnMut()>(Vec<u8>, usize, F);
+        impl<F: FnMut()> std::io::Read for Late<F> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                (self.2)();
+                let n = (&self.0[self.1..]).read(out)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        // The same steps as in `serve`. `meanwhile` happens between the header and the body.
+        let ask = |tool: &str, meanwhile: &mut dyn FnMut()| {
+            let guests = Guests::One("own".into());
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": format!("devtools_{tool}") } }).to_string();
+            let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nAuthorization: Bearer own\r\nContent-Length: {}\r\n\r\n", body.len());
+            let mut reader = BufReader::new(std::io::Read::chain(head.as_bytes(), Late(body.into_bytes(), 0, meanwhile)));
+            let (request, began) = read_request(&mut reader, |r| guests.game(r.token(), Origin::now())).unwrap().unwrap();
+            answer(&request, began, &guests, extensions()).1.unwrap()["result"].clone()
+        };
+        // A connection to a game with others, whose server lists its commands.
+        let begin = || {
+            let mut channels = d2_mod::ModChannelMap::new();
+            channels.insert_exact(7, MOD_ID.to_string()).unwrap();
+            let game = ModNetSessionGuard::activate(channels);
+            let list = json!({ "ok": true, "commands": [{ "op": "player" }, { "op": "monster" }] });
+            link().receive(&[&[0; 4][..], list.to_string().as_bytes()].concat()).unwrap();
+            game
+        };
+        chat().set_enabled(true);
+        link().set_enabled(true);
+        assert_eq!(crate::mods::private_game(), crate::mods::NO_GAME);
+        // The first game of the client, and one after another game.
+        for _ in 0..2 {
+            for tool in ["player", "monster"] {
+                let mut game = None;
+                let late = ask(tool, &mut || {
+                    game.get_or_insert_with(&begin);
+                });
+                assert!(late["isError"] == true && late["content"][0]["text"].as_str().unwrap().contains("has ended"), "{late}");
+                assert!(global_sender().is_attached() && global_sender().drain_outbound().is_empty(), "nothing is sent to the new game");
+                // The same request of this game runs, also when its body is late.
+                let answered = std::thread::scope(|scope| {
+                    let asked = scope.spawn(|| ask(tool, &mut || ()));
+                    let until = std::time::Instant::now() + Duration::from_secs(8);
+                    let sent = loop {
+                        if let Some(m) = global_sender().drain_outbound().pop() {
+                            break m.payload;
+                        }
+                        assert!(std::time::Instant::now() < until, "it is sent");
+                        std::thread::yield_now();
+                    };
+                    link().receive(&[&sent[..4], b"{\"ok\":true,\"level\":3}"].concat()).unwrap();
+                    asked.join().unwrap()
+                });
+                assert!(answered["isError"] == false && answered["content"][0]["text"] == r#"{"level":3}"#, "{answered}");
+                drop(game);
+                assert!(!global_sender().is_attached());
+            }
+        }
+    }
+
     #[test]
     fn a_failing_tool_is_a_result_the_clanker_can_read() {
         let call = |name: &str, on| {

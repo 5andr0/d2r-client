@@ -40,7 +40,7 @@ pub struct Spec {
 
 #[derive(Default)]
 struct State {
-    /// Counts the games, also those without the mod.
+    /// Counts the connections to games, also those without the mod, and the times between them.
     game: u64,
     specs: Arc<Vec<Spec>>,
     asked: Option<Instant>,
@@ -171,6 +171,11 @@ impl Link {
             }
             Err(e) => s.refused = Some(e),
         }
+    }
+
+    /// A connection to a game begins. Nothing that was asked for before it, in no game at all, is carried out in it.
+    pub fn began(&self) {
+        self.clear(true);
     }
 
     /// The game is over: its commands are gone, and nothing that was asked for in it is carried out any more.

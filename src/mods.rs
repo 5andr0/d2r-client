@@ -39,7 +39,8 @@ pub const MODS_DISABLE_ENV: &str = "D2R_NO_MODS";
 pub struct Origin {
     /// What [`private_game`] said, [`NO_GAME`] also in a game with others.
     pub game: u64,
-    /// The number of the connection to a game, which also tells games with others apart.
+    /// The number of the connection to a game, which also tells games with others apart. The time between two
+    /// connections has a number of its own.
     pub session: u64,
 }
 

@@ -225,7 +225,7 @@ impl Applied {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mods::files::WRITTEN_FILES;
+    use crate::mods::files::{WRITTEN_FILES, record_text};
     use edits::Builds;
 
     fn temp(name: &str) -> PathBuf {
@@ -283,7 +283,7 @@ mod tests {
         for (name, bytes) in old {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
-        std::fs::write(dir.join(WRITTEN_FILES), old.map(|o| digest(o.1)).join("\r\n")).unwrap();
+        std::fs::write(dir.join(WRITTEN_FILES), record_text(&old.map(|o| digest(o.1))).replace('\n', "\r\n")).unwrap();
         install_server_part(&mods, true).unwrap();
         assert_eq!(std::fs::read(dir.join("server.wasm")).unwrap(), SERVER_MODULE);
         // That version replaces them in turn.
@@ -357,7 +357,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             // The files of an older client, of which the newer one replaced some after it wrote its record.
             let old: [(&str, &[u8], bool); 2] = [("server.wasm", b"old module", module), ("mod.toml", b"old manifest", manifest)];
-            let record = old.map(|o| digest(o.1)).join("\n") + "\n" + &digest(SERVER_MODULE);
+            let record = record_text(&[digest(old[0].1), digest(old[1].1), digest(SERVER_MODULE)]);
             std::fs::write(dir.join(WRITTEN_FILES), record).unwrap();
             for (name, bytes, new) in old {
                 let on = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []").replace("enabled = false", "enabled = true");

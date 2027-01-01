@@ -48,13 +48,21 @@ pub fn install_server_part(mods: &Path, mod_id: &str, manifest: &str, module: &[
         }
     }
     if written.len() > before {
-        write_file(&record, (written.join("\n") + "\n").as_bytes())?;
+        write_file(&record, record_text(&written).as_bytes())?;
     }
     stale.into_iter().try_for_each(|(path, bytes)| write_file(&path, bytes))
 }
 
-/// The SHA-256 of every file that a client wrote into the directory of a server part, one in each line.
+/// The SHA-256 of every file that a client wrote into the directory of a server part, one in each line after
+/// [`RECORD_HEAD`].
 pub const WRITTEN_FILES: &str = "written-by-client.sha256";
+/// Tells the record from a list of checksums that somebody else keeps.
+const RECORD_HEAD: &str = "# d2r-client wrote the files with these checksums and may replace them";
+
+/// The text of a record.
+pub fn record_text(digests: &[String]) -> String {
+    format!("{RECORD_HEAD}\n{}\n", digests.join("\n"))
+}
 
 /// The SHA-256 in hexadecimal digits.
 pub fn digest(bytes: &[u8]) -> String {
@@ -62,9 +70,13 @@ pub fn digest(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The lines of a record, unless it holds anything that the client does not write.
+/// The checksums of a record, unless it holds anything that the client does not write.
 fn digests(record: &[u8]) -> Option<Vec<String>> {
-    let lines: Vec<String> = std::str::from_utf8(record).ok()?.lines().map(|l| l.trim().to_string()).collect();
+    let mut lines = std::str::from_utf8(record).ok()?.lines().map(|l| l.trim().to_string());
+    if lines.next()? != RECORD_HEAD {
+        return None;
+    }
+    let lines: Vec<String> = lines.collect();
     let own = |l: &String| l.len() == 64 && l.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     (!lines.is_empty() && lines.iter().all(own)).then_some(lines)
 }
@@ -156,7 +168,10 @@ mod tests {
     #[test]
     fn a_record_of_somebody_else_stays_and_proves_nothing() {
         let module = digest(b"my module");
-        for text in ["my notes".to_string(), String::new(), format!("{module}\nand more"), format!("{module} *server.wasm\n"), module.to_uppercase()] {
+        let after_head = |rest: &str| format!("{RECORD_HEAD}\n{rest}");
+        let bare = format!("{module}\n{}\n", digest(b"my other file"));
+        for text in ["my notes".to_string(), String::new(), bare, after_head(""), after_head(&format!("{module}\nand more")),
+            after_head(&format!("{module} *server.wasm\n")), after_head(&module.to_uppercase())] {
             let mods = temp("record");
             let dir = mods.join("part");
             std::fs::write(dir.join(WRITTEN_FILES), &text).unwrap();
