@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -228,41 +229,90 @@ class HarnessModuleTests(unittest.TestCase):
             )
             self.assertTrue(res["passed"], res)
 
+    def _tooltip_dump(self, dump):
+        dump.mkdir(parents=True, exist_ok=True)
+        captures = []
+        for row in [*range(401, 407), *range(426, 438)]:
+            for show in (False, True):
+                tag = "on" if show else "off"
+                name = f"sunder_{row}_{tag}_4x4.rgba"
+                (dump / name).write_bytes(bytes([row - 400, int(show), 0, 255]) * 16)
+                body = [f"Charm {row}", "Grand Charm", "Required Level: 75"]
+                if show:
+                    body.insert(2, "Item Level: 83")
+                captures.append(dict(row=row, show_item_level=show, file=name, rect=[0, 0, 2, 2], body=body))
+        data = dict(width=4, height=4, captures=captures)
+        (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        return data
+
     def test_tooltip_matrix_builds_18_off_and_18_on_contact_sheets(self):
         with tempfile.TemporaryDirectory() as tmp:
-            dump = Path(tmp) / "dump"
-            sheets = Path(tmp) / "sheets"
-            dump.mkdir()
-            w, h = 64, 48
-            rgba = bytes([60, 80, 120, 255] * (w * h))
-            captures = []
-            for row in range(401, 419):
-                for show in (False, True):
-                    tag = "on" if show else "off"
-                    fname = f"sunder_{row}_{tag}.rgba"
-                    (dump / fname).write_bytes(rgba)
-                    body = ["Charm Title", "Grand Charm"]
-                    if show:
-                        body.append("Item Level: 83")
-                    captures.append(
-                        {
-                            "row": row,
-                            "show_item_level": show,
-                            "file": fname,
-                            "rect": [10.0, 8.0, 30.0, 20.0],
-                            "body": body,
-                        }
-                    )
-            (dump / "manifest.json").write_text(
-                json.dumps({"width": w, "height": h, "captures": captures}),
-                encoding="utf-8",
-            )
-            report = tooltip_matrix.build_contact_sheets(dump, sheets)
+            dump, sheets = Path(tmp) / "dump", Path(tmp) / "sheets"
+            data = self._tooltip_dump(dump)
+            captures = data["captures"]
+            captures[1::2] = reversed(captures[1::2])
+            (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+            with mock.patch.object(tooltip_matrix, "compose_contact_sheet", wraps=common.compose_contact_sheet) as compose:
+                report = tooltip_matrix.build_contact_sheets(dump, sheets)
+            pairs = compose.call_args.args[0]
+            self.assertEqual([tile[2][:2] for tile in pairs],
+                             [bytes([row - 400, mode]) for row in [*range(401, 407), *range(426, 438)] for mode in (0, 1)])
             self.assertEqual((report["off_count"], report["on_count"]), (18, 18))
             self.assertTrue(report["level_diff_ok"])
             for name in ("sunder-18-off.png", "sunder-18-on.png", "sunder-18-off-vs-on.png"):
                 p = sheets / name
                 self.assertTrue(p.is_file() and p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_tooltip_matrix_rejects_bad_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump"
+            for case in ("duplicate", "wrong row", "mode", "level", "twice", "title", "off level", "short", "rect", "file"):
+                with self.subTest(case=case):
+                    data = self._tooltip_dump(dump)
+                    off, on, _, other = data["captures"][:4]
+                    if case == "duplicate":
+                        data["captures"][1] = other
+                    elif case == "wrong row":
+                        off["row"] = on["row"] = 407
+                    elif case == "mode":
+                        on["show_item_level"] = 1
+                    elif case == "level":
+                        on["body"][2] = "Item Level: 75"
+                    elif case == "twice":
+                        on["body"].append("Item Level: 83")
+                    elif case == "title":
+                        on["body"][0] = "Other charm"
+                    elif case == "off level":
+                        off["body"].append("Item Level: 83")
+                        on["body"].append("Item Level: 83")
+                    elif case == "short":
+                        (dump / on["file"]).write_bytes(bytes(60))
+                    elif case == "rect":
+                        on["rect"] = [-1, 0, 2, 2]
+                    else:
+                        on["file"] = other["file"]
+                    (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        tooltip_matrix.build_contact_sheets(dump, Path(tmp) / "sheets", margin=0)
+
+    def test_tooltip_matrix_requires_fresh_dump_and_selected_test(self):
+        from argparse import Namespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Namespace(out=tmp, test_exe="unused", cap=1)
+            self._tooltip_dump(Path(tmp) / "dump")
+            passed = f"test {tooltip_matrix.TEST_SELECTOR} ... diagnostics\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored;"
+            for fresh, log, expected in ((False, passed, 1), (True, "running 0 tests", 1),
+                                         (True, passed.replace(tooltip_matrix.TEST_SELECTOR, "other"), 1), (True, passed, 0)):
+                def fake_run(argv, log_path, *, env, **kwargs):
+                    log_path.write_text(log, encoding="utf-8")
+                    if fresh:
+                        self._tooltip_dump(Path(env["D2R_UI_DUMP_DIR"]))
+                    return 0
+
+                with self.subTest(fresh=fresh, log=log), mock.patch.object(tooltip_matrix, "run_logged", fake_run):
+                    self.assertEqual(tooltip_matrix.run_tooltip_matrix(args), expected)
+                    self.assertEqual(json.loads((Path(tmp) / "verdict.json").read_text())["passed"], expected == 0)
 
     def test_diablo_clone_script_and_log_verification(self):
         steps = diablo_clone.build_clone_steps(111)
