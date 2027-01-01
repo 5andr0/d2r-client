@@ -11,7 +11,7 @@ use crate::warlock_writer::supports_profile;
 use d2_gs::d2r::Profile;
 use d2_save::d2r::game_version;
 use d2r_ui::{
-    frontend::{CLASS_KEYS, Layouts, TextInput, TextKey, input_style, tree, walk, wrapped_label},
+    frontend::{CLASS_KEYS, Layouts, TextInput, TextKey, dropdown_list, input_style, tree, walk, wrapped_label},
     ui::{Ui, id},
 };
 
@@ -242,11 +242,24 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
     let mut click = Click::None;
     let labels = &view.labels;
     let max_class = max_class_for_edition(view.edition).unwrap_or(CLASS);
+    let items: Vec<String> = (game_version::CLASSIC..=game_version::WARLOCK)
+        .filter(|&edition| max_class_for_edition(edition).is_some())
+        .map(|edition| labels.edition_labels[usize::from(edition - 1)].to_owned())
+        .collect();
+    // A row closes on press. Prevent a hero underneath from capturing that same press.
+    let over_version = layouts.create.get("GameVersionDropdown").is_some_and(|node| {
+        let field = tree::rect(ui, node, at);
+        let up = node.fields.get("expandUpwards").and_then(|v| v.as_bool()) == Some(true);
+        field.contains(ui.input.cursor)
+            || (ui.st.open_dropdown == Some(id(&[SCOPE, &node.name]))
+                && dropdown_list::list_rect(field, items.len(), up).contains(ui.input.cursor))
+    });
     walk(ui, &layouts.create, at, &hidden, |ui, _, node| {
         if node.kind == "HDCharacterSelectorWidget" {
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
                 let area = tree::rect(ui, node, at);
-                if ui.interact(id(&[SCOPE, &node.name]), area, (class as u8) <= max_class).clicked {
+                let selectable = (class as u8) <= max_class && !over_version;
+                if ui.interact(id(&[SCOPE, &node.name]), area, selectable).clicked {
                     click = Click::Select(class as u8);
                     if view.selected_class != Some(class as u8) {
                         if let Some(prev) = view.selected_class {
@@ -284,10 +297,6 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
             }
             "GameVersionDropdown" => {
                 // The list holds only editions that can be created now; entry i is edition i + 1.
-                let items: Vec<String> = (game_version::CLASSIC..=game_version::WARLOCK)
-                    .filter(|&edition| max_class_for_edition(edition).is_some())
-                    .map(|edition| labels.edition_labels[usize::from(edition - 1)].to_owned())
-                    .collect();
                 let mut index = usize::from(view.edition.saturating_sub(1)).min(items.len().saturating_sub(1));
                 if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true) {
                     let next = (index as u8) + 1;
@@ -672,6 +681,76 @@ mod tests {
                 (PROFILE, "Natalya".to_owned(), 6, 2),
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires installed native character layouts, fonts and strings (D2R_GAME_FILES)"]
+    fn installed_native_expansion_row_does_not_select_the_druid_behind_it() {
+        use d2r_ui::{
+            assets::{Assets, GameReader},
+            frontend::dropdown_list,
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let layouts = Layouts::load(&assets).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let fixture = Fixture::offline();
+        let ctx = Context {
+            strings: &assets.strings,
+            ..fixture.context()
+        };
+        let mut local = Local::connected();
+        let mut flow = Flow::default();
+        assert!(flow.open(&ctx, Some(&local)));
+        let mut state = UiState::default();
+        let dropdown = layouts.create.get("GameVersionDropdown").unwrap();
+        let list = id(&[SCOPE, &dropdown.name]);
+        let (base, field, expansion) = {
+            let input = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            let rect = |key| tree::rect(&ui, layouts.create.get(key).unwrap(), [0.; 2]);
+            let field = rect("GameVersionDropdown");
+            let up = dropdown.fields.get("expandUpwards").and_then(|v| v.as_bool()) == Some(true);
+            let expansion = dropdown_list::row_rect(field, 1, 3, up).center();
+            assert!(rect("Druid").contains(expansion));
+            (rect("Sorceress").center(), field.center(), expansion)
+        };
+        let mut click = |cursor| {
+            [true, false].map(|down| {
+                let input = Input {
+                    cursor,
+                    down,
+                    pressed: down,
+                    released: !down,
+                    dt: 1. / 60.,
+                    ..Default::default()
+                };
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+                let step = flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[]);
+                let (_, sounds, _) = ui.finish();
+                let edition = flow.dialog.update(&ctx, Action::Refresh).unwrap().edition;
+                (step, edition, state.open_dropdown, state.active, sounds)
+            })
+        };
+        let sorceress = Step::Editing(Some(1));
+        let [_, selected] = click(base);
+        assert_eq!((selected.0, selected.1), (sorceress, game_version::WARLOCK));
+        let [_, opened] = click(field);
+        assert_eq!(opened, (sorceress, game_version::WARLOCK, Some(list), None, vec![]));
+
+        // The row changes edition on press. Release must leave the same hero and play no class cues.
+        let unchanged = || (sorceress, game_version::EXPANSION, None, None, Vec::<String>::new());
+        assert_eq!(click(expansion), [unchanged(), unchanged()]);
+
+        // With the list closed the very same point belongs to the Druid again.
+        let [pressed, released] = click(expansion);
+        assert_eq!(pressed.3, Some(id(&[SCOPE, "Druid"])));
+        assert_eq!(released.0, Step::Editing(Some(5)));
+        assert_eq!(released.1, game_version::EXPANSION);
+        assert_eq!(released.4, ["cursor_sorceress_deselect_hd", "cursor_druid_select_hd"]);
+        assert!(local.attempts.is_empty());
     }
 
     #[test]
