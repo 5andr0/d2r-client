@@ -603,8 +603,8 @@ impl PointerProducer {
                 let meta = self.object_label_catalog.resolve(row)?;
                 return Some((key, crate::object_labels::ObjectLabelCatalog::titled(meta, self.portals.level_name(level))));
             }
-            let row = self.doors.chest_label_row(key)?;
-            Some((key, self.object_label_catalog.resolve(row)?))
+            let (row, locked_chest) = self.doors.chest_label_row(key)?;
+            Some((key, self.object_label_catalog.container_title(row, locked_chest)?))
         }).collect();
         now.objects.extend(self.portals.pickables()); // Warps, portals, shrines
         self.portals.publish(); // Their click areas and labels for the window
@@ -1797,6 +1797,181 @@ Pet	1		1
     fn step(world: &mut ClientWorld, p: &mut PointerProducer, event: WorldEvent) {
         world.apply(&event);
         p.on_event(&event, world);
+    }
+
+    #[test]
+    fn locked_chest_title_follows_the_current_assignment() {
+        use crate::door_pick::{DoorBinding, container_definitions, extra_containers_on};
+        use crate::object_labels::ObjectLabelCatalog;
+        use d2_gs::d2gs::decode_world_typed;
+
+        let table = concat!(
+            "Class\tName\tToken\tSelectable0\tSelectable1\tSelectable2\tSelectable3\tSelectable4\tSelectable5\tSelectable6\tSelectable7\tSizeX\tSizeY\tNameOffset\tOperateFn\tIsDoor\tSubClass\tLockable\n",
+            "Box\tbox\tbx\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t-60\t4\t0\t8\t1\n",
+            "Other\tbox\tot\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t-60\t4\t0\t8\t1\n",
+        );
+        let index = r#"{
+            "box": { "asset_path": "chests" },
+            "other": { "asset_path": "caskets" }
+        }"#;
+        let catalog = |json: &str| ObjectLabelCatalog::parse(json.as_bytes(), "test").unwrap();
+        let titles = r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":"B"}]"#;
+        let mut p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        p.doors = DoorBinding::new(container_definitions(table, index).unwrap());
+        p.object_label_catalog = catalog(titles);
+        let mut world = ClientWorld::new("Sage");
+        let town = Arc::new(TownNpcList::default());
+        let mut publish = |p: &mut PointerProducer, bytes: &[u8]| {
+            let (event, len) = decode_world_typed(bytes).unwrap().unwrap();
+            assert_eq!(len, bytes.len());
+            step(&mut world, p, event);
+            p.publish(&world, &town, 0)
+        };
+        let assign = |record, flags| [0x51, 2, 42, 0, 0, 0, record, 0, 25, 0, 32, 0, 0, flags];
+        let state = |mode| [0x0e, 2, 42, 0, 0, 0, 3, 1, mode, 0, 0, 0];
+        let row = crate::stash_pick::ObjectRow::parse(table, 0).unwrap();
+        let ordinary = catalog(titles).resolve(&row).unwrap();
+        let locked = catalog(r#"[{"Key":"box","test":"B"}]"#).resolve(&row).unwrap();
+        let first = publish(&mut p, &assign(0, 0x83));
+        let key = first.objects[0].key;
+        assert_eq!(first.object_labels[&key], locked);
+        for mode in [1, 2] {
+            let snap = publish(&mut p, &state(mode));
+            assert!(snap.objects.is_empty() && snap.object_labels.is_empty());
+        }
+        assert_eq!(publish(&mut p, &state(0)).object_labels[&key], locked);
+        assert!(publish(&mut p, &[0x0a, 2, 42, 0, 0, 0]).objects.is_empty());
+        for (flags, expected) in [(0, &ordinary), (0x80, &locked), (3, &ordinary)] {
+            let snap = publish(&mut p, &assign(0, flags));
+            assert_eq!(snap.objects.len(), 1);
+            assert!(!snap.object_labels.contains_key(&key));
+            assert_eq!(&snap.object_labels[&snap.objects[0].key], expected);
+        }
+        let other = publish(&mut p, &assign(1, 0x80));
+        assert_eq!(other.object_labels.get(&other.objects[0].key), extra_containers_on().then_some(&ordinary));
+        assert!(publish(&mut p, &assign(60, 0x85)).objects.is_empty());
+
+        for (json, expected) in [
+            (r#"[{"Key":"box","test":"A"}]"#, Some(&ordinary)),
+            (r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":" "}]"#, Some(&ordinary)),
+            (r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":"B"},{"Key":"lockedchest","test":"B"}]"#, Some(&ordinary)),
+            (r#"[{"Key":"lockedchest","test":"B"}]"#, Some(&locked)),
+            ("[]", None),
+        ] {
+            p.object_label_catalog = catalog(json);
+            let snap = publish(&mut p, &assign(0, 0x80));
+            assert_eq!(snap.object_labels.get(&snap.objects[0].key), expected);
+        }
+        p.object_label_catalog = catalog(titles);
+        for objects in [table.replace("Lockable", "Unused"), table.replace("\t1\n", "\t0\n"), table.replace("\t1\n", "\t?\n")] {
+            p.doors = DoorBinding::new(container_definitions(&objects, index).unwrap());
+            let snap = publish(&mut p, &assign(0, 0x80));
+            assert_eq!(snap.object_labels[&snap.objects[0].key], ordinary);
+        }
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn installed_locked_chest_hover_uses_assignment_and_object_strings() {
+        use crate::object_labels::{ObjectLabelCatalog, rendered_label_why};
+        use crate::stash_pick::{HD_OBJECTS, OBJECTS_TXT};
+        use d2_gs::d2gs::decode_world_typed;
+
+        let files = d2r_assets::gamefiles::require();
+        let objects = files.read(OBJECTS_TXT).expect("installed objects.txt");
+        let index = files.read(HD_OBJECTS).expect("installed HD object index");
+        let definitions = crate::door_pick::container_definitions(
+            &String::from_utf8_lossy(&objects),
+            &String::from_utf8_lossy(&index),
+        ).unwrap();
+        let chest = &definitions[&139];
+        assert_eq!(chest.path, "data/hd/objects/chests/chest_outdoor_1.json");
+        assert_eq!(chest.row.class, "ChestOutdoor1");
+        assert_eq!(chest.row.name, "chest");
+        assert_eq!(chest.row.name_offset, -60);
+        assert_eq!(&chest.row.selectable[..3], &[true, false, false]);
+
+        // Read exact keys independently of the catalog, including its fallback paths.
+        let bytes = files.read(crate::portal_pick::OBJECT_STRINGS).expect("installed object strings");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).unwrap();
+        assert_eq!(crate::wire::strings::LANGUAGE, "enUS");
+        let english = |key: &str| {
+            let mut matches = rows.iter().filter(|row| row["Key"].as_str() == Some(key));
+            let row = matches.next().unwrap_or_else(|| panic!("missing {key}"));
+            assert!(matches.next().is_none(), "ambiguous {key}");
+            let text = row["enUS"].as_str().unwrap_or_else(|| panic!("no English for {key}"));
+            assert!(!text.trim().is_empty(), "blank English for {key}");
+            text.to_owned()
+        };
+        let ordinary = english(&chest.row.name);
+        let locked = english("lockedchest");
+        assert_ne!(ordinary, locked);
+
+        let mut p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        p.doors = crate::door_pick::DoorBinding::from_active();
+        p.object_label_catalog = ObjectLabelCatalog::from_active();
+        p.rotate_object_inputs();
+        let mut world = ClientWorld::new("Sage");
+        world.position = Some(Position { x: 25, y: 31 });
+        let town = Arc::new(TownNpcList::default());
+        let mut publish = |p: &mut PointerProducer, raw: &[u8]| {
+            let (event, len) = decode_world_typed(raw).unwrap().unwrap();
+            assert_eq!(len, raw.len());
+            step(&mut world, p, event);
+            p.on_frame(raw);
+            p.publish(&world, &town, 0)
+        };
+        let assign = |record, flags| [0x51, 2, 1, 2, 3, 4, record, 0, 25, 0, 32, 0, 0, flags];
+        let state = |mode| [0x0e, 2, 1, 2, 3, 4, 3, 1, mode, 0, 0, 0];
+        let raw = assign(139, 0x83);
+        assert!(decode_world_typed(&raw[..13]).unwrap().is_none());
+        let Some((WorldEvent::Object(a), 14)) = decode_world_typed(&raw).unwrap() else { panic!("object assignment") };
+        assert_eq!((a.guid, a.class, a.mode, a.interact_type), (0x0403_0201, 139, 0, 0x83));
+
+        // Only the drawn frame is synthetic. Use the published object's generation for both suppliers.
+        let query = |snap: &PointerSnapshot, expected: &str| {
+            assert_eq!(snap.objects.len(), 1);
+            let key = snap.objects[0].key;
+            assert_eq!(key.guid, 0x0403_0201);
+            let supplier = key.supplier_key().unwrap();
+            let picks = WorldPicks {
+                objects: vec![PickCandidate { key, rect: Rect::new(80., 90., 40., 50.), depth: 2., selectable: true }],
+                ..Default::default()
+            };
+            assert_eq!(hover(&picks, [100., 110.], &[]), Some(WorldPick::Object(key)));
+            let extent = [1920., 1080.];
+            let (text, anchor) = rendered_label_why(
+                key, snap, &picks, &[(supplier, [80., 90., 40., 50.])], &[(supplier, [106., 150.])], extent,
+            ).unwrap();
+            assert_eq!(text, expected);
+            assert_eq!(anchor, [106., 150. - 60. * snap.view(extent, ViewPan::Closed).unwrap().scale()]);
+            key
+        };
+        let first = query(&publish(&mut p, &raw), &locked);
+        for mode in [1, 2] {
+            let snap = publish(&mut p, &state(mode));
+            assert!(snap.objects.is_empty() && snap.object_labels.is_empty());
+            assert!(p.doors.chest_label_row(first).is_none());
+        }
+        assert_eq!(query(&publish(&mut p, &state(0)), &locked), first);
+        let removed = publish(&mut p, &[0x0a, 2, 1, 2, 3, 4]);
+        assert!(removed.objects.is_empty() && removed.object_labels.is_empty());
+        let mut previous = first;
+        for (flags, expected) in [(0, &ordinary), (0x80, &locked), (3, &ordinary)] {
+            let snap = publish(&mut p, &assign(139, flags));
+            let current = query(&snap, expected);
+            assert_ne!(current, previous);
+            assert!(p.doors.chest_label_row(previous).is_none());
+            previous = current;
+        }
+
+        let sewer = &definitions[&246].row;
+        assert_eq!(sewer.name, "ratnest");
+        let base = p.object_label_catalog.resolve(sewer).expect("installed sewer chest title");
+        let snap = publish(&mut p, &assign(246, 0x80));
+        assert_eq!(snap.objects.len(), 1);
+        assert_eq!(snap.object_labels[&snap.objects[0].key], base);
     }
 
     #[test]
