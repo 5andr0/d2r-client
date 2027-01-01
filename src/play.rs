@@ -4523,7 +4523,9 @@ impl Network {
             .resistance
             .attack_rate(&w.hud.attributes, &w.items, w.hud.class)
             .or_else(|| w.hud.attributes.get(&68).and_then(|&v| i32::try_from(v).ok()));
-        let other_anim_rate = w.resistance.other_anim_rate(&w.hud.attributes, &w.items, w.hud.class).unwrap_or(100);
+        let other_anim_rate = w.resistance.other_anim_rate(&w.hud.attributes, &w.items, w.hud.class)
+            .or_else(|| w.hud.attributes.get(&69).map(|&v| v as i32))
+            .unwrap_or(100);
         let ctx = crate::cast_sounds::hero_anim_context_for_class(&w.items, w.hud.class, attackrate, ias, fcr);
         crate::cast_sounds::HeroAnimContext { other_anim_rate, ..ctx }
     }

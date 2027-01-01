@@ -60,7 +60,7 @@ impl CombatMonsters {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SeenMonster {
     class: u16,
-    /// The server's monster level; None: the monstats level.
+    /// Server level or the observed area's table level. None uses the monstats level.
     level: Option<i32>,
 }
 
@@ -108,7 +108,15 @@ impl SheetMonsters {
         let level = native_caps
             .and_then(|caps| crate::monster_view::native_hover_status(key, snapshot.wire.as_deref()?, caps))
             .map(|(level, _)| i32::from(level))
-            .filter(|&level| level > 0);
+            .filter(|&level| level > 0)
+            .or_else(|| {
+                // Capture the area at hover time. A later area change must not rescale this estimate.
+                let d = snapshot.difficulty?;
+                if snapshot.expansion != Some(true) || !monsters.tables.uses_area_level(row, d) {
+                    return None;
+                }
+                tables.monster_levels.get(d.checked_sub(1)?)?.get(&snapshot.world_identity?.area).copied()
+            });
         let seen = SeenMonster { class, level };
         self.target = Some(seen);
         let difficulty = snapshot.difficulty.unwrap_or(0).min(2) as u8;
@@ -203,7 +211,8 @@ impl SheetTips {
             };
             out.attack_rating = [&sheet.left, &sheet.right]
                 .map(|side| tips::attack_rating_tooltip(target, level, rating(side)?, templates));
-            if let Some(defense) = sheet.defense {
+            // A running sheet hides defense. Keep the standing hit and block figures off it too.
+            if let Some(defense) = sheet.defense.filter(|_| !sheet.defense_zero_running) {
                 out.defense = tips::defense_tooltip(
                     monsters.monster(seen.attacker.filter(|_| current), d, expansion),
                     level,

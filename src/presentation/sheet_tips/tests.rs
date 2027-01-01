@@ -29,8 +29,10 @@ impl d2r_ui::assets::Files for Mod {
                 t.push_str("brute\tBrute\t1\t\t\t50\t60\t90\t300\t300\t200\t200\n");
                 t.push_str("totem\tTotem\t1\t\t\t30\t60\t90\t400\t400\t0\t0\n");
                 t.push_str("guard\tGuard\t1\t\t1\t30\t60\t90\t10\t10\t10\t10\n");
+                t.push_str("normal\tBrute\t\t\t\t12\t20\t30\t100\t100\t100\t100\n");
                 t
             }
+            "data/global/excel/levels.txt" => "Id\tMonLvlEx(N)\tMonLvlEx(H)\n1\t61\t83\n2\t62\t84\n".into(),
             "data/global/excel/monlvl.txt" => "Level\tAC\n1\t100\n".into(),
             "data/local/lng/strings/monsters.json" => {
                 r#"[{"Key":"Fallen","enUS":"Fallen"},{"Key":"Brute","enUS":"Brute"},{"Key":"Totem","enUS":"Totem"},{"Key":"Guard","enUS":"Guard"}]"#.into()
@@ -154,6 +156,28 @@ fn the_hovered_monster_and_the_server_level_replace_the_default() {
 }
 
 #[test]
+fn remembers_area_level_only_for_scaling_expansion_monsters() {
+    let (mut s, t) = (player(), tables());
+    let mut p = pointer();
+    p.monster_classes.insert(key(1), GUARD + 1);
+    let mut seen = SheetMonsters::default();
+    s.world_identity = Some(crate::world_feed::WorldIdentity { act: 0, area: 1, seed: 9 });
+    s.difficulty = Some(1);
+    seen.observe(&s, &t, Some(&p), Some(key(1)), None);
+    s.world_identity.as_mut().unwrap().area = 2;
+    seen.observe(&s, &t, Some(&p), None, None);
+    assert_eq!(seen.target.unwrap().level, Some(61));
+    s.difficulty = Some(2);
+    seen.observe(&s, &t, Some(&p), Some(key(1)), None);
+    assert_eq!(seen.target.unwrap().level, Some(84));
+    seen.observe(&s, &t, Some(&p), Some(key(2)), None);
+    assert_eq!(seen.target.unwrap().level, None, "noRatio");
+    s.expansion = Some(false);
+    seen.observe(&s, &t, Some(&p), Some(key(1)), None);
+    assert_eq!(seen.target.unwrap().level, None);
+}
+
+#[test]
 fn a_new_game_forgets_the_hovered_monster() {
     let (mut s, t) = (player(), tables());
     let mut seen = SheetMonsters::default();
@@ -211,6 +235,22 @@ fn defense_counts_vs_hth_and_the_shield_block_of_the_active_set() {
     assert_eq!(defense(&s).as_deref(), Some("Average chance Fallen will hit you: 9%"));
     equipped(&mut s, vec![item(1, 12, "buc")]);
     assert_eq!(defense(&s).as_deref(), Some("Average chance Fallen will hit you: 9%"));
+}
+
+#[test]
+fn running_hides_standing_defense_and_block() {
+    let (mut s, t) = (player(), tables());
+    equipped(&mut s, vec![item(1, body_loc::LEFT_ARM, "buc")]);
+    let skills = (None, None);
+    let mut sheet = model::character_sheet(&s, &t, &skills);
+    let seen = SheetMonsters::default();
+    let strings = HashMap::new();
+    sheet.defense_zero_running = true;
+    let tips = SheetTips::build(&s, &t, &sheet, &seen, &strings);
+    assert_eq!(tips.view().defense, None);
+    assert!(tips.view().left_attack_rating.is_some());
+    sheet.defense_zero_running = false;
+    assert!(SheetTips::build(&s, &t, &sheet, &seen, &strings).view().defense.is_some());
 }
 
 #[test]
