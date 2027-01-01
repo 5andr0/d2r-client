@@ -951,6 +951,8 @@ struct BagPointer {
 #[derive(Clone, Copy)]
 struct MousePress {
     button: MouseButton,
+    // Physical identity survives cancellation of spell and ground routing.
+    left_serial: Option<u64>,
     cursor: [f32; 2],
     shift: bool,
     bank_ctrl: bool,
@@ -965,6 +967,42 @@ struct MousePress {
 }
 
 impl MousePress {
+    fn record_left(
+        queue: &mut std::collections::VecDeque<Self>, latest: &mut u64,
+        was_down: bool, down: bool, cursor: [f32; 2], shift: bool,
+    ) -> Option<u64> {
+        if !Self::record(queue, MouseButton::Left, was_down, down, cursor, shift) {
+            return None;
+        }
+        *latest = latest.wrapping_add(1).max(1);
+        queue.back_mut().expect("just queued a left press").left_serial = Some(*latest);
+        Some(*latest)
+    }
+
+    fn finish_left(held: &mut bool, released: &mut bool, down: bool) {
+        *released |= !down && *held;
+        *held = down;
+    }
+
+    fn dequeue(
+        queue: &mut std::collections::VecDeque<Self>, latest: u64,
+        down: bool, released: &mut bool, cursor: [f32; 2],
+    ) -> (Option<Self>, Input, bool) {
+        let pointer = queue.pop_front();
+        let input = Input {
+            cursor: pointer.map_or(cursor, |p| p.cursor),
+            pressed: pointer.is_some_and(|p| p.button == MouseButton::Left),
+            down,
+            released: std::mem::take(released),
+            ..Input::default()
+        };
+        // A tap queued ahead of a newer held press has the same button flags,
+        // but owns its release. A trailing right press says nothing about either.
+        let stale_grid_release = input.pressed && input.released && input.down
+            && pointer.and_then(|p| p.left_serial) == Some(latest);
+        (pointer, input, stale_grid_release)
+    }
+
     #[cfg(d2r_world_host)]
     fn reveal_for_frame(queue: &std::collections::VecDeque<Self>, held: bool) -> bool {
         queue.front().map_or(held, |press| press.loot_unfiltered)
@@ -973,7 +1011,7 @@ impl MousePress {
     fn record(queue: &mut std::collections::VecDeque<Self>, button: MouseButton, was_down: bool, down: bool, cursor: [f32; 2], shift: bool) -> bool {
         let edge = down && !was_down;
         if edge {
-            queue.push_back(Self { button, cursor, shift, bank_ctrl: false, loot_unfiltered: false, player: None, edge: None, ground_edge: None, waypoint_cancelled: false, trace: None, waypoint_witness: None });
+            queue.push_back(Self { button, left_serial: None, cursor, shift, bank_ctrl: false, loot_unfiltered: false, player: None, edge: None, ground_edge: None, waypoint_cancelled: false, trace: None, waypoint_witness: None });
         }
         edge
     }
@@ -1501,10 +1539,10 @@ impl UiState {
     }
 
     fn left_button_from(&mut self, down: bool, source: &'static str) {
-        if MousePress::record(&mut self.mouse_presses, MouseButton::Left, self.down, down, self.cursor, self.shift) {
+        if let Some(edge) = MousePress::record_left(
+            &mut self.mouse_presses, &mut self.sorc.left_edge, self.down, down, self.cursor, self.shift,
+        ) {
             self.hand_ctrl = None;
-            self.sorc.left_edge = self.sorc.left_edge.wrapping_add(1).max(1);
-            let edge = self.sorc.left_edge;
             self.bag_pointer = (self.panel.is_open() && self.snapshot.bag_move_births.is_some()).then_some(BagPointer {
                 edge, cursor: self.snapshot.bag_drop_birth, selected: self.bag_pick, released_at: None,
             });
@@ -1541,8 +1579,7 @@ impl UiState {
             }
             self.retire_ground_button(source);
         }
-        self.released |= !down && self.down;
-        self.down = down;
+        MousePress::finish_left(&mut self.down, &mut self.released, down);
     }
 
     fn repair_left_button(&mut self, os_down: Option<bool>, now: u64, feed: Option<&crate::casts::CastFeed>) {
@@ -4913,7 +4950,9 @@ impl App {
             }
         }
         let item_ctrl = ui.ctrl || hand_item_ctrl;
-        let pointer = ui.mouse_presses.pop_front();
+        let (pointer, mouse_input, stale_grid_release) = MousePress::dequeue(
+            &mut ui.mouse_presses, ui.sorc.left_edge, ui.down, &mut ui.released, ui.cursor,
+        );
         let mut disposition = pointer.and_then(|p| p.trace);
         if ui.trace_presses && let Some(p) = pointer.filter(|p| p.button == MouseButton::Left) {
             ui.trace_input("left-dequeued", format_args!("original_edge={:?} queued_ground_edge={:?} queued_cast_edge={:?} queued_pixel={:?} ground_edge={:?} ground_owner={:?} queue_remaining={}",
@@ -4926,7 +4965,7 @@ impl App {
         let mut posed_hits = None;
         let press_shift = pointer.map_or(ui.shift, |p| p.shift);
         let lazy_parts = ui_lazy_parts_on();
-        let frame_cursor = super::world_view::frame_cursor(pointer.map_or(ui.cursor, |p| p.cursor), window_size, [w, h]);
+        let frame_cursor = super::world_view::frame_cursor(mouse_input.cursor, window_size, [w, h]);
         let world_cursor = crate::world_pointer::window_cursor(frame_cursor, [w as f32, h as f32], !window_focused);
         let t_picks_end = ui_frame_trace_now();
         #[cfg(feature = "world")]
@@ -4969,11 +5008,9 @@ impl App {
             // swap chain keeps the open extent and is stretched to the client area (perf H4), and the UI, the
             // covered rectangles and the drawn world boxes are all in frame pixels. Without one it is the identity.
             cursor: frame_cursor,
-            down: ui.down,
-            pressed: pointer.is_some_and(|p| p.button == MouseButton::Left),
-            released: std::mem::take(&mut ui.released),
             wheel: std::mem::take(&mut ui.wheel),
             dt: (now - ui.last_frame).as_secs_f32().min(0.25),
+            ..mouse_input
         };
         ui.last_frame = now;
 
@@ -5294,6 +5331,7 @@ impl App {
         }
         let selected_bag_birth = ui.bag_pick;
         let bag_carrying_before_draw = ui.panel.selected_item(&inventory).is_some();
+        ui.vendor.set_local_carry(bag_carrying_before_draw);
         // The carried item for our trade grid's clicks (`super::trade` note).
         ui.trade.set_carry(super::trade::TradeCarry::new(&inventory, ui.panel.selected_item(&inventory), ui.snapshot.cursor_item.as_ref().map(|c| (c.id, c.size))));
         let belt_in = PointerInput {
@@ -6572,7 +6610,10 @@ impl App {
             let cube_carried = panel.selected_item(&inventory).and_then(|id| inventory.items.iter().find(|i| i.id == id).copied());
             cube_event = cube.draw(u, cube_view.as_deref(), cube_carried, layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)));
             // The shop (left place) before the inventory too; it hit-tests the open bag for the Ctrl + left click sell.
-            vendor_event = vendor.draw(u, vendor_view.as_deref(), layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)), vendor_input);
+            vendor_event = vendor.draw_with_grid_release_guard(
+                u, vendor_view.as_deref(), layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)),
+                vendor_input, stale_grid_release,
+            );
             if sockets_free {
                 cube.draw_sockets(u, cube_view.as_deref());
             }
@@ -15921,6 +15962,103 @@ mod world_drop_tests {
             assert_eq!(world_drop(press, Some(5), carried, None), None, "{press:?}");
             assert_eq!(world_drop(press, None, carried, None), None, "{press:?}");
         }
+    }
+
+    #[derive(Default)]
+    struct GridMouse {
+        queue: std::collections::VecDeque<MousePress>,
+        latest: u64,
+        down: bool,
+        released: bool,
+        right: bool,
+    }
+
+    impl GridMouse {
+        fn left(&mut self, down: bool, cursor: [f32; 2]) {
+            let _ = MousePress::record_left(&mut self.queue, &mut self.latest, self.down, down, cursor, false);
+            MousePress::finish_left(&mut self.down, &mut self.released, down);
+        }
+
+        fn right(&mut self, down: bool, cursor: [f32; 2]) {
+            MousePress::record(&mut self.queue, MouseButton::Right, self.right, down, cursor, false);
+            self.right = down;
+        }
+
+        fn frame(&mut self, cursor: [f32; 2]) -> (Option<MousePress>, Input, bool) {
+            MousePress::dequeue(&mut self.queue, self.latest, self.down, &mut self.released, cursor)
+        }
+    }
+
+    #[test]
+    fn vendor_grid_replacement_keeps_raw_release_and_right_fifo() {
+        let (a, b, outside) = ([10., 20.], [30., 40.], [900., 800.]);
+        let mut mouse = GridMouse::default();
+        mouse.left(true, a);
+        assert_eq!(mouse.frame(a).0.unwrap().left_serial, Some(1));
+        mouse.left(false, a);
+        mouse.left(true, b);
+        mouse.left(true, outside);
+        mouse.right(true, a);
+        mouse.right(true, outside);
+        mouse.right(false, outside);
+        assert_eq!(mouse.queue.len(), 2);
+        let (press, input, stale) = mouse.frame(outside);
+        assert_eq!(press.unwrap().left_serial, Some(2));
+        assert_eq!(input.cursor, b);
+        assert!(input.pressed && input.released && input.down && stale);
+        let (press, input, stale) = mouse.frame(outside);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert_eq!(input.cursor, a);
+        assert!(!input.pressed && !input.released && input.down && !stale);
+        mouse.left(false, outside);
+        let (press, input, stale) = mouse.frame(outside);
+        assert!(press.is_none() && !input.pressed && input.released && !input.down && !stale);
+        assert_eq!(input.cursor, outside);
+    }
+
+    #[test]
+    fn vendor_grid_completed_tap_keeps_release_before_later_left() {
+        let (b, c) = ([30., 40.], [50., 60.]);
+        for (later, retired) in [(false, false), (true, false), (true, true)] {
+            let mut mouse = GridMouse::default();
+            mouse.left(true, b);
+            mouse.left(false, b);
+            if later {
+                mouse.left(true, c);
+                if retired {
+                    mouse.queue.pop_back(); // A retired press still owns the physical hold.
+                }
+            }
+            let (press, input, stale) = mouse.frame(c);
+            assert_eq!(press.unwrap().left_serial, Some(1));
+            assert_eq!(input.cursor, b);
+            assert!(input.pressed && input.released && !stale);
+            assert_eq!(input.down, later);
+            assert_eq!(mouse.queue.len(), usize::from(later && !retired));
+            if later && !retired {
+                let (press, input, stale) = mouse.frame(b);
+                assert_eq!(press.unwrap().left_serial, Some(2));
+                assert_eq!(input.cursor, c);
+                assert!(input.pressed && input.down && !input.released && !stale);
+            }
+        }
+    }
+
+    #[test]
+    fn vendor_grid_right_on_release_and_unstamped_press_never_claim_stale_up() {
+        let at = [30., 40.];
+        let mut mouse = GridMouse::default();
+        mouse.left(true, at);
+        mouse.frame(at);
+        mouse.left(false, at);
+        mouse.right(true, at);
+        let (press, input, stale) = mouse.frame(at);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert!(input.released && !input.pressed && !input.down && !stale);
+        MousePress::record(&mut mouse.queue, MouseButton::Left, false, true, at, false);
+        mouse.down = true;
+        mouse.released = true;
+        assert!(!mouse.frame(at).2);
     }
 
     #[test]
