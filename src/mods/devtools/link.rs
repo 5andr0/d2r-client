@@ -26,6 +26,9 @@ const NUMBER: usize = 4;
 /// What a request hears that comes after its game.
 pub const ENDED: &str = "the game this was asked for has ended";
 
+/// Classic connections have no mod channel, so their games never offer a command.
+pub const NO_COMMANDS: &str = "DevTools commands work only in a game that this client hosts with a D2R character";
+
 pub type Reply = Result<Value, String>;
 type Out = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
 
@@ -203,7 +206,7 @@ impl Link {
         }
         match &s.refused {
             Some(e) => format!("DevTools: {e}"),
-            None if s.specs.is_empty() => "DevTools commands work only in a game that this client hosts".into(),
+            None if s.specs.is_empty() => NO_COMMANDS.into(),
             None => format!("this game server has no command '{op}'"),
         }
     }

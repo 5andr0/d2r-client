@@ -8,6 +8,9 @@ heal, god mode, gold, level. It is off by default. Turn it on with `Esc` -> **Mo
 Only for the player who hosts the local game. Guests cannot use it, and a realm refuses it. Without the mod the
 server has no such commands.
 
+Only games with a D2R character (3.x save) have them. A game with a 1.14d character uses the classic protocol, which has
+no channel for mods.
+
 ## Commands
 
 Type them in the chat. `/devtools` lists the commands that the running server offers.
@@ -20,6 +23,8 @@ Type them in the chat. `/devtools` lists the commands that the running server of
 | `/heal`, `/god on`, `/respec`, `/killall` | |
 | `/gold 5000`, `/level 90` | |
 | `/players 8` | Player count for monster life and experience |
+
+`/player` and `/monster` give life as the server keeps it, in 1/256 points.
 
 Names may have several words and end where a number begins. `name=value` sets any argument, whatever its place.
 
