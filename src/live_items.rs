@@ -4412,6 +4412,30 @@ Odd	odd	1	1	x
         assert_eq!(v.items.iter().find(|i| i.id == 206).unwrap().art.as_deref(), None);
         let notes = l.take_notes();
         assert!(notes.iter().any(|n| n.contains("item code rin: HD picture UNRESOLVED")), "{notes:?}");
+
+        // An axe record on a ring cannot authorize plain art for its missing second graphic.
+        l.apply(&put(207, b"rin ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(1)), Some(1), 7));
+        let view = l.view();
+        let parts = crate::presentation::model::InventoryParts::new(Some(view.as_ref()));
+        let panel = parts.inventory();
+        let mut icons = Vec::new();
+        for (id, label, base) in [
+            (201, "Band of Echoes", Some("Ring")),
+            (202, "Band of Echoes", Some("Ring")),
+            (203, "Shadow Cleaver", Some("Hand Axe")),
+            (204, "Warden Hatchet", Some("Hand Axe")),
+            (205, "Phantom Bow", Some("Short Bow")),
+            (206, "Band of Echoes", Some("Ring")),
+            (207, "Ring", None),
+        ] {
+            let item = view.items.iter().find(|i| i.id == id).unwrap();
+            let shown = panel.items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!((shown.label, item.hover.base_name.as_deref()), (label, base), "item {id}");
+            assert_eq!(item.hover.name, if id == 207 { NameStatus::Unresolved } else { NameStatus::Final });
+            icons.push(shown.icon);
+        }
+        let axe = Some("items/weapon/axe/hand_axe");
+        assert_eq!(icons, [Some("items/misc/ring/ring1"), Some("items/misc/ring/ring"), axe, axe, None, None, None]);
     }
 
     #[test]
@@ -5838,23 +5862,34 @@ Odd	odd	1	1	x
             let missing_low = masked.packet_icon(masked.resolve(&code).unwrap(), &wire(Some(2)));
             assert_eq!(missing_low.icon.hd.path(), Some(HD_3), "{name}");
             assert!(matches!(missing_low.icon.hd_lowend, Art::Unresolved { candidate: Some(path), .. } if path == LOW_3), "{name}");
+            // A classic-only override has no bearing on the indexed HD fallback.
             let classic_override = classic.packet_icon(classic.resolve(&code).unwrap(), &wire(Some(2)));
             assert_eq!(classic_override.icon.classic.path(), Some(OVERRIDE_DC6), "{name}");
-            assert!(classic_override.icon.hd.path().is_none(), "{name}");
+            assert_eq!(classic_override.icon.hd.path(), Some(HD_3), "{name}");
+            assert_eq!(classic_override.icon.hd_lowend.path(), Some(LOW_3), "{name}");
             let mut entry_with_base_override = entry.clone();
             entry_with_base_override.unique_icon = Some(entry.base_icon.clone());
             let base_override = catalog.packet_icon(&entry_with_base_override, &wire(Some(2)));
             assert_eq!(base_override.icon.classic, entry.base_icon.classic, "{name}");
-            assert!(base_override.icon.hd.path().is_none(), "{name}");
+            assert_eq!(base_override.icon.hd.path(), Some(HD_3), "{name}");
+            assert_eq!(base_override.icon.hd_lowend.path(), Some(LOW_3), "{name}");
 
             let mut exact = LiveItems::new(Some(explicit.clone()));
             exact.set_player(ME);
             exact.apply(&sunder_inventory_packet(item_id, 2, base, 7, item_id, Some(2), true));
             assert_eq!(exact.get(item_id).unwrap().inv_gfx, Some(2), "{name}");
             assert_eq!(exact.view().items[0].art.as_deref(), Some(HD_1), "{name}");
+            let assigned = explicit.packet_icon(explicit.resolve(&code).unwrap(), &wire(Some(2)));
+            assert_eq!(assigned.icon.hd_lowend.path(), Some(LOW_1), "{name}");
+            // The declared low-end file still exists. Falling back must switch the pair together.
+            let masked_row = missing_explicit.quality_row(QualityKind::Unique, id).unwrap();
+            let tier = &masked_row.hd_tiers.as_ref().unwrap()[0];
+            assert!(matches!(&tier.hd, Art::Unresolved { candidate: Some(path), .. } if path == HD_1), "{name}");
+            assert_eq!(tier.hd_lowend.path(), Some(LOW_1), "{name}");
             let missing = missing_explicit.packet_icon(missing_explicit.resolve(&code).unwrap(), &wire(Some(2)));
-            assert!(matches!(missing.icon.hd, Art::Unresolved { candidate: Some(path), .. } if path == HD_1), "{name}");
-            assert_eq!(missing.icon.hd_lowend.path(), Some(LOW_1), "{name}");
+            assert_eq!(missing.icon.hd.path(), Some(HD_3), "{name}");
+            assert_eq!(missing.icon.hd_lowend.path(), Some(LOW_3), "{name}");
+            assert!(missing.note.contains("base HD fallback"), "{name}");
         }
 
         let mut controls = LiveItems::new(Some(catalog.clone()));
@@ -5895,7 +5930,9 @@ Odd	odd	1	1	x
             let packet = ItemWire { id: None, code: Some(code.clone()), quality: Some(7), gfx_index: Some(2), row: WireRow::Row(id) };
             let picked = other.packet_icon(entry, &packet);
             assert_eq!(picked.row, Some((QualityKind::Unique, id)));
-            assert!(picked.icon.hd.path().is_none() && picked.icon.hd_lowend.path().is_none(), "row {id}");
+            assert_eq!(picked.icon.hd.path(), Some(HD_3), "row {id}");
+            assert_eq!(picked.icon.hd_lowend.path(), Some(LOW_3), "row {id}");
+            assert!(picked.note.contains("base HD fallback"), "row {id}");
         }
     }
 
