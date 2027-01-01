@@ -385,3 +385,53 @@ fn installed_names_are_put_right() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
+
+/// Draws the end of the Controls page with the commands of mods to `THEORYCRAFTER_SHOTS/controls.rgba`.
+#[test]
+#[ignore = "needs the installed game"]
+fn installed_controls_list_the_commands_of_mods() {
+    use crate::mods::clanker::extensions::Manifest;
+    use crate::mods::{clanker, hotkeys};
+    use d2r_ui::bindings::mod_keys;
+    use d2r_ui::options::{Page, store::Store};
+    use d2r_ui::overlay::Screen;
+    let dir = std::path::PathBuf::from(std::env::var_os("THEORYCRAFTER_SHOTS").expect("THEORYCRAFTER_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _one = hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest = |id: &str, name: &str, toml: &str| Manifest { mod_id: id.into(), name: name.into(), toml: toml.into() };
+    let counter = include_str!("../../../mods/sdk/examples/rust-clanker-tools/mod.toml");
+    // It wants the key of another mod and one of the game.
+    let late = "[[hotkeys]]\nid = \"roll\"\ntitle = \"Roll the Dice\"\nkey = \"Ctrl+F10\"\n[[hotkeys]]\nid = \"map\"\ntitle = \"Large Map\"\nkey = \"F1\"";
+    let (commands, wrong) = hotkeys::commands(&[
+        manifest(clanker::MOD_ID, "Clanker", clanker::BUNDLED_MANIFEST_TOML), manifest(MOD_ID, "Theorycrafter", crate::mods::theorycrafter::BUNDLED_MANIFEST_TOML),
+        manifest("kill-counter", "Kill Counter", counter), manifest("late", "Late Mod", late),
+    ]);
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let store = Arc::new(std::sync::RwLock::new(Store::memory()));
+    mod_keys::install(&store, commands).unwrap();
+    let mut overlay = crate::presentation::window::configured_overlay(Box::new(d2r_ui::assets::GameReader::new().unwrap()), store.clone()).unwrap();
+    overlay.options.set_host(crate::ui::support::CLIENT);
+    let (commands, slots) = overlay.options.mod_keys();
+    let works: Vec<_> = commands.iter().zip(&slots).map(|(c, pair)| (c.title.as_str(), pair[0].works())).collect();
+    assert_eq!(works, [
+        ("Open Clanker", true), ("Hold to Talk", true), ("Open the Editor", true), ("Reset the Count", true),
+        ("Roll the Dice", false), ("Large Map", false),
+    ]);
+    overlay.open(Screen::Options);
+    let panel = overlay.options.panel;
+    overlay.options.tab = (0..10).find(|t| d2r_ui::options::page_in(&overlay.assets, panel, *t) == Page::KeyBindings).unwrap();
+    let (w, h) = (1920u32, 1080u32);
+    for name in ["controls", "controls-tip"] {
+        // The cursor rests on the contested key for its tooltip.
+        let cursor = if name == "controls" { [960.0, 500.0] } else { [860.0, 735.0] };
+        let mut list = None;
+        for i in 0..60 {
+            let wheel = if i > 0 && i < 30 { -20 } else { 0 };
+            list = Some(overlay.frame(&Input { cursor, wheel, dt: 0.05, ..Default::default() }, w, h).list);
+        }
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        d2r_ui::draw::raster(&list.unwrap(), overlay.glyphs(), &mut rgba, w, h);
+        std::fs::write(dir.join(format!("{name}.rgba")), &rgba).unwrap();
+    }
+    mod_keys::install(&store, Vec::new()).unwrap();
+}

@@ -30,23 +30,29 @@ config overrides through `d2r_host.dispatch_hook`:
 | `HOOK_CONFIG` | `mod:physics.config` | Live-patch `gravity`, `impulse_scale`, `air_damping`, `ground_restitution`, `ground_friction`, `wall_restitution`, `max_corpse_drift_hd`, `hit_recoil_scale`, `prop_reaction_scale`, `wind_strength` |
 | `HOOK_CORPSE_LANDING` | `mod:physics.corpse_landing` | `unit_id: u64`, `world_x: f32`, `world_y: f32` (converge airborne corpse onto server landing tile) |
 
-## `assistant`
+## Hotkeys
 
-Connects Codex or Claude to the running game by chat or voice (`mods/assistant/`, implementation in
-`src/mods/assistant/`). Other mods give it MCP tools, prompts and buttons with an `[assistant]` section in
+`[[hotkeys]]` in `mod.toml` lists commands with a default key. They appear in Options > Controls below the
+game's commands. The hook `mod:<mod id>.hotkey` gets `{"hotkey", "pressed"}` for each press and release. A
+default key never takes a key away from the game or from a mod that was there first. See `docs/modding.md`.
+
+## `clanker`
+
+Connects Codex or Claude to the running game by chat or voice (`mods/clanker/`, implementation in
+`src/mods/clanker/`). Other mods give it MCP tools, prompts and buttons with a `[clanker]` section in
 `mod.toml`:
 
-- **Tools:** carried out by the hook `mod:<mod id>.assistant` with `{"tool", "arguments"}`; the mod adds `"result"` or `"error"`.
-- **Prompts:** buttons in the chat, beside the inventory or on the game screen, optional hotkeys, or the hook `mod:assistant.ask`.
-- **Example:** `mods/sdk/examples/rust-assistant-tools`.
+- **Tools:** carried out by the hook `mod:<mod id>.clanker` with `{"tool", "arguments"}`; the mod adds `"result"` or `"error"`.
+- **Prompts:** buttons in the chat, beside the inventory or on the game screen, optional hotkeys in Options > Controls, or the hook `mod:clanker.ask`.
+- **Example:** `mods/sdk/examples/rust-clanker-tools`.
 - **Default hotkeys:** `Ctrl+Shift+A` opens the window, `Ctrl+Shift+T` held listens.
 
-The guide for players and mod authors is `docs/assistant.md`.
+The guide for players and mod authors is `docs/clanker.md`.
 
 ## `theorycrafter`
 
 Edits items and the hero and shows damage numbers and a damage log in a private local game
-(`mods/theorycrafter/`, implementation in `src/mods/theorycrafter/`). It needs `assistant` and gives it tools:
+(`mods/theorycrafter/`, implementation in `src/mods/theorycrafter/`). It needs `clanker` and gives it tools:
 
 - **Parts:** a native client plugin and the Wasm module `server.wasm`, which reports applied damage from the
   hooks `server.combat.hit` and `server.unit.killed` in the log of the local game server.

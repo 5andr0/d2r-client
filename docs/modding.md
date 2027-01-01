@@ -492,6 +492,61 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ---
 
+## Hotkeys (`[[hotkeys]]`)
+
+A client mod lists commands that the player starts with a key in its `mod.toml`:
+
+```toml
+[[hotkeys]]
+id = "reset"                # letters, digits, _ and -
+title = "Reset the Count"   # the name in Options > Controls
+description = "The number of kills starts at zero"   # optional, shown as a tooltip
+key = "Ctrl+F10"            # optional default key; without one the player chooses
+```
+
+They appear in **Options > Controls** below the game's commands, under the mod's name, with two keys each like every
+other command. Keys can have Ctrl, Shift and Alt, and the extra mouse buttons are `Mouse3` to `Mouse5`. Escape, the two
+main mouse buttons, the wheel and modifiers alone are not possible. A mistake in the list is shown on the mod in the
+Mods panel.
+
+The hook `mod:<mod id>.hotkey`, with dots of the id written as `-`, gets `{"hotkey": "reset", "pressed": true}` and,
+when the key goes up, the same with `false`. Every press gets one release, also when the window loses the focus. Keys do
+nothing while the player types or while a menu covers the game. With the Rust SDK:
+
+```rust
+fn init(app: &mut ModApp) {
+    hotkeys::listen("kill-counter");
+}
+
+fn key(press: &Press) {
+    if press.pressed && press.hotkey == "reset" { /* ... */ }
+}
+
+export_wasm_mod!(init);
+export_hotkeys!(key);
+```
+
+### When two commands want the same key
+
+**Switching a mod on never takes a key away from something that works. Only the player moves keys.**
+
+| Case | What happens |
+| --- | --- |
+| A mod's default key is used by the game | The game keeps it. The mod's key is red in the list and waits. |
+| Two mods have the same default key | The mod that was switched on first keeps it, the other one waits. |
+| The mod that has the key is switched off | The waiting command gets the key at once. |
+| The first mod is switched on again | The other mod keeps the key, and now the first one waits. |
+| The player gives a command a used key | It works at once, and the other command waits. |
+| The player gave a mod a key of the game | The game's command works again while that mod is off. |
+| A mod is removed and installed again later | The keys that the player chose are still there, unless something else uses them. |
+
+The tooltip of a red key names the command that has it, and the chat names a waiting key once when a game starts. A
+plain key with one of Ctrl, Shift or Alt still counts as the game's key, because these are held in play to run, stand
+still and show items. Two of them together, as in `Ctrl+Shift+E`, or a key that the game does not use, such as
+`Ctrl+F10`, are good defaults.
+
+The keys are stored in `keybindings-mods.json` in the settings folder. The game's own bindings are not changed.
+
 ## Clanker Tools & Prompts (`[clanker]`)
 
 With the bundled `clanker` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt

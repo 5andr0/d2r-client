@@ -150,9 +150,13 @@ pub fn waiting(commands: &[ModCommand], slots: &[[Slot; 2]], game: &dyn Fn(d2r_u
             mod_keys::Holder::Game(input) => game(input),
             mod_keys::Holder::Mod(i) => format!("{}: {}", commands[i].mod_name, commands[i].title),
         };
-        Some(format!("{}: {} has no key, because {} is used by {holder}. Choose a key in Options > Controls.", c.mod_name, c.title, key.text()))
+        Some(format!("{}: {} has no key. {} is used by {holder}. See Options > Controls.", c.mod_name, c.title, key.text()))
     }).collect()
 }
+
+/// Tests that install commands hold this: the list belongs to the whole program.
+#[cfg(test)]
+pub(crate) static INSTALLING: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -226,14 +230,36 @@ title = "Show the count"
     }
 
     #[test]
+    fn switching_mods_moves_a_contested_key_only_when_it_is_free() {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let store = Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+        let mut options = d2r_ui::options::Options::new(store.clone());
+        let manifest = |id: &str| Manifest { mod_id: id.into(), name: id.into(), toml: MANIFEST.into() };
+        // The mod that Ctrl+F10 starts after these are switched on.
+        let mut starts = |on: &[&str]| {
+            let (commands, wrong) = commands(&on.iter().map(|id| manifest(id)).collect::<Vec<_>>());
+            assert!(wrong.is_empty());
+            mod_keys::install(&store, commands).unwrap();
+            let (commands, slots) = options.mod_keys();
+            mod_keys::pressed(&slots, Combo::parse("Ctrl+F10").unwrap()).map(|i| commands[i].mod_id.clone())
+        };
+        assert_eq!(starts(&["old"]).as_deref(), Some("old"));
+        assert_eq!(starts(&["new", "old"]).as_deref(), Some("old"), "the new mod waits, whatever the load order");
+        assert_eq!(starts(&["new"]).as_deref(), Some("new"));
+        assert_eq!(starts(&["old", "new"]).as_deref(), Some("new"), "the old mod comes back and waits");
+        assert_eq!(starts(&["old"]).as_deref(), Some("old"));
+        assert_eq!(starts(&[]), None);
+    }
+
+    #[test]
     fn the_player_is_told_who_has_the_key() {
         let mut commands = parse("kill-counter", "Kill Counter", MANIFEST).unwrap();
         commands.extend(parse("other", "Other", &MANIFEST.replace("Reset the count", "Roll")).unwrap());
         let mut keys = ModKeys::default();
         keys.settle(&commands);
         let told = |game: &[Input]| waiting(&commands, &keys.resolve(&commands, game), &|_| "Skill 1".into());
-        let end = "Choose a key in Options > Controls.";
-        assert_eq!(told(&[]), [format!("Other: Roll has no key, because Ctrl+F10 is used by Kill Counter: Reset the count. {end}")]);
-        assert_eq!(told(&[Input::Key(0x79)])[0], format!("Kill Counter: Reset the count has no key, because Ctrl+F10 is used by Skill 1. {end}"));
+        let end = "See Options > Controls.";
+        assert_eq!(told(&[]), [format!("Other: Roll has no key. Ctrl+F10 is used by Kill Counter: Reset the count. {end}")]);
+        assert_eq!(told(&[Input::Key(0x79)])[0], format!("Kill Counter: Reset the count has no key. Ctrl+F10 is used by Skill 1. {end}"));
     }
 }

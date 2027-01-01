@@ -9,7 +9,7 @@ use d2r_ui::ui::UiState;
 
 use super::super::world_view::{FrameBounds, actor_of_supplier};
 use super::clanker::{Pointer, Scene, panel_key, side_button};
-use super::{Action, ElementState, Input, Key, MouseButton, NamedKey, Overlay, Snapshot, Ui, WindowEvent};
+use super::{Action, ElementState, Input, MouseButton, Overlay, Snapshot, Ui, WindowEvent};
 use d2r_ui::draw::Rect;
 use crate::mods::kit::{self, style};
 use crate::mods::theorycrafter::damage::{FLOAT_TIME, UNIT_PLAYER};

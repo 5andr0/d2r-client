@@ -107,21 +107,7 @@ pub const KEY_STEP: f32 = 10.;
 
 /// The measured key file default of a command (module note).
 fn measured_default(id: u32) -> Option<Input> {
-    match id {
-        RUN => Some(Input::Key(0x11)),
-        RUN_LOCK => Some(Input::Key(0x52)),
-        STAND_STILL => Some(Input::Key(0x10)),
-        FORCE_MOVE => Some(Input::Key(0x45)),
-        _ => None,
-    }
-}
-
-/// The defaults of movement commands that have no key in `keys`, with their ids.
-pub fn defaults_in_use(keys: &GameKeys) -> Vec<(u32, Input)> {
-    [RUN, RUN_LOCK, STAND_STILL, FORCE_MOVE].into_iter()
-        .filter(|id| keys.by_id(*id) == [None, None])
-        .filter_map(|id| Some((id, measured_default(id)?)))
-        .collect()
+    crate::ui::skill_keys::MOVEMENT_DEFAULTS.iter().find(|d| d.0 == id).map(|d| Input::Key(d.1))
 }
 
 /// The keyboard keys bound to `id` (mouse inputs are handled by [`bound_mouse_buttons`]).

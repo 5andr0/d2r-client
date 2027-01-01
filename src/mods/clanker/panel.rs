@@ -262,7 +262,7 @@ impl Panel {
         y += 12.0;
         k.title(rect(r.x, y, half, 56.0), "TRY IT");
         y += 60.0;
-        k.label(rect(r.x, y, half, LINE), &format!("Hold {} and speak. On this tab nothing is sent.", s.talk.text()), TEXT);
+        k.label(rect(r.x, y, half, LINE), &hotkeys::label(super::MOD_ID, "talk").map_or_else(|| "The voice command has no key. Choose one in Options > Controls.".to_string(), |key| format!("Hold {key} and speak. On this tab nothing is sent.")), TEXT);
         y += LINE + 6.0;
         let last = voice().view().last;
         let (text, heard) = (names::joined(&last), super::speech::heard(&last));

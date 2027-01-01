@@ -1,4 +1,4 @@
-//! Gives the Clanker mod two tools and two prompts. `mod.toml` describes them.
+//! Gives the Clanker mod two tools and two prompts, and lets a hotkey reset the count. `mod.toml` describes them.
 //!
 //! Build (with the `wasm32-unknown-unknown` target installed), then copy the module to `mod.wasm`:
 //! ```text
@@ -9,6 +9,7 @@
 use std::sync::Mutex;
 
 use d2r_mod_sdk::clanker::{self, Call, Json};
+use d2r_mod_sdk::hotkeys::{self, Press};
 use d2r_mod_sdk::{ModApp, PacketVerdict, decode_utf8_nul, export_clanker_tools, export_wasm_mod, log_warn};
 
 const ID: &str = "kill-counter";
@@ -25,6 +26,9 @@ static COUNT: Mutex<Count> = Mutex::new(Count { kills: 0, goal: 0 });
 fn init(app: &mut ModApp) {
     if !clanker::listen(ID) {
         log_warn("Clanker gets no tools");
+    }
+    if !hotkeys::listen(ID) {
+        log_warn("the hotkey does nothing");
     }
     app.on_npc_state(|_, state| {
         if state.message == DIES {
@@ -60,5 +64,11 @@ fn run(call: &Call) -> Result<Json, String> {
     Ok(Json::object([("kills", c.kills.into()), ("goal", c.goal.into()), ("left", c.goal.saturating_sub(c.kills).into())]))
 }
 
+fn key(press: &Press) {
+    if press.pressed && press.hotkey == "reset" {
+        COUNT.lock().unwrap().kills = 0;
+    }
+}
+
 export_wasm_mod!(init);
-export_clanker_tools!(run);
+export_clanker_tools!(run, |id, ptr, len| hotkeys::invoke(id, ptr, len, key));

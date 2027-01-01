@@ -756,11 +756,6 @@ pub(crate) fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
     keys
 }
 
-/// The movement keys in use without an entry in `keys`, with their command ids.
-pub(crate) fn movement_defaults(keys: &GameKeys) -> Vec<(u32, d2r_ui::bindings::Input)> {
-    move_input::defaults_in_use(keys)
-}
-
 /// Clear colour under the HUD until a world view draws there (authored).
 const BACKGROUND: wgpu::Color = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 

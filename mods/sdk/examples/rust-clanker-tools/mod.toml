@@ -11,6 +11,12 @@ dependencies = ["clanker"]
 c2s_opcodes = [0x15]
 s2c_opcodes = [0x69]
 
+[[hotkeys]]
+id = "reset"
+title = "Reset the Count"
+description = "The number of kills starts at zero"
+key = "Ctrl+F10"
+
 [clanker]
 instructions = "kill-counter counts every monster that dies near the player, no matter who killed it."
 words = ["Kill Counter"]
@@ -35,6 +41,7 @@ description = "The count and the goal"
 text = "How many monsters died so far, and how far is my goal?"
 instructions = "Read the kills tool and answer in one short, cheerful sentence."
 inventory = true
+hotkey = "Ctrl+F9"
 
 [[clanker.prompts]]
 id = "goal"

@@ -11,8 +11,9 @@
 extern crate alloc;
 
 pub mod abi;
-pub mod clanker;
 pub mod binary;
+pub mod clanker;
+pub mod hotkeys;
 pub mod packets;
 pub mod sdk;
 

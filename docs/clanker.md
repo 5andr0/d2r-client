@@ -15,7 +15,8 @@ It is off by default. Turn it on with `Esc` -> **Mods** -> **Clanker**, or turn 
 - **By voice**: hold **Ctrl+Shift+T** and speak.
 - **With a mod's own buttons**: beside the inventory, on the game screen, in the mod's window, or with its hotkey.
 
-Both hotkeys can be changed on the Settings tab. The same tab lists which tools and talks each mod offers.
+Change both hotkeys in `Esc` -> **Options** -> **Controls**. The Settings tab lists which tools and talks each mod
+offers.
 
 ## Programs and logins
 
@@ -133,7 +134,7 @@ send = false       # waits in the input field for the player (default: true)
 chat = true        # a button on the Chat tab (default: true)
 inventory = true   # a button beside the open inventory (default: false)
 screen = true      # a button on the game screen (default: false)
-hotkey = "Ctrl+F9" # optional
+hotkey = "Ctrl+F9" # optional default key, listed in Options > Controls
 ```
 
 Parameter types are `string`, `integer`, `number`, `boolean`, `array` and `object`; other JSON schema keys such as
@@ -143,6 +144,9 @@ and 32 prompts for each mod, 50 bytes for a tool's name together with the mod's 
 With `dependencies = ["clanker"]` the Mods panel switches Clanker on with your mod and your mod off with
 Clanker. Leave it out if your mod is useful without it. The local game server has no Clanker, so a mod with
 `side = "both"` must leave it out.
+
+A mod's own commands can have keys too, without Clanker: see
+[Hotkeys](modding.md#hotkeys-hotkeys).
 
 ### Carrying out tools from Wasm
 

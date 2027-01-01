@@ -125,8 +125,6 @@ impl Settings {
 
     pub fn to_json(&self) -> Value {
         json!({
-            "open": self.open.text(),
-            "talk": self.talk.text(),
             "provider": self.provider.name(),
             "codex_model": self.codex_model,
             "claude_model": self.claude_model,

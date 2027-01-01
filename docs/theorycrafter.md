@@ -22,7 +22,7 @@ game's wire stays unchanged in every version. In somebody else's game there are 
 ## The editor
 
 Open it with **Ctrl+Shift+E**, with the **EDIT** button beside the open inventory, or with a right click on an
-item that has no use of its own. The hotkey can be changed on the Settings tab, with Ctrl, Shift and Alt.
+item that has no use of its own. Change the hotkey in `Esc` -> **Options** -> **Controls**.
 
 - **Items**: carried items, bases, uniques, set items and runewords with item classes and a search field. Change
   quality, affixes, sockets, runes, rolls, defense, durability and single stats. The preview shows the finished
