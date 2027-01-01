@@ -32,6 +32,11 @@ pub struct Topic {
     pub instructions: String,
 }
 
+enum Draft {
+    Direct(String),
+    Hook(Topic, String),
+}
+
 #[derive(Default)]
 struct State {
     settings: Settings,
@@ -40,8 +45,7 @@ struct State {
     fresh: VecDeque<Line>,
     topic: Option<Topic>,
     /// A message for the input field. The window opens for it.
-    draft: Option<String>,
-    open: bool,
+    draft: Option<Draft>,
     /// Counts how often the mod was switched on or off.
     life: u64,
     /// Counts the conversations.
@@ -95,6 +99,12 @@ impl Ticket {
 }
 
 impl State {
+    fn start(&mut self, topic: Option<Topic>) {
+        self.lines.clear();
+        self.topic = topic;
+        self.talk += 1;
+    }
+
     fn ticket(&self, chat: &'static Chat) -> Ticket {
         Ticket { chat, life: self.life, talk: Some(self.talk), game: Origin::now() }
     }
@@ -191,12 +201,8 @@ impl Chat {
         if !self.enabled() {
             return None;
         }
-        s.lines.clear();
-        s.topic = topic;
-        s.talk += 1;
-        if show.is_some() {
-            (s.open, s.draft) = (true, show);
-        }
+        s.start(topic);
+        s.draft = show.map(Draft::Direct);
         Some((s.ticket(self), s.topic.clone()))
     }
 
@@ -209,12 +215,28 @@ impl Chat {
         self.lock().topic.clone()
     }
 
-    pub fn take_open(&self) -> bool {
-        std::mem::take(&mut self.lock().open)
+    /// A hook arriving after the frame's exchange must leave the visible input's topic alone.
+    pub(super) fn queue_hook(&self, topic: Topic, text: String) -> Option<()> {
+        let mut s = self.lock();
+        if !self.enabled() {
+            return None;
+        }
+        s.draft = Some(Draft::Hook(topic, text));
+        Some(())
     }
 
-    pub fn take_draft(&self) -> Option<String> {
-        self.lock().draft.take()
+    /// Take the text and activate its topic under one lock. Direct launches already started.
+    pub(super) fn take_draft(&self, ended: impl FnOnce()) -> Option<String> {
+        let mut s = self.lock();
+        match s.draft.take()? {
+            Draft::Direct(text) => Some(text),
+            Draft::Hook(topic, text) => {
+                s.start(Some(topic));
+                drop(s);
+                ended();
+                Some(text)
+            }
+        }
     }
 }
 
@@ -242,6 +264,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_manual_launch_or_switch_supersedes_a_pending_hook() {
+        let chat: &'static Chat = Box::leak(Box::new(Chat::new()));
+        let queue = || chat.queue_hook(Topic::default(), "proposed".into());
+        assert!(queue().is_none());
+        chat.switch(Some(Settings::default()));
+        queue().unwrap();
+        let direct = chat.begin(None, Some(String::new())).unwrap().0;
+        assert_eq!(chat.take_draft(|| unreachable!()).as_deref(), Some(""));
+        assert!(direct.valid());
+        queue().unwrap();
+        chat.switch(None);
+        chat.switch(Some(Settings::default()));
+        assert!(chat.take_draft(|| unreachable!()).is_none());
+    }
+
+    #[test]
     fn signs_without_a_glyph_are_written_out() {
         assert_eq!(drawable("15\u{2192}9, \u{2265}\u{00A0}3 \u{2014} ok"), "15->9, >= 3 \u{2014} ok");
         assert_eq!(drawable("Wear **Shako** for 2 * 3"), "Wear Shako for 2 * 3");
@@ -251,7 +289,7 @@ mod tests {
     fn a_new_conversation_starts_empty_with_its_topic() {
         let chat: &'static Chat = Box::leak(Box::new(Chat::new()));
         chat.line(Speaker::Player, "nobody is there");
-        assert!(chat.begin(None, Some(String::new())).is_none() && !chat.take_open() && chat.lines().is_empty(), "the mod is off");
+        assert!(chat.begin(None, Some(String::new())).is_none() && chat.take_draft(|| unreachable!()).is_none() && chat.lines().is_empty(), "the mod is off");
         chat.switch(Some(Settings::default()));
         chat.line(Speaker::Player, "hello");
         chat.line(Speaker::Clanker, "  ");
@@ -261,8 +299,8 @@ mod tests {
         assert!(chat.lines().is_empty() && topic == chat.topic());
         assert_eq!(chat.topic().unwrap().title, "Farming");
         assert_eq!(chat.take_fresh().len(), 1, "the game's chat still shows what was said");
-        assert!(chat.take_open() && !chat.take_open());
-        assert_eq!(chat.take_draft().as_deref(), Some("I farm"));
+        assert_eq!(chat.take_draft(|| unreachable!()).as_deref(), Some("I farm"));
+        assert!(chat.take_draft(|| unreachable!()).is_none());
         // What belongs to an old conversation has no voice in the next one.
         old.line(Speaker::Clanker, "late");
         now.line(Speaker::Clanker, "in time");

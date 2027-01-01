@@ -118,16 +118,25 @@ fn open_prompt(mod_id: &str, prompt: &str, values: &HashMap<String, String>, ori
     let prompt = extensions().prompt(mod_id, prompt).ok_or_else(|| format!("the mod {mod_id} has no prompt '{prompt}'"))?;
     let (text, whole) = filled(&prompt.text, values);
     let (instructions, _) = filled(&prompt.instructions, values);
-    // Hook payloads cannot attest to a player gesture. Show the filled draft for review.
+    let topic = Topic { title: prompt.title, instructions };
+    // Only the window can replace the topic of the input it is showing.
+    if matches!(origin, Launch::Hook) {
+        return chat().queue_hook(topic, text).ok_or_else(|| "the Clanker mod is switched off".into());
+    }
     let sends = origin.sends(prompt.send, whole, &text);
     // An unfinished sentence of an earlier talk does not belong to this one.
     let draft = if sends { String::new() } else { text.clone() };
-    let (ticket, _) = chat().begin(Some(Topic { title: prompt.title, instructions }), Some(draft)).ok_or("the Clanker mod is switched off")?;
+    let (ticket, _) = chat().begin(Some(topic), Some(draft)).ok_or("the Clanker mod is switched off")?;
     ended();
     if sends {
         clanker().ask_in(ticket, Ask::Text(text));
     }
     Ok(())
+}
+
+/// Called by the window before drawing and handling submissions for this frame.
+pub fn take_draft() -> Option<String> {
+    chat().take_draft(ended)
 }
 
 /// The programs and the recording of the last conversation end.

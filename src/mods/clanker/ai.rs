@@ -764,6 +764,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_hook_between_exchange_and_send_cannot_retopic_the_previous_input() {
+        let (me, log) = mocked();
+        let old = Topic { title: "old".into(), instructions: "original".into() };
+        let new = Topic { title: "new".into(), instructions: "replacement".into() };
+        let ticket = me.chat.begin(Some(old.clone()), None).unwrap().0;
+        assert!(me.chat.take_draft(|| unreachable!()).is_none());
+        me.chat.queue_hook(new.clone(), "draft".into()).unwrap();
+        assert_eq!(me.chat.topic(), Some(old));
+        me.ask(Ask::Text("earlier".into()));
+        until("old submission", || !me.busy());
+        assert_eq!(me.chat.take_draft(|| me.tidy()).as_deref(), Some("draft"));
+        assert!(!ticket.valid());
+        assert_eq!(me.chat.topic(), Some(new));
+        assert_eq!(log.asked(), pairs(&[("old", "earlier")]));
+        me.ask(Ask::Text("edited".into()));
+        until("reviewed submission", || !me.busy());
+        assert_eq!(log.asked(), pairs(&[("old", "earlier"), ("new", "edited")]));
+    }
+
+    #[test]
     fn a_message_goes_out_only_with_its_own_topic() {
         let (me, log) = mocked();
         launch(me, "first", "wait");

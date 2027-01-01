@@ -237,17 +237,18 @@ impl Window {
         }
     }
 
+    fn install_draft(&mut self, draft: &str) {
+        self.reset_pointer();
+        self.panel.draft(draft);
+    }
+
     /// Opens the window for a started conversation and shows new lines in the game's chat.
     pub(super) fn exchange(&mut self, log: &mut MessageLogPresenter, window: &mut ChatWindow) {
         if !chat().enabled() {
             return;
         }
-        if chat().take_open() {
-            self.panel.show(panel::Tab::Chat);
-            self.reset_pointer();
-        }
-        if let Some(draft) = chat().take_draft() {
-            self.panel.draft(&draft);
+        if let Some(draft) = crate::mods::clanker::take_draft() {
+            self.install_draft(&draft);
         }
         for line in chat().take_fresh() {
             let (text, color) = match line.speaker {
@@ -317,6 +318,25 @@ impl Window {
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
         chat().enabled() && (self.is_open() || self.talking.is_some() || voice().phase() != Phase::Idle || clanker().busy())
+    }
+}
+
+#[test]
+fn a_draft_discards_buffered_clicks_and_active_send() {
+    for buffered_press in [true, false] {
+        let mut window = Window::default();
+        window.pointer.button(MouseButton::Left, true);
+        if !buffered_press {
+            window.pointer.take(&Input::default());
+        }
+        window.widgets.active = Some(id(&["mods", "ask/send"]));
+        window.pointer.button(MouseButton::Left, false);
+        window.install_draft("New");
+        let input = window.pointer.take(&Input::default());
+        assert!(!input.pressed && !input.released && !input.down);
+        assert!(window.widgets.active.is_none() && window.panel.is_open());
+        window.pointer.button(MouseButton::Left, true);
+        assert!(window.pointer.take(&Input::default()).pressed);
     }
 }
 
