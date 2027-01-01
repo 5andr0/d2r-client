@@ -12554,7 +12554,7 @@ impl App {
                 #[cfg(d2r_world_host)]
                 let blocked = blocked || loot_key.is_some();
                 if !blocked {
-                    ui.show_items_keys.key(vk, pressed);
+                    show_items_keyboard_event(&mut ui.show_items_keys, vk, pressed, key.repeat, *is_synthetic);
                     ui.ui.quick.key(vk, pressed); // The Quick Cast key's release
                     ui.movement_key(vk, key.state, key.repeat, *is_synthetic);
                 }
@@ -13688,6 +13688,20 @@ fn os_client_cursor(window: &winit::window::Window) -> Option<[f64; 2]> {
     {
         let _ = window;
         None
+    }
+}
+
+fn show_items_keyboard_event(
+    keys: &mut d2r_ui::ground_labels::ShowItemsKeys,
+    vk: u16,
+    pressed: bool,
+    repeat: bool,
+    synthetic: bool,
+) {
+    if pressed && (repeat || synthetic) {
+        keys.restore_held_key(vk);
+    } else {
+        keys.key(vk, pressed);
     }
 }
 
@@ -16669,6 +16683,50 @@ mod world_drop_tests {
         opts.apply();
         assert_ne!(opts.bindings().get(ci, 0), Some(Input::Key(0x47)));
         assert!(crate::ui::skill_keys::bindings_changed(&mut seen, opts.bindings()));
+    }
+
+    #[test]
+    fn restored_show_items_key_does_not_toggle_or_restart_the_timer() {
+        use d2r_ui::ground_labels::{LabelMode, ShowItems, ShowItemsKeys, show_items_keys};
+
+        let vk = game_keys::vk_for_with_unmodified(None, None, "AltLeft").unwrap();
+        let keys = GameKeys::defaults();
+        let bound = show_items_keys(&keys);
+        assert!(bound.contains(&Some(KeyInput::Key(vk))));
+        assert!(!gameplay_key_press_blocked(false, false, false, false));
+        #[cfg(d2r_world_host)]
+        assert!(loot_keys::keyboard(&keys, &crate::ui::skill_keys::client_defaults(), vk, false, false).is_none());
+
+        for mode in [LabelMode::Toggle, LabelMode::Timed, LabelMode::Hold] {
+            for (repeat, synthetic) in [(false, true), (true, false)] {
+                let mut tracker = ShowItemsKeys::default();
+                let mut labels = ShowItems::new(mode);
+                let send = |keys: &mut ShowItemsKeys, down, repeat, synthetic| {
+                    show_items_keyboard_event(keys, vk, down, repeat, synthetic);
+                };
+                send(&mut tracker, true, false, false);
+                tracker.clear();
+                // Windows can restore a held key before the focus notification.
+                send(&mut tracker, true, repeat, synthetic);
+                let (held, pressed) = tracker.take_for_mode(bound, mode);
+                assert!(held);
+                let visible = labels.update_timed(held, pressed, 0., 10.);
+                assert_eq!(visible, mode != LabelMode::Toggle);
+                send(&mut tracker, true, true, false);
+                send(&mut tracker, false, false, false);
+                let (held, pressed) = tracker.take_for_mode(bound, mode);
+                assert!(!labels.update_timed(held, pressed, 0.016, 10.));
+
+                // Release before the first restored draw must not leave a pending edge either.
+                tracker.clear();
+                send(&mut tracker, true, repeat, synthetic);
+                send(&mut tracker, false, false, false);
+                assert_eq!(tracker.take_for_mode(bound, mode), (false, false));
+                send(&mut tracker, true, false, false);
+                send(&mut tracker, false, false, false);
+                assert_eq!(tracker.take_for_mode(bound, mode), (false, true));
+            }
+        }
     }
 
     #[test]
