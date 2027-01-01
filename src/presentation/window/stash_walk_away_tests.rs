@@ -22,7 +22,7 @@ const RIGHT_SKILL: u16 = 54;
 fn item(id: u32, column: u8, row: u8) -> ItemView {
     ItemView {
         id, label: "Fixture".into(), location: Location::Bag { column, row }, size: [1, 1],
-        art: None, classic_art: None, usable: false, hover: Default::default(),
+        art: None, usable: false, hover: Default::default(),
     }
 }
 
@@ -33,7 +33,7 @@ fn snapshot(stash: bool, held: bool, shared: bool) -> Snapshot {
         stash_clicks: stash.then(|| Arc::from([])),
         shared_negotiated: shared,
         cursor_item: held.then(|| CursorItemView {
-            id: HELD, label: "Held".into(), size: Some([1, 1]), art: None, classic_art: None, ethereal: false, quantity: None,
+            id: HELD, label: "Held".into(), size: Some([1, 1]), art: None, ethereal: false, quantity: None,
         }),
         bag_belt_cursor_empty: !held,
         expansion: Some(true),
@@ -69,7 +69,6 @@ impl Window {
         ui.accept_snapshot(snapshot);
         let mut window = Self { app, actions, _publisher: publisher };
         window.draw();
-        assert_eq!(window.ui().effective_ui_mode(SIZE).is_classic(), legacy);
         window
     }
 
@@ -92,7 +91,7 @@ impl Window {
     // A point of the world view that no panel covers, above the lower HUD.
     fn open_ground(&mut self) -> [f32; 2] {
         let ui = self.ui();
-        let viewport = ui_viewport_for(ui.effective_ui_mode(SIZE), EXTENT);
+        let viewport = d2r_ui::draw::Rect::new(0., 0., EXTENT[0], EXTENT[1]);
         let covered = |p: [f32; 2]| ui.last_panel_rects.iter().chain(ui.bank_bounds.iter().flatten()).any(|r| r.contains(p));
         (0..80).flat_map(|i| (0..30).map(move |j| [12. + 24. * i as f32, 12. + 24. * j as f32]))
             .find(|&p| viewport.contains(p) && !covered(p))
@@ -101,26 +100,23 @@ impl Window {
 
     fn stash_point(&mut self, column: u8, row: u8) -> [f32; 2] {
         let ui = self.ui();
-        let mode = ui.effective_ui_mode(SIZE);
         let layout = ui.stash_layout.as_ref().expect("stash layout");
-        let transform = layout.transform_in_mode(mode, EXTENT);
+        let transform = layout.transform(EXTENT);
         transform.rect(layout.grid.footprint(column, row, [1, 1])).center()
     }
 
     fn bag_point(&mut self, column: u8, row: u8) -> [f32; 2] {
         let ui = self.ui();
-        let mode = ui.effective_ui_mode(SIZE);
         let layout = ui.layout.as_ref().expect("inventory layout");
-        let transform = layout.transform_in_mode(mode, EXTENT);
+        let transform = layout.transform(EXTENT);
         transform.rect(layout.grid.footprint(column, row, [1, 1])).center()
     }
 
     fn close_button(&mut self) -> [f32; 2] {
         let ui = self.ui();
-        let mode = ui.effective_ui_mode(SIZE);
         let layout = ui.stash_layout.as_ref().expect("stash layout");
         let [x, y] = layout.close.as_ref().expect("the stash close button").at;
-        layout.transform_in_mode(mode, EXTENT).point([x + 10., y + 10.])
+        layout.transform(EXTENT).point([x + 10., y + 10.])
     }
 
     fn press_left(&mut self, at: [f32; 2]) -> Vec<Action> {
@@ -260,15 +256,13 @@ fn presses_inside_the_panels_and_on_the_hud_keep_the_stash_open() {
 #[test]
 #[ignore = "requires installed English UI and item panel layouts"]
 fn the_close_button_closes_the_stash_without_a_walk() {
-    for legacy in [false, true] {
-        let mut window = Window::with_graphics(snapshot(true, false, false), legacy);
-        let close = window.close_button();
-        let mut actions = window.press_left(close);
-        actions.extend(window.release_left());
-        assert!(!window.stash_open(), "{legacy}: {actions:?}");
-        assert_eq!(actions.iter().filter(|a| is_close(a)).count(), 1, "{legacy}: {actions:?}");
-        assert!(!actions.iter().any(|a| is_walk(a) || is_cast(a)), "{legacy}: {actions:?}");
-    }
+    let mut window = Window::new(snapshot(true, false, false));
+    let close = window.close_button();
+    let mut actions = window.press_left(close);
+    actions.extend(window.release_left());
+    assert!(!window.stash_open(), "{actions:?}");
+    assert_eq!(actions.iter().filter(|a| is_close(a)).count(), 1, "{actions:?}");
+    assert!(!actions.iter().any(|a| is_walk(a) || is_cast(a)), "{actions:?}");
 }
 
 #[test]
@@ -349,7 +343,7 @@ fn an_outside_press_cancelling_an_npc_menu_does_not_also_walk_away_from_the_stas
     assert!(window.stash_open() && window.ui().npc_menu.is_open(), "both stash and NPC menu start open");
     let ground = {
         let ui = window.ui();
-        let viewport = ui_viewport_for(ui.effective_ui_mode(SIZE), EXTENT);
+        let viewport = d2r_ui::draw::Rect::new(0., 0., EXTENT[0], EXTENT[1]);
         let covered = |p: [f32; 2]| {
             ui.last_panel_rects.iter().chain(ui.bank_bounds.iter().flatten()).any(|r| r.contains(p))
                 || ui.npc_menu.covers(p)

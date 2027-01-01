@@ -245,7 +245,6 @@ fn profile_precedes_greeting_then_realm_ticket_join_act_and_leave_without_upload
 
 #[test]
 fn a_realm_disconnect_in_play_retires_the_slot_and_admits_the_next_join() {
-    let _lock = crate::play::missile_outcomes_test_lock();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (cut, cut_now) = std::sync::mpsc::channel::<()>();
@@ -319,8 +318,22 @@ fn a_realm_disconnect_in_play_retires_the_slot_and_admits_the_next_join() {
     assert_eq!(receipt.key(), (1, 301));
     assert_eq!(receipt.kind(), NetworkCloseKind::JoinedAfterStartup);
     assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+    let next_ticket = GameTicket {
+        address: Ipv4Addr::LOCALHOST,
+        port,
+        game_hash: 0x2345,
+        game_token: 0x6789,
+        game_name: "next-join".into(),
+        character: Some(("Hero".into(), 1)),
+    };
     network
-        .start_checked_realm_logon_failure(2, 302, io::Error::from(io::ErrorKind::TimedOut), || {})
+        .slot
+        .start(2, next_ticket, || {}, |_, _| {
+            (
+                AttachedNetworkOutcome::CancelledBeforeLogon,
+                WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete },
+            )
+        })
         .expect("the next join is admitted");
 }
 

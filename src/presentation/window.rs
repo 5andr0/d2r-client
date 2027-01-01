@@ -8190,7 +8190,7 @@ impl App {
         }
         let stash_walk_dismissed = stash_walk_dismisses(
             press,
-            window_focused && secondary_pressed && ui_viewport.contains(input.cursor),
+            window_focused && secondary_pressed && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some(),
             window_focused && world_cursor.is_some() && crate::casts::force_move_on()
                 && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
             ui.stash.is_open(),
