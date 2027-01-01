@@ -168,6 +168,23 @@ fn fire_wall_uses_hard_synergies_before_mastery_and_dps_conversion() {
 }
 
 #[test]
+fn installed_channel_costs_scale_with_effective_rank() {
+    let (_, table) = installed();
+    let template = table.text("StrSkillManaCostPerSecond").unwrap();
+    // Inferno, Arctic Blast and Bind Demon first increase at effective rank 3.
+    for (id, initial, at_twenty) in [(41, 4, 8), (230, 4, 8), (382, 9, 13)] {
+        let mut inputs = SkillDescInputs::default();
+        assert_eq!(table.eval_text(&inputs, id, 0, "mps").unwrap(), 0);
+        for (rank, cost) in [(1, initial), (2, initial), (3, initial + 1), (20, at_twenty)] {
+            inputs.ranks.insert(id, DescRank { hard: Some(1), effective: Some(rank) });
+            let expected = fill(template, &[Arg::Num(f64::from(cost))]);
+            let lines = table.lines(&inputs, id, TipKind::Bar).unwrap();
+            assert!(texts(&lines).contains(&expected.as_str()), "skill {id} rank {rank}: {lines:?}");
+        }
+    }
+}
+
+#[test]
 fn elemental_ranges_agree_with_the_sorceress_hover_table() {
     let (reader, table) = installed();
     let skills_txt = reader.read(SKILLS).unwrap();
