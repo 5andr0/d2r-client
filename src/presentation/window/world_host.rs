@@ -219,6 +219,25 @@ fn local_hero(hero: crate::connected_movement::ConfirmedHero) -> d2r_render::wor
     d2r_render::world_frame::LocalHero { player: hero.player, class: hero.class, ground_hd: crate::world_feed::ground_hd([f32::from(x), f32::from(y)]) }
 }
 
+// Item effects arrive before this frame's peer list and predicted hero are published.
+// Local carries only an id, so preserve the assignment observed at drain as well.
+fn current_item_caster(
+    caster: d2r_render::world_frame::unit_overlay::StagedOverlayOwner,
+    staged: Option<crate::world::SkillOwner>,
+    drawn: Option<u32>,
+    assigned: Option<crate::world::SkillOwner>,
+    peers: &[d2r_render::world_frame::OtherPlayer],
+) -> bool {
+    use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
+    match caster {
+        StagedOverlayOwner::Local(id) => drawn == Some(id) && staged == assigned
+            && assigned.and_then(|owner| owner.generation_for(id)).is_some_and(|generation| generation != 0),
+        StagedOverlayOwner::Other { id, generation } => generation != 0 && peers.iter()
+            .any(|peer| peer.id == id && peer.generation == generation && peer.corpse_of.is_none()),
+        StagedOverlayOwner::Monster { .. } => false,
+    }
+}
+
 fn prime_on_open() -> bool {
     std::env::var("D2R_CLIENT_PRIME_ON_OPEN").map_or(true, |v| v != "0")
 }
@@ -1339,6 +1358,7 @@ pub(super) struct WorldView {
     legacy_active: bool,
     last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
     last_hero_life: Option<crate::play::movement::LifeState>,
+    frame_item_casts: Vec<(d2r_render::world_frame::ItemCast, Option<crate::world::SkillOwner>)>,
     last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
 }
 
@@ -1999,7 +2019,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, last_hero_motion: None, last_hero_life: None, frame_item_casts: Vec::new(), last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -2671,6 +2691,7 @@ impl Gfx {
         let Some(feed) = feed else {
             if let WorldSlot::Open(world) = &mut self.world {
                 world.waiting_echo = None;
+                world.frame_item_casts.clear();
             }
             return;
         };
@@ -2698,11 +2719,10 @@ impl Gfx {
                 .and_then(|h| Some((h.player, owner?.generation_for(h.player)?)));
             world.host.set_druid_states(feed.take_druid(local));
         }
-        feed.drain_item_casts(|cast| {
-            if let Err(e) = world.host.item_cast(cast) {
-                eprintln!("d2r-client world: item cast not presented ({e})");
-            }
-        });
+        world.frame_item_casts.clear();
+        let staged = hero.filter(|h| alive && h.world == world.identity)
+            .and_then(|h| owner.filter(|o| o.generation_for(h.player).is_some()));
+        feed.drain_item_casts(|cast| world.frame_item_casts.push((cast, staged)));
         let local_war_cry_owner = hero.filter(|hero| alive && hero.class == 4 && hero.world == world.identity)
             .and_then(|hero| Some(d2r_render::world_frame::LocalWarCryOwner {
                 player: hero.player,
@@ -2923,6 +2943,9 @@ impl Gfx {
         let WorldSlot::Open(world) = world else {
             return None;
         };
+        // Consume before any early return. A hidden, replaced or legacy frame must
+        // never replay an act-relative effect on a later HD frame.
+        let item_casts = std::mem::take(&mut world.frame_item_casts);
         if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
             world.unit_overlay_lease = None;
             world.hide_frame_inputs();
@@ -3103,6 +3126,14 @@ impl Gfx {
             drawn
         });
         world.host.set_assigned_local_hero(drawn_hero, overlay_assignment.map(crate::world::SkillOwner::assignment));
+        let peers = if peers_current { world.last_other_players.as_slice() } else { &[] };
+        for (cast, staged) in item_casts {
+            if current_item_caster(cast.caster, staged, drawn_hero.map(|h| h.player), overlay_assignment, peers) {
+                if let Err(e) = world.host.item_cast(cast) {
+                    eprintln!("d2r-client world: item cast not presented ({e})");
+                }
+            }
+        }
         // Casts, local placement, equipment and life were delivered before this sample.
         // The body sampler owns the final fitted-row, shape and action-channel checks.
         let ordinary = source.identity() != 0 && !world.host.player_busy();
@@ -3313,6 +3344,39 @@ impl Gfx {
 mod tests {
     use super::*;
     use crate::monster_view::ActorKey;
+
+    #[test]
+    fn item_effect_requires_the_drawn_local_assignment() {
+        use crate::world::SkillOwner;
+        use d2r_render::world_frame::unit_overlay::StagedOverlayOwner::Local;
+        let owner = Some(SkillOwner::for_test(7, 4));
+        let accepts = |staged, drawn, assigned| current_item_caster(Local(7), staged, drawn, assigned, &[]);
+        assert!(accepts(owner, Some(7), owner));
+        assert!(!accepts(None, Some(7), owner));
+        assert!(!accepts(owner, None, owner));
+        assert!(!accepts(owner, Some(8), owner));
+        assert!(!accepts(owner, Some(7), Some(SkillOwner::for_test(7, 5))));
+        assert!(!accepts(None, Some(7), None));
+    }
+
+    #[test]
+    fn item_effect_requires_a_current_peer_generation() {
+        use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose, unit_overlay::StagedOverlayOwner::*};
+        let mut peer = OtherPlayer {
+            id: 8, generation: 3, class: 1, ground_hd: [1., 2.], pose: OtherPlayerPose::Death,
+            worn: Vec::new(), corpse_of: None,
+        };
+        let accepts = |caster, peers: &[OtherPlayer]| current_item_caster(caster, None, None, None, peers);
+        let caster = Other { id: 8, generation: 3 };
+        assert!(!accepts(caster, &[]));
+        assert!(accepts(caster, std::slice::from_ref(&peer)));
+        assert!(!accepts(Monster { id: 8, spawn: 3 }, std::slice::from_ref(&peer)));
+        peer.corpse_of = Some(8);
+        assert!(!accepts(caster, std::slice::from_ref(&peer)));
+        peer.corpse_of = None;
+        peer.generation = 4;
+        assert!(!accepts(caster, &[peer]));
+    }
 
     #[test]
     fn echo_wait_preserves_the_sent_cast_only_for_the_same_placement_and_hands() {
