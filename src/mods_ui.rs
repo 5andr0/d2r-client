@@ -466,7 +466,7 @@ pub fn build_panel_data_with_diagnostics(
             continue;
         }
         let is_active = active_ids.contains(&id);
-        let bundled = mods::ragdoll_physics::bundled_display_meta(&id);
+        let bundled = mods::ragdoll_physics::bundled_display_meta(&id).or_else(|| mods::theorycrafter::bundled_display_meta(&id));
         let (kinds, source_label, layer_summary, description, author) = if let Some(meta) = bundled {
             (
                 ModKindFlags {

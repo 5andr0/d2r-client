@@ -19,7 +19,7 @@
 //! The server would answer `{"cmd":"debug","id":..,"op":..}` with
 //! `{"event":"debug","id":..,"ok":..}` or an `error`. [`Command::Raw`] sends any command object and
 //! [`Event::Other`] keeps the whole event with its `id`, so adding such commands requires no state machine changes.
-//! The product launch path never passes `--debug-commands`.
+//! The launch path passes `--debug-commands` only for private games with the theorycrafter mod.
 
 use std::net::SocketAddrV4;
 

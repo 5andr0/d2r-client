@@ -665,7 +665,7 @@ mod tests {
                 realm_proof_tls: Default::default(),
             };
             let mut worker = Tcpip {
-                warm: Warm::new(Spawner(config), Duration::ZERO),
+                warm: Warm::new(Spawner(config, false), Duration::ZERO),
                 saves: self.clone(),
                 listed: previous.to_vec(),
                 returns: GameReturns::default(),
@@ -1320,7 +1320,7 @@ mod tests {
             realm_proof_tls: Default::default(),
         };
         let mut worker = Tcpip {
-            warm: Warm::new(Spawner(config), Duration::ZERO),
+            warm: Warm::new(Spawner(config, false), Duration::ZERO),
             saves: Saves::In(vec![dir.clone()]),
             listed: Vec::new(),
             returns: GameReturns::default(),

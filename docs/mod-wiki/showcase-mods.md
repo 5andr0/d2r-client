@@ -30,6 +30,18 @@ config overrides through `d2r_host.dispatch_hook`:
 | `HOOK_CONFIG` | `mod:physics.config` | Live-patch `gravity`, `impulse_scale`, `air_damping`, `ground_restitution`, `ground_friction`, `wall_restitution`, `max_corpse_drift_hd`, `hit_recoil_scale`, `prop_reaction_scale`, `wind_strength` |
 | `HOOK_CORPSE_LANDING` | `mod:physics.corpse_landing` | `unit_id: u64`, `world_x: f32`, `world_y: f32` (converge airborne corpse onto server landing tile) |
 
+## `theorycrafter`
+
+Edits items and the hero, shows damage numbers and a damage log, and connects Codex or Claude to a private
+local game through an MCP server (`mods/theorycrafter/`, implementation in `src/mods/theorycrafter/`):
+
+- **Parts:** a native client plugin and the Wasm module `server.wasm`, which reports applied damage from the
+  hooks `server.combat.hit` and `server.unit.killed` over a `0xEC` channel.
+- **Scope:** private local games only. Joined games and realms are never changed.
+- **Default hotkeys:** `Ctrl+Shift+E` opens the editor, `Ctrl+Shift+T` held talks to the assistant.
+
+The user guide is `docs/theorycrafter.md`.
+
 ## `maphack`
 
 Reveals the full automap, marks monsters by rarity tier, and draws walkable A* paths to

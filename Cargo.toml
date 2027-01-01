@@ -36,6 +36,7 @@ d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c9
 d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
 d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
 d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
+d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" } # 1.14d tables from the player's own classic installation
 d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" } # Pure-Rust TLS 1.3 transport and RFC 5705/8446 channel binding for CAP_REALM_PROOF
 d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
 d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
@@ -96,6 +97,14 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); cookie_check/ownership_check: Win32_System_Registry (MachineGuid/ACCOUNT_TS) + Win32_Storage_FileSystem (GetVolumeInformationW); sorceress: Win32_UI_Input_KeyboardAndMouse
+
+# Microphone of the theorycrafter mod; the version d2r-audio plays with.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = { version = "=0.18.2", default-features = false }
+
+# Live voice input of the theorycrafter mod over WebRTC, with the cryptography of Windows.
+[target.'cfg(windows)'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["wincrypto"] }
 
 [features]
 vulkan = ["wgpu/vulkan", "d2r-render?/vulkan", "d2r-bestiary-view?/vulkan"]

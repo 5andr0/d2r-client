@@ -4,6 +4,7 @@
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
 pub mod ragdoll_physics;
+pub mod theorycrafter;
 pub mod wasm_host;
 
 use std::collections::BTreeMap;
@@ -305,6 +306,9 @@ pub fn register_client_builtins(manager: &mut ModManager) {
     manager.builtins_mut().register(ragdoll_physics::MOD_ID, || {
         Box::new(ragdoll_physics::RagdollPhysicsPlugin::default())
     });
+    manager.builtins_mut().register(theorycrafter::MOD_ID, || {
+        Box::new(theorycrafter::TheorycrafterPlugin)
+    });
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -334,37 +338,39 @@ fn register_bundled_showcase_mods(
     wanted: &mut Vec<(i32, String)>,
     load_errors: &mut Vec<(String, String)>,
 ) {
-    let already_registered = manager
-        .statuses()
-        .iter()
-        .any(|s| s.id.as_str() == ragdoll_physics::MOD_ID);
-    if already_registered {
-        return;
-    }
-    match ragdoll_physics::bundled_manifest() {
-        Ok(mut manifest) => {
-            bind_client_plugin_if_needed(&mut manifest, Some(ragdoll_physics::BUNDLED_MANIFEST_TOML));
-            if let Some(&flag) = persisted.enabled.get(&manifest.id) {
-                manifest.enabled = flag;
-            }
-            if let Some(&order) = persisted.load_order.get(&manifest.id) {
-                manifest.load_order = order;
-            }
-            apply_bundled_env_override(&mut manifest);
-            let id = manifest.id.clone();
-            let is_wanted = manifest.enabled;
-            let order = manifest.load_order;
-            match manager.register_manifest(manifest, None) {
-                Ok(_) => {
-                    if is_wanted {
-                        wanted.push((order, id));
-                    }
-                }
-                Err(err) => load_errors.push((id, err.to_string())),
-            }
+    let bundled = [
+        (ragdoll_physics::MOD_ID, ragdoll_physics::BUNDLED_MANIFEST_TOML, ragdoll_physics::bundled_manifest()),
+        (theorycrafter::MOD_ID, theorycrafter::BUNDLED_MANIFEST_TOML, theorycrafter::bundled_manifest()),
+    ];
+    for (mod_id, toml, manifest) in bundled {
+        if manager.statuses().iter().any(|s| s.id.as_str() == mod_id) {
+            continue;
         }
-        Err(err) => {
-            load_errors.push((ragdoll_physics::MOD_ID.to_owned(), err.to_string()));
+        let mut manifest = match manifest {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                load_errors.push((mod_id.to_owned(), err.to_string()));
+                continue;
+            }
+        };
+        bind_client_plugin_if_needed(&mut manifest, Some(toml));
+        if let Some(&flag) = persisted.enabled.get(&manifest.id) {
+            manifest.enabled = flag;
+        }
+        if let Some(&order) = persisted.load_order.get(&manifest.id) {
+            manifest.load_order = order;
+        }
+        apply_bundled_env_override(&mut manifest);
+        let id = manifest.id.clone();
+        let is_wanted = manifest.enabled;
+        let order = manifest.load_order;
+        match manager.register_manifest(manifest, None) {
+            Ok(_) => {
+                if is_wanted {
+                    wanted.push((order, id));
+                }
+            }
+            Err(err) => load_errors.push((id, err.to_string())),
         }
     }
 }

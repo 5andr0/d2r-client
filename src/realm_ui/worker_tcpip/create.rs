@@ -389,7 +389,7 @@ mod tests {
             realm_proof_tls: Default::default(),
         };
         Tcpip {
-            warm: Warm::new(Spawner(config), Duration::from_secs(1)),
+            warm: Warm::new(Spawner(config, false), Duration::from_secs(1)),
             saves: Saves::In(dirs),
             listed: Vec::new(),
             returns: GameReturns::default(),

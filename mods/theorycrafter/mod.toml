@@ -1,0 +1,13 @@
+id = "theorycrafter"
+name = "Theorycrafter"
+version = "0.1.0"
+author = "5andr0"
+side = "both"
+builtin_plugin = "theorycrafter"
+wasm_module = "server.wasm"
+required = false
+description = "Item and hero editor, damage numbers and log, build snapshots, and a voice and chat assistant with game tools for private local games."
+load_order = 60
+enabled = false
+dependencies = []
+conflicts = []

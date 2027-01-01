@@ -586,6 +586,30 @@ pub(crate) fn convert_edition1_file(path: &Path, expected_name: &str, expected_c
     Ok(backup_path)
 }
 
+/// Replaces a save with its edited version. The file must still hold `original`, which stays beside it as
+/// `<name>.d2s.edited.<time>.bak`.
+pub(crate) fn write_edited(path: &Path, original: &[u8], edited: &[u8], name: &str, class: u8, edition: Option<u8>) -> Result<PathBuf, String> {
+    if !d2r_client_core::save_path::ordinary(path) {
+        return Err("Refused to edit the save: unsafe save path.".into());
+    }
+    check_write_back_ready(path)?;
+    let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    if existing(path).map_err(|e| format!("Cannot read save file: {e}"))?.as_deref() != Some(original) {
+        return Err(format!("{name}'s save file changed. Nothing was edited."));
+    }
+    validate_upload(edited, name, class, edition)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let backup = sibling(path, &format!("edited.{stamp}.bak"));
+    let copied = std::fs::File::create_new(&backup).and_then(|mut f| f.write_all(original).and_then(|()| f.sync_all()));
+    copied.map_err(|e| format!("Failed to write backup {}: {e}", backup.display()))?;
+    if std::fs::read(&backup).ok().as_deref() != Some(original) {
+        return Err(format!("Backup verification failed for {}. Nothing was edited.", backup.display()));
+    }
+    let mut staged = Staged::new(sibling(path, "tmp"), edited).map_err(|e| format!("Failed to stage the edited save: {e}"))?;
+    staged.install(path).map_err(|e| format!("Failed to install the edited save (backup at {}): {e}", backup.display()))?;
+    Ok(backup)
+}
+
 /// Convert a v105 Lord of Destruction (edition 2) save image in memory to Reign of the Warlock (edition 3),
 /// appending the empty demon section, resealing size/checksum and verifying exact round-trip parse.
 #[cfg(test)]

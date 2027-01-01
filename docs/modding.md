@@ -492,6 +492,13 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ---
 
+## Bundled Mod: Theorycrafter (`theorycrafter`)
+
+An item and hero editor, damage numbers and log, and a voice and chat assistant for private local games. It shows
+how a native plugin and a server Wasm module work together. See [theorycrafter.md](theorycrafter.md).
+
+---
+
 ## Bundled Showcase Mod: Ragdoll & World Physics (`ragdoll-physics`)
 
 > **Credits & Original Inspiration:** **Author: Idea by 4Spartah**, creator of the original

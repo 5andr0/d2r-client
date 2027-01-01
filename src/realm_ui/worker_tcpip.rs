@@ -24,8 +24,9 @@ use super::{Cmd, GameGeneration, JoinedGame, Reply, ReturnTo, ReturnedGame, Work
 use crate::open_game::{self as open, OpenGame, SaveSink, SinkReport};
 use crate::realm_ui::offline_roster::{self, LocalCharacter};
 use crate::realm_ui::refusals;
-use crate::realm_ui::tcpip::control::{GameSpec, NativeCreator};
+use crate::realm_ui::tcpip::control::{Event, GameSpec, NativeCreator};
 use crate::realm_ui::tcpip::{self as tcpip, HostChoice};
+use crate::mods::theorycrafter;
 use crate::realm_ui::tcpip::server::{self, HostSpec, ServerConfig, Spawner, StopOutcome, StopPlan, Waiting, Warm};
 
 /// How long the worker waits for the leave save after the game ended (the network thread drains for 10 s).
@@ -103,7 +104,7 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("tcpip worker".into())
             .spawn(move || {
-                let warm = Warm::new(Spawner(config.clone()), config.ready_timeout);
+                let warm = Warm::new(Spawner(config.clone(), false), config.ready_timeout);
                 run(Tcpip { warm, saves, listed: Vec::new(), returns: GameReturns::default(), game: None }, cmd_rx, reply_tx)
             })
             .ok();
@@ -345,6 +346,70 @@ fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str,
     Ok((selected, bytes))
 }
 
+/// Applies what the theorycrafter mod queued for this character to its save file. A failure leaves the save as it is,
+/// and the game starts with it.
+fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> (LocalCharacter, Vec<u8>) {
+    use theorycrafter::hub::{Speaker, hub};
+    let Some(edited) = theorycrafter::edited_save(&c.row.name, c.native_edition.unwrap_or(theorycrafter::data::LEGACY), &save) else {
+        return (c, save);
+    };
+    let written = edited.and_then(|edited| {
+        check_upload_size(crate::ruleset::d2r(), &c.row.name, edited.bytes.len())?;
+        let backup = open::write_edited(&c.path, &save, &edited.bytes, &c.row.name, c.row.class, c.native_edition)?;
+        eprintln!("theorycrafter: edited {}, backup {}", c.path.display(), backup.display());
+        Ok(edited)
+    });
+    match written {
+        Ok(edited) => {
+            let bytes = edited.bytes.clone();
+            edited.done();
+            let c = c.native_edition.and_then(|_| LocalCharacter::native(c.path.clone(), &bytes)).unwrap_or(c);
+            (c, bytes)
+        }
+        Err(e) => {
+            hub().line(Speaker::Problem, format!("The waiting changes were not applied: {e}"));
+            (c, save)
+        }
+    }
+}
+
+/// The theorycrafter mod's operations on the running local game, each waiting for the server's answer.
+#[derive(Default)]
+struct LiveCommands(Vec<(String, std::sync::mpsc::SyncSender<theorycrafter::hub::Reply>, std::time::Instant)>);
+
+impl LiveCommands {
+    /// How long the worker may sleep.
+    fn rest(&self) -> Duration {
+        let hub = theorycrafter::hub::hub();
+        Duration::from_millis(if !self.0.is_empty() { 15 } else if hub.enabled() && hub.hosted().is_some() { 50 } else { 250 })
+    }
+
+    fn pump<L: server::Launch>(&mut self, warm: &mut Warm<L>) {
+        for command in theorycrafter::hub::hub().take_commands() {
+            let mut body = command.body;
+            body["cmd"] = "debug".into();
+            match warm.command(body) {
+                Ok(id) => self.0.push((id, command.reply, std::time::Instant::now())),
+                Err(e) => drop(command.reply.try_send(Err(format!("the game server is gone: {e}")))),
+            }
+        }
+        self.0.retain(|(id, reply, sent)| {
+            let answer = warm.replies(id).into_iter().find_map(|event| match event {
+                Event::Other { event, fields, .. } if event == "debug" => Some(Ok(fields)),
+                Event::Error { code, message, .. } => Some(Err(format!("{message} ({code})"))),
+                _ => None,
+            });
+            match answer {
+                Some(answer) => {
+                    let _ = reply.try_send(answer);
+                    false
+                }
+                None => sent.elapsed() < Duration::from_secs(15),
+            }
+        });
+    }
+}
+
 /// Recheck against the validated upload selected by choose(). The server makes
 /// the final decision. A change to the roster can never turn an opt-out on.
 fn host_spec(c: &LocalCharacter, difficulty: u8, choice: HostChoice, requested: bool) -> HostSpec {
@@ -406,10 +471,15 @@ impl<L: server::Launch> Tcpip<L> {
     }
 
     fn host(&mut self, character: &str, difficulty: u8, choice: HostChoice, terror_zones: bool, tx: &Sender<Reply>) -> Reply {
-        let (c, save) = match choose_with_source(&self.listed, &self.saves, character, Some(difficulty)) {
+        let (mut c, mut save) = match choose_with_source(&self.listed, &self.saves, character, Some(difficulty)) {
             Ok(x) => x,
             Err(e) => return failure(e),
         };
+        let editable = theorycrafter::hub::hub().enabled() && !choice.public;
+        if editable {
+            (c, save) = with_queued_edits(c, save);
+        }
+        self.warm.allow_debug(editable, SHUTDOWN_WAIT);
         let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
         let spec = host_spec(&c, difficulty, choice, terror_zones);
         let mut status = |w: Waiting| {
@@ -433,7 +503,12 @@ impl<L: server::Launch> Tcpip<L> {
         let plan = if choice.public { StopPlan::PUBLIC } else { StopPlan::PRIVATE };
         let local = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
         let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
-        self.hand_over(game, &c, save, local, Some(run))
+        let reply = self.hand_over(game, &c, save, local, Some(run));
+        if editable {
+            let edition = c.native_edition.unwrap_or(theorycrafter::data::LEGACY);
+            theorycrafter::hub::hub().set_hosted(Some(theorycrafter::hub::Hosted { character: c.row.name.clone(), edition }));
+        }
+        reply
     }
 
     fn join(&mut self, character: &str, address: &str) -> Reply {
@@ -654,6 +729,7 @@ impl<L: server::Launch> Tcpip<L> {
     /// keeps the retired sink long enough to verify the selected row on rescan.
     fn finish(&mut self) -> (Vec<String>, Option<OpenRun>) {
         let Some(mut run) = self.game.take() else { return (Vec::new(), None) };
+        theorycrafter::hub::hub().set_hosted(None);
         // a game the window never started has no save to wait for and no player in its server
         let started = !open::is_pending(&run.sink);
         let mut report = if started { run.sink.wait_ended(SAVE_WAIT) } else { run.sink.report() };
@@ -1029,14 +1105,19 @@ fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
     t.characters(&tx);
     if EMBEDDED {
         // tcpip-warm-server: the data load starts with the window, before the first Play or Host
+        t.warm.allow_debug(theorycrafter::hub::hub().enabled(), SHUTDOWN_WAIT);
         t.warm.start();
     }
     let mut creator = create::Creator::default();
     creator.ready(&t, &tx);
+    let mut live = LiveCommands::default();
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        match rx.recv_timeout(live.rest()) {
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => t.warm.tick(),
+            Err(RecvTimeoutError::Timeout) => {
+                t.warm.tick();
+                live.pump(&mut t.warm);
+            }
             Ok(Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. }) if !EMBEDDED => {
                 let _ = tx.send(failure("This build has no embedded game; a TCP/IP game needs it."));
             }

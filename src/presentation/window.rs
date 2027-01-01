@@ -200,6 +200,7 @@ use super::npc_menu::NpcMenuPresenter;
 mod initial_placement;
 mod occlusion;
 mod chronicle;
+mod theorycrafter;
 #[cfg(d2r_world_host)]
 mod loot_filter;
 #[cfg(d2r_world_host)]
@@ -1033,6 +1034,7 @@ struct GroundSample {
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
+    theorycrafter: theorycrafter::Window,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -2442,6 +2444,7 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
+        self.theorycrafter = Default::default();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
         self.tree = SkillTreePanel::default();
@@ -2642,6 +2645,7 @@ impl UiState {
                     self.terror_shake = Default::default();
                 }
                 self.chronicle = Default::default();
+                self.theorycrafter = Default::default();
                 self.belt_pointer = BeltPointer::default();
                 self.close_gold();
                 self.tree = SkillTreePanel::default();
@@ -3934,6 +3938,7 @@ impl App {
         ui_window.cursor.set_legacy_mode(initial_legacy_active);
         Ok(UiState {
             chronicle: Default::default(),
+            theorycrafter: Default::default(),
             #[cfg(d2r_world_host)]
             loot: Default::default(),
             #[cfg(d2r_world_host)]
@@ -5028,7 +5033,8 @@ impl App {
         let legacy_screen = ui.overlay.screen;
         let raw_input = input.clone();
         let speech_options_input = (ui.overlay.screen != Screen::Closed).then(|| input.clone()); // The menu, Options and Bestiary screens
-        let input = if speech_options_input.is_some() {
+        let theorycrafter_open = speech_options_input.is_none() && ui.theorycrafter.is_open();
+        let input = if speech_options_input.is_some() || theorycrafter_open {
             Input { cursor: [-1., -1.], dt: input.dt, ..Default::default() }
         } else {
             input
@@ -9137,6 +9143,17 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
+        if let Some(action) = ui.theorycrafter.exchange(&ui.snapshot, now, &mut ui.message_log, &mut ui.chat_window) {
+            sent.push(action);
+        }
+        if speech_options_input.is_none() {
+            let inventory = ui.layout.as_ref().filter(|_| ui.panel.is_open() && !legacy_active);
+            if let Some((frame, leave)) = ui.theorycrafter.frame(&mut ui.overlay, &raw_input, [w, h], &ui.snapshot, world_bounds.as_ref(), inventory, now) {
+                out.list.quads.extend(frame.list.quads);
+                out.sounds.extend(frame.sounds);
+                ui.legacy_quit_requested |= leave;
+            }
+        }
         if !legacy_active
             && let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten()
         { // Show Clock
@@ -9447,6 +9464,7 @@ impl App {
             || ui.moves.wants_frames() || !ui.mouse_presses.is_empty() || pointer_moved_after_press
             || ui.ui.quick.active()
             || ui.message_log.has_fading_lines()
+            || ui.theorycrafter.animates()
             || ui.chat_window.has_fading_lines(ui.chat_box.is_open(), ui.trade.ui_flag, ui.message_log.is_expanded())
             || ui.snapshot.movement.is_some_and(|m| m.moving)
         {
@@ -12519,6 +12537,28 @@ impl App {
                 self.redraw();
                 return;
             }
+            let item = [
+                ui.panel.is_open().then(|| ui.panel.hovered_item()),
+                ui.stash.is_open().then(|| ui.stash.hovered_item()),
+                ui.cube.is_open().then(|| ui.cube.hovered_item()),
+            ];
+            let scene = theorycrafter::Scene {
+                snapshot: &ui.snapshot,
+                playing: ui.overlay.screen == Screen::Closed && self.stop_intent.is_none() && !self.shared.ended(),
+                typing: text_input_owns_keys(ui),
+                cursor: ui.cursor,
+                vk: if let WindowEvent::KeyboardInput { event, .. } = &event { key_vk(event) } else { None },
+                ctrl: ui.ctrl,
+                shift: ui.shift,
+                alt: ui.alt,
+                // A carried item or a trade gives the right button another meaning.
+                item: item.into_iter().flatten().flatten().next()
+                    .filter(|_| ui.snapshot.cursor_item.is_none() && !ui.vendor.is_open() && !ui.trade.ui_flag),
+            };
+            if !prior_hold && ui.theorycrafter.capture(&event, &scene) {
+                self.redraw();
+                return;
+            }
         }
         #[cfg(d2r_world_host)]
         let loot_ready = matches!(&event, WindowEvent::KeyboardInput { event: key, .. }
@@ -13580,7 +13620,13 @@ impl App {
                 if duo_panels != 0 && let Some(ui) = self.ui.as_mut() {
                     if duo_panels & crate::duo_script::PANEL_PARTY != 0 { ui.toggle_party(); }
                     if duo_panels & crate::duo_script::PANEL_INVENTORY != 0 { ui.toggle_inventory(); }
+                    for tab in (0..crate::duo_script::EDITOR_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << t) != 0) {
+                        ui.theorycrafter.show_tab(tab, &ui.snapshot);
+                    }
                     eprintln!("duo: panels {duo_panels:#04b}: party open {}", ui.party.is_open());
+                }
+                if let Some(file) = crate::duo_script::TALK.lock().unwrap_or_else(|e| e.into_inner()).take() && let Some(ui) = self.ui.as_mut() {
+                    ui.theorycrafter.speak(file);
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };

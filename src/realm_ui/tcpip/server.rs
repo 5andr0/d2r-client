@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::mods::theorycrafter;
 use super::control::{self, Command, Event, GameSpec, ParseError};
 
 /// Ephemeral TLS 1.3 realm-proof credentials passed to `d2-server serve-control`.
@@ -158,6 +159,8 @@ pub(in crate::realm_ui) trait Process {
 pub(in crate::realm_ui) trait Launch {
     type P: Process;
     fn launch(&mut self) -> Result<(Self::P, Receiver<Output>), String>;
+    /// The next process accepts debug commands, or does not.
+    fn allow_debug(&mut self, _on: bool) {}
 }
 
 /// Why the server is not running.
@@ -459,6 +462,7 @@ pub(in crate::realm_ui) struct Warm<L: Launch> {
     /// ids of [`Warm::command`] commands and the events they caused (the last 64), for a later command lane
     commands: VecDeque<String>,
     replies: VecDeque<Event>,
+    debug: bool,
 }
 
 impl<L: Launch> Warm<L> {
@@ -479,6 +483,7 @@ impl<L: Launch> Warm<L> {
             timing: Timing::default(),
             commands: VecDeque::new(),
             replies: VecDeque::new(),
+            debug: false,
         }
     }
 
@@ -532,10 +537,22 @@ impl<L: Launch> Warm<L> {
         run.process.send(&line)
     }
 
-    /// Sends any other command object (a later addition such as the server root's draft `debug` command; the
-    /// product never starts the server with `--debug-commands`). Without a string `id` it gets a fresh one (`c<n>`);
+    /// Chooses whether the server accepts debug commands. They also open its development chat commands to the first
+    /// player, so only the theorycrafter mod's private games use them. A server started otherwise is replaced.
+    pub fn allow_debug(&mut self, on: bool, wait: Duration) {
+        if self.debug == on {
+            return;
+        }
+        self.debug = on;
+        self.launch.allow_debug(on);
+        if self.run.is_some() {
+            self.shutdown(wait);
+            self.start();
+        }
+    }
+
+    /// Sends any other command object, such as `debug`. Without a string `id` it gets a fresh one (`c<n>`);
     /// returns the id. The events with that id are kept for [`Warm::replies`]; the state machine ignores them.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn command(&mut self, mut command: serde_json::Value) -> io::Result<String> {
         let Some(object) = command.as_object_mut().filter(|o| o.get("cmd").is_some_and(serde_json::Value::is_string)) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a command is an object with a string `cmd`"));
@@ -558,7 +575,6 @@ impl<L: Launch> Warm<L> {
     }
 
     /// Takes the events that the [`Warm::command`] with this id caused so far (after [`Warm::tick`] or a wait).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replies(&mut self, id: &str) -> Vec<Event> {
         let (mine, rest): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.replies).into_iter().partition(|e| e.id() == Some(id));
         self.replies = rest.into();
@@ -928,7 +944,7 @@ impl<L: Launch> Drop for Warm<L> {
 }
 
 /// The real server: `serve-control`, stdin piped (the lifeline), no console window.
-pub(in crate::realm_ui) struct Spawner(pub ServerConfig);
+pub(in crate::realm_ui) struct Spawner(pub ServerConfig, pub bool);
 
 pub(in crate::realm_ui) struct Child {
     child: std::process::Child,
@@ -967,10 +983,17 @@ impl Warm<Spawner> {
 impl Launch for Spawner {
     type P = Child;
 
+    fn allow_debug(&mut self, on: bool) {
+        self.1 = on;
+    }
+
     fn launch(&mut self) -> Result<(Child, Receiver<Output>), String> {
         let config = &self.0;
         let mod_args = crate::mods::active_server_mod_args();
-        let args = server_args(config, crate::ruleset::d2r(), crate::ruleset::shared_stash(), &mod_args)?;
+        let mut args = server_args(config, crate::ruleset::d2r(), crate::ruleset::shared_stash(), &mod_args)?;
+        if self.1 {
+            args.push("--debug-commands".into());
+        }
         eprintln!("tcpip-ui: starting the warm game server {} {}", config.exe.display(), args.join(" "));
         let mut command = OsCommand::new(&config.exe);
         crate::realm_ui::without_launcher_env(&mut command);
@@ -999,6 +1022,10 @@ impl Launch for Spawner {
         if let Some(err) = child.stderr.take() {
             let _log = std::thread::Builder::new().name("d2-server log".into()).spawn(move || {
                 for line in io::BufReader::new(err).lines().map_while(Result::ok) {
+                    if let Some(message) = theorycrafter::damage::from_log(&line) {
+                        theorycrafter::hub::hub().damage(message, Instant::now());
+                        continue;
+                    }
                     eprintln!("d2-server (log): {line}");
                     let _ = tx.send(Output::Log(line));
                 }

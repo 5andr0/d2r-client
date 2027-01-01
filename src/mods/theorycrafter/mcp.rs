@@ -1,0 +1,280 @@
+//! The mod's tools as an MCP server on the loopback interface (Streamable HTTP, one JSON reply per request).
+//!
+//! Every request needs the bearer token. Requests that carry an `Origin` are refused, so no web page can use the
+//! server, and only loopback `Host` names are answered.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::hub::{Hub, hub};
+use super::tools::{self, INSTRUCTIONS, TOOLS};
+
+pub const SERVER_NAME: &str = "theorycrafter";
+const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const BODY_LIMIT: usize = 1 << 20;
+const CONNECTION_LIMIT: usize = 16;
+
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub url: String,
+    pub token: String,
+}
+
+/// A token from the operating system's random hash keys, which hold 128 random bits.
+pub(super) fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let keys = std::collections::hash_map::RandomState::new();
+    (0..4u8)
+        .map(|i| {
+            let mut h = keys.build_hasher();
+            h.write_u8(i);
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+fn listen(port: u16, token: String, hub: &'static Hub) -> std::io::Result<Endpoint> {
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+    let endpoint = Endpoint { url: format!("http://127.0.0.1:{}/mcp", listener.local_addr()?.port()), token: token.clone() };
+    std::thread::Builder::new().name("theorycrafter mcp".into()).spawn(move || {
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        for stream in listener.incoming().flatten() {
+            if OPEN.load(Ordering::Relaxed) >= CONNECTION_LIMIT {
+                continue;
+            }
+            OPEN.fetch_add(1, Ordering::Relaxed);
+            let token = token.clone();
+            let served = std::thread::Builder::new().name("theorycrafter mcp client".into()).spawn(move || {
+                let _ = serve(&stream, &token, hub);
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            });
+            if served.is_err() {
+                OPEN.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    })?;
+    Ok(endpoint)
+}
+
+/// The server the in-game assistant uses: a free port and a token of this process.
+pub fn local() -> Result<Endpoint, String> {
+    static LOCAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
+    LOCAL.get_or_init(|| listen(0, random_token(), hub()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
+}
+
+/// The server for programs outside the game. Its token stays the same, so that a program is connected only once.
+pub fn external(port: u16) -> Result<Endpoint, String> {
+    static EXTERNAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
+    let start = || {
+        let path = super::settings::directory().ok_or("no settings directory")?.join("mcp-token.txt");
+        let token = match std::fs::read_to_string(&path) {
+            Ok(t) if t.trim().len() >= 32 => t.trim().to_string(),
+            _ => {
+                let token = random_token();
+                super::settings::write_file(&path, token.as_bytes())?;
+                token
+            }
+        };
+        listen(port, token, hub()).map_err(|e| format!("port {port}: {e}"))
+    };
+    EXTERNAL.get_or_init(start).clone()
+}
+
+struct Request {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|h| h.0 == name).map(|h| h.1.as_str())
+    }
+}
+
+fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
+    let bad = |text: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, text.to_string());
+    let mut head = reader.take(16 * 1024);
+    let mut line = String::new();
+    if head.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let method = line.split(' ').next().unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        if head.read_line(&mut line)? == 0 {
+            return Err(bad("the header ends early"));
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(|| bad("a header without a colon"))?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+    }
+    let mut request = Request { method, headers, body: Vec::new() };
+    let reader = head.into_inner();
+    if request.header("transfer-encoding").is_some_and(|e| e.eq_ignore_ascii_case("chunked")) {
+        loop {
+            let mut size = String::new();
+            reader.take(64).read_line(&mut size)?;
+            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16).map_err(|_| bad("a bad chunk"))?;
+            if request.body.len().saturating_add(size) > BODY_LIMIT {
+                return Err(bad("the body is too large"));
+            }
+            let start = request.body.len();
+            request.body.resize(start + size, 0);
+            reader.read_exact(&mut request.body[start..])?;
+            reader.read_exact(&mut [0; 2])?;
+            if size == 0 {
+                break;
+            }
+        }
+    } else if let Some(length) = request.header("content-length") {
+        let length = length.parse().ok().filter(|l| *l <= BODY_LIMIT).ok_or_else(|| bad("the body is too large"))?;
+        request.body.resize(length, 0);
+        reader.read_exact(&mut request.body)?;
+    }
+    Ok(Some(request))
+}
+
+fn serve(stream: &TcpStream, token: &str, hub: &Hub) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(20)))?;
+    stream.set_nodelay(true)?;
+    let mut reader = BufReader::new(stream);
+    while let Some(request) = read_request(&mut reader)? {
+        let (status, body) = answer(&request, token, hub);
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
+        if !body.is_empty() {
+            out += "Content-Type: application/json\r\n";
+        }
+        out += "\r\n";
+        out += &body;
+        (&mut &*stream).write_all(out.as_bytes())?;
+        if request.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn answer(request: &Request, token: &str, hub: &Hub) -> (&'static str, Option<Value>) {
+    let host = request.header("host").unwrap_or("").rsplit_once(':').map_or("", |h| h.0);
+    if request.header("origin").is_some() || !matches!(host, "127.0.0.1" | "localhost") {
+        return ("403 Forbidden", None);
+    }
+    let given = request.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
+    if !same(given.as_bytes(), token.as_bytes()) {
+        return ("401 Unauthorized", None);
+    }
+    if request.method != "POST" {
+        return ("405 Method Not Allowed", None);
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(&request.body) else {
+        return ("400 Bad Request", Some(failure(&Value::Null, -32700, "not JSON")));
+    };
+    match message.get("id") {
+        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(hub, &message, id))),
+        _ => ("202 Accepted", None),
+    }
+}
+
+fn failure(id: &Value, code: i32, text: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } })
+}
+
+/// One JSON-RPC request.
+pub fn reply(hub: &Hub, message: &Value, id: &Value) -> Value {
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let result = match message["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            let wanted = params["protocolVersion"].as_str().unwrap_or("");
+            let version = VERSIONS.iter().find(|v| **v == wanted).unwrap_or(&VERSIONS[1]);
+            json!({ "protocolVersion": version, "capabilities": { "tools": {} },
+                "serverInfo": { "name": SERVER_NAME, "version": super::VERSION }, "instructions": INSTRUCTIONS })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": TOOLS.iter().map(|t| json!({
+            "name": t.name, "description": t.description, "inputSchema": t.schema(), "annotations": { "readOnlyHint": !t.writes, "openWorldHint": false },
+        })).collect::<Vec<_>>() }),
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or("");
+            if !TOOLS.iter().any(|t| t.name == name) {
+                return failure(id, -32602, "no such tool");
+            }
+            let empty = json!({});
+            let called = if hub.enabled() {
+                tools::call(hub, name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty))
+            } else {
+                Err("the theorycrafter mod is switched off".into())
+            };
+            let (text, error) = match called {
+                Ok(v) => (v.to_string(), false),
+                Err(e) => (e, true),
+            };
+            json!({ "content": [{ "type": "text", "text": text }], "isError": error })
+        }
+        _ => return failure(id, -32601, "no such method"),
+    };
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(endpoint: &Endpoint, extra: &str, body: &str) -> (String, String) {
+        let address = endpoint.url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
+        let mut stream = TcpStream::connect(&address).unwrap();
+        write!(stream, "POST /mcp HTTP/1.1\r\nHost: {address}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    }
+
+    #[test]
+    fn only_the_token_opens_the_server_and_web_pages_stay_out() {
+        let endpoint = listen(0, random_token(), hub()).unwrap();
+        let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+        let token = format!("Authorization: Bearer {}\r\n", endpoint.token);
+        assert!(post(&endpoint, "", list).0.contains("401"));
+        assert!(post(&endpoint, "Authorization: Bearer no\r\n", list).0.contains("401"));
+        assert!(post(&endpoint, &format!("{token}Origin: http://example.org\r\n"), list).0.contains("403"));
+        let (status, body) = post(&endpoint, &token, list);
+        assert!(status.contains("200"), "{status}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), TOOLS.len());
+        assert!(post(&endpoint, &token, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0.contains("202"));
+    }
+
+    #[test]
+    fn a_failing_tool_is_a_result_the_assistant_can_read() {
+        let called = reply(hub(), &json!({ "method": "tools/call", "params": { "name": "kill_monsters" } }), &json!(1));
+        assert_eq!(called["result"]["isError"], true);
+        assert_eq!(reply(hub(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1))["error"]["code"], -32602);
+        let hello = reply(hub(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1));
+        assert_eq!(hello["result"]["protocolVersion"], VERSIONS[1]);
+    }
+
+    #[test]
+    fn chunked_bodies_are_read() {
+        let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        assert_eq!(read_request(&mut &raw[..]).unwrap().unwrap().body, b"abcde");
+        let large = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", BODY_LIMIT + 1);
+        assert!(read_request(&mut large.as_bytes()).is_err());
+    }
+}
