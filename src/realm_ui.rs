@@ -2862,8 +2862,12 @@ impl Frontend {
     // Decide ownership at receipt. A reply, failed poll or successful flush can
     // remove Wait before the next acquired frame consumes the window queue.
     fn queue_key(&mut self, keys: &mut Vec<TextKey>, key: Option<TextKey>, text: Option<&str>, repeat: bool) {
-        // A held activation cannot consent to a new layer. Navigation still
-        // repeats, and the Join panel and other text editors own their input.
+        // A held Enter must neither dismiss a Join refusal nor submit the
+        // retained address. Leave text and navigation repeats to the editor.
+        if repeat && key == Some(TextKey::Enter) && self.screen == Screen::Select && self.tcpip_join.is_some() {
+            return;
+        }
+        // A held activation cannot consent to a new selection layer.
         if self.selection_input() && repeat && matches!(key, Some(TextKey::Enter | TextKey::Escape)) {
             return;
         }
