@@ -174,9 +174,22 @@ impl Kit<'_, '_> {
 
     /// The lines `text` takes in a width.
     pub fn wrapped(&self, text: &str, width: f32) -> Vec<String> {
-        let mut wrapping = style(SIZE, TEXT);
+        self.wrapped_as(text, width, SIZE)
+    }
+
+    pub fn wrapped_as(&self, text: &str, width: f32, size: f32) -> Vec<String> {
+        let mut wrapping = style(size, TEXT);
         wrapping.wrap = true;
         self.ui.wrap_lines(text, &wrapping, width * self.scale).unwrap_or_else(|| vec![text.to_string()])
+    }
+
+    /// Wrapped lines one below the other, `size * 1.24` apart, in the middle of `r`.
+    pub fn paragraph(&mut self, r: Rect, lines: &[String], size: f32, color: Color) {
+        let step = size * 1.24;
+        let top = r.y + (r.h - step * lines.len() as f32) * 0.5;
+        for (i, line) in lines.iter().enumerate() {
+            self.label_as(rect(r.x, top + i as f32 * step, r.w, step), line, size, color, HAlign::Left);
+        }
     }
 
     pub fn clicked(&mut self, name: &str, r: Rect, enabled: bool) -> (bool, bool) {
@@ -319,23 +332,47 @@ impl Kit<'_, '_> {
 
     /// A scrolled list of equally high rows; only the visible ones are drawn. `row` gets the row's rectangle.
     pub fn list(&mut self, name: &str, view: Rect, row_height: f32, count: usize, mut row: impl FnMut(&mut Self, usize, Rect)) {
+        self.scrolled(name, view, count as f32 * row_height, |k, inner, offset| {
+            let first = (offset / row_height) as usize;
+            let last = count.min(((offset + inner.h) / row_height).ceil() as usize);
+            for i in first..last {
+                row(k, i, rect(inner.x, inner.y + i as f32 * row_height - offset, inner.w, row_height));
+            }
+        });
+    }
+
+    /// A scrolled list whose rows have the given heights.
+    pub fn stack(&mut self, name: &str, view: Rect, heights: &[f32], mut row: impl FnMut(&mut Self, usize, Rect)) {
+        self.scrolled(name, view, heights.iter().sum(), |k, inner, offset| {
+            let mut y = inner.y - offset;
+            for (i, h) in heights.iter().enumerate() {
+                if y + h > inner.y && y < inner.bottom() {
+                    row(k, i, rect(inner.x, y, inner.w, *h));
+                }
+                y += h;
+            }
+        });
+    }
+
+    /// The width of the rows of a list in a view of this width.
+    pub fn row_width(&self, view: f32) -> f32 {
+        view - self.ui.sheet_px(&scroll_parts().up)[0] / self.scale - 12.0
+    }
+
+    fn scrolled(&mut self, name: &str, view: Rect, height: f32, rows: impl FnOnce(&mut Self, Rect, f32)) {
         self.frame(view, PANE, BORDER);
         let parts = scroll_parts();
         let bar = self.ui.sheet_px(&parts.up)[0] / self.scale;
         let inner = rect(view.x + 4.0, view.y + 4.0, view.w - bar - 12.0, view.h - 8.0);
         let (view_px, bar_px) = (self.px(inner), self.px(rect(view.right() - bar - 4.0, view.y + 4.0, bar, view.h - 8.0)));
-        let content = count as f32 * row_height * self.scale;
+        let content = height * self.scale;
         if self.w.to_end.as_deref() == Some(name) {
             self.w.to_end = None;
             self.ui.st.scroll.insert(id(&[&format!("mods/{name}")]), (content - view_px.h).max(0.0));
         }
         let offset = self.ui.scroll(&format!("mods/{name}"), &parts, view_px, content, bar_px) / self.scale;
         self.ui.push_clip(view_px);
-        let first = (offset / row_height) as usize;
-        let last = count.min(((offset + inner.h) / row_height).ceil() as usize);
-        for i in first..last {
-            row(self, i, rect(inner.x, inner.y + i as f32 * row_height - offset, inner.w, row_height));
-        }
+        rows(self, inner, offset);
         self.ui.pop_clip();
     }
 

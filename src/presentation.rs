@@ -960,6 +960,16 @@ pub struct ItemHover {
     pub ear_owner: Option<HoverEarOwner>,
     /// Installed set roster for this identified item and confirmed local inventory.
     pub set_membership: Option<crate::set_membership::SetMembership>,
+    /// The affixes of an identified magic, rare or crafted item, as the server sent them.
+    pub affixes: Option<HoverAffixes>,
+}
+
+/// Affix slots with one-based rows of the installed magicprefix and magicsuffix tables; 0 is an empty slot. A magic
+/// item uses the first slot of each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoverAffixes {
+    pub prefixes: [u16; 3],
+    pub suffixes: [u16; 3],
 }
 
 /// Item-card bounds from installed bases and confirmed facts, including static potion explosions.

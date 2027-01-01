@@ -4,6 +4,7 @@ use d2r_ui::inventory::Location;
 use d2r_ui::item_stat_lines::StatValue;
 use serde_json::{Map, Value, json};
 
+use super::affixes;
 use super::calc::{DIFFICULTIES, Speed, breakpoints, position};
 use super::data::Data;
 use super::describe::stat_texts;
@@ -34,6 +35,8 @@ pub struct Item {
     pub id: u32,
     /// Its installed picture.
     pub art: Option<String>,
+    /// The affixes by slot as a save orders them, when the server told them.
+    pub affixes: Option<[Option<u32>; 6]>,
 }
 
 fn known<T: Clone>(field: &HoverField<T>) -> Option<T> {
@@ -82,6 +85,10 @@ impl Item {
             usable: view.usable,
             id: view.id,
             art: view.art.clone(),
+            affixes: h.affixes.map(|a| {
+                let id = |i: u16| (i > 0).then_some(u32::from(i));
+                std::array::from_fn(|i| id(if affixes::is_prefix(i) { a.prefixes[i / 2] } else { a.suffixes[i / 2] }))
+            }),
         })
     }
 
@@ -152,7 +159,13 @@ pub fn lines(data: &Data, item: &Item) -> Vec<String> {
 }
 
 pub fn item_json(data: &Data, item: &Item) -> Value {
-    json!({ "at": item.place.describe(), "name": item.name, "base": item.base, "quality": item.quality, "ilvl": item.level, "stats": lines(data, item) })
+    let mut out = json!({ "at": item.place.describe(), "name": item.name, "base": item.base, "quality": item.quality, "ilvl": item.level, "stats": lines(data, item) });
+    if let Some(ids) = item.affixes {
+        let side = |k: usize| (0..3).map(|j| affixes::affix(data, j * 2 + k, ids[j * 2 + k]?).map(|a| json!({ "id": a.id, "name": a.name }))).collect::<Vec<_>>();
+        out["prefixes"] = side(0).into();
+        out["suffixes"] = side(1).into();
+    }
+    out
 }
 
 fn total(s: &Snapshot, data: &Data, stat: &str) -> Option<i32> {

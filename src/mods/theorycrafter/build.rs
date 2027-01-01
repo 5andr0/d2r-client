@@ -7,6 +7,7 @@ use d2_items::item_codec::*;
 use d2_save::character::SavedItem;
 use serde_json::{Value, json};
 
+use super::affixes;
 use super::data::{Affix, Base, Data, Named, PropRoll, PropertyGroup, Runeword};
 use crate::mods::clanker::names::norm;
 
@@ -46,6 +47,8 @@ pub enum Roll {
     Min,
     Average,
     Random,
+    /// One value, as far as the property allows it.
+    At(i64),
 }
 
 impl Roll {
@@ -61,10 +64,11 @@ impl Roll {
             .ok_or_else(|| format!("unknown roll '{name}', use max, min, average or random"))
     }
 
-    fn pick(self, min: i64, max: i64, rng: &mut Rng) -> i64 {
+    pub(super) fn pick(self, min: i64, max: i64, rng: &mut Rng) -> i64 {
         match self {
             Self::Max => max,
             Self::Min => min,
+            Self::At(v) => v.clamp(min, max.max(min)),
             Self::Average => min + (max - min) / 2,
             Self::Random => min + rng.below((max - min + 1).max(1) as u64) as i64,
         }
@@ -449,7 +453,16 @@ impl<'a> Builder<'a> {
         Ok(Stat { id, param, value })
     }
 
-    fn affix(&self, affixes: &[Affix], code: &str, ilvl: i64, v: Option<&Value>) -> Result<Option<u32>, String> {
+    /// What one property gives at a roll, before the limits of the save's fields, with the sockets it opens.
+    pub(super) fn raw(&mut self, base: &Base, ilvl: i64, p: &PropRoll, roll: Roll) -> Result<(Vec<Stat>, Option<i64>), String> {
+        let outer = std::mem::replace(&mut self.roll, roll);
+        let mut acc = Acc::default();
+        let done = self.apply(base, ilvl, p, &mut acc);
+        self.roll = outer;
+        done.map(|()| (acc.stats, acc.sockets))
+    }
+
+    pub(super) fn affix(&self, affixes: &[Affix], code: &str, ilvl: i64, v: Option<&Value>) -> Result<Option<u32>, String> {
         match v {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(n)) => {
@@ -490,15 +503,19 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn affix_stats(&mut self, base: &Base, ilvl: i64, prefix: bool, id: Option<u32>, acc: &mut Acc) -> Result<(), String> {
+    /// Adds the affix of a specification to an item that is being made. Returns its id.
+    fn add_affix(&mut self, base: &Base, ilvl: i64, slot: usize, v: Option<&Value>, acc: &mut Acc) -> Result<Option<u32>, String> {
+        let Some(chosen) = self.chosen(slot, &base.code, ilvl, v)? else { return Ok(None) };
         let data = self.data;
-        let affixes = if prefix { &data.prefixes } else { &data.suffixes };
-        if let Some(affix) = id.and_then(|i| affixes.get(i as usize - 1)) {
-            for p in &affix.mods {
-                self.apply(base, ilvl, p, acc)?;
-            }
+        let affix = affixes::affix(data, slot, chosen.id).ok_or_else(|| format!("affix {} is not in the tables", chosen.id))?;
+        let rolls = self.rolls(base, ilvl, affix, &chosen.values)?;
+        for (p, roll) in affix.mods.iter().zip(rolls) {
+            let outer = std::mem::replace(&mut self.roll, roll);
+            let done = self.apply(base, ilvl, p, acc);
+            self.roll = outer;
+            done?;
         }
-        Ok(())
+        Ok(Some(chosen.id))
     }
 
     fn children(&mut self, specs: &[Value]) -> Result<Vec<SavedItem>, String> {
@@ -623,10 +640,8 @@ impl<'a> Builder<'a> {
             "superior" => Quality::Superior(int(v, "superior_type").unwrap_or(0).clamp(0, 7) as u32),
             "magic" => {
                 let m = v.get("magic").unwrap_or(&Value::Null);
-                let prefix = self.affix(&data.prefixes, code, ilvl, m.get("prefix"))?;
-                let suffix = self.affix(&data.suffixes, code, ilvl, m.get("suffix"))?;
-                self.affix_stats(base, ilvl, true, prefix, &mut acc)?;
-                self.affix_stats(base, ilvl, false, suffix, &mut acc)?;
+                let prefix = self.add_affix(base, ilvl, 0, m.get("prefix"), &mut acc)?;
+                let suffix = self.add_affix(base, ilvl, 1, m.get("suffix"), &mut acc)?;
                 Quality::Magic { prefix: prefix.unwrap_or(0), suffix: suffix.unwrap_or(0) }
             }
             "rare" | "crafted" => {
@@ -640,9 +655,7 @@ impl<'a> Builder<'a> {
                         return Err(format!("a {quality} item has at most three {key}"));
                     }
                     for (j, a) in wanted.iter().enumerate() {
-                        let id = self.affix(if k == 0 { &data.prefixes } else { &data.suffixes }, code, ilvl, Some(a))?;
-                        affixes[j * 2 + k] = id;
-                        self.affix_stats(base, ilvl, k == 0, id, &mut acc)?;
+                        affixes[j * 2 + k] = self.add_affix(base, ilvl, j * 2 + k, Some(a), &mut acc)?;
                     }
                 }
                 if quality == "rare" { Quality::Rare { name1, name2, affixes } } else { Quality::Crafted { name1, name2, affixes } }
@@ -856,6 +869,15 @@ impl<'a> Builder<'a> {
         if flag(v, "clear_stats") == Some(true) {
             ext.lists[0].clear();
         }
+        let mut opened = None;
+        if let Some(change) = v.get("affixes") {
+            opened = self.change_affixes(base, &mut ext, change)?;
+        }
+        if let Some(ids) = v.get("affix_ids") {
+            // The editor names the finished stats itself.
+            let id = |key: &str, j: usize| ids[key][j].as_u64().map(|i| i as u32);
+            affixes::store(&mut ext.quality, std::array::from_fn(|i| id(if affixes::is_prefix(i) { "prefixes" } else { "suffixes" }, i / 2)))?;
+        }
         for entry in list(v, "remove_stats") {
             let wanted = match entry {
                 Value::Object(_) => self.explicit(entry).map(|s| (s.id, Some(s.param)))?,
@@ -899,7 +921,7 @@ impl<'a> Builder<'a> {
             new.item.flags |= F_RUNEWORD;
             ext.sockets = Some(children.len() as u32);
         }
-        let sockets = int(v, "sockets").or(acc.sockets).or(ext.sockets.map(i64::from)).unwrap_or(0).max(
+        let sockets = int(v, "sockets").or(acc.sockets).or(opened.max(ext.sockets.map(i64::from))).unwrap_or(0).max(
             // Filling an item opens the sockets it needs.
             if v.get("sockets").is_none() { children.len() as i64 } else { 0 },
         );

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::mods::theorycrafter::edits::{self, Builds};
-use crate::mods::theorycrafter::{MOD_ID, extension, words};
+use crate::mods::theorycrafter::{MOD_ID, build, describe, extension, words};
 use crate::mods::theorycrafter::hub::Hosted;
 
 /// Builds in memory.
@@ -273,6 +273,142 @@ fn installed_items_can_be_changed_on_the_mercenary_and_in_the_belt() {
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }
 
+/// What the client would know about a saved item at a place.
+fn seen(data: &Data, item: &SavedItem, place: Place) -> view::Item {
+    let ext = item.item.ext.as_ref().unwrap();
+    let words = describe::item_text(data, item);
+    view::Item {
+        place, name: words.name, base: words.base, code: item.item.code_str(), quality: words.quality, level: Some(ext.ilvl as u8), ethereal: false, identified: true,
+        sockets: ext.sockets.map(|n| (0, n as u8)), defense: ext.defense, durability: ext.max_dur.map(|m| (ext.cur_dur.unwrap_or(m), m)), quantity: None,
+        stats: describe::values(&ext.lists[0]), set_bonuses: Vec::new(), usable: false, id: 1, art: None, affixes: affixes::stored(&ext.quality),
+    }
+}
+
+/// Every affix that can roll: what it rolled is found again from the item's stats, and clearing it leaves no trace.
+#[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_affixes_are_found_and_taken_off() {
+    let mut done = std::collections::HashSet::new();
+    let mut failures = Vec::new();
+    for (name, bytes) in saves() {
+        let (data, _) = read(&bytes);
+        if !done.insert(data.edition) {
+            continue;
+        }
+        let (mut seen, mut variable) = (0, 0);
+        for slot in [0, 1] {
+            for a in affixes::table(&data, slot).iter().filter(|a| a.spawnable && !a.mods.is_empty()) {
+                let Some(base) = data.bases.values().find(|b| b.spawnable && !b.compact && data.fits(&b.code, &a.include, &a.exclude)) else { continue };
+                let mut b = Builder { data: &data, rng: Rng::seeded(u64::from(a.id)), class: None, roll: Roll::Random, warnings: Vec::new() };
+                let mut magic = json!({});
+                affixes::write(&mut magic, true, slot, Some(&affixes::Chosen { id: a.id, values: Vec::new() }));
+                let item = match b.create(&json!({ "code": base.code, "magic": magic })) {
+                    Ok(item) => item,
+                    Err(e) => {
+                        failures.push(format!("{} {}: {e}", a.id, a.name));
+                        continue;
+                    }
+                };
+                let stats = item.item.ext.as_ref().unwrap().lists[0].clone();
+                let ids = affixes::stored(&item.item.ext.as_ref().unwrap().quality).unwrap();
+                let solved = b.solve(base, 99, ids, &stats);
+                let chosen = solved.slots[slot].clone().unwrap();
+                variable += chosen.values.len();
+                // The same values make the same item.
+                let mut gain = Vec::new();
+                affixes::exchange(&data, &mut gain, &[], &b.affix_gain(base, 99, slot, &chosen).unwrap().0);
+                let gain = build::finish_list(&data, gain).unwrap_or_default();
+                let key = if slot == 0 { "prefixes" } else { "suffixes" };
+                let bare = b.modify(&item, &json!({ "affixes": { key: [null] } })).unwrap();
+                let bare = bare.item.ext.unwrap();
+                if gain != stats || !bare.lists[0].is_empty() || affixes::stored(&bare.quality) != Some([None; 6]) {
+                    failures.push(format!("{} {} on {}: {stats:?}, found {chosen:?}, left {:?}", a.id, a.name, base.name, bare.lists[0]));
+                }
+                seen += 1;
+            }
+        }
+        eprintln!("{name}: edition {}: {seen} affixes with {variable} variable values", data.edition);
+        assert!(seen > 500);
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// An existing rare item changes one affix at a time in the editor and keeps the others, its name and its level.
+#[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_affixes_of_an_item_change_one_by_one() {
+    for (name, bytes) in saves() {
+        let (data, c) = read(&bytes);
+        let bytes = emptied(&data, &c);
+        let find = |slot: usize, name: &str, last: bool| {
+            let mut fits = affixes::table(&data, slot).iter().filter(|a| a.name == name && a.spawnable && data.fits("rin", &a.include, &a.exclude)).map(|a| a.id);
+            if last { fits.next_back() } else { fits.next() }.unwrap_or_else(|| panic!("{name}"))
+        };
+        let strength = data.stat_id("strength").unwrap();
+        // Two suffixes of strength share one stat.
+        let (weak, strong) = (find(1, "of Strength", false), find(1, "of the Giant", false));
+        // The tables of the editions differ in what these roll.
+        let most = |id| {
+            let mut b = Builder { data: &data, rng: Rng::seeded(1), class: None, roll: Roll::Max, warnings: Vec::new() };
+            b.ranges(data.base("rin").unwrap(), 77, affixes::affix(&data, 1, id).unwrap())[0].unwrap()[1]
+        };
+        let (low, high) = (most(weak), most(strong));
+        let chosen = |id, value: i64| json!({ "id": id, "values": [value] });
+        let fire = find(0, "Crimson", false);
+        let rare = json!({ "code": "rin", "ilvl": 77, "rare": { "prefixes": [fire], "suffixes": [chosen(weak, low), chosen(strong, high)] } });
+        let after = applied(&data, &bytes, &[Edit::Create { spec: rare, place: Place::Auto }]);
+        let ring = &after.items.player[0];
+        let of = |item: &SavedItem, id: u32| item.item.ext.as_ref().unwrap().lists[0].iter().find(|s| s.id == id).map(|s| s.value);
+        let both = of(ring, strength);
+        assert_eq!(both.map(i64::from), Some(low + high), "{name}");
+        let bytes = edits::write(&after, &data).unwrap();
+        let change = |work: &dyn Fn(&mut Draft)| {
+            let mut draft = Draft::of(&seen(&data, ring, Place::of(&ring.item).unwrap()));
+            assert!(draft.slots(&data).is_some() && !draft.changed(), "looking changes nothing");
+            work(&mut draft);
+            let preview = draft.preview(&data).unwrap();
+            let after = applied(&data, &bytes, &[draft.edit(Place::Auto)]);
+            let new = after.items.player.into_iter().next().unwrap();
+            assert_eq!(describe::item_text(&data, &new).lines, preview.lines, "{name}");
+            let (a, b) = (ring.item.ext.as_ref().unwrap(), new.item.ext.as_ref().unwrap());
+            assert_eq!((a.ilvl, a.seed, a.gfx), (b.ilvl, b.seed, b.gfx), "{name}");
+            assert_eq!(describe::item_text(&data, ring).name, describe::item_text(&data, &new).name, "{name}");
+            new
+        };
+        let ids = |item: &SavedItem| affixes::stored(&item.item.ext.as_ref().unwrap().quality).unwrap();
+        // The stronger suffix goes: what is left fits the weaker one.
+        let new = change(&|d| d.set_affix(&data, 3, None).unwrap());
+        assert_eq!(ids(&new), [Some(fire), Some(weak), None, None, None, None]);
+        let rest = of(&new, strength).unwrap();
+        assert!((1..=low).contains(&i64::from(rest)), "{name}: {rest}");
+        assert_eq!(of(&new, data.stat_id("fireresist").unwrap()), of(ring, data.stat_id("fireresist").unwrap()));
+        // One value changes by exactly the difference.
+        let new = change(&|d| {
+            let mut c = d.slots(&data).unwrap().slots[0].clone().unwrap();
+            c.values[0] = c.values[0].map(|v| v - 1);
+            d.set_affix(&data, 0, Some(c)).unwrap();
+        });
+        let fireresist = data.stat_id("fireresist").unwrap();
+        assert_eq!(of(&new, fireresist), of(ring, fireresist).map(|v| v - 1));
+        assert_eq!((ids(&new), of(&new, strength)), (ids(ring), both));
+        // A new one joins with its best values, and one is exchanged.
+        let cold = find(0, "Azure", false);
+        let new = change(&|d| {
+            d.set_affix(&data, 2, Some(affixes::Chosen { id: cold, values: Vec::new() })).unwrap();
+            d.set_affix(&data, 0, Some(affixes::Chosen { id: cold, values: Vec::new() })).unwrap();
+            d.set_affix(&data, 2, None).unwrap();
+        });
+        assert_eq!(ids(&new), [Some(cold), Some(weak), None, Some(strong), None, None]);
+        assert!(of(&new, data.stat_id("coldresist").unwrap()).is_some() && of(&new, fireresist).is_none());
+        // The tool of Clanker does the same by name.
+        let target = edits::Target { place: Place::of(&ring.item).unwrap(), code: "rin".into() };
+        let after = applied(&data, &bytes, &[Edit::Modify { target: target.clone(), spec: json!({ "affixes": { "prefixes": [{ "name": "Azure", "roll": "min" }], "suffixes": ["keep", null] } }) }]);
+        assert_eq!(ids(&after.items.player[0])[3], None);
+        assert!(of(&after.items.player[0], strength).is_some() && of(&after.items.player[0], fireresist).is_none());
+        refused(&data, &bytes, Edit::Modify { target, spec: json!({ "affixes": { "suffixes": [{ "id": weak, "values": [99] }] } }) });
+    }
+}
+
 /// Gives the hero of a picture things to wear and to carry.
 fn dress(snapshot: &mut Snapshot) {
     use crate::presentation::{BeltItemView, BeltView, HirelingView, HoverQuality, InventoryView, ItemHover, ItemView};
@@ -298,7 +434,9 @@ fn dress(snapshot: &mut Snapshot) {
     let potion = item("rvl", "Full Rejuvenation Potion", Normal, Location::Bag { column: 1, row: 0 });
     let slot = BeltItemView { id: potion.id, slot: 1, label: potion.label.clone(), art: None };
     snapshot.belt = Some(Arc::new(BeltView { equipped: None, items: vec![slot], tips: vec![potion] }));
-    snapshot.hireling = Some(Arc::new(HirelingView { equipment: vec![item("7s8", "Infinity", Unique, Location::Equipment(4))], ..Default::default() }));
+    snapshot.hireling = Some(Arc::new(HirelingView { equipment: vec![
+        item("7s8", "Infinity", Unique, Location::Equipment(4)), item("xh9", "Crown of Thieves", Unique, Location::Equipment(1)), item("utp", "Fortitude", Unique, Location::Equipment(3)),
+    ], ..Default::default() }));
 }
 
 #[test]
@@ -309,7 +447,7 @@ fn installed_worn_items_are_listed_by_their_place() {
     let places: Vec<_> = view::items(&snapshot).iter().map(|i| i.place.describe()).collect();
     assert_eq!(places, [
         "head", "amulet", "armor", "weapon", "shield", "ring1", "belt", "boots", "gloves", "swap weapon", "swap shield",
-        "inventory 0,0", "inventory 9,0", "belt 1", "mercenary weapon",
+        "inventory 0,0", "inventory 9,0", "belt 1", "mercenary head", "mercenary armor", "mercenary weapon",
     ]);
     for (item, place) in view::items(&snapshot).iter().zip(&places) {
         assert_eq!(Place::parse(place).unwrap(), item.place);
@@ -391,6 +529,20 @@ fn installed_panel_pictures() {
     panel.draft = Some(rare);
     panel.picking = Some(Picking::Affix { prefix: true, slot: 1 });
     shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-affix");
+    panel.picking = None;
+    // A rare amulet of the hero with all its affixes, one of them exchanged and one cleared.
+    let id = |slot: usize, name: &str| affixes::table(&data, slot).iter().filter(|a| a.name == name && data.fits("amu", &a.include, &a.exclude)).map(|a| a.id).next_back().unwrap_or_else(|| panic!("{name}"));
+    let mut b = Builder { data: &data, rng: Rng::seeded(5), class: None, roll: Roll::Random, warnings: Vec::new() };
+    let owned = b.create(&json!({ "code": "amu", "ilvl": 89, "rare": {
+        "prefixes": [id(0, "Chromatic"), id(0, "Dragon's"), id(0, "Ruby")], "suffixes": [id(1, "of the Apprentice"), id(1, "of the Titan"), id(1, "of Strength")],
+    } })).unwrap();
+    let mut owned = Draft::of(&seen(&data, &owned, Place::Worn(2)));
+    panel.draft = Some(owned.clone());
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-owned");
+    owned.set_affix(&data, 2, None).unwrap();
+    owned.set_affix(&data, 1, Some(affixes::Chosen { id: id(1, "of the Whale"), values: Vec::new() })).unwrap();
+    panel.draft = Some(owned);
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-changed");
     hub().queue(Edit::Create { spec: json!({ "unique": "Harlequin Crest" }), place: Place::Auto }).unwrap();
     for (tab, name) in [(Tab::Hero, "hero"), (Tab::Monsters, "monsters"), (Tab::Damage, "damage"), (Tab::Settings, "settings")] {
         panel.show(tab);

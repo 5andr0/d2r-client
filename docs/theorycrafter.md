@@ -29,13 +29,23 @@ Change both hotkeys in `Esc` -> **Options** -> **Controls**. "Edit Hovered Item"
 of Ctrl, Shift and Alt, another mouse button or a key. With a modifier it opens every item.
 
 - **Items**: the worn items with their pictures, laid out like the inventory and with the other weapon set; below them
-  everything else that the hero carries and the mercenary wears. Then bases, uniques, set items and runewords with item
-  classes and a search field. Change quality, affixes, sockets, runes, rolls, defense, durability and single stats. The
-  preview shows the finished item and compares it with the worn one.
+  what the mercenary wears and everything else that the hero carries. Then bases, uniques, set items and runewords with
+  item classes and a search field. Change quality, affixes, sockets, runes, rolls, defense, durability and single
+  stats. The preview shows the finished item and compares it with the worn one.
 - **Hero**: level, attributes, points, gold and skills; breakpoints; stored builds that you can switch between.
 - **Monsters**: life and resistances by difficulty and player count, time to kill, spawn, kill, travel.
 - **Damage**: damage per second, by element and monster, biggest hit, and the log.
 - **Settings**.
+
+### Affixes
+
+Magic, rare and crafted items show their prefixes on the left and their suffixes on the right, also when the hero
+already owns the item. Each card has the affix's own stats and a field for every value it rolled, with the range of that
+roll. **max** sets the best roll, **x** removes only this affix, and **+ prefix** and **+ suffix** add one. Click a name
+to exchange the affix for another one. The rest of the item stays as it is.
+
+A save stores which affixes an item has, but only the sum of their stats. When two affixes give the same stat, the
+editor splits the sum in a way that fits both ranges and says that the split is estimated. The total is always exact.
 
 ### When a change arrives
 

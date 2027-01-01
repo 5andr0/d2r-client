@@ -1,10 +1,11 @@
 //! The item the editor works on: a new one, or changes to one the hero has.
 
-use d2_items::item_codec::grouped;
+use d2_items::item_codec::{Stat, grouped};
 use d2r_ui::item_stat_lines::StatValue;
 use serde_json::{Map, Value, json};
 
-use super::build::{Builder, Rng, Roll, int, text};
+use super::affixes::{self, Chosen, Solved};
+use super::build::{Builder, Rng, Roll, finish_list, int, text};
 use super::data::{Base, Data};
 use super::describe::{item_text, stat_texts};
 use super::edits::{Edit, Place};
@@ -18,6 +19,8 @@ pub struct Draft {
     pub spec: Map<String, Value>,
     /// Own stats. For a changed item all of them, for a new one those added to what its identity gives.
     pub stats: Vec<StatValue>,
+    /// The affixes of the item being changed, once they were worked out.
+    kept: Option<Solved>,
 }
 
 /// A stat that is stored together with others, such as minimum and maximum fire damage, under its first id.
@@ -25,13 +28,17 @@ fn leader(id: u16) -> u16 {
     (0..id).find(|l| grouped(u32::from(*l)).contains(&u32::from(id))).unwrap_or(id)
 }
 
+fn plain(stats: &[StatValue]) -> Vec<Stat> {
+    stats.iter().map(|s| Stat { id: s.id.into(), param: s.param, value: s.value }).collect()
+}
+
 impl Draft {
     pub fn new(spec: Value) -> Self {
-        Self { target: None, spec: spec.as_object().cloned().unwrap_or_default(), stats: Vec::new() }
+        Self { target: None, spec: spec.as_object().cloned().unwrap_or_default(), stats: Vec::new(), kept: None }
     }
 
     pub fn of(item: &view::Item) -> Self {
-        Self { target: Some(item.clone()), spec: Map::new(), stats: item.stats.clone() }
+        Self { target: Some(item.clone()), spec: Map::new(), stats: item.stats.clone(), kept: None }
     }
 
     pub fn base<'a>(&self, data: &'a Data) -> Option<&'a Base> {
@@ -80,9 +87,80 @@ impl Draft {
             self.set("code", code);
         }
         self.set(key, value);
+        self.kept = None;
         if self.target.is_some() {
             self.stats.clear();
         }
+    }
+
+    fn builder<'a>(&self, data: &'a Data) -> Builder<'a> {
+        let roll = self.text("roll").and_then(|r| Roll::parse(r).ok()).unwrap_or_default();
+        Builder { data, rng: Rng::seeded(1), class: None, roll, warnings: Vec::new() }
+    }
+
+    pub fn level(&self) -> i64 {
+        self.number("ilvl").or_else(|| self.target.as_ref().and_then(|t| t.level).map(i64::from)).unwrap_or(99)
+    }
+
+    /// The affix slots: those of a magic item or of a rare or crafted one. `None` when the item has none, or when the
+    /// server has not told them.
+    pub fn slots(&mut self, data: &Data) -> Option<Solved> {
+        let quality = self.quality().to_string();
+        if !matches!(quality.as_str(), "magic" | "rare" | "crafted") {
+            return None;
+        }
+        if self.replaces() {
+            let spec = self.spec.get(&quality).cloned().unwrap_or(Value::Null);
+            let count = if quality == "magic" { 2 } else { 6 };
+            let slots = std::array::from_fn(|i| if i < count { affixes::read(&spec, quality == "magic", i) } else { None });
+            return Some(Solved { slots, ..Solved::default() });
+        }
+        if self.kept.is_none() {
+            let ids = self.target.as_ref()?.affixes?;
+            let base = self.base(data)?;
+            self.kept = Some(self.builder(data).solve(base, self.level(), ids, &plain(&self.stats)));
+        }
+        self.kept.clone()
+    }
+
+    /// Puts an affix into a slot or clears it. An item that stays keeps everything the affix does not give.
+    pub fn set_affix(&mut self, data: &Data, slot: usize, chosen: Option<Chosen>) -> Result<(), String> {
+        if self.replaces() {
+            let quality = self.quality().to_string();
+            affixes::write(self.spec.entry(quality.clone()).or_insert(Value::Null), quality == "magic", slot, chosen.as_ref());
+            return Ok(());
+        }
+        let Solved { slots, .. } = self.slots(data).ok_or("the affixes of this item are not known")?;
+        let base = self.base(data).ok_or("this item is not in the tables")?;
+        let (mut b, ilvl) = (self.builder(data), self.level());
+        // An affix without values of its own gets the best ones, so that the next change knows them.
+        let chosen = chosen.map(|mut c| {
+            if let Some(a) = affixes::affix(data, slot, c.id) {
+                let ranges: Vec<_> = b.ranges(base, ilvl, a).into_iter().flatten().collect();
+                c.values.resize(ranges.len(), None);
+                c.values.iter_mut().zip(ranges).for_each(|(v, r)| *v = v.or(Some(r[1])));
+            }
+            c
+        });
+        let old = slots[slot].as_ref().map(|c| b.affix_gain(base, ilvl, slot, c)).transpose()?.unwrap_or_default();
+        let new = chosen.as_ref().map(|c| b.affix_gain(base, ilvl, slot, c)).transpose()?.unwrap_or_default();
+        let mut stats = plain(&self.stats);
+        affixes::exchange(data, &mut stats, &old.0, &new.0);
+        self.stats = stats.iter().map(|s| StatValue { id: s.id as u16, param: s.param, value: s.value }).collect();
+        if let Some(n) = new.1.filter(|n| *n > self.sockets()) {
+            self.set("sockets", n);
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.slots[slot] = chosen;
+            kept.estimated[slot] = false;
+        }
+        Ok(())
+    }
+
+    /// The affix ids to store when they differ from those of the item.
+    fn new_ids(&self) -> Option<[Option<u32>; 6]> {
+        let before = self.target.as_ref().filter(|_| !self.replaces())?.affixes?;
+        self.kept.as_ref().map(|k| affixes::ids(&k.slots)).filter(|now| *now != before)
     }
 
     pub fn sockets(&self) -> i64 {
@@ -104,7 +182,9 @@ impl Draft {
         groups.dedup();
         let (mut removed, mut changed) = (Vec::new(), Vec::new());
         for group in groups {
-            let (old, new) = (same(&before, group), same(&self.stats, group));
+            let (mut old, mut new) = (same(&before, group), same(&self.stats, group));
+            old.sort_by_key(|s| s.id);
+            new.sort_by_key(|s| s.id);
             if old == new {
                 continue;
             }
@@ -120,6 +200,9 @@ impl Draft {
         }
         if !changed.is_empty() {
             out.insert("stats".into(), changed.into());
+        }
+        if let Some(ids) = self.new_ids() {
+            out.insert("affix_ids".into(), affixes::lists(ids));
         }
         out.into()
     }
@@ -152,8 +235,15 @@ impl Draft {
     fn preview_change(&self, data: &Data, target: &view::Item) -> Result<Preview, String> {
         let mut shown = target.clone();
         let spec = self.finished();
+        // Values that the save's fields cannot hold are refused here as they are when the change is applied.
+        finish_list(data, plain(&self.stats))?;
         shown.stats.clone_from(&self.stats);
         let (mut name, mut extra, mut notes) = (target.name.clone(), Vec::new(), Vec::new());
+        if let Some(ids) = self.new_ids().filter(|_| target.quality == "magic") {
+            let word = |slot: usize| ids[slot].and_then(|i| affixes::affix(data, slot, i)).map_or("", |a| a.name.as_str());
+            let base = data.bases.get(&target.code).map_or(target.base.as_str(), |b| b.name.as_str());
+            name = format!("{} {base} {}", word(0), word(1)).trim().to_string();
+        }
         if let Some(base) = self.text("code").and_then(|c| data.base(c)) {
             shown.base.clone_from(&base.name);
         }
@@ -230,7 +320,7 @@ mod tests {
         view::Item {
             place: Place::Worn(6), name: "Test Ring".into(), base: "Ring".into(), code: "rin".into(), quality, level: Some(50), ethereal: false, art: None,
             identified: true, sockets: None, defense: None, durability: None, quantity: None, stats: vec![stat(0, 10), stat(48, 5), stat(49, 9)],
-            set_bonuses: Vec::new(), usable: false, id: 1,
+            set_bonuses: Vec::new(), usable: false, id: 1, affixes: None,
         }
     }
 

@@ -54,8 +54,8 @@ fn item_schema() -> Value {
             "unique": { "type": "string", "description": "Unique item name" },
             "set": { "type": "string", "description": "Set item name" },
             "runeword": { "type": "string", "description": "Runeword name; the runes are inserted" },
-            "magic": { "type": "object", "description": "{prefix, suffix}: affix names or ids" },
-            "rare": { "type": "object", "description": "{prefixes: [up to 3], suffixes: [up to 3]}: affix names or ids" },
+            "magic": { "type": "object", "description": "Makes a new magic item, {prefix, suffix}: affix names or ids, or {name or id, values: [one per variable stat], roll}" },
+            "rare": { "type": "object", "description": "Makes a new rare item, {prefixes: [up to 3], suffixes: [up to 3]}: affixes as for magic, null for an empty slot" },
             "crafted": { "type": "object", "description": "As rare" },
             "roll": { "type": "string", "enum": ["max", "min", "average", "random"], "description": "Variable stats, default max" },
             "ilvl": { "type": "integer", "minimum": 1, "maximum": 99 },
@@ -65,6 +65,7 @@ fn item_schema() -> Value {
             "socketed": { "type": "array", "description": "Runes, gems or jewels: names, codes or item objects" },
             "props": { "type": "array", "items": { "type": "object" }, "description": "Table properties: {prop, par, min, max}" },
             "stats": { "type": "array", "items": { "type": "object" }, "description": "Exact stats: {stat, value} and for skills {skill, level, charges} or {class, tab}" },
+            "affixes": { "type": "object", "description": "modify_item only, changes single affixes of a magic, rare or crafted item and keeps the rest: {prefixes: [up to 3], suffixes: [up to 3]} in the order of hero_items, each 'keep', null to clear it, or an affix as for magic" },
             "remove_stats": { "type": "array", "description": "modify_item only: stat names" },
             "clear_stats": { "type": "boolean", "description": "modify_item only: removes all own stats first" },
             "personalized": { "type": "string" },
@@ -73,8 +74,39 @@ fn item_schema() -> Value {
             "max_durability": { "type": "integer" },
             "quantity": { "type": "integer" },
             "count": { "type": "integer", "minimum": 1, "maximum": 40 }
-        }
+        },
+        "additionalProperties": false
     })
+}
+
+/// An item a tool was given. A field that nothing reads is an error, or the item would lack what was asked for.
+fn item_spec<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+    let spec = need_object(v, key)?;
+    known_fields(spec, &item_schema()["properties"])?;
+    Ok(spec)
+}
+
+fn known_fields(spec: &Value, known: &Value) -> Result<(), String> {
+    let only = |place: &str, fields: &[&str]| match spec[place].as_object().and_then(|o| o.keys().find(|k| !fields.contains(&k.as_str()))) {
+        Some(k) => Err(format!("'{place}' has no field '{k}', only {}", fields.join(", "))),
+        None => Ok(()),
+    };
+    for field in spec.as_object().into_iter().flatten().map(|f| f.0.as_str()) {
+        if known.get(field).is_none() {
+            return Err(match field {
+                "prefix" | "suffix" | "prefixes" | "suffixes" => {
+                    format!("put '{field}' into 'magic', 'rare' or 'crafted' for a new item, or into 'affixes' to change one")
+                }
+                _ => format!("an item has no field '{field}'"),
+            });
+        }
+    }
+    only("magic", &["prefix", "suffix"])?;
+    only("rare", &["prefix", "suffix", "prefixes", "suffixes"])?;
+    only("crafted", &["prefix", "suffix", "prefixes", "suffixes"])?;
+    only("affixes", &["prefix", "suffix", "prefixes", "suffixes"])?;
+    // An item in a socket is a specification too.
+    spec["socketed"].as_array().into_iter().flatten().filter(|s| s.is_object()).try_for_each(|s| known_fields(s, known))
 }
 
 const PLACE: &str = "auto, inventory, stash, cube, 'inventory x,y', or worn: head, amulet, armor, weapon, shield, ring1, ring2, belt, boots, gloves, swap weapon, swap shield";
@@ -192,7 +224,7 @@ pub const TOOLS: &[Tool] = &[
         run: |hub, v| {
             let data = hub.data()?;
             let mut builder = Builder::new(&data, None, Roll::Max);
-            let item = item_text(&data, &builder.create(need_object(v, "item")?)?);
+            let item = item_text(&data, &builder.create(item_spec(v, "item")?)?);
             Ok(json!({ "name": item.name, "base": item.base, "quality": item.quality, "stats": item.lines, "notes": builder.warnings }))
         },
     },
@@ -212,7 +244,7 @@ pub const TOOLS: &[Tool] = &[
         writes: true,
         schema: || object(json!({ "target": target_schema(), "changes": item_schema() }), &["target", "changes"]),
         run: |hub, v| {
-            let edit = Edit::Modify { target: target(hub, need(v, "target")?)?, spec: need_object(v, "changes")?.clone() };
+            let edit = Edit::Modify { target: target(hub, need(v, "target")?)?, spec: item_spec(v, "changes")?.clone() };
             queued(hub, edit)
         },
     },
@@ -457,7 +489,7 @@ pub fn droppable(data: &Data, spec: &Value) -> Option<(String, &'static str, i64
 
 fn create_item(hub: &Hub, v: &Value) -> Result<Value, String> {
     let data = hub.data()?;
-    let spec = need_object(v, "item")?;
+    let spec = item_spec(v, "item")?;
     let when = text(v, "when").unwrap_or("auto");
     let drop = droppable(&data, spec);
     if when != "next_game" && (when == "now" || text(v, "place").is_none()) {
@@ -594,6 +626,17 @@ pub fn changes(data: &Data, before: &[d2r_ui::item_stat_lines::StatValue], after
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_item_fields_are_refused() {
+        let check = |spec: Value| item_spec(&json!({ "item": spec }), "item").map(|_| ());
+        assert_eq!(check(json!({ "code": "Ring", "rare": { "prefixes": ["Cobalt", null], "suffixes": [] }, "roll": "max" })), Ok(()));
+        assert_eq!(check(json!({ "code": "Ring", "affixes": { "prefixes": ["keep", null] } })), Ok(()));
+        assert!(check(json!({ "code": "Ring", "quality": "rare", "prefixes": ["Cobalt"] })).unwrap_err().contains("'rare'"));
+        assert!(check(json!({ "base": "Ring" })).unwrap_err().contains("'base'"));
+        assert!(check(json!({ "code": "Ring", "magic": { "prefixes": ["Cobalt"] } })).unwrap_err().contains("only prefix, suffix"));
+        assert!(check(json!({ "code": "Cap", "socketed": ["El Rune", { "code": "Jewel", "suffix": "of Fervor" }] })).is_err());
+    }
 
     #[test]
     fn every_tool_has_an_object_schema_and_a_unique_name() {

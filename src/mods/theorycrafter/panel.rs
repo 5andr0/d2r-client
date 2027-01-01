@@ -12,13 +12,16 @@ use serde_json::{Value, json};
 use super::calc::{DIFFICULTIES, monster_life, time_to_kill};
 use super::damage::{ELEMENTS, Fight, Message, UNIT_MONSTER};
 use super::data::{Data, LEGACY};
-use super::describe::property_text;
+use super::affixes::{self, Chosen, Solved};
+use super::build::{Builder, Rng, Roll};
+use super::describe::{property_text, stat_texts, values};
 use super::draft::{Draft, Preview};
 use super::edits::{Edit, PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, class_skills};
 use super::hub::hub;
 use super::kb::{self, Hit, Kind};
 use super::{tools, view};
 use d2r_ui::inventory::icon_sheet;
+use d2r_ui::item_stat_lines::StatValue;
 use crate::mods::clanker;
 use crate::mods::clanker::ai::clanker as worker;
 use crate::mods::clanker::chat::{Speaker, chat};
@@ -72,6 +75,11 @@ const WORN: [(u32, &str, [f32; 4]); 12] = [
     (10, "Gloves", [0.0, 4.4, 2.0, 2.0]), (11, "Weapon", [10.8, 0.8, 2.0, 4.0]), (12, "Shield", [13.0, 0.8, 2.0, 4.0]),
 ];
 const WORN_CELLS: [f32; 2] = [15.0, 6.4];
+/// What the mercenary wears, in a strip below the hero's items.
+const MERCENARY: [(u32, &str, [f32; 4]); 4] = [
+    (4, "Weapon", [0.0, 0.0, 2.0, 3.2]), (1, "Head", [4.0, 0.6, 2.0, 2.0]), (3, "Armor", [8.0, 0.1, 2.0, 3.0]), (5, "Shield", [13.0, 0.0, 2.0, 3.2]),
+];
+const MERCENARY_CELLS: f32 = 3.2;
 
 const SOURCES: [(Source, &str); 5] = [
     (Source::Carried, "My items"), (Source::Of(Kind::Base), "Bases"), (Source::Of(Kind::Unique), "Uniques"),
@@ -93,10 +101,155 @@ const QUALITIES: [&str; 5] = ["normal", "superior", "magic", "rare", "crafted"];
 const ROLLS: [&str; 4] = ["max", "average", "min", "random"];
 const PLACES: [&str; 5] = ["auto", "inventory", "stash", "cube", "wear"];
 
+const NOTE: f32 = 27.0;
+
+/// A row below the numbers of the item form.
+enum FormRow {
+    Cards([Card; 2]),
+    Note(Vec<String>),
+    Title,
+    Stat(StatValue, Vec<String>),
+}
+
+impl FormRow {
+    fn height(&self) -> f32 {
+        match self {
+            Self::Cards(cards) => cards.iter().map(Card::height).fold(0.0, f32::max) + 8.0,
+            Self::Note(lines) => lines.len() as f32 * SIZE * 1.24 + 24.0,
+            Self::Title => 70.0,
+            Self::Stat(_, lines) => (lines.len() as f32 * SIZE * 1.24 + 14.0).max(62.0),
+        }
+    }
+}
+
+/// The range and the value of an affix property that rolls. `None` rolls by chance when the item is made.
+type Rolled = ([i64; 2], Option<i64>);
+
+/// One affix of an item with its whole text, and what each of its variable values rolled.
+struct Card {
+    slot: usize,
+    chosen: Option<Chosen>,
+    name: String,
+    parts: Vec<(Vec<String>, Option<Rolled>)>,
+    note: Vec<String>,
+}
+
+enum CardAct {
+    Pick,
+    Set(Option<Chosen>),
+}
+
+impl Card {
+    const HEAD: f32 = 54.0;
+
+    /// `roll` is that of an item which is made anew, for values the player has not chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn new(k: &Kit, data: &Data, base: &super::data::Base, ilvl: i64, roll: Option<Roll>, slot: usize, solved: &Solved, width: f32) -> Self {
+        let chosen = solved.slots[slot].clone();
+        let mut card = Self { slot, chosen, name: String::new(), parts: Vec::new(), note: Vec::new() };
+        let Some(affix) = card.chosen.as_ref().and_then(|c| affixes::affix(data, slot, c.id)) else { return card };
+        card.name.clone_from(&affix.name);
+        let given = card.chosen.as_ref().map(|c| c.values.clone()).unwrap_or_default();
+        let mut b = Builder { data, rng: Rng::seeded(1), class: None, roll: roll.unwrap_or_default(), warnings: Vec::new() };
+        let mut variable = 0;
+        for (p, range) in affix.mods.iter().zip(b.ranges(base, ilvl, affix)) {
+            let value = range.and_then(|[min, max]| {
+                variable += 1;
+                given.get(variable - 1).copied().flatten().or_else(|| (roll != Some(Roll::Random)).then(|| b.roll.pick(min, max, &mut b.rng)))
+            });
+            let text = match value {
+                Some(v) => b.raw(base, ilvl, p, Roll::At(v)).map(|(stats, _)| stat_texts(data, &values(&stats)).join(", ")).unwrap_or_default(),
+                None => String::new(),
+            };
+            let text = if text.is_empty() { property_text(data, &base.code, p) } else { text };
+            card.parts.push((k.wrapped(&text, width - 28.0), range.map(|r| (r, value))));
+        }
+        if solved.estimated[slot] {
+            card.note = k.wrapped_as("Shares a stat with another affix, so this split is estimated.", width - 28.0, NOTE);
+        }
+        card
+    }
+
+    fn height(&self) -> f32 {
+        let part = |p: &(Vec<String>, Option<Rolled>)| p.0.len() as f32 * SIZE * 1.24 + if p.1.is_some() { 62.0 } else { 0.0 };
+        let text = self.parts.iter().map(part).sum::<f32>() + self.note.len() as f32 * NOTE * 1.24;
+        Self::HEAD + if text > 0.0 { text + 14.0 } else { 0.0 }
+    }
+
+    fn draw(&self, k: &mut Kit, r: Rect, here: bool, color: Color) -> Option<CardAct> {
+        let name = format!("affix/{}", self.slot);
+        let kind = if affixes::is_prefix(self.slot) { "prefix" } else { "suffix" };
+        let Some(chosen) = &self.chosen else {
+            return k.chip(&name, rect(r.x, r.y, r.w, Self::HEAD), &format!("+ {kind}"), here, true).then_some(CardAct::Pick);
+        };
+        let mut act = None;
+        k.frame(r, if here { SELECTED } else { PANE }, if here { SELECTED_BORDER } else { BORDER });
+        // The name and the words change the affix, the small buttons its values.
+        let press = |k: &mut Kit, part: usize, at: Rect| {
+            let (clicked, hovered) = k.clicked(&format!("{name}/{part}"), at, true);
+            if hovered {
+                k.fill(at, HOVER);
+            }
+            clicked
+        };
+        let head = rect(r.x + 3.0, r.y + 3.0, r.w - Self::HEAD - 3.0, Self::HEAD - 3.0);
+        if press(k, 0, head) {
+            act = Some(CardAct::Pick);
+        }
+        k.label(rect(head.x + 11.0, head.y, head.w - 11.0, head.h), &self.name, color);
+        if k.button(&format!("{name}/clear"), rect(r.right() - Self::HEAD, r.y, Self::HEAD, Self::HEAD), "x", true) {
+            act = Some(CardAct::Set(None));
+        }
+        let (mut y, mut index) = (r.y + Self::HEAD, 0);
+        for (i, (lines, rolled)) in self.parts.iter().enumerate() {
+            let at = rect(r.x + 3.0, y, r.w - 6.0, lines.len() as f32 * SIZE * 1.24);
+            if press(k, i + 1, at) {
+                act = Some(CardAct::Pick);
+            }
+            k.paragraph(rect(at.x + 11.0, at.y, at.w - 22.0, at.h), lines, SIZE, TEXT);
+            y += at.h;
+            let Some(([min, max], value)) = rolled else { continue };
+            let line = rect(r.x + 14.0, y + 3.0, r.w - 28.0, 54.0);
+            let set = |v: i64| {
+                let mut c = chosen.clone();
+                c.values.resize(c.values.len().max(index + 1), None);
+                c.values[index] = Some(v);
+                CardAct::Set(Some(c))
+            };
+            let range = format!("{min} to {max}");
+            let label = (k.width(&range, NOTE) + 14.0).min(line.w * 0.34);
+            let best = k.width("max", SIZE) + 30.0;
+            k.label_as(rect(line.x, line.y, label, line.h), &range, NOTE, MUTED, HAlign::Left);
+            if k.button(&format!("{name}/max/{i}"), rect(line.right() - best, line.y, best, line.h), "max", *value != Some(*max)) {
+                act = Some(set(*max));
+            }
+            let middle = rect(line.x + label, line.y, line.w - label - best - 8.0, line.h);
+            match value {
+                Some(v) => {
+                    if let Some(v) = k.number(&format!("{name}/{}/{i}", chosen.id), middle, *v, [*min, *max], 1) {
+                        act = Some(set(v));
+                    }
+                }
+                None => {
+                    if k.button(&format!("{name}/choose/{i}"), middle, "random", true) {
+                        act = Some(set((min + max) / 2));
+                    }
+                }
+            }
+            y += 62.0;
+            index += 1;
+        }
+        k.paragraph(rect(r.x + 14.0, y, r.w - 28.0, self.note.len() as f32 * NOTE * 1.24), &self.note, NOTE, GOLD);
+        act
+    }
+}
+
 #[derive(Default)]
 struct Found {
     key: String,
     hits: Vec<Hit>,
+    /// The notes of the hits in lines, where a list shows them in full.
+    notes: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -336,7 +489,7 @@ impl Panel {
     /// Searches again only when the question changed.
     fn find(&mut self, key: String, search: impl FnOnce() -> Vec<Hit>) {
         if self.found.key != key {
-            self.found = Found { hits: search(), key };
+            self.found = Found { hits: search(), key, notes: Vec::new() };
         }
     }
 
@@ -414,8 +567,14 @@ impl Panel {
         let chosen = self.draft.as_ref().and_then(|d| d.target.as_ref()).map(|t| t.id);
         let (worn, h) = Self::worn(k, rect(r.x, y, r.w, 0.0), &all, chosen);
         y += h + 12.0;
-        // The list has what the picture does not show, and a search finds everything.
-        let listed = |i: &&view::Item| !wanted.is_empty() || !matches!(i.place, Place::Worn(_));
+        let hired = all.iter().any(|i| matches!(i.place, Place::Mercenary(_)));
+        let shown = |place| match place {
+            Place::Worn(_) => true,
+            Place::Mercenary(slot) => hired && MERCENARY.iter().any(|m| m.0 == slot),
+            _ => false,
+        };
+        // The list has what the pictures do not show, and a search finds everything.
+        let listed = |i: &&view::Item| !wanted.is_empty() || !shown(i.place);
         let items: Vec<_> = all.iter().filter(listed).filter(|i| norm(&format!("{} {}", i.name, i.base)).contains(&wanted)).collect();
         let mut picked = None;
         k.list("carried", rect(r.x, y, r.w, r.bottom() - y), 88.0, items.len(), |k, i, row| {
@@ -438,14 +597,19 @@ impl Panel {
         let cell = (r.w / WORN_CELLS[0]).min(66.0);
         let left = r.x + (r.w - cell * WORN_CELLS[0]) * 0.5;
         let (mut picked, mut named) = (None, None);
-        for (slot, empty, [x, y, w, h]) in WORN {
-            let area = rect(left + x * cell, r.y + y * cell, w * cell, h * cell);
-            let Some(item) = items.iter().find(|i| i.place == Place::Worn(slot)) else {
+        let hired = items.iter().any(|i| matches!(i.place, Place::Mercenary(_)));
+        let title = r.y + WORN_CELLS[1] * cell + 4.0;
+        let below = title + LINE;
+        let hero = WORN.iter().map(|w| (Place::Worn(w.0), w, r.y));
+        let boxes = hero.chain(MERCENARY.iter().filter(|_| hired).map(|w| (Place::Mercenary(w.0), w, below)));
+        for (place, (_, empty, [x, y, w, h]), top) in boxes {
+            let area = rect(left + x * cell, top + y * cell, w * cell, h * cell);
+            let Some(item) = items.iter().find(|i| i.place == place) else {
                 k.frame(area, PANE, BORDER);
                 k.label_as(area, empty, 24.0, MUTED, HAlign::Center);
                 continue;
             };
-            let (clicked, hovered) = k.clicked(&format!("worn/{slot}"), area, true);
+            let (clicked, hovered) = k.clicked(&format!("worn/{}", place.describe()), area, true);
             let here = chosen == Some(item.id);
             k.frame(area, if here { SELECTED } else if hovered { HOVER } else { PANE }, if here { SELECTED_BORDER } else { BORDER });
             let tint = [1.0, 1.0, 1.0, if item.ethereal { 0.6 } else { 1.0 }];
@@ -461,7 +625,12 @@ impl Panel {
             }
         }
         k.label_as(rect(left + 10.8 * cell, r.y, 4.2 * cell, 0.7 * cell), "Other weapons", 26.0, MUTED, HAlign::Center);
-        let y = r.y + WORN_CELLS[1] * cell + 4.0;
+        let y = if hired {
+            k.label_as(rect(left, title, WORN_CELLS[0] * cell, LINE), "Mercenary", 30.0, GOLD, HAlign::Center);
+            below + MERCENARY_CELLS * cell + 4.0
+        } else {
+            title
+        };
         let (text, color) = named.map_or(("Click an item to change it.", MUTED), |i| (i.name.as_str(), quality_color(i.quality)));
         k.label_as(rect(r.x, y, r.w, LINE), text, SIZE, color, HAlign::Center);
         (picked, y + LINE - r.y)
@@ -485,7 +654,7 @@ impl Panel {
         let query = k.w.value("pick").to_string();
         let Some(draft) = self.draft.as_ref() else { return };
         let code = draft.base(data).map(|b| b.code.clone()).unwrap_or_default();
-        self.find(format!("{picking:?}/{code}/{query}/{}", data.edition), || {
+        self.find(format!("{picking:?}/{code}/{query}/{}/{}", data.edition, r.w), || {
             let keep = |h: &Hit| match picking {
                 Picking::Affix { prefix, .. } => {
                     let list = if prefix { &data.prefixes } else { &data.suffixes };
@@ -499,14 +668,22 @@ impl Panel {
             };
             kinds.iter().flat_map(|kind| kb::search(data, &query, Some(*kind), usize::MAX)).filter(keep).collect()
         });
-        let hits = &self.found.hits;
+        // Name and note of a stat change places: the game's words come first.
+        let words = |h: &Hit| if h.kind == Kind::Stat && !h.note.is_empty() { (h.note.clone(), h.name.clone()) } else { (h.name.clone(), h.note.clone()) };
+        let width = k.row_width(r.w) - 28.0;
+        if self.found.notes.len() != self.found.hits.len() {
+            self.found.notes = self.found.hits.iter().map(|h| k.wrapped_as(&words(h).1, width, NOTE)).collect();
+        }
+        let Found { hits, notes, .. } = &self.found;
+        let heights: Vec<f32> = notes.iter().map(|n| 54.0 + n.len() as f32 * NOTE * 1.24).collect();
         let mut picked = None;
         let y = r.y + 136.0;
-        k.list("pick", rect(r.x, y, r.w, r.bottom() - y), 88.0, hits.len(), |k, i, row| {
-            let (name, note) = if hits[i].kind == Kind::Stat && !hits[i].note.is_empty() { (&hits[i].note, &hits[i].name) } else { (&hits[i].name, &hits[i].note) };
-            if k.row(&format!("pick/{i}"), row, i, name, note, TEXT, false) {
+        k.stack("pick", rect(r.x, y, r.w, r.bottom() - y), &heights, |k, i, row| {
+            if k.row(&format!("pick/{i}"), row, i, "", "", TEXT, false) {
                 picked = Some(i);
             }
+            k.label(rect(row.x + 14.0, row.y + 4.0, width, 42.0), &words(&hits[i]).0, TEXT);
+            k.paragraph(rect(row.x + 14.0, row.y + 46.0, width, row.h - 50.0), &notes[i], NOTE, MUTED);
         });
         if let Some(i) = picked {
             let hit = self.found.hits[i].clone();
@@ -521,15 +698,9 @@ impl Panel {
         let id: u32 = hit.key.parse().unwrap_or(0);
         match picking {
             Picking::Affix { prefix, slot } => {
-                let quality = draft.quality().to_string();
-                let value = draft.spec.entry(quality.clone()).or_insert_with(|| json!({}));
-                if quality == "magic" {
-                    value[if prefix { "prefix" } else { "suffix" }] = json!(id);
-                } else {
-                    let key = if prefix { "prefixes" } else { "suffixes" };
-                    let mut list = value[key].as_array().cloned().unwrap_or_default();
-                    if slot < list.len() { list[slot] = json!(id) } else { list.push(json!(id)) }
-                    value[key] = list.into();
+                let slot = slot * 2 + usize::from(!prefix);
+                if let Err(e) = draft.set_affix(data, slot, Some(Chosen { id, values: Vec::new() })) {
+                    self.say(Err(e));
                 }
             }
             Picking::Runeword => {
@@ -588,7 +759,8 @@ impl Panel {
             return;
         };
         let mut y = r.y;
-        let mut picking = self.picking;
+        let before = self.picking;
+        let mut picking = before;
         k.title(rect(r.x, y, r.w, 56.0), if draft.target.is_some() { "CHANGE THIS ITEM" } else { "NEW ITEM" });
         y += 64.0;
         // Base and its better or plainer versions.
@@ -667,26 +839,6 @@ impl Panel {
             }
         }
         y += LINE + 10.0;
-        // Affix slots.
-        if draft.replaces() && matches!(quality.as_str(), "magic" | "rare" | "crafted") {
-            let slots = if quality == "magic" { 1 } else { 3 };
-            let chosen = draft.spec.get(&quality).cloned().unwrap_or(Value::Null);
-            for slot in 0..slots {
-                for (side, prefix) in [true, false].into_iter().enumerate() {
-                    let list = if prefix { &data.prefixes } else { &data.suffixes };
-                    let id = if quality == "magic" { chosen[if prefix { "prefix" } else { "suffix" }].as_u64() } else { chosen[if prefix { "prefixes" } else { "suffixes" }][slot].as_u64() };
-                    let affix = id.and_then(|i| list.iter().find(|a| u64::from(a.id) == i));
-                    let text = affix.map_or_else(|| format!("+ {}", if prefix { "prefix" } else { "suffix" }), |a| {
-                        format!("{}: {}", a.name, a.mods.iter().map(|m| property_text(data, &base.code, m)).collect::<Vec<_>>().join(", "))
-                    });
-                    let here = Picking::Affix { prefix, slot };
-                    if k.chip(&format!("affix/{slot}/{side}"), rect(r.x + side as f32 * (half + 20.0), y, half, 54.0), &text, picking == Some(here), true) {
-                        picking = Some(here);
-                    }
-                }
-                y += 62.0;
-            }
-        }
         // Sockets and runeword.
         if max_sockets > 0 {
             let children = draft.socketed();
@@ -716,41 +868,93 @@ impl Panel {
             }
             y += h + 10.0;
         }
-        // Stats.
-        k.title(rect(r.x, y, r.w - 260.0, 54.0), if draft.replaces() { "EXTRA STATS" } else { "STATS" });
-        if k.chip("stat/add", rect(r.right() - 240.0, y, 240.0, 54.0), "+ stat", matches!(picking, Some(Picking::Stat | Picking::Parameter { .. })), true) {
-            picking = Some(Picking::Stat);
-        }
-        y += 62.0;
-        let rows = draft.stats.clone();
-        let (mut change, mut remove) = (None, None);
-        k.list("stats", rect(r.x, y, r.w, r.bottom() - y), 62.0, rows.len(), |k, i, row| {
-            let stat = rows[i];
-            k.fill(row, ROWS[i % 2]);
-            let wide = row.w * 0.34;
-            k.label(rect(row.x + 14.0, row.y, row.w - wide - 90.0, row.h), &draft.stat_text(data, stat), TEXT);
-            let info = data.stats.get(&u32::from(stat.id));
-            // Only what the field of this save format holds can be entered.
-            let range = info.map_or([stat.value; 2], |s| [s.item_range().0, s.item_range().1]);
-            let name = format!("stat/{}/{}", stat.id, stat.param);
-            if let Some(v) = k.number(&name, rect(row.right() - wide - 64.0, row.y + 4.0, wide, 54.0), stat.value, range, 1) {
-                change = Some((i, v));
-            }
-            if k.button(&format!("{name}/remove"), rect(row.right() - 58.0, row.y + 4.0, 54.0, 54.0), "x", true) {
-                remove = Some(stat);
-            }
-        });
-        if let Some((i, v)) = change {
-            draft.stats[i].value = v;
-        }
-        if let Some(stat) = remove {
-            draft.remove_stat(stat);
-        }
+        self.picking = picking;
+        self.affixes_and_stats(k, rect(r.x, y, r.w, r.bottom() - y), data, &base);
+        let picking = std::mem::replace(&mut self.picking, before);
         if picking != self.picking {
             k.w.set("pick", "");
             k.w.focus = Some("pick".into());
         }
         self.picking = picking;
+    }
+
+    /// The affixes as cards side by side and the stats, in one list that scrolls.
+    fn affixes_and_stats(&mut self, k: &mut Kit, r: Rect, data: &Data, base: &super::data::Base) {
+        let Some(draft) = self.draft.as_mut() else { return };
+        let mut picking = self.picking;
+        let width = k.row_width(r.w);
+        let half = (width - 30.0) * 0.5;
+        let quality = draft.quality().to_string();
+        let mut rows = Vec::new();
+        let solved = draft.slots(data);
+        if let Some(solved) = &solved {
+            let roll = draft.replaces().then(|| draft.text("roll").and_then(|r| Roll::parse(r).ok()).unwrap_or_default());
+            let ilvl = draft.level();
+            let pairs = if quality == "magic" { 1 } else { 3 };
+            for pair in 0..pairs {
+                let cards = [pair * 2, pair * 2 + 1].map(|i| Card::new(k, data, base, ilvl, roll, i, solved, half));
+                rows.push(FormRow::Cards(cards));
+            }
+        } else if matches!(quality.as_str(), "magic" | "rare" | "crafted") {
+            rows.push(FormRow::Note(k.wrapped("The server has not told the affixes of this item. Identify it to see them.", width - 28.0)));
+        }
+        rows.push(FormRow::Title);
+        let wide = width * 0.34;
+        let stats = draft.stats.clone();
+        for stat in &stats {
+            rows.push(FormRow::Stat(*stat, k.wrapped(&draft.stat_text(data, *stat), width - wide - 90.0)));
+        }
+        let heights: Vec<f32> = rows.iter().map(FormRow::height).collect();
+        let title = if draft.replaces() { "EXTRA STATS" } else { "STATS" };
+        let (mut change, mut remove, mut affix) = (None, None, None);
+        k.stack("form", r, &heights, |k, i, row| match &rows[i] {
+            FormRow::Cards(cards) => {
+                for (side, card) in cards.iter().enumerate() {
+                    let at = rect(row.x + 10.0 + side as f32 * (half + 10.0), row.y + 8.0, half, row.h - 8.0);
+                    let here = Picking::Affix { prefix: side == 0, slot: card.slot / 2 };
+                    match card.draw(k, at, picking == Some(here), quality_color(&quality)) {
+                        Some(CardAct::Pick) => picking = Some(here),
+                        Some(CardAct::Set(chosen)) => affix = Some((card.slot, chosen)),
+                        None => {}
+                    }
+                }
+            }
+            FormRow::Note(lines) => k.paragraph(rect(row.x + 14.0, row.y, row.w - 28.0, row.h), lines, SIZE, MUTED),
+            FormRow::Title => {
+                k.title(rect(row.x + 14.0, row.y + 8.0, row.w - 260.0, 54.0), title);
+                if k.chip("stat/add", rect(row.right() - 250.0, row.y + 8.0, 240.0, 54.0), "+ stat", matches!(picking, Some(Picking::Stat | Picking::Parameter { .. })), true) {
+                    picking = Some(Picking::Stat);
+                }
+            }
+            FormRow::Stat(stat, lines) => {
+                k.fill(row, ROWS[i % 2]);
+                k.paragraph(rect(row.x + 14.0, row.y, row.w - wide - 90.0, row.h), lines, SIZE, TEXT);
+                let info = data.stats.get(&u32::from(stat.id));
+                // Only what the field of this save format holds can be entered.
+                let range = info.map_or([stat.value; 2], |s| [s.item_range().0, s.item_range().1]);
+                let name = format!("stat/{}/{}", stat.id, stat.param);
+                let top = row.y + (row.h - 54.0) * 0.5;
+                if let Some(v) = k.number(&name, rect(row.right() - wide - 64.0, top, wide, 54.0), stat.value, range, 1) {
+                    change = Some((*stat, v));
+                }
+                if k.button(&format!("{name}/remove"), rect(row.right() - 58.0, top, 54.0, 54.0), "x", true) {
+                    remove = Some(*stat);
+                }
+            }
+        });
+        if let Some((stat, v)) = change
+            && let Some(s) = draft.stats.iter_mut().find(|s| s.id == stat.id && s.param == stat.param)
+        {
+            s.value = v;
+        }
+        if let Some(stat) = remove {
+            draft.remove_stat(stat);
+        }
+        let failed = affix.and_then(|(slot, chosen)| draft.set_affix(data, slot, chosen).err());
+        self.picking = picking;
+        if let Some(e) = failed {
+            self.say(Err(e));
+        }
     }
 
     fn place(&self, data: &Data, draft: &Draft) -> Result<Place, String> {

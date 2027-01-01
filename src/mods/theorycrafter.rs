@@ -6,6 +6,7 @@
 //!
 //! Nothing works outside a private local game: see [`hub::Hosted`].
 
+pub mod affixes;
 pub mod build;
 pub mod calc;
 pub mod damage;
