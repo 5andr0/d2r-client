@@ -1,10 +1,10 @@
-# Assistant
+# Clanker
 
-`assistant` is a bundled mod that connects Codex or Claude to the running game by chat or voice. It brings no game
+`clanker` is a bundled mod that connects Codex or Claude to the running game by chat or voice. It brings no game
 knowledge of its own: other mods give it tools, prompts and instructions. [Theorycrafter](theorycrafter.md) needs it
 and is the first mod that uses it.
 
-It is off by default. Turn it on with `Esc` -> **Mods** -> **Assistant**, or turn on a mod that needs it.
+It is off by default. Turn it on with `Esc` -> **Mods** -> **Clanker**, or turn on a mod that needs it.
 
 
 ## Talking to it
@@ -28,7 +28,7 @@ It runs the command line program you already use, with your subscription login:
 | Text | yes | yes |
 | Voice | Codex or Whisper writes down the words | Codex or Whisper writes down the words, Claude answers |
 
-API keys in the environment are not passed on unless you allow it in the settings. The assistant gets the
+API keys in the environment are not passed on unless you allow it in the settings. Clanker gets the
 tools of your mods and nothing else: no shell, no files, none of your own MCP servers.
 
 ## Voice
@@ -45,7 +45,7 @@ The Voice tab chooses who writes down the words:
 
 The first choice uses the realtime connection of `codex app-server`, which Codex marks as experimental. If it
 fails, the recording is sent the second way and a note says so. Whisper keeps your voice on your computer. The
-written words still go to the assistant you chose.
+written words still go to the program you chose.
 
 More options on the same tab:
 
@@ -86,12 +86,12 @@ and sent only to `huggingface.co`.
 ### Claude Desktop's Quick write
 
 Claude Desktop can [type what you say into any program](https://claude.com/changelog/dictate-with-quick-write).
-The assistant cannot start it or read from it. If the words end up on the clipboard, paste them on the Chat tab with
+Clanker cannot start it or read from it. If the words end up on the clipboard, paste them on the Chat tab with
 Ctrl+V. "Copy game names" on the Voice tab copies names for its list of words to recognize.
 
 ## The MCP server
 
-The assistant reaches the game through an MCP server on `127.0.0.1` with a random port and a token. To connect
+Clanker reaches the game through an MCP server on `127.0.0.1` with a random port and a token. To connect
 another program, set a port on the Settings tab. The same tab shows the address; the token is in
 `mcp-token.txt` in the mod's settings directory.
 
@@ -102,28 +102,28 @@ mods are switched on and off.
 
 ### Tools and talks in `mod.toml`
 
-Any mod can have an `[assistant]` section, also one without code. A mistake in it is shown on
+Any mod can have a `[clanker]` section, also one without code. A mistake in it is shown on
 the mod in the Mods panel, and the rest of the mod still works.
 
 ```toml
 id = "kill-counter"
 side = "client"
 wasm_module = "mod.wasm"
-dependencies = ["assistant"]
+dependencies = ["clanker"]
 
-[assistant]
-instructions = "Told to the assistant in every conversation."
+[clanker]
+instructions = "Told to Clanker in every conversation."
 words = ["Names", "for the speech recognizer"]
 
-[[assistant.tools]]
+[[clanker.tools]]
 name = "set_goal"
-description = "What it does and when to use it. The assistant chooses tools by this text."
+description = "What it does and when to use it. Clanker chooses tools by this text."
 writes = true      # changes the character or the game (default: false)
 online = true      # also works outside a private local game (default: false)
 parameters.goal = { type = "integer", description = "The number of kills", minimum = 0 }
 parameters.restart = { type = "boolean", optional = true }
 
-[[assistant.prompts]]
+[[clanker.prompts]]
 id = "goal"
 title = "Set a hunting goal"
 description = "Shown below the title"
@@ -140,21 +140,21 @@ Parameter types are `string`, `integer`, `number`, `boolean`, `array` and `objec
 `enum` are passed on. The client checks names, presence, types and `enum` before it calls the mod. Limits: 64 tools
 and 32 prompts for each mod, 50 bytes for a tool's name together with the mod's id.
 
-With `dependencies = ["assistant"]` the Mods panel switches the assistant on with your mod and your mod off with the
-assistant. Leave it out if your mod is useful without it. The local game server has no assistant, so a mod with
+With `dependencies = ["clanker"]` the Mods panel switches Clanker on with your mod and your mod off with
+Clanker. Leave it out if your mod is useful without it. The local game server has no Clanker, so a mod with
 `side = "both"` must leave it out.
 
 ### Carrying out tools from Wasm
 
-A tool call dispatches the hook `mod:<mod id>.assistant`, with dots of the id written as `-`. `hook` in a tool's
+A tool call dispatches the hook `mod:<mod id>.clanker`, with dots of the id written as `-`. `hook` in a tool's
 table names another one. The payload is `{"tool": "set_goal", "arguments": {"goal": 50}}`. Add `"result"` with any
-JSON value, or `"error"` with a text that helps the assistant to do it right.
+JSON value, or `"error"` with a text that helps Clanker to do it right.
 
 The Rust SDK has this ready:
 
 ```rust
 fn init(app: &mut ModApp) {
-    assistant::listen("kill-counter");
+    clanker::listen("kill-counter");
 }
 
 fn run(call: &Call) -> Result<Json, String> {
@@ -165,15 +165,15 @@ fn run(call: &Call) -> Result<Json, String> {
 }
 
 export_wasm_mod!(init);
-export_assistant_tools!(run);
+export_clanker_tools!(run);
 ```
 
-[`mods/sdk/examples/rust-assistant-tools`](../mods/sdk/examples/rust-assistant-tools/) is a complete mod.
+[`mods/sdk/examples/rust-clanker-tools`](../mods/sdk/examples/rust-clanker-tools/) is a complete mod.
 
 ### Starting a talk from your own button
 
-Dispatch `mod:assistant.ask` with `{"mod": "kill-counter", "prompt": "goal", "values": {"name": "text"}}`. The
-answer has `"accepted": true` or an `"error"`. In the Rust SDK: `assistant::ask("kill-counter", "goal", &[])`. Ask
+Dispatch `mod:clanker.ask` with `{"mod": "kill-counter", "prompt": "goal", "values": {"name": "text"}}`. The
+answer has `"accepted": true` or an `"error"`. In the Rust SDK: `clanker::ask("kill-counter", "goal", &[])`. Ask
 once for each click: other languages must pass an output buffer at once, because a call that only asks for the
 length opens the talk too.
 
@@ -182,7 +182,7 @@ length opens the talk too.
 Register in `on_enable` and remove in `on_disable`; `launch` starts a talk:
 
 ```rust
-use crate::mods::assistant::{extensions::{Extension, Runner, Tool, extensions}, launch};
+use crate::mods::clanker::{extensions::{Extension, Runner, Tool, extensions}, launch};
 
 extensions().register(MOD_ID, Extension { title: "My Mod".into(), tools, ..Default::default() });
 extensions().remove(MOD_ID);

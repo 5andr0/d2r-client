@@ -1,4 +1,4 @@
-//! The assistant: Codex or Claude Code in the game, by text or voice, with the tools of every mod that offers some.
+//! Clanker: Codex or Claude Code in the game, by text or voice, with the tools of every mod that offers some.
 //!
 //! This mod holds the conversation, the speech input and the tool server. It knows nothing about the game by itself:
 //! other mods give it tools, instructions, names and prompts (see [`extensions`]). A prompt is a prepared
@@ -23,15 +23,15 @@ use std::collections::HashMap;
 use d2_mod::{HookFlow, ModContext, ModManifest, ModPlugin, ModResult, Phase, PluginMetadata};
 use serde_json::{Value, json};
 
-use ai::{Ask, assistant};
+use ai::{Ask, clanker};
 use chat::{Speaker, Topic, chat};
 use extensions::{extensions, filled};
 
-pub const MOD_ID: &str = "assistant";
+pub const MOD_ID: &str = "clanker";
 pub const VERSION: &str = "0.1.0";
-pub const BUNDLED_MANIFEST_TOML: &str = include_str!("../../mods/assistant/mod.toml");
+pub const BUNDLED_MANIFEST_TOML: &str = include_str!("../../mods/clanker/mod.toml");
 /// Mods without native code start a conversation with this hook.
-pub const ASK_HOOK: &str = "mod:assistant.ask";
+pub const ASK_HOOK: &str = "mod:clanker.ask";
 
 pub fn bundled_manifest() -> ModResult<ModManifest> {
     ModManifest::parse_toml(BUNDLED_MANIFEST_TOML)
@@ -43,17 +43,17 @@ pub fn bundled_display_meta(id: &str) -> Option<super::ragdoll_physics::BundledM
     Some(super::ragdoll_physics::BundledModDisplayMeta {
         author: "5andr0".to_owned(),
         description: manifest.description,
-        source_label: "Bundled (mods/assistant)".to_owned(),
+        source_label: "Bundled (mods/clanker)".to_owned(),
         layer_summary: "native plugin".to_owned(),
     })
 }
 
 #[derive(Default)]
-pub struct AssistantPlugin;
+pub struct ClankerPlugin;
 
-impl ModPlugin for AssistantPlugin {
+impl ModPlugin for ClankerPlugin {
     fn metadata(&self) -> PluginMetadata {
-        PluginMetadata::new(MOD_ID, "Assistant", VERSION)
+        PluginMetadata::new(MOD_ID, "Clanker", VERSION)
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
@@ -74,7 +74,7 @@ impl ModPlugin for AssistantPlugin {
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
         chat().set_enabled(false);
-        assistant().renew();
+        clanker().renew();
         speech::voice().renew();
         Ok(())
     }
@@ -96,7 +96,7 @@ fn asked(v: &mut Value) -> Result<(), String> {
 /// Starts a conversation with a mod's prompt and shows it. `values` fill the `{name}` places of its texts.
 pub fn launch(mod_id: &str, prompt: &str, values: &HashMap<String, String>) -> Result<(), String> {
     if !chat().enabled() {
-        return Err("the Assistant mod is switched off".into());
+        return Err("the Clanker mod is switched off".into());
     }
     let prompt = extensions().prompt(mod_id, prompt).ok_or_else(|| format!("the mod {mod_id} has no prompt '{prompt}'"))?;
     let (text, whole) = filled(&prompt.text, values);
@@ -105,11 +105,11 @@ pub fn launch(mod_id: &str, prompt: &str, values: &HashMap<String, String>) -> R
     if prompt.send && whole && !text.trim().is_empty() {
         // An unfinished sentence of an earlier talk does not belong to this one.
         chat().show(Some(String::new()));
-        assistant().begin(Some(Ask::Text(text)));
+        clanker().begin(Some(Ask::Text(text)));
     } else {
         // Something is left for the player to say.
         chat().show(Some(text));
-        assistant().begin(None);
+        clanker().begin(None);
     }
     Ok(())
 }
@@ -117,7 +117,7 @@ pub fn launch(mod_id: &str, prompt: &str, values: &HashMap<String, String>) -> R
 /// Ends the conversation. The next message starts one without a topic.
 pub fn new_conversation() {
     chat().begin(None);
-    assistant().begin(None);
+    clanker().begin(None);
 }
 
 #[cfg(test)]

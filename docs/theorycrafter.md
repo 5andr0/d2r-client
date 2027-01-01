@@ -1,7 +1,7 @@
 # Theorycrafter
 
 `theorycrafter` is a bundled mod for private local games. It edits items and the hero inside the game, shows
-damage numbers and a damage log, and gives the [Assistant](assistant.md) mod tools for all of it.
+damage numbers and a damage log, and gives the [Clanker](clanker.md) mod tools for all of it.
 
 It is off by default. Turn it on with `Esc` -> **Mods** -> **Theorycrafter** before you host a game.
 
@@ -52,19 +52,19 @@ format and refuses larger values instead of cutting them off. Some examples:
 A 1.14d character needs the tables of your own classic installation. The client finds it in the registry or takes
 its folder from `D2R_CLASSIC_DIR`. Characters without the expansion get no expansion items.
 
-## With the assistant
+## With Clanker
 
-This mod needs the bundled [Assistant](assistant.md) mod and switches it on with itself. It gives the assistant its
+This mod needs the bundled [Clanker](clanker.md) mod and switches it on with itself. It gives Clanker its
 tools, so you can say "give me a perfect Shako", "spawn ten cows" or "how much cast rate to the next step?".
 
 These talks start with one click:
 
 | Button | Where |
 | --- | --- |
-| Check my hero | Hero tab, Assistant |
-| Plan a build, Find an upgrade | Hero tab, Assistant; you finish the sentence |
-| Ask the assistant to explain my damage | Damage tab, Assistant |
-| Ask the assistant about it | Items tab, for the chosen item |
+| Check my hero | Hero tab, Clanker |
+| Plan a build, Find an upgrade | Hero tab, Clanker; you finish the sentence |
+| Ask Clanker to explain my damage | Damage tab, Clanker |
+| Ask Clanker about it | Items tab, for the chosen item |
 
 Tools, all with `theorycrafter_` in front: `search`, `lookup`, `table_rows`, `monster`, `experience`, `breakpoints`,
 `time_to_kill`, `hero_status`, `hero_items`, `preview_item`, `create_item`, `modify_item`, `copy_item`,

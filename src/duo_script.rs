@@ -25,7 +25,7 @@
 //! | `Loot on/off` | request permission change through the Party screen's hardcore loot action |
 //! | `AwaitParty in/out/invited/inviting` | the roster: one party / not / the partner invited us (state 2) / we invited (4) |
 //! | `AwaitRelation to/from hostile/squelch/loot on/off` | the published flags toward / from the partner |
-//! | `Say T`, `Whisper T`, `Overhead T` | the typed line (`T`, `/w <partner> T`, `!T`) was sent; `Say ?T` asks the assistant |
+//! | `Say T`, `Whisper T`, `Overhead T` | the typed line (`T`, `/w <partner> T`, `!T`) was sent; `Say ?T` asks Clanker |
 //! | `AwaitLog T`, `NoLog T` | a message log line holds `T` / none did until the timeout |
 //! | `AwaitOverhead T` | the partner's unit shows an overhead text holding `T` |
 //! | `NoOverhead T` | no overhead text of the partner's unit held `T` until the timeout (fails at the first one) |
@@ -43,9 +43,9 @@
 //! | `GoldDelta N` | the carried gold moved by `N` (signed) since `Mark` |
 //! | `Received`, `Gave` | the partner's offered code / our offered item came / went since `Mark` |
 //! | `Kept` | our trade page is empty and the character holds at least as many of the offered code as at `Mark` |
-//! | `Panel party/inventory` | the window toggled that panel; a tab of the editor (`items` and so on) or the assistant (`chat`, `voice`, `assistant-settings`) opens, or closes when it is shown |
-//! | `Talk FILE` | the WAV file (16 kHz, 16 bit, mono) was given to the assistant as if it was spoken with the voice key held |
-//! | `Launch MOD PROMPT` | the assistant started the talk of that mod, as its button does |
+//! | `Panel party/inventory` | the window toggled that panel; a tab of the editor (`items` and so on) or Clanker (`chat`, `voice`, `clanker-settings`) opens, or closes when it is shown |
+//! | `Talk FILE` | the WAV file (16 kHz, 16 bit, mono) was given to Clanker as if it was spoken with the voice key held |
+//! | `Launch MOD PROMPT` | Clanker started the talk of that mod, as its button does |
 //! | `Shot NAME` | the next presented frame was written to the dump folder (`D2R_DUO_SCRIPT_DUMP`); never fails |
 //! | `Select right/left SKILL` | the server confirmed SKILL in that hand (the window's skill select; sent again every [`RESELECT_MS`]) |
 //! | `Cast right/left TARGET [N [EVERY_MS]]` | N casts (default 1, every [`CAST_EVERY_MS`]) went to the window's cast path; TARGET: `partner`, `self` (at the hero's own subtile), `monster` (the nearest living hostile monster within [`HUNT_RANGE`]; waits for one), `point DX DY` (from the hero) |
@@ -122,10 +122,10 @@ pub fn game_script(path: PathBuf, game: u32) -> PathBuf {
 pub static PANEL_TOGGLE: AtomicU16 = AtomicU16::new(0);
 pub const PANEL_PARTY: u16 = 1;
 pub const PANEL_INVENTORY: u16 = 2;
-/// The bit of the theorycrafter editor's first tab; its other tabs and those of the assistant follow.
+/// The bit of the theorycrafter editor's first tab; its other tabs and those of Clanker follow.
 pub const PANEL_EDITOR: u16 = 4;
 pub const EDITOR_TABS: [&str; 5] = ["items", "hero", "monsters", "damage", "settings"];
-pub const ASSISTANT_TABS: [&str; 3] = ["chat", "voice", "assistant-settings"];
+pub const CLANKER_TABS: [&str; 3] = ["chat", "voice", "clanker-settings"];
 /// The recording the script wants spoken, taken by the next drawn frame.
 pub static TALK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -424,9 +424,9 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                 Verb::Panel(match args[0] {
                     "party" => PANEL_PARTY,
                     "inventory" => PANEL_INVENTORY,
-                    w => match EDITOR_TABS.iter().chain(&ASSISTANT_TABS).position(|t| *t == w) {
+                    w => match EDITOR_TABS.iter().chain(&CLANKER_TABS).position(|t| *t == w) {
                         Some(tab) => PANEL_EDITOR << tab,
-                        None => return Err(err(format!("Panel: party, inventory, an editor or an assistant tab, not {w:?}"))),
+                        None => return Err(err(format!("Panel: party, inventory, an editor or a clanker tab, not {w:?}"))),
                     },
                 })
             }
@@ -1043,11 +1043,11 @@ impl DuoScript {
                 let flags = if *from_partner { p.flags_from } else { p.flags_to };
                 (if flags.is_some_and(|f| (f & *bit != 0) == *on) { Pass(format!("flags {flags:?}")) } else { Wait }, None)
             }
-            // The chat box gives such a line to the assistant.
+            // The chat box gives such a line to Clanker.
             Verb::Say(t) if t.starts_with('?') => {
-                use crate::mods::assistant::ai;
-                ai::assistant().ask(ai::Ask::Text(t[1..].trim().to_string()));
-                (Pass("asked the assistant".into()), None)
+                use crate::mods::clanker::ai;
+                ai::clanker().ask(ai::Ask::Text(t[1..].trim().to_string()));
+                (Pass("asked Clanker".into()), None)
             }
             Verb::Say(t) | Verb::Whisper(t) | Verb::Overhead(t) => {
                 let name = partner.map_or("", |p| p.name.as_str());
@@ -1167,7 +1167,7 @@ impl DuoScript {
                 let (was, is) = (self.marked_held.get(&code).copied().unwrap_or(0), facts.held.get(&code).copied().unwrap_or(0));
                 (if facts.ours.is_empty() && is >= was { Pass(format!("{code}: {was} -> {is}")) } else { Wait }, None)
             }
-            Verb::Launch(mod_id, prompt) => match crate::mods::assistant::launch(mod_id, prompt, &Default::default()) {
+            Verb::Launch(mod_id, prompt) => match crate::mods::clanker::launch(mod_id, prompt, &Default::default()) {
                 Ok(()) => (Pass(String::new()), None),
                 Err(e) => (Fail(e), None),
             },

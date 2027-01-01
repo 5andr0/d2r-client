@@ -470,7 +470,7 @@ pub fn build_panel_data_with_diagnostics(
         }
         let is_active = active_ids.contains(&id);
         let bundled = mods::ragdoll_physics::bundled_display_meta(&id)
-            .or_else(|| mods::assistant::bundled_display_meta(&id))
+            .or_else(|| mods::clanker::bundled_display_meta(&id))
             .or_else(|| mods::theorycrafter::bundled_display_meta(&id));
         let dependencies = manager.and_then(|m| m.metadata_for(&id)).map(|m| m.dependencies.iter().map(|d| d.as_str().to_owned()).collect()).unwrap_or_default();
         let (kinds, source_label, layer_summary, description, author) = if let Some(meta) = bundled {
@@ -580,7 +580,7 @@ pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
 
     let mut persisted = load_state(&dir)?;
     let outcome = mods::with_manager(|manager| toggle_with_dependencies(manager, id, enable));
-    mods::sync_assistant();
+    mods::sync_declared();
 
     match outcome {
         Some(Ok((changed, msg))) => {

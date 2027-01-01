@@ -1,4 +1,4 @@
-//! The assistant: Codex or Claude Code as a child process that uses the tools of the player's mods.
+//! Clanker: Codex or Claude Code as a child process that uses the tools of the player's mods.
 //!
 //! Both programs run with the player's own login (ChatGPT or claude.ai subscription). An API key in the environment is
 //! removed for them unless the player allows it. Neither gets a shell, files or the player's other MCP servers: the
@@ -20,8 +20,8 @@ use super::mcp::{self, SERVER_NAME};
 use super::settings::{Provider, Settings, directory};
 use crate::mods::files::write_file;
 
-/// What the assistant is told besides the texts of the mods.
-const INSTRUCTIONS: &str = "You are the assistant inside a Diablo II: Resurrected client. The player speaks or types to you while \
+/// What Clanker is told besides the texts of the mods.
+const INSTRUCTIONS: &str = "You are Clanker, the assistant inside a Diablo II: Resurrected client. The player speaks or types to you while \
 playing, so answer in one to three short plain sentences without markdown. Your tools come from the mods the player has switched on; the \
 name of a tool starts with the name of its mod. Use them for everything you do or look up, and never answer numbers, drop facts or item \
 properties from memory as if they were certain. Speech recognition misspells names, so take the obvious match. \
@@ -36,7 +36,7 @@ pub(super) fn instructions() -> String {
     out
 }
 
-const TOKEN_ENV: &str = "D2R_ASSISTANT_TOKEN";
+const TOKEN_ENV: &str = "D2R_CLANKER_TOKEN";
 const START_TIME: Duration = Duration::from_secs(30);
 /// A turn that reports nothing for this long is given up.
 const SILENCE: Duration = Duration::from_secs(120);
@@ -56,7 +56,7 @@ pub enum Ask {
     Voice(Vec<u8>),
 }
 
-pub struct Assistant {
+pub struct Clanker {
     asks: Mutex<Sender<Ask>>,
     /// Messages that are not answered yet.
     open: AtomicUsize,
@@ -65,22 +65,22 @@ pub struct Assistant {
     renew: AtomicBool,
 }
 
-pub fn assistant() -> &'static Assistant {
-    static ASSISTANT: OnceLock<Assistant> = OnceLock::new();
-    ASSISTANT.get_or_init(|| {
+pub fn clanker() -> &'static Clanker {
+    static CLANKER: OnceLock<Clanker> = OnceLock::new();
+    CLANKER.get_or_init(|| {
         let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new().name("assistant".into()).spawn(move || work(&rx));
+        let spawned = std::thread::Builder::new().name("clanker".into()).spawn(move || work(&rx));
         if let Err(e) = spawned {
-            chat().line(Speaker::Problem, format!("The assistant cannot start: {e}"));
+            chat().line(Speaker::Problem, format!("Clanker cannot start: {e}"));
         }
-        Assistant { asks: Mutex::new(tx), open: AtomicUsize::new(0), stop: AtomicBool::new(false), renew: AtomicBool::new(false) }
+        Clanker { asks: Mutex::new(tx), open: AtomicUsize::new(0), stop: AtomicBool::new(false), renew: AtomicBool::new(false) }
     })
 }
 
-impl Assistant {
+impl Clanker {
     pub fn ask(&self, ask: Ask) {
         if self.open.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            chat().line(Speaker::Notice, "The assistant is still working. Stop it first or wait.");
+            chat().line(Speaker::Notice, "Clanker is still working. Stop it first or wait.");
             return;
         }
         self.stop.store(false, Ordering::Release);
@@ -134,7 +134,7 @@ fn work(asks: &Receiver<Ask>) {
     let (mut codex, mut claude) = (None, None);
     let mut revision = 0;
     while let Ok(ask) = asks.recv() {
-        let me = assistant();
+        let me = clanker();
         if me.renew.swap(false, Ordering::AcqRel) {
             (codex, claude) = (None, None);
             // The stop was for the conversation that has ended.
@@ -205,7 +205,7 @@ fn program(configured: &str, name: &str) -> Result<PathBuf, String> {
         .chain(home)
         .flat_map(|d| endings.iter().map(move |e| d.join(format!("{name}{e}"))))
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("{name} is not installed. Install it and sign in with your subscription, or choose the other assistant."))
+        .ok_or_else(|| format!("{name} is not installed. Install it and sign in with your subscription, or choose the other one."))
 }
 
 /// A child process that speaks one JSON value per line.
@@ -217,7 +217,7 @@ struct Process {
 
 impl Process {
     fn start(mut command: Command, settings: &Settings) -> Result<Self, String> {
-        let home = directory().ok_or("no settings directory")?.join("assistant");
+        let home = directory().ok_or("no settings directory")?.join("clanker");
         std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
         command.current_dir(&home).env(TOKEN_ENV, mcp::local()?.token).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if !settings.api_key {
@@ -235,7 +235,7 @@ impl Process {
         let stdout = child.stdout.take().expect("piped above");
         let (tx, output) = channel();
         std::thread::Builder::new()
-            .name("assistant output".into())
+            .name("clanker output".into())
             .spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str(&line)
@@ -250,15 +250,15 @@ impl Process {
     }
 
     fn send(&mut self, v: &Value) -> Result<(), String> {
-        let input = self.input.as_mut().ok_or("the assistant ended")?;
-        input.write_all(format!("{v}\n").as_bytes()).and_then(|()| input.flush()).map_err(|e| format!("The assistant ended: {e}"))
+        let input = self.input.as_mut().ok_or("Clanker ended")?;
+        input.write_all(format!("{v}\n").as_bytes()).and_then(|()| input.flush()).map_err(|e| format!("Clanker ended: {e}"))
     }
 
     fn next(&mut self, wait: Duration) -> Result<Option<Value>, String> {
         match self.output.recv_timeout(wait) {
             Ok(v) => Ok(Some(v)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err("The assistant program ended. Is it signed in?".into()),
+            Err(RecvTimeoutError::Disconnected) => Err("Codex or Claude ended. Is it signed in?".into()),
         }
     }
 }
@@ -396,7 +396,7 @@ impl Codex {
             if let Some(heard) = heard {
                 chat().line(Speaker::Player, heard);
             }
-            chat().line(Speaker::Assistant, rest);
+            chat().line(Speaker::Clanker, rest);
         })
     }
 
@@ -415,7 +415,7 @@ impl Codex {
         let mut last = Instant::now();
         let mut interrupted = false;
         loop {
-            if assistant().stopped() && !interrupted {
+            if clanker().stopped() && !interrupted {
                 interrupted = true;
                 self.next += 1;
                 self.process.send(&json!({ "id": self.next, "method": "turn/interrupt", "params": { "threadId": thread, "turnId": turn } }))?;
@@ -460,14 +460,14 @@ fn split_heard(text: &str) -> (Option<String>, &str) {
     (Some(heard.trim().to_string()), answer.trim())
 }
 
-/// A recording on disk for as long as the assistant needs it.
+/// A recording on disk for as long as Clanker needs it.
 struct AudioFile(PathBuf);
 
 impl AudioFile {
     fn write(wav: &[u8]) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!("voice-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = directory().ok_or("no settings directory")?.join("assistant").join(name);
+        let path = directory().ok_or("no settings directory")?.join("clanker").join(name);
         write_file(&path, wav)?;
         Ok(Self(path))
     }
@@ -485,7 +485,7 @@ struct Claude {
 
 impl Claude {
     fn start(settings: &Settings) -> Result<Self, String> {
-        let home = directory().ok_or("no settings directory")?.join("assistant");
+        let home = directory().ok_or("no settings directory")?.join("clanker");
         let (servers, prompt) = (home.join("claude-mcp.json"), home.join("instructions.txt"));
         // The file names the environment variable, never the token.
         let config = json!({ "mcpServers": { SERVER_NAME: { "type": "http", "url": mcp::local()?.url, "headers": { "Authorization": format!("Bearer ${{{TOKEN_ENV}}}") } } } });
@@ -508,7 +508,7 @@ impl Claude {
         self.process.send(&json!({ "type": "user", "message": { "role": "user", "content": text } }))?;
         let mut last = Instant::now();
         loop {
-            if assistant().stopped() {
+            if clanker().stopped() {
                 return Err("Stopped. The next message starts a new conversation.".into());
             }
             let Some(v) = self.process.next(Duration::from_millis(200))? else {
@@ -522,7 +522,7 @@ impl Claude {
                 "assistant" => {
                     for part in v["message"]["content"].as_array().into_iter().flatten() {
                         match part["type"].as_str().unwrap_or("") {
-                            "text" => chat().line(Speaker::Assistant, part["text"].as_str().unwrap_or("").trim()),
+                            "text" => chat().line(Speaker::Clanker, part["text"].as_str().unwrap_or("").trim()),
                             "tool_use" => {
                                 let name = part["name"].as_str().unwrap_or("");
                                 tool_line(name.rsplit("__").next().unwrap_or(name), &part["input"]);
@@ -555,6 +555,6 @@ mod tests {
     #[test]
     fn a_missing_program_says_what_to_do() {
         assert!(program("Z:/no/such/codex.exe", "codex").unwrap_err().contains("does not exist"));
-        assert!(program("", "no-such-assistant-program").unwrap_err().contains("not installed"));
+        assert!(program("", "no-such-clanker-program").unwrap_err().contains("not installed"));
     }
 }

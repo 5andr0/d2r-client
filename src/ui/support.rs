@@ -23,7 +23,7 @@ pub const CLIENT: Host = Host {
     option,
     command,
     // the client's own Controls document and defaults (`skill_keys` module note)
-    keys: Some(d2r_ui::options::HostKeys { doc: super::skill_keys::DOC, defaults: super::skill_keys::client_defaults }),
+    keys: Some(d2r_ui::options::HostKeys { doc: super::skill_keys::DOC, defaults: super::skill_keys::client_defaults, hidden: super::skill_keys::hidden_inputs }),
 };
 
 /// Every option row id the viewer's options window lists (store ids and the window's `valueOf` rows).

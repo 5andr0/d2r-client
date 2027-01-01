@@ -376,11 +376,11 @@ impl ChatBox {
                 self.history.remove(0);
             }
         }
-        use crate::mods::assistant::{ai, chat::chat};
+        use crate::mods::clanker::{ai, chat::chat};
         if chat().enabled() && let Some(question) = line.trim_start().strip_prefix('?') {
-            // A line for the assistant is never sent to the game.
+            // A line for Clanker is never sent to the game.
             if !question.trim().is_empty() {
-                ai::assistant().ask(ai::Ask::Text(question.trim().to_string()));
+                ai::clanker().ask(ai::Ask::Text(question.trim().to_string()));
             }
             return ChatOutcome::Taken;
         }

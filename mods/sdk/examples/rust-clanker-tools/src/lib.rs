@@ -1,15 +1,15 @@
-//! Gives the Assistant mod two tools and two prompts. `mod.toml` describes them.
+//! Gives the Clanker mod two tools and two prompts. `mod.toml` describes them.
 //!
 //! Build (with the `wasm32-unknown-unknown` target installed), then copy the module to `mod.wasm`:
 //! ```text
-//! cargo build --manifest-path mods/sdk/examples/rust-assistant-tools/Cargo.toml \
+//! cargo build --manifest-path mods/sdk/examples/rust-clanker-tools/Cargo.toml \
 //!     --target wasm32-unknown-unknown --release
 //! ```
 
 use std::sync::Mutex;
 
-use d2r_mod_sdk::assistant::{self, Call, Json};
-use d2r_mod_sdk::{ModApp, PacketVerdict, decode_utf8_nul, export_assistant_tools, export_wasm_mod, log_warn};
+use d2r_mod_sdk::clanker::{self, Call, Json};
+use d2r_mod_sdk::{ModApp, PacketVerdict, decode_utf8_nul, export_clanker_tools, export_wasm_mod, log_warn};
 
 const ID: &str = "kill-counter";
 /// The state message of a monster that begins to die. Its life byte holds the direction then.
@@ -23,8 +23,8 @@ struct Count {
 static COUNT: Mutex<Count> = Mutex::new(Count { kills: 0, goal: 0 });
 
 fn init(app: &mut ModApp) {
-    if !assistant::listen(ID) {
-        log_warn("the assistant gets no tools");
+    if !clanker::listen(ID) {
+        log_warn("Clanker gets no tools");
     }
     app.on_npc_state(|_, state| {
         if state.message == DIES {
@@ -32,13 +32,13 @@ fn init(app: &mut ModApp) {
         }
         PacketVerdict::Allow
     });
-    // `.hunt` in the game chat opens the talk, as the button in the assistant does. The client sends no unknown
+    // `.hunt` in the game chat opens the talk, as the button in Clanker does. The client sends no unknown
     // commands that start with `/` to the game, so those never get here.
     app.on_chat(|_, chat| {
         if decode_utf8_nul(&chat.message).trim() != ".hunt" {
             return PacketVerdict::Allow;
         }
-        if let Err(e) = assistant::ask(ID, "progress", &[]) {
+        if let Err(e) = clanker::ask(ID, "progress", &[]) {
             log_warn(&e);
         }
         PacketVerdict::Block
@@ -61,4 +61,4 @@ fn run(call: &Call) -> Result<Json, String> {
 }
 
 export_wasm_mod!(init);
-export_assistant_tools!(run);
+export_clanker_tools!(run);

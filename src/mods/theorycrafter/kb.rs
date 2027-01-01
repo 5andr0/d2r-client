@@ -1,10 +1,10 @@
-//! Search and lookup over the installed tables: what the assistant and the editor's search fields know.
+//! Search and lookup over the installed tables: what Clanker and the editor's search fields know.
 
 use serde_json::{Map, Value, json};
 
 use super::calc::{self, DIFFICULTIES};
 use super::data::{Affix, Data, Family, Named, PropRoll};
-use crate::mods::assistant::names::{distance, norm};
+use crate::mods::clanker::names::{distance, norm};
 use super::describe::property_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

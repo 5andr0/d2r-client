@@ -323,20 +323,20 @@ fn installed_panel_pictures() {
         }
         shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, name);
     }
-    // The assistant with what this mod gives it.
-    use crate::mods::assistant::{chat, extensions, panel as talk};
+    // Clanker with what this mod gives it.
+    use crate::mods::clanker::{chat, extensions, panel as talk};
     extensions::extensions().register(MOD_ID, extension());
     chat::chat().begin(Some(chat::Topic { title: "Check my hero".into(), instructions: String::new() }));
     for (who, text) in [
         (Speaker::Player, "How much cast rate do I need for the next step?"), (Speaker::Tool, "breakpoints"),
-        (Speaker::Assistant, "This is a sample answer to show the layout."),
+        (Speaker::Clanker, "This is a sample answer to show the layout."),
     ] {
         chat::chat().line(who, text);
     }
-    let mut assistant = talk::Panel::default();
-    for (tab, name) in [(talk::Tab::Chat, "chat"), (talk::Tab::Voice, "voice"), (talk::Tab::Settings, "assistant-settings")] {
-        assistant.show(tab);
-        shoot(&mut |u| assistant.draw(u, [w, h], &Input::default()), name);
+    let mut clanker = talk::Panel::default();
+    for (tab, name) in [(talk::Tab::Chat, "chat"), (talk::Tab::Voice, "voice"), (talk::Tab::Settings, "clanker-settings")] {
+        clanker.show(tab);
+        shoot(&mut |u| clanker.draw(u, [w, h], &Input::default()), name);
     }
     extensions::extensions().remove(MOD_ID);
     hub().set_hosted(None);
@@ -346,7 +346,7 @@ fn installed_panel_pictures() {
 #[test]
 #[ignore = "needs the installed game files"]
 fn installed_names_are_put_right() {
-    use crate::mods::assistant::names::{Names, joined};
+    use crate::mods::clanker::names::{Names, joined};
     for edition in [LEGACY, 3] {
         let names = Names::current(&[Arc::new(words::all(&Data::for_edition(edition).unwrap()))]);
         let mut wrong = Vec::new();

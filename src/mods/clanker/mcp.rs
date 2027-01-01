@@ -41,7 +41,7 @@ pub(super) fn random_token() -> String {
 fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Result<Endpoint> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
     let endpoint = Endpoint { url: format!("http://127.0.0.1:{}/mcp", listener.local_addr()?.port()), token: token.clone() };
-    std::thread::Builder::new().name("assistant mcp".into()).spawn(move || {
+    std::thread::Builder::new().name("clanker mcp".into()).spawn(move || {
         static OPEN: AtomicUsize = AtomicUsize::new(0);
         for stream in listener.incoming().flatten() {
             if OPEN.load(Ordering::Relaxed) >= CONNECTION_LIMIT {
@@ -49,7 +49,7 @@ fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Resu
             }
             OPEN.fetch_add(1, Ordering::Relaxed);
             let token = token.clone();
-            let served = std::thread::Builder::new().name("assistant mcp client".into()).spawn(move || {
+            let served = std::thread::Builder::new().name("clanker mcp client".into()).spawn(move || {
                 let _ = serve(&stream, &token, tools);
                 OPEN.fetch_sub(1, Ordering::Relaxed);
             });
@@ -61,7 +61,7 @@ fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Resu
     Ok(endpoint)
 }
 
-/// The server the in-game assistant uses: a free port and a token of this process.
+/// The server Clanker uses: a free port and a token of this process.
 pub fn local() -> Result<Endpoint, String> {
     static LOCAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
     LOCAL.get_or_init(|| listen(0, random_token(), extensions()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
@@ -218,7 +218,7 @@ pub fn reply(tools: &Extensions, message: &Value, id: &Value) -> Value {
             let called = if chat().enabled() {
                 tools.call(d2_mod::global_hooks(), name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty), crate::mods::private_game())
             } else {
-                Err("the Assistant mod is switched off".into())
+                Err("the Clanker mod is switched off".into())
             };
             let (text, error) = match called {
                 Ok(v) => (v.to_string(), false),
@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_tool_is_a_result_the_assistant_can_read() {
+    fn a_failing_tool_is_a_result_the_clanker_can_read() {
         let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": "test_mod_count" } }), &json!(1));
         assert_eq!(called["result"]["isError"], true);
         assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1))["error"]["code"], -32602);

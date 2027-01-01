@@ -1,11 +1,11 @@
 //! Voice input: turns a recording into words, shows them while they are spoken, puts misheard names right and
-//! hands them to the assistant.
+//! hands them to Clanker.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use super::ai::{Ask, Codex, assistant};
+use super::ai::{Ask, Codex, clanker};
 use super::chat::{Speaker, chat};
 use super::extensions::extensions;
 use super::names::{self, Names, Piece};
@@ -64,7 +64,7 @@ pub fn voice() -> &'static Voice {
     static VOICE: OnceLock<Voice> = OnceLock::new();
     VOICE.get_or_init(|| {
         let (tx, rx) = channel();
-        if let Err(e) = std::thread::Builder::new().name("assistant speech".into()).spawn(move || work(&rx)) {
+        if let Err(e) = std::thread::Builder::new().name("clanker speech".into()).spawn(move || work(&rx)) {
             chat().line(Speaker::Problem, format!("Voice input cannot start: {e}"));
         }
         Voice { talks: Mutex::new(tx), view: Mutex::default(), recording: Mutex::new(None) }
@@ -142,13 +142,13 @@ impl Voice {
 
     /// Ends the check: sends the words as they stand now, or drops them.
     pub fn decide(&self, send: bool) {
-        if send && assistant().busy() {
+        if send && clanker().busy() {
             return;
         }
         let v = std::mem::take(&mut *self.lock());
         self.lock().last = v.last;
         if send && v.phase == Phase::Check && !v.edited.trim().is_empty() {
-            assistant().ask(Ask::Spoken { text: v.edited.trim().into(), heard: heard(&v.words) });
+            clanker().ask(Ask::Spoken { text: v.edited.trim().into(), heard: heard(&v.words) });
         }
     }
 
@@ -251,8 +251,8 @@ fn after_release(tools: &mut Recognizers, s: &Settings, likely: &[String], talk:
         std::thread::sleep(Duration::from_millis(20));
     }
     let wav = talk.sound.wav()?;
-    if s.provider == Provider::Codex && !s.check_words && !talk.trial && !assistant().busy() {
-        assistant().ask(Ask::Voice(wav));
+    if s.provider == Provider::Codex && !s.check_words && !talk.trial && !clanker().busy() {
+        clanker().ask(Ask::Voice(wav));
         return Ok(());
     }
     voice().note("Codex writes down the words...");
@@ -276,14 +276,14 @@ fn finish(s: &Settings, words: Vec<Piece>, trial: bool) -> Result<(), String> {
     if trial {
         return Ok(());
     }
-    // Words also wait while the assistant still answers.
-    if s.check_words || assistant().busy() {
+    // Words also wait while Clanker still answers.
+    if s.check_words || clanker().busy() {
         (v.phase, v.edited, v.words) = (Phase::Check, text, words);
         v.note.clear();
         return Ok(());
     }
     drop(v);
-    assistant().ask(Ask::Spoken { text, heard: heard(&words) });
+    clanker().ask(Ask::Spoken { text, heard: heard(&words) });
     Ok(())
 }
 

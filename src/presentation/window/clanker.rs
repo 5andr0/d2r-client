@@ -1,4 +1,4 @@
-//! The assistant mod in the game window: its panel, hotkeys, voice key, chat lines and the buttons of mods' prompts.
+//! The Clanker mod in the game window: its panel, hotkeys, voice key, chat lines and the buttons of mods' prompts.
 use std::collections::HashMap;
 
 use d2r_ui::draw::Rect;
@@ -10,14 +10,13 @@ use d2r_ui::ui::{UiState, id};
 use super::super::{chat_window::ChatWindow, message_log::MessageLogPresenter};
 use super::{ElementState, Input, Key, MouseButton, NamedKey, Overlay, Snapshot, Ui, WindowEvent};
 use crate::loot::store::clipboard_text;
-use crate::mods::assistant::ai::assistant;
-use crate::mods::assistant::chat::{Speaker, chat};
-use crate::mods::assistant::extensions::{Prompt, extensions};
-use crate::mods::assistant::launch;
-use crate::mods::assistant::panel::{self, Panel};
-use crate::mods::assistant::speech::{Phase, voice};
-use crate::mods::assistant::voice::Recording;
-use crate::mods::hotkey::Hotkey;
+use crate::mods::clanker::ai::clanker;
+use crate::mods::clanker::chat::{Speaker, chat};
+use crate::mods::clanker::extensions::{Prompt, extensions};
+use crate::mods::clanker::launch;
+use crate::mods::clanker::panel::{self, Panel};
+use crate::mods::clanker::speech::{Phase, voice};
+use crate::mods::clanker::voice::Recording;
 use crate::mods::kit::{self, style};
 use winit::event::KeyEvent;
 
@@ -30,8 +29,6 @@ pub(super) struct Scene<'a> {
     pub playing: bool,
     /// A chat line or another text field takes the keys.
     pub typing: bool,
-    /// The editor of another mod is open and takes the letters.
-    pub editing: bool,
     pub cursor: [f32; 2],
     pub vk: Option<u16>,
     pub ctrl: bool,
@@ -39,12 +36,6 @@ pub(super) struct Scene<'a> {
     pub alt: bool,
     /// The item under the cursor in an open item panel, while nothing else uses the right button there.
     pub item: Option<u32>,
-}
-
-impl Scene<'_> {
-    pub(super) fn hotkey(&self) -> Option<Hotkey> {
-        self.vk.map(|key| Hotkey { ctrl: self.ctrl, shift: self.shift, alt: self.alt, key })
-    }
 }
 
 /// The left button for a mod's window, which takes it before the game does.
@@ -130,7 +121,23 @@ impl Window {
         if self.panel.is_open() && self.panel.tab() == tab { self.panel.close() } else { self.panel.show(tab) }
     }
 
-    fn talk(&mut self, on: bool) {
+    /// It takes the keys that type.
+    pub(super) fn takes_keys(&self) -> bool {
+        chat().enabled() && (self.is_open() || voice().phase() == Phase::Check)
+    }
+
+    pub(super) fn toggle(&mut self) {
+        self.panel.toggle();
+        self.reset_pointer();
+    }
+
+    pub(super) fn close(&mut self) {
+        self.panel.close();
+        self.reset_pointer();
+    }
+
+    /// The voice key went down or up.
+    pub(super) fn talk(&mut self, on: bool) {
         if self.talking == on {
             return;
         }
@@ -164,7 +171,7 @@ impl Window {
         panel_key(event, scene, key, |text| voice().typed(text));
     }
 
-    fn start(mod_id: &str, prompt: &str) {
+    pub(super) fn start(mod_id: &str, prompt: &str) {
         if let Err(e) = launch(mod_id, prompt, &HashMap::new()) {
             chat().line(Speaker::Problem, e);
         }
@@ -185,31 +192,11 @@ impl Window {
         }
         match event {
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-                let settings = chat().settings();
                 if event.state == ElementState::Released {
-                    // The voice key itself ends the recording, in whatever order its modifiers are released.
-                    if self.talking && scene.vk == Some(settings.talk.key) {
-                        self.talk(false);
-                    }
                     return false;
                 }
                 if *is_synthetic {
                     return self.is_open();
-                }
-                let pressed = scene.hotkey();
-                if let Some(hotkey) = pressed && self.is_open() && !event.repeat && event.logical_key != Key::Named(NamedKey::Escape) && self.panel.bind(hotkey) {
-                    return true;
-                }
-                if !scene.typing && pressed.is_some_and(|p| settings.talk == p) {
-                    self.talk(true);
-                    return true;
-                }
-                if !scene.typing && pressed.is_some_and(|p| settings.open == p) {
-                    if !event.repeat {
-                        self.panel.toggle();
-                        self.reset_pointer();
-                    }
-                    return true;
                 }
                 if !scene.typing && voice().phase() == Phase::Check {
                     Self::check_key(event, scene);
@@ -218,14 +205,6 @@ impl Window {
                 if self.is_open() {
                     let panel = std::cell::RefCell::new(&mut self.panel);
                     panel_key(event, scene, |key| panel.borrow_mut().key(key), |text| panel.borrow_mut().typed(text));
-                    return true;
-                }
-                if !scene.typing && let Some(pressed) = pressed.filter(|p| !scene.editing || p.ctrl || p.alt)
-                    && let Some((mod_id, prompt)) = prompts().into_iter().find(|p| p.1.hotkey == Some(pressed))
-                {
-                    if !event.repeat {
-                        Self::start(&mod_id, &prompt.id);
-                    }
                     return true;
                 }
                 false
@@ -271,7 +250,7 @@ impl Window {
         for line in chat().take_fresh() {
             let (text, color) = match line.speaker {
                 Speaker::Player => (format!("You: {}", line.text), kit::LIGHT),
-                Speaker::Assistant => (line.text, [0.55, 0.80, 1.0, 1.0]),
+                Speaker::Clanker => (line.text, [0.55, 0.80, 1.0, 1.0]),
                 Speaker::Notice => (line.text, kit::GOOD),
                 Speaker::Problem => (line.text, kit::BAD),
                 Speaker::Heard => (format!("Heard: {}", line.text), kit::MUTED),
@@ -295,9 +274,9 @@ impl Window {
         }
         let mut ui = Ui::new(&overlay.assets, &mut overlay.fonts, &input, &mut self.widgets, w, h);
         let scale = ui.px(1.0);
-        if assistant().busy() && places.screen && !self.panel.is_open() && voice().phase() == Phase::Idle {
+        if clanker().busy() && places.screen && !self.panel.is_open() && voice().phase() == Phase::Idle {
             let r = Rect::new(w as f32 * 0.5 - 500.0 * scale, h as f32 * 0.70, 1000.0 * scale, 50.0 * scale);
-            ui.text("The assistant is thinking...", &style(38.0, kit::MUTED).align(HAlign::Center, VAlign::Center), r);
+            ui.text("Clanker is thinking...", &style(38.0, kit::MUTED).align(HAlign::Center, VAlign::Center), r);
         }
         self.buttons.clear();
         if !self.panel.is_open() {
@@ -335,7 +314,7 @@ impl Window {
 
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
-        chat().enabled() && (self.is_open() || self.talking || voice().phase() != Phase::Idle || assistant().busy())
+        chat().enabled() && (self.is_open() || self.talking || voice().phase() != Phase::Idle || clanker().busy())
     }
 }
 

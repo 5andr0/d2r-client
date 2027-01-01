@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use super::data::Data;
 use super::hub::Hub;
 use super::view;
-use crate::mods::assistant::extensions::Words;
-use crate::mods::assistant::names::norm;
+use crate::mods::clanker::extensions::Words;
+use crate::mods::clanker::names::norm;
 use crate::presentation::Snapshot;
 
 /// Words that are no names but belong to the game.

@@ -1,9 +1,9 @@
 [package]
-name = "assistant-tools-wasm"
+name = "clanker-tools-wasm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Example mod that gives the Assistant mod tools and prompts."
+description = "Example mod that gives the Clanker mod tools and prompts."
 
 [workspace]
 

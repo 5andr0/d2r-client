@@ -349,7 +349,7 @@ fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str,
 /// Applies what the theorycrafter mod queued for this character to its save file. A failure leaves the save as it is,
 /// and the game starts with it.
 fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> (LocalCharacter, Vec<u8>) {
-    use crate::mods::assistant::chat::{Speaker, chat};
+    use crate::mods::clanker::chat::{Speaker, chat};
     let Some(edited) = theorycrafter::edited_save(&c.row.name, c.native_edition.unwrap_or(theorycrafter::data::LEGACY), &save) else {
         return (c, save);
     };

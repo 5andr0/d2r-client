@@ -1,7 +1,7 @@
-//! What mods give the assistant: tools, prompts, instructions and names for speech.
+//! What mods give Clanker: tools, prompts, instructions and names for speech.
 //!
 //! A native mod calls [`register`] when it is switched on and [`remove`] when it is switched off. Every other mod
-//! writes an `[assistant]` section into its `mod.toml`; its tools are carried out by a hook that its Wasm module
+//! writes a `[clanker]` section into its `mod.toml`; its tools are carried out by a hook that its Wasm module
 //! registers. Only mods that are switched on count, so the list of tools always shows what really works.
 
 use std::collections::{BTreeMap, HashMap};
@@ -9,16 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use d2_mod::HookRegistry;
+use d2r_ui::bindings::mod_keys::Combo;
 use serde_json::{Map, Value, json};
 
-use crate::mods::hotkey::Hotkey;
+use crate::mods::section::{NAME_LIMIT, SHORT_LIMIT, Section};
 
 const TOOL_LIMIT: usize = 64;
 const PROMPT_LIMIT: usize = 32;
-/// Model services take tool names of up to 64 letters, and the programs put the server's name in front.
-const NAME_LIMIT: usize = 50;
 const TEXT_LIMIT: usize = 8_000;
-const SHORT_LIMIT: usize = 1_000;
 
 pub type Run = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
 
@@ -48,7 +46,7 @@ pub struct Prompt {
     pub id: String,
     pub title: String,
     pub description: String,
-    /// What the assistant is told for this conversation. The player does not see it as a message.
+    /// What Clanker is told for this conversation. The player does not see it as a message.
     pub instructions: String,
     /// The first message. `{name}` stands for a value of the launch.
     pub text: String,
@@ -58,7 +56,8 @@ pub struct Prompt {
     pub chat: bool,
     pub inventory: bool,
     pub screen: bool,
-    pub hotkey: Option<Hotkey>,
+    /// Its default key. The command is listed with the mod's hotkeys.
+    pub hotkey: Option<Combo>,
 }
 
 /// Names for the speech recognizer.
@@ -78,14 +77,14 @@ pub type WordSource = Arc<dyn Fn() -> Option<Words> + Send + Sync>;
 pub struct Extension {
     /// The mod's name as players see it.
     pub title: String,
-    /// What the assistant is told in every conversation.
+    /// What Clanker is told in every conversation.
     pub instructions: String,
     pub tools: Vec<Tool>,
     pub prompts: Vec<Prompt>,
     pub words: Option<WordSource>,
 }
 
-/// A tool under the name the assistant sees.
+/// A tool under the name Clanker sees.
 #[derive(Clone)]
 pub struct Offered {
     pub name: String,
@@ -119,7 +118,7 @@ pub fn extensions() -> &'static Extensions {
     EXTENSIONS.get_or_init(Extensions::default)
 }
 
-/// The assistant's name for a mod's tool.
+/// Clanker's name for a mod's tool.
 fn offered_name(mod_id: &str, tool: &str) -> String {
     let id: String = mod_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     format!("{id}_{tool}")
@@ -165,7 +164,7 @@ impl Extensions {
                     s.declared.insert(m.mod_id.clone(), e);
                 }
                 Ok(None) => {}
-                Err(e) => wrong.push((m.mod_id.clone(), format!("[assistant] {e}"))),
+                Err(e) => wrong.push((m.mod_id.clone(), format!("[clanker] {e}"))),
             }
         }
         s.manifests = manifests;
@@ -206,7 +205,7 @@ impl Extensions {
         self.all().into_iter().filter(|m| m.0 == mod_id).flat_map(|m| m.1.prompts).find(|p| p.id == id)
     }
 
-    /// What the mods tell the assistant, each under its title.
+    /// What the mods tell Clanker, each under its title.
     pub fn instructions(&self) -> String {
         let mut out = String::new();
         for (_, e) in self.all().into_iter().filter(|m| !m.1.instructions.trim().is_empty()) {
@@ -225,7 +224,7 @@ impl Extensions {
         (lists, Words { names: Arc::default(), likely: all.into_iter().flat_map(|w| w.likely).collect(), orders })
     }
 
-    /// Runs a tool by the assistant's name for it. `private` is true in a private local game of this client.
+    /// Runs a tool by Clanker's name for it. `private` is true in a private local game of this client.
     pub fn call(&self, hooks: &HookRegistry, name: &str, arguments: &Value, private: bool) -> Result<Value, String> {
         let offered = self.tools().into_iter().find(|t| t.name == name).ok_or_else(|| format!("no tool '{name}'"))?;
         if !offered.tool.online && !private {
@@ -313,74 +312,10 @@ fn is_name(text: &str) -> bool {
     !text.is_empty() && text.len() <= 40 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// A table of the manifest whose keys are all taken. What is left over was misspelled.
-struct Section<'v> {
-    place: String,
-    table: &'v Map<String, Value>,
-    known: Vec<&'static str>,
-}
-
-impl<'v> Section<'v> {
-    fn of(place: String, v: &'v Value) -> Result<Self, String> {
-        let table = v.as_object().ok_or_else(|| format!("{place} must be a table"))?;
-        Ok(Self { place, table, known: Vec::new() })
-    }
-
-    fn get(&mut self, key: &'static str) -> Option<&'v Value> {
-        self.known.push(key);
-        self.table.get(key)
-    }
-
-    fn wrong(&self, key: &str, what: &str) -> String {
-        format!("{} {key} {what}", self.place).trim_start().to_string()
-    }
-
-    fn text(&mut self, key: &'static str, limit: usize) -> Result<String, String> {
-        let Some(v) = self.get(key) else { return Ok(String::new()) };
-        let text = v.as_str().ok_or_else(|| self.wrong(key, "must be a text"))?.trim();
-        if text.len() > limit {
-            return Err(self.wrong(key, &format!("is longer than {limit} bytes")));
-        }
-        Ok(text.to_string())
-    }
-
-    fn needed(&mut self, key: &'static str, limit: usize) -> Result<String, String> {
-        let text = self.text(key, limit)?;
-        if text.is_empty() { Err(self.wrong(key, "is missing")) } else { Ok(text) }
-    }
-
-    fn name(&mut self, key: &'static str) -> Result<String, String> {
-        let name = self.needed(key, NAME_LIMIT)?;
-        // Prompts may also have a minus sign, as mod names do.
-        let fits = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if fits { Ok(name) } else { Err(self.wrong(key, "may have only letters, digits, _ and -")) }
-    }
-
-    fn flag(&mut self, key: &'static str, default: bool) -> Result<bool, String> {
-        match self.get(key) {
-            None => Ok(default),
-            Some(v) => v.as_bool().ok_or_else(|| self.wrong(key, "must be true or false")),
-        }
-    }
-
-    fn list(&mut self, key: &'static str, limit: usize) -> Result<&'v [Value], String> {
-        let Some(v) = self.get(key) else { return Ok(&[]) };
-        let list = v.as_array().ok_or_else(|| self.wrong(key, "must be a list"))?;
-        if list.len() > limit { Err(self.wrong(key, &format!("has more than {limit} entries"))) } else { Ok(list) }
-    }
-
-    fn end(self) -> Result<(), String> {
-        match self.table.keys().find(|k| !self.known.contains(&k.as_str())) {
-            Some(k) => Err(self.wrong(k, "is not known")),
-            None => Ok(()),
-        }
-    }
-}
-
-/// Reads the `[assistant]` section of a manifest.
+/// Reads the `[clanker]` section of a manifest.
 pub fn parse(mod_id: &str, title: &str, manifest: &str) -> Result<Option<Extension>, String> {
     let manifest: Value = toml::from_str(manifest).map_err(|e| e.to_string())?;
-    let Some(section) = manifest.get("assistant") else { return Ok(None) };
+    let Some(section) = manifest.get("clanker") else { return Ok(None) };
     let mut s = Section::of(String::new(), section)?;
     let instructions = s.text("instructions", TEXT_LIMIT)?;
     let mut tools: Vec<Tool> = Vec::new();
@@ -446,12 +381,10 @@ fn parse_tool(mod_id: &str, mut s: Section<'_>) -> Result<Tool, String> {
 
 /// The hook that carries out a mod's tools unless the manifest names another one.
 fn default_hook(mod_id: &str) -> String {
-    format!("mod:{}.assistant", mod_id.replace('.', "-"))
+    format!("mod:{}.clanker", mod_id.replace('.', "-"))
 }
 
 fn parse_prompt(mut s: Section<'_>) -> Result<Prompt, String> {
-    let hotkey = s.text("hotkey", 40)?;
-    let hotkey = if hotkey.is_empty() { None } else { Some(Hotkey::parse(&hotkey).ok_or_else(|| s.wrong("hotkey", "is no key such as Ctrl+F9"))?) };
     let prompt = Prompt {
         id: s.name("id")?,
         title: s.needed("title", 60)?,
@@ -462,7 +395,7 @@ fn parse_prompt(mut s: Section<'_>) -> Result<Prompt, String> {
         chat: s.flag("chat", true)?,
         inventory: s.flag("inventory", false)?,
         screen: s.flag("screen", false)?,
-        hotkey,
+        hotkey: s.combo("hotkey")?,
     };
     s.end()?;
     // The player goes on writing after the last word.
@@ -479,23 +412,23 @@ mod tests {
 id = "kill-counter"
 name = "Kill Counter"
 
-[assistant]
+[clanker]
 instructions = "Kills count from the start of the game."
 words = ["Duriel"]
 
-[[assistant.tools]]
+[[clanker.tools]]
 name = "kills"
 description = "Monsters killed in this game."
 parameters.monster = { type = "string", description = "Only this kind", optional = true }
 
-[[assistant.tools]]
+[[clanker.tools]]
 name = "set_goal"
 description = "Sets how many kills the player wants."
 writes = true
 online = true
 parameters.count = { type = "integer", minimum = 1 }
 
-[[assistant.prompts]]
+[[clanker.prompts]]
 id = "coach"
 title = "Farming coach"
 instructions = "Praise {mood} progress."
@@ -521,7 +454,7 @@ hotkey = "Ctrl+F9"
         assert_eq!(tools[1].tool.schema["required"], json!(["count"]));
         assert_eq!(tools[1].tool.schema["properties"]["count"], json!({ "type": "integer", "minimum": 1 }));
         let prompt = e.prompt("kill-counter", "coach").unwrap();
-        assert!(prompt.send && prompt.chat && prompt.inventory && !prompt.screen && prompt.hotkey == Hotkey::parse("Ctrl+F9"));
+        assert!(prompt.send && prompt.chat && prompt.inventory && !prompt.screen && prompt.hotkey == Combo::parse("Ctrl+F9"));
         assert!(e.instructions().contains("# Kill Counter\nKills count"));
         assert_eq!(e.words().1.likely, ["Duriel"]);
         let revision = e.revision();
@@ -552,7 +485,7 @@ hotkey = "Ctrl+F9"
         let (e, hooks) = (with_counter(), HookRegistry::new());
         let call = |name: &str, arguments: Value, private| e.call(&hooks, name, &arguments, private);
         assert!(call("kill_counter_kills", json!({}), true).unwrap_err().contains("does not listen"));
-        hooks.register_json("mod:kill-counter.assistant", "kill-counter", Phase::Replace, 0, |v: &mut Value| {
+        hooks.register_json("mod:kill-counter.clanker", "kill-counter", Phase::Replace, 0, |v: &mut Value| {
             match v["tool"].as_str() {
                 Some("kills") => v["result"] = json!({ "kills": 7, "of": v["arguments"]["monster"].clone() }),
                 _ => v["error"] = json!("not now"),

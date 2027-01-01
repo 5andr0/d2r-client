@@ -12,7 +12,7 @@ use super::damage::{Log, Message, UNIT_MONSTER, UNIT_PLAYER};
 use super::data::Data;
 use super::edits::{Edit, Outcome};
 use super::settings::Settings;
-use crate::mods::assistant::chat::{Speaker, chat};
+use crate::mods::clanker::chat::{Speaker, chat};
 use crate::presentation::Snapshot;
 
 /// How long a tool waits for the game server.

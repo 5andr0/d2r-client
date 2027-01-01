@@ -1,0 +1,239 @@
+//! Commands of mods that the player starts with a key.
+//!
+//! A mod lists them in its `mod.toml`:
+//!
+//! ```toml
+//! [[hotkeys]]
+//! id = "reset"
+//! title = "Reset the count"
+//! key = "Ctrl+F10"
+//! ```
+//!
+//! The Controls page of the options shows them below the game's commands, and [`d2r_ui::bindings::mod_keys`] decides
+//! which command a contested key belongs to. A key press and its release go to the mod's hook
+//! `mod:<mod id>.hotkey` as `{"hotkey": "reset", "pressed": true}`. Prompts for Clanker with a hotkey are listed as
+//! commands of their mod too.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+use d2_mod::HookRegistry;
+use d2r_ui::bindings::mod_keys::{self, Combo, ModCommand, Slot};
+use serde_json::{Value, json};
+
+use super::clanker::{self, extensions::{Manifest, extensions}};
+use super::section::{SHORT_LIMIT, Section};
+
+const LIMIT: usize = 32;
+/// Before the id of a Clanker prompt. No other command id can have a slash.
+const TALK: &str = "talk/";
+
+/// What a command does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'c> {
+    /// Opens or closes Clanker's window.
+    Clanker,
+    /// Clanker listens while the key is held.
+    Voice,
+    /// Opens or closes the editor.
+    Editor,
+    /// Starts a talk with this prompt of the mod.
+    Talk(&'c str),
+    /// The mod itself is told.
+    Hook,
+}
+
+pub fn target(command: &ModCommand) -> Target<'_> {
+    match (command.mod_id.as_str(), command.id.as_str()) {
+        (clanker::MOD_ID, "open") => Target::Clanker,
+        (clanker::MOD_ID, "talk") => Target::Voice,
+        (super::theorycrafter::MOD_ID, "open") => Target::Editor,
+        (_, id) => id.strip_prefix(TALK).map_or(Target::Hook, Target::Talk),
+    }
+}
+
+/// Reads the `[[hotkeys]]` of a manifest.
+pub fn parse(mod_id: &str, mod_name: &str, manifest: &str) -> Result<Vec<ModCommand>, String> {
+    let manifest: Value = toml::from_str(manifest).map_err(|e| e.to_string())?;
+    let mut all = Section::of(String::new(), &manifest)?;
+    let mut out: Vec<ModCommand> = Vec::new();
+    for (i, v) in all.list("hotkeys", LIMIT)?.iter().enumerate() {
+        let mut s = Section::of(format!("hotkeys[{i}]"), v)?;
+        let command = ModCommand {
+            mod_id: mod_id.into(),
+            mod_name: mod_name.into(),
+            id: s.name("id")?,
+            title: s.needed("title", 60)?,
+            help: s.text("description", SHORT_LIMIT)?,
+            default: s.combo("key")?,
+        };
+        s.end()?;
+        if out.iter().any(|c| c.id == command.id) {
+            return Err(format!("hotkeys[{i}] id {} is used twice", command.id));
+        }
+        out.push(command);
+    }
+    Ok(out)
+}
+
+/// The commands of all mods that are switched on, in load order, and the mods whose list is wrong with the reason.
+/// Call it after Clanker got the same manifests.
+pub fn commands(manifests: &[Manifest]) -> (Vec<ModCommand>, Vec<(String, String)>) {
+    let clanker_on = manifests.iter().any(|m| m.mod_id == clanker::MOD_ID);
+    let prompts = if clanker_on { extensions().prompts() } else { Vec::new() };
+    let (mut out, mut wrong) = (Vec::new(), Vec::new());
+    for m in manifests {
+        match parse(&m.mod_id, &m.name, &m.toml) {
+            Ok(commands) => out.extend(commands),
+            Err(e) => wrong.push((m.mod_id.clone(), e)),
+        }
+        for prompt in prompts.iter().filter(|p| p.0 == m.mod_id).flat_map(|p| &p.2).filter(|p| p.hotkey.is_some()) {
+            out.push(ModCommand {
+                mod_id: m.mod_id.clone(),
+                mod_name: m.name.clone(),
+                id: format!("{TALK}{}", prompt.id),
+                title: prompt.title.clone(),
+                help: prompt.description.clone(),
+                default: prompt.hotkey,
+            });
+        }
+    }
+    (out, wrong)
+}
+
+/// The hook that gets the key presses of a mod.
+pub fn hook(mod_id: &str) -> String {
+    format!("mod:{}.hotkey", mod_id.replace('.', "-"))
+}
+
+/// Tells a mod that the key of its command went down or up. The error says that nothing listens.
+pub fn tell(hooks: &HookRegistry, command: &ModCommand, pressed: bool) -> Result<(), String> {
+    let hook = hook(&command.mod_id);
+    let mut payload = json!({ "hotkey": command.id, "pressed": pressed });
+    let report = hooks.dispatch_json(&hook, &mut payload);
+    super::record_dispatch_errors(&report);
+    if report.invoked == 0 && report.errors.is_empty() {
+        return Err(format!("the mod {} does not listen to its hook {hook}", command.mod_id));
+    }
+    Ok(())
+}
+
+static LABELS: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
+
+fn labels() -> MutexGuard<'static, BTreeMap<(String, String), String>> {
+    LABELS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps the names of the keys that work now for the windows of mods.
+pub fn publish(commands: &[ModCommand], slots: &[[Slot; 2]], strings: &dyn Fn(&str) -> Option<String>) {
+    *labels() = commands.iter().zip(slots).filter_map(|(c, pair)| {
+        let key: Combo = pair.iter().find(|s| s.works())?.key?;
+        Some(((c.mod_id.clone(), c.id.clone()), key.label(strings)))
+    }).collect();
+}
+
+/// The name of the key that starts a command now.
+pub fn label(mod_id: &str, id: &str) -> Option<String> {
+    labels().get(&(mod_id.to_string(), id.to_string())).cloned()
+}
+
+/// The name of the key that starts a talk now.
+pub fn talk_label(mod_id: &str, prompt: &str) -> Option<String> {
+    label(mod_id, &format!("{TALK}{prompt}"))
+}
+
+/// What to tell the player about commands whose only keys are taken by others.
+pub fn waiting(commands: &[ModCommand], slots: &[[Slot; 2]], game: &dyn Fn(d2r_ui::bindings::Input) -> String) -> Vec<String> {
+    commands.iter().zip(slots).filter(|(_, pair)| !pair.iter().any(Slot::works)).filter_map(|(c, pair)| {
+        let (key, holder) = pair.iter().find_map(|s| Some((s.key?, s.waits_for?)))?;
+        let holder = match holder {
+            mod_keys::Holder::Game(input) => game(input),
+            mod_keys::Holder::Mod(i) => format!("{}: {}", commands[i].mod_name, commands[i].title),
+        };
+        Some(format!("{}: {} has no key, because {} is used by {holder}. Choose a key in Options > Controls.", c.mod_name, c.title, key.text()))
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2_mod::{HookFlow, Phase};
+    use d2r_ui::bindings::{Input, mod_keys::ModKeys};
+    use std::sync::Arc;
+
+    const MANIFEST: &str = r#"
+id = "kill-counter"
+name = "Kill Counter"
+
+[[hotkeys]]
+id = "reset"
+title = "Reset the count"
+description = "Starts at zero"
+key = "Ctrl+F10"
+
+[[hotkeys]]
+id = "show"
+title = "Show the count"
+"#;
+
+    #[test]
+    fn a_manifest_lists_commands_with_and_without_a_key() {
+        // The list is no obstacle for the shared manifest reader.
+        assert_eq!(d2_mod::ModManifest::parse_toml(MANIFEST).unwrap().id, "kill-counter");
+        let commands = parse("kill-counter", "Kill Counter", MANIFEST).unwrap();
+        assert_eq!(commands.iter().map(|c| (c.id.as_str(), c.default)).collect::<Vec<_>>(), [("reset", Combo::parse("Ctrl+F10")), ("show", None)]);
+        assert!(commands.iter().all(|c| target(c) == Target::Hook));
+        assert!(parse("plain", "", "id = \"plain\"").unwrap().is_empty());
+        for (old, new, reason) in [
+            ("key = \"Ctrl+F10\"", "key = \"Ctrl+\"", "hotkeys[0] key is no key"),
+            ("key = \"Ctrl+F10\"", "key = \"Escape\"", "is no key"),
+            ("key = \"Ctrl+F10\"", "keys = \"F10\"", "hotkeys[0] keys is not known"),
+            ("id = \"show\"", "id = \"reset\"", "is used twice"),
+            ("id = \"show\"", "id = \"talk/x\"", "may have only letters"),
+            ("title = \"Show the count\"", "", "hotkeys[1] title is missing"),
+        ] {
+            assert!(MANIFEST.contains(old), "{old}");
+            let error = parse("kill-counter", "", &MANIFEST.replacen(old, new, 1)).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_bundled_mods_have_their_commands() {
+        let all: Vec<ModCommand> = [(clanker::MOD_ID, clanker::BUNDLED_MANIFEST_TOML), (super::super::theorycrafter::MOD_ID, super::super::theorycrafter::BUNDLED_MANIFEST_TOML)]
+            .into_iter().flat_map(|(id, toml)| parse(id, id, toml).unwrap()).collect();
+        assert_eq!(all.iter().map(target).collect::<Vec<_>>(), [Target::Clanker, Target::Voice, Target::Editor]);
+        // None of them takes a key that the game or another one of them uses by default.
+        let game: Vec<Input> = crate::ui::skill_keys::client_defaults().slots.iter().flatten().flatten().copied().collect();
+        let slots = ModKeys::default().resolve(&all, &game);
+        assert!(slots.iter().all(|pair| pair[0].works()), "{slots:?}");
+    }
+
+    #[test]
+    fn a_mod_hears_of_its_keys_and_a_silent_one_is_named() {
+        let hooks = HookRegistry::new();
+        let command = parse("kill.counter", "", MANIFEST).unwrap().remove(0);
+        assert!(tell(&hooks, &command, true).unwrap_err().contains("mod:kill-counter.hotkey"));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        hooks.register_json("mod:kill-counter.hotkey", "kill.counter", Phase::Replace, 0, move |v: &mut Value| {
+            log.lock().unwrap().push(v.to_string());
+            HookFlow::Continue
+        });
+        tell(&hooks, &command, true).unwrap();
+        tell(&hooks, &command, false).unwrap();
+        assert_eq!(*heard.lock().unwrap(), [r#"{"hotkey":"reset","pressed":true}"#, r#"{"hotkey":"reset","pressed":false}"#]);
+    }
+
+    #[test]
+    fn the_player_is_told_who_has_the_key() {
+        let mut commands = parse("kill-counter", "Kill Counter", MANIFEST).unwrap();
+        commands.extend(parse("other", "Other", &MANIFEST.replace("Reset the count", "Roll")).unwrap());
+        let mut keys = ModKeys::default();
+        keys.settle(&commands);
+        let told = |game: &[Input]| waiting(&commands, &keys.resolve(&commands, game), &|_| "Skill 1".into());
+        let end = "Choose a key in Options > Controls.";
+        assert_eq!(told(&[]), [format!("Other: Roll has no key, because Ctrl+F10 is used by Kill Counter: Reset the count. {end}")]);
+        assert_eq!(told(&[Input::Key(0x79)])[0], format!("Kill Counter: Reset the count has no key, because Ctrl+F10 is used by Skill 1. {end}"));
+    }
+}

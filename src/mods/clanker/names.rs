@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// Words of everyday speech and of orders to the assistant. Alone they are never taken for a misheard name.
+/// Words of everyday speech and of orders to Clanker. Alone they are never taken for a misheard name.
 const ORDINARY: &str = "a able about above act add after again against ago ahead all almost alone along already also always am an and another any \
 anyone anything are area around as ask at attack away back bad be because been before behind being best better between big bit boots both bow bring but buy by call \
 came can cannot cast change character charm check chest class clear close cold come could cow cows create damage day dead deal defense delete did die different \

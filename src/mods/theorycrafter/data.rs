@@ -16,7 +16,7 @@ use d2_tables::table::Table;
 use d2r_ui::item_stat_lines::{SkillNames, StatText};
 use serde_json::Value;
 
-use crate::mods::assistant::names::norm;
+use crate::mods::clanker::names::norm;
 
 /// The tables [`Data`] keeps for raw row lookups.
 pub const TABLES: [&str; 35] = [

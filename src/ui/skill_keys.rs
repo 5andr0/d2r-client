@@ -29,7 +29,7 @@
 //! `SkillBindTemplate`: rect (690, 80) scale 0.9 in the HUD panel, `skillsOnRow` 13; at 3840x2160 the first icon
 //! starts at (1156, 1828), 117 px, and the ref's first icon at (1157, 1826) of the same size confirms it). Skills the
 //! use check forbids draw red ([`super::skill_use`]). `D2R_CLIENT_SKILL_BINDS=0` hides it.
-use d2r_ui::bindings::game_keys::{GameCommand, GameKeys};
+use d2r_ui::bindings::game_keys::{GameCommand, GameKeys, KEY_FILE_ROWS};
 use d2r_ui::bindings::{Bindings, Input, COMMANDS};
 use d2r_ui::playtest_hud::{Icon, SkillSlot};
 
@@ -153,6 +153,26 @@ pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u
         }
     }
     own_skills
+}
+
+static KEY_FILE: std::sync::RwLock<Option<GameKeys>> = std::sync::RwLock::new(None);
+
+/// Keeps the keys of the game's key file for [`hidden_inputs`].
+pub fn keep_key_file(keys: &GameKeys) {
+    *KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(keys.clone());
+}
+
+/// Every input the client uses with these Controls bindings, also those no row shows, such as F1-F8 for Skill 1-8.
+/// Each has its command's string key. The default keys of mods stay away from them.
+pub fn hidden_inputs(bindings: &Bindings) -> Vec<(Input, String)> {
+    let file = KEY_FILE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let keys = client_keys(file, bindings);
+    let name = |id: u32| {
+        let row = || KEY_FILE_ROWS.iter().find(|r| r.0 == id).map(|r| r.1.to_string());
+        GameCommand::from_id(id).map(|c| c.game_name()).or_else(row).unwrap_or_else(|| "the game".into())
+    };
+    let chat = (Input::Key(0x0D), "the chat".to_string());
+    keys.bound().chain(crate::presentation::window::movement_defaults(&keys)).map(|(id, input)| (input, name(id))).chain([chat]).collect()
 }
 
 /// The game's keys with the client's skill key rule (module note). Notes go to `keys.notes`.

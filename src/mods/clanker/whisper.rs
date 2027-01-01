@@ -141,7 +141,7 @@ fn start(key: &str, total: u64, work: impl FnOnce(&str) -> Result<(), String> + 
         b.transfers.insert(key.into(), Transfer { step: "Connecting", total, ..Default::default() });
     }
     let name = key.to_string();
-    let spawned = std::thread::Builder::new().name("assistant download".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("clanker download".into()).spawn(move || {
         let done = work(&name);
         let mut b = board();
         match done {
@@ -442,7 +442,7 @@ pub fn find(text: &str) -> Result<Option<PathBuf>, String> {
         }
         (b.searching, b.found) = (true, None);
     }
-    let spawned = std::thread::Builder::new().name("assistant model search".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("clanker model search".into()).spawn(move || {
         let url = format!("https://huggingface.co/api/models/{repo}/tree/{}?recursive=true", escape(&revision));
         let found = read_small(&url, &[]).and_then(|bytes| {
             let list = serde_json::from_slice(&bytes).map_err(|_| "Hugging Face sent no file list.".to_string())?;
@@ -526,7 +526,7 @@ impl Server {
         let child = command.spawn().map_err(|e| format!("Whisper does not start: {e}"))?;
         #[cfg(windows)]
         if let Err(e) = crate::stablepath::end_with_this_process(&child) {
-            eprintln!("assistant: whisper-server is not bound to this process: {e}");
+            eprintln!("clanker: whisper-server is not bound to this process: {e}");
         }
         let mut server = Self { child, port, path, key };
         let end = Instant::now() + Duration::from_secs(90);
@@ -545,7 +545,7 @@ impl Server {
     }
 
     fn recognize(&self, wav: &[u8], names: &str, language: &str, wait: Duration) -> Result<String, String> {
-        const BOUNDARY: &str = "assistant-4b1f6c02d7";
+        const BOUNDARY: &str = "clanker-4b1f6c02d7";
         let mut body = Vec::with_capacity(wav.len() + 1024);
         for (name, value) in [("response_format", "json"), ("temperature", "0.0"), ("language", language), ("prompt", names)] {
             body.extend(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
@@ -673,8 +673,8 @@ mod tests {
     #[test]
     #[ignore = "downloads 90 MB"]
     fn whisper_is_downloaded_and_understands_speech() {
-        use crate::mods::assistant::settings::{Engine, Settings, Speech};
-        use crate::mods::assistant::{voice::Recording, whisper};
+        use crate::mods::clanker::settings::{Engine, Settings, Speech};
+        use crate::mods::clanker::{voice::Recording, whisper};
         use std::time::{Duration, Instant};
         let wait = |key: &str| {
             let begun = Instant::now();

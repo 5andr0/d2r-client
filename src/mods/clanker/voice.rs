@@ -119,7 +119,7 @@ impl Recording {
         let sound = Arc::new(Sound::default());
         let taken = sound.clone();
         std::thread::Builder::new()
-            .name("assistant microphone".into())
+            .name("clanker microphone".into())
             .spawn(move || {
                 let done = record(&taken, &stopped);
                 let mut s = taken.lock();

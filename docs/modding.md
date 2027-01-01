@@ -492,19 +492,19 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
 
 ---
 
-## Assistant Tools & Prompts (`[assistant]`)
+## Clanker Tools & Prompts (`[clanker]`)
 
-With the bundled `assistant` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt
+With the bundled `clanker` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt
 templates and buttons that open a talk with a prepared prompt. Tools are declared in `mod.toml` and carried out by
-the hook `mod:<mod id>.assistant`; `mod:assistant.ask` opens a talk. See [assistant.md](assistant.md#for-mod-authors)
-and the example [`mods/sdk/examples/rust-assistant-tools`](../mods/sdk/examples/rust-assistant-tools/).
+the hook `mod:<mod id>.clanker`; `mod:clanker.ask` opens a talk. See [clanker.md](clanker.md#for-mod-authors)
+and the example [`mods/sdk/examples/rust-clanker-tools`](../mods/sdk/examples/rust-clanker-tools/).
 
 ---
 
 ## Bundled Mod: Theorycrafter (`theorycrafter`)
 
 An item and hero editor with damage numbers and a damage log for private local games. It shows how a native plugin
-and a server Wasm module work together, and how a mod gives the assistant tools. See
+and a server Wasm module work together, and how a mod gives Clanker tools. See
 [theorycrafter.md](theorycrafter.md).
 
 ---

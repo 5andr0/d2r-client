@@ -116,6 +116,14 @@ fn measured_default(id: u32) -> Option<Input> {
     }
 }
 
+/// The defaults of movement commands that have no key in `keys`, with their ids.
+pub fn defaults_in_use(keys: &GameKeys) -> Vec<(u32, Input)> {
+    [RUN, RUN_LOCK, STAND_STILL, FORCE_MOVE].into_iter()
+        .filter(|id| keys.by_id(*id) == [None, None])
+        .filter_map(|id| Some((id, measured_default(id)?)))
+        .collect()
+}
+
 /// The keyboard keys bound to `id` (mouse inputs are handled by [`bound_mouse_buttons`]).
 fn bound_keys(keys: &GameKeys, id: u32) -> Vec<u16> {
     let slots = keys.by_id(id);

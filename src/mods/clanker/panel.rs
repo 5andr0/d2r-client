@@ -1,4 +1,4 @@
-//! The assistant's window: the conversation with the prompts of all mods, voice and settings.
+//! Clanker's window: the conversation with the prompts of all mods, voice and settings.
 
 use std::collections::HashMap;
 
@@ -6,13 +6,13 @@ use d2r_ui::draw::Rect;
 use d2r_ui::text::HAlign;
 use d2r_ui::ui::{Input, Ui, UiState};
 
-use super::ai::{Ask, assistant};
+use super::ai::{Ask, clanker};
 use super::chat::{Speaker, chat};
 use super::extensions::extensions;
 use super::settings::{Engine, Provider, Settings, Speech};
 use super::speech::{Phase, voice};
 use super::{names, secret, whisper};
-use crate::mods::hotkey::Hotkey;
+use crate::mods::hotkeys;
 use crate::mods::kit::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,8 +31,6 @@ pub struct Panel {
     tab: Tab,
     widgets: Widgets,
     state: UiState,
-    /// Waits for a key for the open (true) or talk (false) hotkey.
-    binding: Option<bool>,
     status: Option<(bool, String)>,
     seen_lines: usize,
     /// The chosen row of the model list.
@@ -65,7 +63,6 @@ impl Panel {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.binding = None;
         self.widgets.focus = None;
         self.state.clear_overlay_interaction();
     }
@@ -76,24 +73,11 @@ impl Panel {
 
     pub fn key(&mut self, key: Key) {
         match key {
-            Key::Escape if self.binding.take().is_some() => {}
             Key::Escape if self.widgets.focus.take().is_some() => {}
             Key::Escape => self.close(),
             Key::Enter => self.widgets.submitted = self.widgets.focus.clone(),
             Key::Backspace { word } => self.widgets.backspace(word),
         }
-    }
-
-    /// Takes the next key as a hotkey while the settings wait for one.
-    pub fn bind(&mut self, hotkey: Hotkey) -> bool {
-        if self.binding.is_none() {
-            return false;
-        }
-        if !Hotkey::is_modifier(hotkey.key) {
-            let open = self.binding.take() == Some(true);
-            chat().change_settings(|s| if open { s.open = hotkey } else { s.talk = hotkey });
-        }
-        true
     }
 
     fn say(&mut self, result: Result<String, String>) {
@@ -107,7 +91,7 @@ impl Panel {
         let (w, h, origin, scale) = window_area(ui, size);
         let mut widgets = std::mem::take(&mut self.widgets);
         let mut k = Kit { ui, w: &mut widgets, origin, scale, pressed: input.pressed };
-        let (chosen, close) = k.window(w, h, "ASSISTANT", &TABS.map(|t| t.1), TABS.iter().position(|t| t.0 == self.tab));
+        let (chosen, close) = k.window(w, h, "CLANKER", &TABS.map(|t| t.1), TABS.iter().position(|t| t.0 == self.tab));
         if let Some(i) = chosen {
             self.tab = TABS[i].0;
             self.status = None;
@@ -124,7 +108,7 @@ impl Panel {
         let footer = rect(24.0, h - 84.0, w - 48.0, 66.0);
         match &self.status {
             Some((ok, text)) => k.label(footer, text, if *ok { GOOD } else { BAD }),
-            None => k.label(footer, "The assistant uses your own Codex or Claude Code login and can only use the tools of your mods.", MUTED),
+            None => k.label(footer, "Clanker uses your own Codex or Claude Code login and can only use the tools of your mods.", MUTED),
         }
         // Enter belongs to the field that was drawn in this frame.
         k.w.submitted = None;
@@ -135,15 +119,18 @@ impl Panel {
 
     fn chat(&mut self, k: &mut Kit, r: Rect) {
         let settings = chat().settings();
-        let busy = assistant().busy();
+        let busy = clanker().busy();
         let providers = [Provider::Codex, Provider::Claude];
         let labels: Vec<_> = providers.iter().map(|p| p.title()).collect();
         let (chosen, _) = k.chips("provider", r.x, r.y, r.w * 0.4, &labels, |i| providers[i] == settings.provider);
         if let Some(i) = chosen && providers[i] != settings.provider {
             chat().change_settings(|s| s.provider = providers[i]);
-            assistant().renew();
+            clanker().renew();
         }
-        let hint = format!("Hold {} and speak. In the chat, start a line with ? to ask.", settings.talk.text());
+        let hint = match hotkeys::label(super::MOD_ID, "talk") {
+            Some(key) => format!("Hold {key} and speak. In the chat, start a line with ? to ask."),
+            None => "In the chat, start a line with ? to ask.".to_string(),
+        };
         k.label_as(rect(r.x + r.w * 0.4, r.y, r.w * 0.6, LINE), &hint, 30.0, MUTED, HAlign::Right);
         let below = rect(r.x, r.y + 66.0, r.w, r.h - 66.0);
         let side = (r.w * 0.28).min(860.0);
@@ -176,8 +163,8 @@ impl Panel {
                 k.label(rect(at.x + 4.0, at.y + 26.0, at.w - 8.0, 56.0), title, GOLD);
                 return;
             };
-            let note = match prompt.hotkey {
-                Some(key) => format!("{}  {}", key.text(), prompt.description),
+            let note = match hotkeys::talk_label(mod_id, &prompt.id) {
+                Some(key) => format!("{key}  {}", prompt.description),
                 None => prompt.description.clone(),
             };
             if k.row(&format!("prompt/{mod_id}/{}", prompt.id), at, i, title, note.trim(), LIGHT, false) {
@@ -198,7 +185,7 @@ impl Panel {
         for l in chat().lines() {
             let (who, color) = match l.speaker {
                 Speaker::Player => ("You: ", LIGHT),
-                Speaker::Assistant => ("", TEXT),
+                Speaker::Clanker => ("", TEXT),
                 Speaker::Heard => ("   heard: ", MUTED),
                 Speaker::Tool => ("   uses ", MUTED),
                 Speaker::Notice => ("", GOOD),
@@ -209,7 +196,7 @@ impl Panel {
         if lines.is_empty() {
             let tools = extensions().tools().len();
             let text = if tools == 0 {
-                "No mod that is switched on offers a tool. The assistant can talk, but it cannot look into the game.".to_string()
+                "No mod that is switched on offers a tool. Clanker can talk, but it cannot look into the game.".to_string()
             } else {
                 format!("Ask something or give an order. {tools} tools of your mods are ready.")
             };
@@ -231,12 +218,12 @@ impl Panel {
         if (k.button("ask/send", rect(r.right() - 645.0, y, 205.0, 60.0), "Send", !busy) || entered) && !busy {
             let text = k.w.value("ask").trim().to_string();
             if !text.is_empty() {
-                assistant().ask(Ask::Text(text));
+                clanker().ask(Ask::Text(text));
                 k.w.set("ask", "");
             }
         }
         if k.button("ask/stop", rect(r.right() - 430.0, y, 205.0, 60.0), "Stop", busy) {
-            assistant().stop();
+            clanker().stop();
         }
         if k.button("ask/new", rect(r.right() - 215.0, y, 215.0, 60.0), "New talk", true) {
             super::new_conversation();
@@ -483,15 +470,14 @@ impl Panel {
         let mut y = r.y;
         k.title(rect(r.x, y, half, 56.0), "KEYS");
         y += 64.0;
-        for (open, label, hotkey) in [(true, "Open this window", s.open), (false, "Hold to talk", s.talk)] {
-            k.label(rect(r.x, y, half * 0.5, 58.0), label, TEXT);
-            let waits = self.binding == Some(open);
-            if k.chip(&format!("bind/{open}"), rect(r.x + half * 0.5, y, half * 0.5, 58.0), &if waits { "Press the keys".into() } else { hotkey.text() }, waits, true) {
-                self.binding = Some(open);
-                k.w.focus = None;
-            }
-            y += 68.0;
+        for (label, id) in [("Open this window", "open"), ("Hold to talk", "talk")] {
+            k.label(rect(r.x, y, half * 0.5, 50.0), label, TEXT);
+            let key = hotkeys::label(super::MOD_ID, id);
+            k.label(rect(r.x + half * 0.5, y, half * 0.5, 50.0), key.as_deref().unwrap_or("No key"), LIGHT);
+            y += 54.0;
         }
+        k.label(rect(r.x, y, half, 44.0), "Change them in Options > Controls.", MUTED);
+        y += 44.0;
         y += 20.0;
         k.title(rect(r.x, y, half, 56.0), "OTHER PROGRAMS");
         y += 64.0;
@@ -538,14 +524,14 @@ impl Panel {
                     "codex_path" => s.codex_path = typed,
                     _ => s.claude_path = typed,
                 });
-                assistant().renew();
+                clanker().renew();
                 voice().renew();
             }
             y += 66.0;
         }
         if k.check("set/api", rect(x, y, half, LINE), "Use an API key from the environment instead of the login", s.api_key) {
             chat().change_settings(|s| s.api_key = !s.api_key);
-            assistant().renew();
+            clanker().renew();
         }
         y += LINE + 16.0;
         y += 20.0;
@@ -607,7 +593,7 @@ pub fn words_box(ui: &mut Ui<'_>, size: [u32; 2]) {
     let lines = &lines[lines.len().saturating_sub(5)..];
     let heard = super::speech::heard(&v.words);
     let head = match v.phase {
-        Phase::Check if assistant().busy() => "The assistant still answers. Enter sends this when it is done, Escape drops it.",
+        Phase::Check if clanker().busy() => "Clanker still answers. Enter sends this when it is done, Escape drops it.",
         Phase::Check => "Enter sends this, Escape drops it. You can change it first.",
         Phase::Listening => "Listening...",
         _ => "Writing the last words...",

@@ -1,11 +1,10 @@
-//! Settings of the assistant.
+//! Settings of Clanker.
 
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use crate::mods::files::{self, write_file};
-use crate::mods::hotkey::Hotkey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -59,10 +58,6 @@ impl Engine {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    /// Opens and closes the assistant.
-    pub open: Hotkey,
-    /// Held to talk to the assistant.
-    pub talk: Hotkey,
     pub provider: Provider,
     /// Empty: the default of the command line program.
     pub codex_model: String,
@@ -92,10 +87,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let key = |key| Hotkey { ctrl: true, shift: true, alt: false, key };
         Self {
-            open: key(0x41),
-            talk: key(0x54),
             provider: Provider::Codex,
             codex_model: String::new(),
             claude_model: String::new(),
@@ -158,10 +150,7 @@ impl Settings {
         let d = Self::default();
         let text = |key: &str, default: &str| v.get(key).and_then(Value::as_str).map_or(default.to_string(), |s| s.trim().to_string());
         let on = |key: &str, default| v.get(key).and_then(Value::as_bool).unwrap_or(default);
-        let hotkey = |key: &str, default| v.get(key).and_then(Value::as_str).and_then(Hotkey::parse).unwrap_or(default);
         Self {
-            open: hotkey("open", d.open),
-            talk: hotkey("talk", d.talk),
             provider: if text("provider", "") == "claude" { Provider::Claude } else { Provider::Codex },
             codex_model: text("codex_model", ""),
             claude_model: text("claude_model", ""),
@@ -187,8 +176,8 @@ mod tests {
 
     #[test]
     fn settings_read_back_and_keep_defaults_for_bad_values() {
-        let changed = Settings { speech: Speech::Whisper, engine: Engine::Nvidia, language: String::new(), check_words: true, provider: Provider::Claude, external_port: 7411, talk: Hotkey::parse("F9").unwrap(), ..Settings::default() };
+        let changed = Settings { speech: Speech::Whisper, engine: Engine::Nvidia, language: String::new(), check_words: true, provider: Provider::Claude, external_port: 7411, ..Settings::default() };
         assert_eq!(Settings::from_json(&changed.to_json()), changed);
-        assert_eq!(Settings::from_json(&json!({ "open": 5, "talk": "??", "external_port": 99999, "voice_model": "", "speech": "x", "language": "--help" })), Settings::default());
+        assert_eq!(Settings::from_json(&json!({ "external_port": 99999, "voice_model": "", "speech": "x", "language": "--help" })), Settings::default());
     }
 }

@@ -3,11 +3,12 @@
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
-pub mod assistant;
+pub mod clanker;
 pub mod files;
-pub mod hotkey;
+pub mod hotkeys;
 pub mod kit;
 pub mod ragdoll_physics;
+pub mod section;
 pub mod theorycrafter;
 pub mod wasm_host;
 
@@ -314,7 +315,7 @@ pub fn register_client_builtins(manager: &mut ModManager) {
     manager.builtins_mut().register(theorycrafter::MOD_ID, || {
         Box::new(theorycrafter::TheorycrafterPlugin)
     });
-    manager.builtins_mut().register(assistant::MOD_ID, || Box::new(assistant::AssistantPlugin));
+    manager.builtins_mut().register(clanker::MOD_ID, || Box::new(clanker::ClankerPlugin));
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -362,7 +363,7 @@ fn found_mod(mut manifest: ModManifest, dir: Option<PathBuf>, toml: String, pers
 fn add_bundled_mods(found: &mut Vec<FoundMod>, persisted: &crate::mods_ui::PersistedModsState, load_errors: &mut Vec<(String, String)>) {
     let bundled = [
         (ragdoll_physics::MOD_ID, ragdoll_physics::BUNDLED_MANIFEST_TOML, ragdoll_physics::bundled_manifest()),
-        (assistant::MOD_ID, assistant::BUNDLED_MANIFEST_TOML, assistant::bundled_manifest()),
+        (clanker::MOD_ID, clanker::BUNDLED_MANIFEST_TOML, clanker::bundled_manifest()),
         (theorycrafter::MOD_ID, theorycrafter::BUNDLED_MANIFEST_TOML, theorycrafter::bundled_manifest()),
     ];
     for (mod_id, toml, manifest) in bundled {
@@ -411,21 +412,40 @@ fn register_and_activate(manager: &mut ModManager, found: Vec<FoundMod>, load_er
     activate_wanted_resilient(manager, wanted, load_errors)
 }
 
-/// The manifest texts of all registered mods, for the assistant.
+/// The manifest texts of all registered mods, for the sections that only this client reads.
 static MANIFEST_TEXTS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-/// Tells the assistant what the mods that are switched on now declare for it. Call it after every change of them.
-pub fn sync_assistant() {
-    let texts = MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let manifests = with_manager(|manager| {
-        manager.enabled_metadata().into_iter().filter_map(|m| {
-            let toml = texts.get(m.id.as_str())?.clone();
-            Some(assistant::extensions::Manifest { mod_id: m.id.as_str().to_owned(), name: m.name, toml })
-        }).collect()
-    });
-    for (mod_id, error) in assistant::extensions::extensions().declare(manifests.unwrap_or_default()) {
+/// Tells Clanker and the Controls page what the mods that are switched on now declare. Call it after every change of
+/// them.
+pub fn sync_declared() {
+    let manifests = sync_clanker();
+    let (commands, wrong) = hotkeys::commands(&manifests);
+    for (mod_id, error) in wrong {
         record_mod_runtime_error(&mod_id, error);
     }
+    // Tests must not write into the settings of this computer.
+    let store = if cfg!(test) {
+        Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()))
+    } else {
+        crate::item_sounds::npc_talk::settings_store()
+    };
+    if let Err(error) = d2r_ui::bindings::mod_keys::install(&store, commands) {
+        record_startup_warning(format!("Hotkeys of mods: {error}"));
+    }
+}
+
+fn sync_clanker() -> Vec<clanker::extensions::Manifest> {
+    let texts = MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let manifests: Vec<_> = with_manager(|manager| {
+        manager.enabled_metadata().into_iter().filter_map(|m| {
+            let toml = texts.get(m.id.as_str())?.clone();
+            Some(clanker::extensions::Manifest { mod_id: m.id.as_str().to_owned(), name: m.name, toml })
+        }).collect()
+    }).unwrap_or_default();
+    for (mod_id, error) in clanker::extensions::extensions().declare(manifests.clone()) {
+        record_mod_runtime_error(&mod_id, error);
+    }
+    manifests
 }
 
 static PRIVATE_GAME: AtomicBool = AtomicBool::new(false);
@@ -526,7 +546,7 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     *CLIENT_MOD_MANAGER
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(manager);
-    sync_assistant();
+    sync_declared();
     Ok(enabled)
 }
 
@@ -642,7 +662,8 @@ pub fn shutdown(reason: &str) {
         wasm_host::deregister_host_services(manager.hooks());
     }
     drop(slot);
-    sync_assistant();
+    // The commands keep their keys: the same mods come back at the next start.
+    sync_clanker();
 }
 
 /// Runs `f` against the active client [`ModManager`], if initialized.

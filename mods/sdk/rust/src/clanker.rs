@@ -1,6 +1,6 @@
-//! Tools and talks for the bundled Assistant mod.
+//! Tools and talks for the bundled Clanker mod.
 //!
-//! The `[assistant]` section of `mod.toml` describes the tools. [`export_assistant_tools!`](crate::export_assistant_tools)
+//! The `[clanker]` section of `mod.toml` describes the tools. [`export_clanker_tools!`](crate::export_clanker_tools)
 //! carries them out, [`listen`] switches them on, and [`ask`] opens a talk with one of the mod's prompts.
 
 use alloc::string::{String, ToString};
@@ -257,7 +257,7 @@ impl Parser<'_> {
     }
 }
 
-/// A tool the assistant wants to use. The client has checked the arguments against `mod.toml`.
+/// A tool Clanker wants to use. The client has checked the arguments against `mod.toml`.
 #[derive(Clone, Debug)]
 pub struct Call {
     pub tool: String,
@@ -289,7 +289,7 @@ impl Call {
 
 /// Listens to the hook for tools. Call it from `init`.
 pub fn listen(mod_id: &str) -> bool {
-    let hook = alloc::format!("mod:{}.assistant", mod_id.replace('.', "-"));
+    let hook = alloc::format!("mod:{}.clanker", mod_id.replace('.', "-"));
     host_register_hook(&hook, HookPhase::Before, 0, CALLBACK) > 0
 }
 
@@ -309,13 +309,13 @@ pub fn ask(mod_id: &str, prompt: &str, values: &[(&str, &str)]) -> Result<(), St
         Some(a) if a.get("accepted") == Some(&Json::Bool(true)) => Ok(()),
         Some(a) => Err(match a.get("error") {
             Some(Json::Text(e)) => e.clone(),
-            _ => "the Assistant mod is off".to_string(),
+            _ => "the Clanker mod is off".to_string(),
         }),
-        None => Err("the Assistant mod gave no answer".to_string()),
+        None => Err("the Clanker mod gave no answer".to_string()),
     }
 }
 
-const HOOK: &str = "mod:assistant.ask";
+const HOOK: &str = "mod:clanker.ask";
 
 /// The answer to the payload of the hook for tools.
 fn answer(payload: &str, run: fn(&Call) -> Result<Json, String>) -> Option<String> {
@@ -330,7 +330,7 @@ fn answer(payload: &str, run: fn(&Call) -> Result<Json, String>) -> Option<Strin
     Some(Json::Object(entries).to_string())
 }
 
-/// Called by [`export_assistant_tools!`](crate::export_assistant_tools).
+/// Called by [`export_clanker_tools!`](crate::export_clanker_tools).
 pub fn invoke(ptr: i32, len: i32, run: fn(&Call) -> Result<Json, String>) -> i64 {
     if ptr <= 0 || len <= 0 {
         return -2;
@@ -346,15 +346,15 @@ pub fn invoke(ptr: i32, len: i32, run: fn(&Call) -> Result<Json, String>) -> i64
 
 /// Exports `d2r_mod_invoke` for the tools of the mod. A second function gets the callbacks of your other hooks.
 #[macro_export]
-macro_rules! export_assistant_tools {
+macro_rules! export_clanker_tools {
     ($run:path) => {
-        $crate::export_assistant_tools!($run, |_: u32, _: i32, _: i32| 0i64);
+        $crate::export_clanker_tools!($run, |_: u32, _: i32, _: i32| 0i64);
     };
     ($run:path, $other:expr) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn d2r_mod_invoke(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64 {
-            if callback_id == $crate::assistant::CALLBACK {
-                $crate::assistant::invoke(payload_ptr, payload_len, $run)
+            if callback_id == $crate::clanker::CALLBACK {
+                $crate::clanker::invoke(payload_ptr, payload_len, $run)
             } else {
                 ($other)(callback_id, payload_ptr, payload_len)
             }

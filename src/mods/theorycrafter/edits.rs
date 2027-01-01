@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::build::{Builder, Roll, flag, int, text};
 use super::data::{Data, LEGACY};
-use crate::mods::assistant::names::norm;
+use crate::mods::clanker::names::norm;
 
 pub const PAGE_INVENTORY: u32 = 1;
 pub const PAGE_CUBE: u32 = 4;

@@ -1,4 +1,4 @@
-//! Theorycrafter: an item and hero editor, damage numbers and log, and game tools for the assistant.
+//! Theorycrafter: an item and hero editor, damage numbers and log, and game tools for Clanker.
 //!
 //! The mod has two parts. This native plugin holds the tables, the tools and the shared state; the window draws
 //! them (`presentation/window/theorycrafter.rs`) and the local game worker carries them out. The Wasm module
@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use d2_mod::{ModContext, ModError, ModManifest, ModPlugin, ModResult, PluginMetadata};
 
-use crate::mods::assistant::extensions::{Extension, Runner, Tool, extensions};
+use crate::mods::clanker::extensions::{Extension, Runner, Tool, extensions};
 use crate::mods::files::write_file;
 use hub::hub;
 
@@ -80,7 +80,7 @@ impl ModPlugin for TheorycrafterPlugin {
     }
 }
 
-/// What the mod gives the assistant. Its prompts are in the manifest.
+/// What the mod gives Clanker. Its prompts are in the manifest.
 fn extension() -> Extension {
     let tools = tools::TOOLS.iter().map(|t| Tool {
         name: t.name.into(),
@@ -101,10 +101,10 @@ fn extension() -> Extension {
 }
 
 /// The game server reads mods only from the mods directory and only the `enabled` value of their manifests. It has no
-/// assistant, so its copy does not ask for one.
+/// Clanker, so its copy does not ask for one.
 fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
     let dir = mods.join(MOD_ID);
-    let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"assistant\"]", "dependencies = []");
+    let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
     let manifest = if on { manifest.replace("enabled = false", "enabled = true") } else { manifest };
     for (name, bytes) in [("server.wasm", SERVER_MODULE), ("mod.toml", manifest.as_bytes())] {
         let path = dir.join(name);
@@ -212,18 +212,18 @@ mod tests {
             install_server_part(&mods, on).unwrap();
             let text = std::fs::read_to_string(mods.join(MOD_ID).join("mod.toml")).unwrap();
             let manifest = ModManifest::parse_toml(&text).unwrap();
-            assert!(manifest.enabled == on && manifest.dependencies.is_empty(), "the server has no assistant");
+            assert!(manifest.enabled == on && manifest.dependencies.is_empty(), "the server has no Clanker");
         }
         assert_eq!(std::fs::read(mods.join(MOD_ID).join("server.wasm")).unwrap(), SERVER_MODULE);
         std::fs::remove_dir_all(mods).unwrap();
     }
 
     #[test]
-    fn the_assistant_gets_every_tool_and_prompt() {
-        assert_eq!(bundled_manifest().unwrap().dependencies, [crate::mods::assistant::MOD_ID]);
-        let all = crate::mods::assistant::extensions::Extensions::default();
+    fn the_clanker_gets_every_tool_and_prompt() {
+        assert_eq!(bundled_manifest().unwrap().dependencies, [crate::mods::clanker::MOD_ID]);
+        let all = crate::mods::clanker::extensions::Extensions::default();
         all.register(MOD_ID, extension());
-        let declared = crate::mods::assistant::extensions::Manifest { mod_id: MOD_ID.into(), name: "Theorycrafter".into(), toml: BUNDLED_MANIFEST_TOML.into() };
+        let declared = crate::mods::clanker::extensions::Manifest { mod_id: MOD_ID.into(), name: "Theorycrafter".into(), toml: BUNDLED_MANIFEST_TOML.into() };
         assert_eq!(all.declare(vec![declared]), []);
         assert_eq!(all.tools().len(), tools::TOOLS.len());
         assert!(all.tools().iter().all(|t| t.name.len() <= 50));

@@ -18,11 +18,11 @@ use super::edits::{Edit, PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, class_ski
 use super::hub::hub;
 use super::kb::{self, Hit, Kind};
 use super::{tools, view};
-use crate::mods::assistant;
-use crate::mods::assistant::ai::assistant as worker;
-use crate::mods::assistant::chat::{Speaker, chat};
-use crate::mods::assistant::names::norm;
-use crate::mods::hotkey::Hotkey;
+use crate::mods::clanker;
+use crate::mods::clanker::ai::clanker as worker;
+use crate::mods::clanker::chat::{Speaker, chat};
+use crate::mods::clanker::names::norm;
+use crate::mods::hotkeys;
 use crate::mods::kit::*;
 use crate::presentation::Snapshot;
 
@@ -118,8 +118,6 @@ pub struct Panel {
     players: i64,
     areas: bool,
     builds: Vec<String>,
-    /// Waits for a key for the hotkey.
-    binding: bool,
     status: Arc<Mutex<Option<(bool, String)>>>,
 }
 
@@ -128,7 +126,7 @@ impl Default for Panel {
         Self {
             open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
             found: Found::default(), picking: None, draft: None, preview: (String::new(), Ok(Preview::default())), place: 0, hero: HeroForm::default(),
-            monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(), binding: false,
+            monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(),
             status: Arc::default(),
         }
     }
@@ -180,7 +178,6 @@ impl Panel {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.binding = false;
         self.picking = None;
         self.widgets.focus = None;
         self.state.clear_overlay_interaction();
@@ -204,25 +201,12 @@ impl Panel {
 
     pub fn key(&mut self, key: Key) {
         match key {
-            Key::Escape if std::mem::take(&mut self.binding) => {}
             Key::Escape if self.widgets.focus.take().is_some() => {}
             Key::Escape if self.picking.take().is_some() => {}
             Key::Escape => self.close(),
             Key::Enter => self.widgets.submitted = self.widgets.focus.clone(),
             Key::Backspace { word } => self.widgets.backspace(word),
         }
-    }
-
-    /// Takes the next key as a hotkey while the settings wait for one.
-    pub fn bind(&mut self, hotkey: Hotkey) -> bool {
-        if !self.binding {
-            return false;
-        }
-        if !Hotkey::is_modifier(hotkey.key) {
-            self.binding = false;
-            hub().change_settings(|s| s.open = hotkey);
-        }
-        true
     }
 
     fn say(&self, result: Result<String, String>) {
@@ -248,7 +232,7 @@ impl Panel {
     /// Starts a talk with one of the mod's prompts.
     fn ask(&self, prompt: &str, values: &[(&str, String)]) {
         let values = values.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        if let Err(e) = assistant::launch(super::MOD_ID, prompt, &values) {
+        if let Err(e) = clanker::launch(super::MOD_ID, prompt, &values) {
             self.say(Err(e));
         }
     }
@@ -317,8 +301,8 @@ impl Panel {
         let area = rect(r.x, r.y, right - r.x - 20.0, r.h);
         match status {
             Some((ok, text)) => k.label(area, &text, if ok { GOOD } else { BAD }),
-            None if worker().busy() => k.label(area, "The assistant is thinking...", MUTED),
-            None if let Some(answer) = chat().lines().iter().rev().find(|l| l.speaker == Speaker::Assistant) => k.label(area, &answer.text.replace('\n', " "), TEXT),
+            None if worker().busy() => k.label(area, "Clanker is thinking...", MUTED),
+            None if let Some(answer) = chat().lines().iter().rev().find(|l| l.speaker == Speaker::Clanker) => k.label(area, &answer.text.replace('\n', " "), TEXT),
             None if hub().hosted().is_none() => k.label(area, "Changes work only in a private local game. You can look around here.", MUTED),
             None => k.label(area, "Changes apply when you enter the game again. The save is backed up.", MUTED),
         }
@@ -823,7 +807,7 @@ impl Panel {
             }
         }
         y += 66.0;
-        if k.button("do/ask", rect(r.x, y, r.w, 58.0), "Ask the assistant about it", ready)
+        if k.button("do/ask", rect(r.x, y, r.w, 58.0), "Ask Clanker about it", ready)
             && let Ok(p) = &self.preview.1
         {
             let kind = if p.name == p.base { String::new() } else { format!(" ({})", p.base) };
@@ -907,7 +891,7 @@ impl Panel {
             }
         }
         y += 2.0 * 66.0 + 18.0;
-        k.title(rect(r.x, y, third, 56.0), "ASK THE ASSISTANT");
+        k.title(rect(r.x, y, third, 56.0), "ASK CLANKER");
         y += 64.0;
         for (i, (label, prompt)) in [("Check my hero", "hero-check"), ("Plan a build", "build-plan")].into_iter().enumerate() {
             if k.button(&format!("hero/ask/{prompt}"), rect(r.x + i as f32 * (half + 10.0), y, half, 58.0), label, true) {
@@ -1101,7 +1085,7 @@ impl Panel {
         victims.sort_by(|a, b| b.1.total_cmp(a.1));
         let rows: Vec<_> = victims.into_iter().map(|(c, d)| (format!("{}: {}", name(*c), thousands(d.round() as i64)), TEXT)).collect();
         k.lines("victims", rect(r.x, y, half, (r.bottom() - 136.0 - y).max(0.0)), &rows);
-        if k.button("damage/ask", rect(r.x, r.bottom() - 124.0, half, 58.0), "Ask the assistant to explain my damage", fight.hits > 0) {
+        if k.button("damage/ask", rect(r.x, r.bottom() - 124.0, half, 58.0), "Ask Clanker to explain my damage", fight.hits > 0) {
             self.ask("damage", &[]);
         }
         let third = (half - 20.0) / 3.0;
@@ -1158,11 +1142,11 @@ impl Panel {
         k.title(rect(r.x, y, half, 56.0), "EDITOR");
         y += 64.0;
         k.label(rect(r.x, y, half * 0.5, 58.0), "Open this window", TEXT);
-        if k.chip("bind", rect(r.x + half * 0.5, y, half * 0.5, 58.0), &if self.binding { "Press the keys".into() } else { s.open.text() }, self.binding, true) {
-            self.binding = true;
-            k.w.focus = None;
-        }
-        y += 68.0;
+        let key = hotkeys::label(super::MOD_ID, "open");
+        k.label(rect(r.x + half * 0.5, y, half * 0.5, 58.0), key.as_deref().unwrap_or("No key"), LIGHT);
+        y += 54.0;
+        k.label(rect(r.x, y, half, 44.0), "Change it in Options > Controls.", MUTED);
+        y += 58.0;
         for (key, label, value) in [("right", "Right click on an item opens it here", s.right_click), ("numbers", "Damage numbers in the world", s.numbers), ("meter", "Damage meter on the screen", s.meter)] {
             if k.check(&format!("set/{key}"), rect(r.x, y, half, LINE), label, value) {
                 hub().change_settings(|s| match key {
@@ -1174,7 +1158,7 @@ impl Panel {
             y += LINE + 10.0;
         }
         y += 20.0;
-        k.label(rect(r.x, y, half, LINE), &format!("The assistant has its own window and settings: {}", chat().settings().open.text()), MUTED);
+        k.label(rect(r.x, y, half, LINE), &hotkeys::label(crate::mods::clanker::MOD_ID, "open").map_or_else(|| "Clanker has its own window and settings.".to_string(), |key| format!("Clanker has its own window and settings: {key}")), MUTED);
         y += LINE + 16.0;
         if hub().hosted().is_some_and(|h| h.edition == LEGACY) {
             k.label(rect(r.x, y, half, LINE), "This character has a 1.14d save: its smaller limits are used.", GOLD);

@@ -1,4 +1,4 @@
-//! The tools the mod gives the assistant. The editor panel calls the same functions.
+//! The tools the mod gives Clanker. The editor panel calls the same functions.
 
 use serde_json::{Map, Value, json};
 
@@ -12,8 +12,8 @@ use super::hub::Hub;
 use super::kb::{self, Kind};
 use super::view;
 use crate::cast_sounds::AnimData;
-use crate::mods::assistant::chat::{Speaker, chat};
-use crate::mods::assistant::names::norm;
+use crate::mods::clanker::chat::{Speaker, chat};
+use crate::mods::clanker::names::norm;
 
 pub struct Tool {
     pub name: &'static str,
@@ -30,7 +30,7 @@ impl Tool {
     }
 }
 
-/// What the assistant is told besides the tool descriptions.
+/// What Clanker is told besides the tool descriptions.
 pub const INSTRUCTIONS: &str = "The tables hold the exact data of this installation. \
 Names are English table names; search when a name is not found and take the obvious match. \
 create_item without a place drops a simple item at once; exact stats, edits of carried items and hero changes are written to the save and \

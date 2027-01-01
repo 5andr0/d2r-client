@@ -200,7 +200,8 @@ use super::npc_menu::NpcMenuPresenter;
 mod initial_placement;
 mod occlusion;
 mod chronicle;
-mod assistant;
+mod clanker;
+mod mod_hotkeys;
 mod theorycrafter;
 #[cfg(d2r_world_host)]
 mod loot_filter;
@@ -744,14 +745,20 @@ fn same_place(a: PanelKind, b: PanelKind) -> bool {
 }
 
 /// The game's key bindings for `character` (module note); the layers taken are printed under the UI trace.
-fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
+pub(crate) fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
     let keys = game_keys::default_saved_games_dir().map(|d| GameKeys::load(&d, character)).unwrap_or_default();
+    crate::ui::skill_keys::keep_key_file(&keys);
     if trace {
         for n in &keys.notes {
             eprintln!("d2r-client ui: keys: {n}");
         }
     }
     keys
+}
+
+/// The movement keys in use without an entry in `keys`, with their command ids.
+pub(crate) fn movement_defaults(keys: &GameKeys) -> Vec<(u32, d2r_ui::bindings::Input)> {
+    move_input::defaults_in_use(keys)
 }
 
 /// Clear colour under the HUD until a world view draws there (authored).
@@ -1035,8 +1042,9 @@ struct GroundSample {
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
-    assistant: assistant::Window,
+    clanker: clanker::Window,
     theorycrafter: theorycrafter::Window,
+    mod_hotkeys: mod_hotkeys::Hotkeys,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -2446,7 +2454,7 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
-        self.assistant = Default::default();
+        self.clanker = Default::default();
         self.theorycrafter = Default::default();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
@@ -2648,7 +2656,7 @@ impl UiState {
                     self.terror_shake = Default::default();
                 }
                 self.chronicle = Default::default();
-                self.assistant = Default::default();
+                self.clanker = Default::default();
                 self.theorycrafter = Default::default();
                 self.belt_pointer = BeltPointer::default();
                 self.close_gold();
@@ -3942,8 +3950,9 @@ impl App {
         ui_window.cursor.set_legacy_mode(initial_legacy_active);
         Ok(UiState {
             chronicle: Default::default(),
-            assistant: Default::default(),
+            clanker: Default::default(),
             theorycrafter: Default::default(),
+            mod_hotkeys: Default::default(),
             #[cfg(d2r_world_host)]
             loot: Default::default(),
             #[cfg(d2r_world_host)]
@@ -5038,7 +5047,7 @@ impl App {
         let legacy_screen = ui.overlay.screen;
         let raw_input = input.clone();
         let speech_options_input = (ui.overlay.screen != Screen::Closed).then(|| input.clone()); // The menu, Options and Bestiary screens
-        let mod_window_open = speech_options_input.is_none() && (ui.theorycrafter.is_open() || ui.assistant.is_open());
+        let mod_window_open = speech_options_input.is_none() && (ui.theorycrafter.is_open() || ui.clanker.is_open());
         let input = if speech_options_input.is_some() || mod_window_open {
             Input { cursor: [-1., -1.], dt: input.dt, ..Default::default() }
         } else {
@@ -9151,10 +9160,15 @@ impl App {
         if let Some(action) = ui.theorycrafter.exchange(&ui.snapshot, now) {
             sent.push(action);
         }
-        ui.assistant.exchange(&mut ui.message_log, &mut ui.chat_window);
+        if !ui.snapshot.hud.character_name.is_empty() {
+            // The character's own key file is loaded.
+            let windows = ui.clanker.is_open() || ui.theorycrafter.is_open();
+            ui.mod_hotkeys.exchange(&mut ui.overlay, windows, &mut ui.message_log, &mut ui.chat_window);
+        }
+        ui.clanker.exchange(&mut ui.message_log, &mut ui.chat_window);
         if speech_options_input.is_none() {
-            // The assistant's window lies over the editor.
-            let covers = ui.assistant.is_open();
+            // Clanker's window lies over the editor.
+            let covers = ui.clanker.is_open();
             let below = if covers { Input { cursor: [-1., -1.], dt: raw_input.dt, ..Default::default() } } else { raw_input.clone() };
             let inventory = ui.layout.as_ref().filter(|_| ui.panel.is_open() && !legacy_active);
             if let Some((frame, leave)) = ui.theorycrafter.frame(&mut ui.overlay, &below, [w, h], &ui.snapshot, world_bounds.as_ref(), inventory, covers, now) {
@@ -9163,12 +9177,12 @@ impl App {
                 ui.legacy_quit_requested |= leave;
             }
             let editing = ui.theorycrafter.is_open();
-            let places = assistant::Places {
+            let places = clanker::Places {
                 inventory: inventory.filter(|_| !editing),
                 below: ui.theorycrafter.button_end(),
                 screen: !editing && !ui_panel_sides(ui).0,
             };
-            if let Some(frame) = ui.assistant.frame(&mut ui.overlay, &raw_input, [w, h], &places) {
+            if let Some(frame) = ui.clanker.frame(&mut ui.overlay, &raw_input, [w, h], &places) {
                 out.list.quads.extend(frame.list.quads);
                 out.sounds.extend(frame.sounds);
             }
@@ -9484,7 +9498,7 @@ impl App {
             || ui.ui.quick.active()
             || ui.message_log.has_fading_lines()
             || ui.theorycrafter.animates()
-            || ui.assistant.animates()
+            || ui.clanker.animates()
             || ui.chat_window.has_fading_lines(ui.chat_box.is_open(), ui.trade.ui_flag, ui.message_log.is_expanded())
             || ui.snapshot.movement.is_some_and(|m| m.moving)
         {
@@ -12545,6 +12559,11 @@ impl App {
                 self.redraw();
                 return;
             }
+            // The release of a mod's key also counts while a menu is open.
+            if ui.mod_hotkeys.release(&event, &mut ui.clanker) {
+                self.redraw();
+                return;
+            }
             // Capture before the physical press can create a bag sample, ground edge or cast.
             if ui.overlay.screen != Screen::Pause {
                 ui.chronicle.force_close();
@@ -12562,11 +12581,10 @@ impl App {
                 ui.stash.is_open().then(|| ui.stash.hovered_item()),
                 ui.cube.is_open().then(|| ui.cube.hovered_item()),
             ];
-            let scene = assistant::Scene {
+            let scene = clanker::Scene {
                 snapshot: &ui.snapshot,
                 playing: ui.overlay.screen == Screen::Closed && self.stop_intent.is_none() && !self.shared.ended(),
                 typing: text_input_owns_keys(ui),
-                editing: ui.theorycrafter.is_open(),
                 cursor: ui.cursor,
                 vk: if let WindowEvent::KeyboardInput { event, .. } = &event { key_vk(event) } else { None },
                 ctrl: ui.ctrl,
@@ -12576,7 +12594,9 @@ impl App {
                 item: item.into_iter().flatten().flatten().next()
                     .filter(|_| ui.snapshot.cursor_item.is_none() && !ui.vendor.is_open() && !ui.trade.ui_flag),
             };
-            if !prior_hold && (ui.assistant.capture(&event, &scene) || ui.theorycrafter.capture(&event, &scene)) {
+            if ui.mod_hotkeys.press(&event, &scene, &mut ui.overlay.options, &mut ui.clanker, &mut ui.theorycrafter)
+                || !prior_hold && (ui.clanker.capture(&event, &scene) || ui.theorycrafter.capture(&event, &scene))
+            {
                 self.redraw();
                 return;
             }
@@ -12853,8 +12873,8 @@ impl App {
                     ui.alt = m.state().alt_key();
                     // Notify Options Controls key capture when Shift is released so Shift-alone
                     // bindings complete cleanly instead of staying stuck in capture mode.
-                    if controls_capture_polish_on() && ui.overlay.screen == Screen::Options {
-                        ui.overlay.options.capture_shift_held(ui.shift);
+                    if controls_capture_polish_on() {
+                        ui.overlay.options.capture_modifiers(ui.ctrl, ui.shift, ui.alt);
                     }
                     if ui.trace_presses && old != (ui.ctrl, ui.shift) {
                         ui.trace_input("window-modifiers", format_args!("before={old:?} ctrl={} shift={}", ui.ctrl, ui.shift));
@@ -12906,6 +12926,7 @@ impl App {
                     ui.show_items_keys.clear();
                     ui.bestiary_pointer.clear_keys();
                     ui.overlay.options.cancel_capture();
+                    ui.overlay.options.capture_modifiers(false, false, false);
                     #[cfg(d2r_world_host)]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
@@ -13644,13 +13665,13 @@ impl App {
                     for tab in (0..crate::duo_script::EDITOR_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << t) != 0) {
                         ui.theorycrafter.show_tab(tab, &ui.snapshot);
                     }
-                    for tab in (0..crate::duo_script::ASSISTANT_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << (crate::duo_script::EDITOR_TABS.len() + t)) != 0) {
-                        ui.assistant.show_tab(tab);
+                    for tab in (0..crate::duo_script::CLANKER_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << (crate::duo_script::EDITOR_TABS.len() + t)) != 0) {
+                        ui.clanker.show_tab(tab);
                     }
                     eprintln!("duo: panels {duo_panels:#04b}: party open {}", ui.party.is_open());
                 }
                 if let Some(file) = crate::duo_script::TALK.lock().unwrap_or_else(|e| e.into_inner()).take() && let Some(ui) = self.ui.as_mut() {
-                    ui.assistant.speak(file);
+                    ui.clanker.speak(file);
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };

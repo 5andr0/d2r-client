@@ -8,7 +8,7 @@ use d2r_ui::text::{HAlign, VAlign};
 use d2r_ui::ui::UiState;
 
 use super::super::world_view::{FrameBounds, actor_of_supplier};
-use super::assistant::{Pointer, Scene, panel_key, side_button};
+use super::clanker::{Pointer, Scene, panel_key, side_button};
 use super::{Action, ElementState, Input, Key, MouseButton, NamedKey, Overlay, Snapshot, Ui, WindowEvent};
 use d2r_ui::draw::Rect;
 use crate::mods::kit::{self, style};
@@ -52,7 +52,7 @@ impl Window {
         }
     }
 
-    fn toggle(&mut self) {
+    pub(super) fn toggle(&mut self) {
         self.panel.toggle();
         self.reset_pointer();
     }
@@ -73,16 +73,6 @@ impl Window {
                 }
                 if *is_synthetic {
                     return self.is_open();
-                }
-                let pressed = scene.hotkey();
-                if let Some(hotkey) = pressed && self.is_open() && !event.repeat && event.logical_key != Key::Named(NamedKey::Escape) && self.panel.bind(hotkey) {
-                    return true;
-                }
-                if !scene.typing && pressed.is_some_and(|p| hub().settings().open == p) {
-                    if !event.repeat {
-                        self.toggle();
-                    }
-                    return true;
                 }
                 if !self.is_open() {
                     return false;

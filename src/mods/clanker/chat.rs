@@ -1,4 +1,4 @@
-//! The state the window, the assistant's programs and other mods share: settings and the conversation.
+//! The state the window, Clanker's programs and other mods share: settings and the conversation.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +11,8 @@ pub enum Speaker {
     Player,
     /// The recognizer's own words, where names in them were put right.
     Heard,
-    Assistant,
-    /// A tool the assistant used.
+    Clanker,
+    /// A tool Clanker used.
     Tool,
     Notice,
     Problem,
@@ -153,7 +153,8 @@ fn drawable(text: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    // Models mark bold words although they are told not to.
+    out.replace("**", "")
 }
 
 #[cfg(test)]
@@ -163,13 +164,14 @@ mod tests {
     #[test]
     fn signs_without_a_glyph_are_written_out() {
         assert_eq!(drawable("15\u{2192}9, \u{2265}\u{00A0}3 \u{2014} ok"), "15->9, >= 3 \u{2014} ok");
+        assert_eq!(drawable("Wear **Shako** for 2 * 3"), "Wear Shako for 2 * 3");
     }
 
     #[test]
     fn a_new_conversation_starts_empty_with_its_topic() {
         let chat = Chat::new();
         chat.line(Speaker::Player, "hello");
-        chat.line(Speaker::Assistant, "  ");
+        chat.line(Speaker::Clanker, "  ");
         assert_eq!(chat.lines().len(), 1);
         chat.begin(Some(Topic { title: "Farming".into(), instructions: String::new() }));
         assert!(chat.lines().is_empty());
