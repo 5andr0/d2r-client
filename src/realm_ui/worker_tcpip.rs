@@ -364,6 +364,7 @@ fn hosted_hero(c: &LocalCharacter, save: &[u8], game: u64) -> theorycrafter::hub
         expansion: c.row.expansion,
         level: level.unwrap_or(c.row.level),
         birth: c.native_birth,
+        save: Some(theorycrafter::digest(save)),
     }
 }
 
@@ -373,15 +374,20 @@ fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> Result<(LocalCharacter
     let Some(edited) = theorycrafter::edited_save(&hosted_hero(&c, &save, crate::mods::NO_GAME), &save) else {
         return Ok((c, save));
     };
+    match edited {
+        Ok(edited) => with_edit(c, save, Ok(&edited.bytes.clone()), || edited.done()),
+        Err(e) => with_edit(c, save, Err(&e), || {}),
+    }
+}
+
+/// Puts the edited save in the place of `save`. `done` runs when it is there.
+fn with_edit(c: LocalCharacter, save: Vec<u8>, edited: Result<&[u8], &str>, done: impl FnOnce()) -> Result<(LocalCharacter, Vec<u8>), String> {
     let install = |bytes: &[u8]| {
         check_upload_size(crate::ruleset::d2r(), &c.row.name, bytes.len())?;
         open::write_edited(&c.path, &save, bytes, &c.row.name, c.row.class, c.native_edition)
     };
-    let bytes = installed(&c.path, &save, edited.as_ref().map(|e| e.bytes.as_slice()).map_err(String::as_str), install)?;
-    if let (Some(_), Ok(edited)) = (&bytes, edited) {
-        edited.done();
-    }
-    let Some(bytes) = bytes else { return Ok((c, save)) };
+    let Some(bytes) = installed(&c.path, &save, edited, install)? else { return Ok((c, save)) };
+    done();
     let c = c.native_edition.and_then(|_| LocalCharacter::native(c.path.clone(), &bytes)).unwrap_or(c);
     Ok((c, bytes))
 }
@@ -503,15 +509,24 @@ impl<L: server::Launch> Tcpip<L> {
     }
 
     fn host(&mut self, character: &str, difficulty: u8, choice: HostChoice, terror_zones: bool, tx: &Sender<Reply>) -> Reply {
+        let editable = theorycrafter::hub::hub().enabled() && !choice.public;
+        self.host_edited(character, difficulty, choice, terror_zones, tx, editable.then_some(with_queued_edits))
+    }
+
+    /// [`Self::host`] with what changes the save before the game gets it, when it may be changed.
+    fn host_edited(
+        &mut self, character: &str, difficulty: u8, choice: HostChoice, terror_zones: bool, tx: &Sender<Reply>,
+        edit: Option<impl FnOnce(LocalCharacter, Vec<u8>) -> Result<(LocalCharacter, Vec<u8>), String>>,
+    ) -> Reply {
         let (mut c, mut save) = match choose_with_source(&self.listed, &self.saves, character, Some(difficulty)) {
             Ok(x) => x,
             Err(e) => return failure(e),
         };
-        let editable = theorycrafter::hub::hub().enabled() && !choice.public;
+        let editable = edit.is_some();
         // Nothing is edited while a game can still write the save.
         let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
-        if editable {
-            (c, save) = match with_queued_edits(c, save) {
+        if let Some(edit) = edit {
+            (c, save) = match edit(c, save) {
                 Ok(x) => x,
                 Err(e) => return failure(e),
             };
@@ -614,6 +629,7 @@ impl<L: server::Launch> Tcpip<L> {
             let _ = tx.send(failure(err));
             return;
         }
+        theorycrafter::hub::hub().deleted(&c.path);
         eprintln!("tcpip-ui: deleted character {:?} ({})", c.row.name, c.path.display());
         let listed = self.saves.read();
         let looks = local_looks(&listed);
@@ -766,11 +782,17 @@ impl<L: server::Launch> Tcpip<L> {
     fn finish(&mut self) -> (Vec<String>, Option<OpenRun>) {
         let Some(mut run) = self.game.take() else { return (Vec::new(), None) };
         crate::mods::set_private_game(false);
-        theorycrafter::hub::hub().set_hosted(None);
+        let edits = theorycrafter::hub::hub();
+        let edited_game = edits.hosted().map(|h| h.game);
+        edits.set_hosted(None);
         // a game the window never started has no save to wait for and no player in its server
         let started = !open::is_pending(&run.sink);
         let mut report = if started { run.sink.wait_ended(SAVE_WAIT) } else { run.sink.report() };
         open::retire(&run.sink);
+        // The next game of this hero starts with the last save of this one.
+        if let (Some(game), Some(save)) = (edited_game, run.sink.last_written()) {
+            edits.saved(game, &theorycrafter::digest(&save));
+        }
         eprintln!("tcpip-ui: game over: {} saves written ({} after the leave), ended {}, errors {:?}", report.written, report.after_leave, report.ended, report.errors);
         let mut host_ok = true;
         if let Some(h) = run.hosted.take() {
@@ -2041,6 +2063,59 @@ mod hosted_accounting_tests {
                 worker.warm.shutdown(Duration::from_secs(2)),
                 ShutdownOutcome::Bye(Some(0))
             );
+        });
+    }
+
+    /// Another program saves the hero between its choice and the edit. Nothing starts, and the next try works.
+    #[test]
+    fn a_save_conflict_stops_the_launch_and_a_retry_succeeds() {
+        offline_roster::create_scan::Roots::with_test_snapshot(false, |root, _, _| {
+            let dir = root.directory().to_path_buf();
+            drop(root);
+            let file = dir.join("Mira.d2s");
+            // The same hero with another difference each.
+            let save = |mark: u8| {
+                let mut bytes = live::v96_save("Mira", 1);
+                bytes[0x10] = mark;
+                let checksum = d2_save::save_header::checksum(&bytes);
+                bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+                bytes
+            };
+            let [old, newer, edited, older_backup] = [0, 1, 2, 3].map(save);
+            fs::write(&file, &old).unwrap();
+            let kept = open::sibling(&file, "bak");
+            fs::write(&kept, &older_backup).unwrap();
+            let saves = Saves::In(vec![dir.clone()]);
+            let script = Script { player: "Mira", sends: 1, save_on_stop: false, reuse: false };
+            let mut worker = Tcpip {
+                warm: Warm::new(script, Duration::from_secs(2)), listed: saves.read(), saves, returns: GameReturns::default(), game: None,
+            };
+            assert_eq!(worker.listed.len(), 1);
+            let (tx, _rx) = mpsc::channel();
+            let private = HostChoice { public: false, port: 4000 };
+            let backups = || fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".edited.")).map(|e| e.path()).collect::<Vec<_>>();
+            let done = std::cell::Cell::new(false);
+
+            let refused = worker.host_edited("Mira", 0, private, false, &tx, Some(|c, chosen| {
+                assert_eq!(chosen, old);
+                fs::write(&file, &newer).unwrap();
+                with_edit(c, chosen, Ok(&edited), || done.set(true))
+            }));
+            assert!(matches!(&refused, Reply::Error(e) if e.contains("save file changed")), "{refused:?}");
+            assert!(!done.get() && worker.game.is_none() && worker.warm.game().is_none(), "no game and no offer");
+            assert!(worker.returns.reserve(ReturnTo::CharacterSelect).is_some(), "the reservation is free again");
+            assert_eq!((fs::read(&file).unwrap(), fs::read(&kept).unwrap()), (newer.clone(), older_backup.clone()));
+            assert!(backups().is_empty());
+
+            worker.listed = worker.saves.read();
+            let joined = worker.host_edited("Mira", 0, private, false, &tx, Some(|c, chosen| with_edit(c, chosen, Ok(&edited), || done.set(true))));
+            assert!(matches!(joined, Reply::Joined(_)), "{joined:?}");
+            assert!(done.get() && worker.game.is_some());
+            assert_eq!(fs::read(&file).unwrap(), edited);
+            assert_eq!(backups().iter().map(|b| fs::read(b).unwrap()).collect::<Vec<_>>(), [newer]);
+            assert_eq!(fs::read(&kept).unwrap(), older_backup);
+            worker.finish();
+            assert_eq!(worker.warm.shutdown(Duration::from_secs(2)), ShutdownOutcome::Bye(Some(0)));
         });
     }
 

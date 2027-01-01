@@ -10,7 +10,7 @@ use d2r_ui::ui::{Input, Ui, UiState};
 use serde_json::{Value, json};
 
 use super::calc::{DIFFICULTIES, monster_life, time_to_kill};
-use super::damage::{ELEMENTS, Fight, Message, UNIT_MONSTER};
+use super::damage::{ELEMENTS, Fight, Log, Message, UNIT_MONSTER};
 use super::data::{Data, LEGACY};
 use super::affixes::{self, Chosen, Solved};
 use super::build::{Builder, Rng, Roll};
@@ -453,7 +453,8 @@ impl Panel {
     }
 
     fn footer(&mut self, k: &mut Kit, r: Rect) -> bool {
-        let waiting = hub().queued();
+        let (waiting, held) = (self.game().waiting().unwrap_or_default(), self.game().held().unwrap_or_default());
+        let held = held.first();
         let (mut right, mut leave) = (r.right(), false);
         let mut button = |k: &mut Kit, name: &str, label: &str| {
             let w = k.width(label, SIZE) + 50.0;
@@ -469,6 +470,9 @@ impl Panel {
                 let undone = self.game().cancel(None).and_then(|q| Ok((q.ok_or("Nothing waits any more")?, hub().data()?)));
                 self.say(undone.map(|(q, d)| format!("Taken back: {}", q.edit.describe(&d))));
             }
+            if let Some(q) = held && button(k, "confirm", "Use for this hero") {
+                self.say(self.game().confirm(q.id).and_then(|q| Ok(format!("For this hero now: {}", q.edit.describe(&*hub().data()?)))));
+            }
             let text = format!("{} waiting", waiting.len());
             let w = k.width(&text, SIZE) + 20.0;
             right -= w + 10.0;
@@ -477,6 +481,10 @@ impl Panel {
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let area = rect(r.x, r.y, right - r.x - 20.0, r.h);
         match status {
+            _ if let Some(q) = held => {
+                let what = hub().data().map(|d| q.edit.describe(&d)).unwrap_or_default();
+                k.label(area, &format!("Is this for the present hero? {what}"), GOLD)
+            }
             Some((ok, text)) => k.label(area, &text, if ok { GOOD } else { BAD }),
             None if worker().busy() => k.label(area, "Clanker is thinking...", MUTED),
             None if let Some(answer) = chat().lines().iter().rev().find(|l| l.speaker == Speaker::Clanker) => k.label(area, &answer.text.replace('\n', " "), TEXT),
@@ -1280,7 +1288,7 @@ impl Panel {
             y += 70.0;
             // In nightmare and hell a monster has the level of its area, a boss its own.
             let area = s.hero_level.or(s.world_level).and_then(|l| data.levels.iter().find(|x| x.id == u32::from(l)));
-            let dps = hub().log(|log| log.fight.parts.map(|p| p / log.fight.seconds.max(1.0)));
+            let dps = self.game().log(|log| log.fight.parts.map(|p| p / log.fight.seconds.max(1.0))).unwrap_or_default();
             let columns = [0.0, 0.13, 0.24, 0.44, 0.535, 0.63, 0.725, 0.82, 0.91];
             let table = |k: &mut Kit, y: f32, cells: &[(String, Color)]| {
                 for (i, (text, color)) in cells.iter().enumerate() {
@@ -1340,7 +1348,7 @@ impl Panel {
     fn damage(&mut self, k: &mut Kit, r: Rect, data: &Data) {
         let name = |class: i32| u32::try_from(class).ok().and_then(|c| data.monsters.iter().find(|m| m.id == c)).map_or_else(|| "unknown".to_string(), |m| m.name.clone());
         let half = (r.w - 30.0) * 0.5;
-        let (fight, session, entries) = hub().log(|log| {
+        let (fight, session, entries) = self.game().log(|log| {
             let entries: Vec<_> = log.entries.iter().rev().take(400).map(|e| match e.message {
                 Message::Hit(h) => {
                     let strongest = (0..6).max_by_key(|i| h.parts[*i]).unwrap_or(0);
@@ -1351,7 +1359,7 @@ impl Panel {
                 Message::Kill { victim_class, .. } => (e.at.as_secs_f64(), Some(victim_class), -1, String::new(), 0),
             }).collect();
             (log.fight.clone(), log.session.clone(), entries)
-        });
+        }).unwrap_or_default();
         let mut y = r.y;
         for (title, f) in [("LAST FIGHT", &fight), ("SESSION", &session)] {
             k.title(rect(r.x, y, half, 56.0), title);
@@ -1367,7 +1375,7 @@ impl Panel {
         }
         let third = (half - 20.0) / 3.0;
         if k.button("damage/reset", rect(r.x, r.bottom() - 58.0, third, 58.0), "Start again", true) {
-            if let Err(e) = self.game().clear_log() {
+            if let Err(e) = self.game().log(Log::clear) {
                 self.say(Err(e));
             }
         }

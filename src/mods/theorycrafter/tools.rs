@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::affixes;
 use super::build::{Builder, Roll, flag, int, text};
 use super::calc::{self, DIFFICULTIES, Speed};
-use super::damage::{ELEMENTS, Fight};
+use super::damage::{ELEMENTS, Fight, Log};
 use super::data::Data;
 use super::describe::{item_text, stat_texts};
 use super::edits::{self, Edit, Place, Target, spec_name};
@@ -305,19 +305,20 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "pending_changes",
-        description: "Lists the queued changes, or cancels one ('cancel': id) or all ('cancel_all': true).",
+        description: "Lists the queued changes, or cancels one ('cancel': id) or all ('cancel_all': true). The player must confirm a 'held' one in the editor: it may be meant for another hero of this name or for an older save.",
         writes: true,
         schema: || object(json!({ "cancel": { "type": "integer" }, "cancel_all": { "type": "boolean" } }), &[]),
         run: |hub, v| {
             if flag(v, "cancel_all") == Some(true) {
                 return Ok(json!({ "cancelled": hub.cancel_all()? }));
             }
-            let data = hub.data()?;
+            let data = hub.own_data()?;
             if let Some(id) = int(v, "cancel") {
                 let q = hub.cancel(Some(id as u64))?.ok_or("no such change")?;
                 return Ok(json!({ "cancelled": q.edit.describe(&data) }));
             }
-            Ok(hub.queued().iter().map(|q| json!({ "id": q.id, "character": q.hero.character, "change": q.edit.describe(&data) })).collect())
+            let held: Vec<_> = hub.held().unwrap_or_default().into_iter().map(|q| q.id).collect();
+            Ok(hub.waiting()?.iter().map(|q| json!({ "id": q.id, "character": q.hero.character, "change": q.edit.describe(&data), "held": held.contains(&q.id) })).collect())
         },
     },
     Tool {
@@ -386,13 +387,23 @@ pub const TOOLS: &[Tool] = &[
         writes: false,
         schema: || object(json!({ "reset": { "type": "boolean" }, "export": { "type": "boolean" } }), &[]),
         run: |hub, v| {
-            let data = hub.data()?;
-            let mut out = hub.log(|log| json!({ "last_fight": fight_json(&data, &log.fight), "session": fight_json(&data, &log.session) }));
-            if flag(v, "export") == Some(true) {
-                out["file"] = json!(export_log(hub)?);
-            }
-            if flag(v, "reset") == Some(true) {
-                hub.clear_log()?;
+            let data = hub.own_data()?;
+            let (export, reset) = (flag(v, "export") == Some(true), flag(v, "reset") == Some(true));
+            // Numbers and file come from one look at the log of this game.
+            let (mut out, csv) = hub.log(|log| {
+                let out = json!({ "last_fight": fight_json(&data, &log.fight), "session": fight_json(&data, &log.session) });
+                let csv = export.then(|| csv(&data, log));
+                if reset && !export {
+                    log.clear();
+                }
+                (out, csv)
+            })?;
+            if let Some(csv) = csv {
+                out["file"] = json!(write_log(&csv)?);
+                if reset {
+                    // A game that ended meanwhile took its log along.
+                    let _ = hub.log(Log::clear);
+                }
             }
             Ok(out)
         },
@@ -605,7 +616,7 @@ fn time_to_kill(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
             dps[i] = value.as_f64().unwrap_or(0.0);
         }
     } else {
-        let fight = hub.log(|log| log.fight.clone());
+        let fight = hub.log(|log| log.fight.clone())?;
         if fight.total <= 0.0 {
             return Err("no damage is measured yet: hit something first or give 'dps'".into());
         }
@@ -631,8 +642,15 @@ fn fight_json(data: &Data, f: &Fight) -> Value {
 
 /// Writes the damage log to the mod's directory and returns the file's path.
 pub fn export_log(hub: &Game<'_>) -> Result<String, String> {
-    let data = hub.data()?;
-    let csv = hub.log(|log| log.csv(|class| u32::try_from(class).ok().and_then(|c| data.monsters.iter().find(|m| m.id == c)).map_or_else(|| class.to_string(), |m| m.name.clone())));
+    let data = hub.own_data()?;
+    write_log(&hub.log(|log| csv(&data, log))?)
+}
+
+fn csv(data: &Data, log: &Log) -> String {
+    log.csv(|class| u32::try_from(class).ok().and_then(|c| data.monsters.iter().find(|m| m.id == c)).map_or_else(|| class.to_string(), |m| m.name.clone()))
+}
+
+fn write_log(csv: &str) -> Result<String, String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let path = super::settings::directory().ok_or("no data directory")?.join("logs").join(format!("damage-{stamp}.csv"));
     crate::mods::files::write_file(&path, csv.as_bytes())?;

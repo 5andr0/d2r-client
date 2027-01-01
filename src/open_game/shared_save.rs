@@ -194,6 +194,7 @@ impl SinkState {
         shared.final_saved = snapshot.final_save;
         self.awaiting_native_admission = false;
         self.written += 1;
+        self.last_written = Some(snapshot.character.clone());
         if snapshot.final_save && self.left {
             self.after_leave += 1;
             if let Some(receipt) = &mut self.receipt {

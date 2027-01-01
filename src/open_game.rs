@@ -790,6 +790,8 @@ struct SinkState {
     awaiting_native_admission: bool,
     /// complete saves written
     written: u32,
+    /// The last one of them.
+    last_written: Option<Vec<u8>>,
     /// Native character-only saves must start and finish in the drain. A shared
     /// final committed before the drain counts only after host termination and exit.
     after_leave: u32,
@@ -1067,6 +1069,7 @@ impl SaveSink {
             Ok(Some(save)) => match s.target.write(&self.path, &save) {
                 Ok(()) => {
                     s.written += 1;
+                    s.last_written = Some(save.clone());
                     if s.left {
                         if matches!(s.target, Target::Native(_)) && !matches!(s.native_start, NativeStart::Drain(_)) {
                             // Persist a valid crossing checkpoint, but do not credit it as a new final image.
@@ -1138,6 +1141,11 @@ impl SaveSink {
     pub fn report(&self) -> SinkReport {
         let s = self.lock();
         SinkReport { written: s.written, after_leave: s.after_leave, ended: s.ended, errors: s.errors.clone(), join_failed: s.join_failed.clone() }
+    }
+
+    /// What this game wrote last over the character's file.
+    pub(crate) fn last_written(&self) -> Option<Vec<u8>> {
+        self.lock().last_written.clone()
     }
 
     /// Waits until the game ended (0x06, the connection's end or the drain's deadline) or `timeout` passed.

@@ -718,6 +718,13 @@ fn installed_panel_pictures() {
         }
         shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, name);
     }
+    // Another hero of this name had a change waiting.
+    let other = Hosted { game: 2, character: "Preview".into(), edition: 3, save: Some("older".into()), ..Hosted::default() };
+    hub().set_hosted(Some(other.clone()));
+    hub().game().queue(Edit::Delete { target: edits::Target::at(Place::Worn(2), "amu") }).unwrap();
+    hub().set_hosted(Some(Hosted { game: 3, save: Some("newer".into()), ..other }));
+    panel.show(Tab::Hero);
+    shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "held");
     // Clanker with what this mod gives it.
     use crate::mods::clanker::{chat, extensions, panel as talk};
     extensions::extensions().register(MOD_ID, extension(hub()));
@@ -894,27 +901,44 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
             work(&mut c.items.player);
             read(&edits::write(&c, &data).unwrap()).1
         };
-        // The chosen item is the first of `first`. The hero sees the frames, leaves, and the changes meet the save `last`.
-        let play = |first: &Character, n: usize, kind: usize, frames: &[(&Character, [u32; 3])], last: &Character| {
-            let hub = Hub::new();
-            let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, ..Hosted::default() };
-            hub.set_hosted(Some(hero.clone()));
-            let game = hub.game();
-            game.publish(&frame(&data, first, &ids), now);
-            let target = view::item(&game.snapshot().unwrap(), ids[n]).unwrap().target();
-            game.queue(match kind {
-                0 => Edit::Modify { target, spec: json!({ "ilvl": 5 }) },
-                1 => Edit::Delete { target },
-                _ => Edit::Copy { target, place: bag(9) },
-            }).unwrap();
-            for (c, ids) in frames {
-                game.publish(&frame(&data, c, ids), now);
-            }
-            let (waiting, _) = hub.edits_for(&hero);
+        let edit = |kind, target| match kind {
+            0 => Edit::Modify { target, spec: json!({ "ilvl": 5 }) },
+            1 => Edit::Delete { target },
+            _ => Edit::Copy { target, place: bag(9) },
+        };
+        // What the waiting edits make of the save `last`.
+        let meet = |hub: &Hub, hero: &Hosted, last: &Character| {
+            let (waiting, _) = hub.edits_for(hero);
             let wanted: Vec<_> = waiting.into_iter().map(|q| q.edit).collect();
             let before = edits::write(last, &data).unwrap();
             let (bytes, o) = edits::apply(&data, &before, &wanted, &Shelf::default()).unwrap();
             (o[0].clone(), read(&bytes).1.items.player)
+        };
+        let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, save: Some("start".into()), ..Hosted::default() };
+        // The chosen item is number `n` of `first`. The hero sees the frames, leaves, and the changes meet the save `last`.
+        let chosen = |first: Snapshot, n: usize, kind: usize, frames: &[(&Character, [u32; 3])], last: &Character| {
+            let hub = Hub::new();
+            hub.set_hosted(Some(hero.clone()));
+            let game = hub.game();
+            game.publish(&first, now);
+            let target = view::item(&game.snapshot().unwrap(), ids[n]).unwrap().target();
+            game.queue(edit(kind, target)).unwrap();
+            for (c, ids) in frames {
+                game.publish(&frame(&data, c, ids), now);
+            }
+            meet(&hub, &hero, last)
+        };
+        let play = |first: &Character, n, kind, frames: &[_], last: &Character| chosen(frame(&data, first, &ids), n, kind, frames, last);
+        // At first the chosen item keeps its affixes and stats to itself.
+        let vague = || {
+            let mut s = frame(&data, &start, &ids);
+            let bag = s.inventory.as_ref().unwrap();
+            let mut items = bag.items.clone();
+            for hover in items.iter_mut().map(|i| &mut i.hover) {
+                (hover.identified, hover.affixes, hover.stats) = (Some(false), None, crate::presentation::HoverField::Unknown);
+            }
+            s.inventory = Some(Arc::new(crate::presentation::InventoryView { size: bag.size, items }));
+            s
         };
         // What became of the items of `before` when the one at `x` was meant.
         let reached = |what: &str, kind: usize, before: &Character, x: u32, (o, after): (edits::Outcome, Vec<SavedItem>)| {
@@ -948,6 +972,10 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
             items[1] = items[0].clone();
             (items[0].item.x, items[1].item.x) = (1, 0);
         });
+        let swapped = with(&|items| {
+            items[1] = items[0].clone();
+            (items[0].item.x, items[1].item.x) = (5, 0);
+        });
         // The id 7 means the other ring now, at the place of the chosen one or elsewhere.
         let other = with(&|items| {
             items.remove(0);
@@ -962,6 +990,28 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
                 assert!(!o.ok && o.text.contains("the chosen item changed"), "{name}: {}", o.text);
                 assert!(after == other.items.player, "{name}: a refused change changes nothing");
             }
+            // It is identified, and then its id means the other ring, or only the save has that one.
+            reached("identified", kind, &moved, 5, chosen(vague(), 0, kind, &[(&start, ids), (&moved, ids)], &moved));
+            for (frames, reason) in [(&[(&start, ids), (&other, [7, 9, 0])][..], "the chosen item changed"), (&[(&start, ids)], "its affixes differs")] {
+                let (o, after) = chosen(vague(), 0, kind, frames, &other);
+                assert!(!o.ok && o.text.contains(reason), "{name}: {}", o.text);
+                assert!(after == other.items.player, "{name}: a refused change changes nothing");
+            }
+            // The save could not be edited, and the hero plays on with other ids. The chosen ring moves, and its twin
+            // comes to the old place.
+            let hub = Hub::new();
+            hub.set_hosted(Some(hero.clone()));
+            hub.game().publish(&frame(&data, &twins, &ids), now);
+            let target = view::item(&hub.game().snapshot().unwrap(), 7).unwrap().target();
+            hub.game().queue(edit(kind, target)).unwrap();
+            hub.set_hosted(None);
+            hub.saved(1, "first");
+            let next = Hosted { game: 2, save: Some("first".into()), ..hero.clone() };
+            hub.set_hosted(Some(next.clone()));
+            for shown in [&twins, &swapped] {
+                hub.game().publish(&frame(&data, shown, &[21, 22, 23]), now);
+            }
+            reached("played on", kind, &swapped, 5, meet(&hub, &next, &swapped));
         }
         // The stash is closed while the hero plays on.
         let stored = with(&|items| items[0].item.page = PAGE_STASH);
@@ -975,6 +1025,50 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
         let after = applied(&data, &edits::write(&stored, &data).unwrap(), &[hub.queued().remove(0).edit]);
         assert!(after.items.player == stored.items.player[1..], "{name}");
     }
+}
+
+/// A report and its file tell of the game in which they were asked for, or there is none.
+#[test]
+#[ignore = "needs the installed game"]
+fn installed_damage_reports_stay_in_their_game() {
+    use crate::mods::theorycrafter::damage::{Hit, Message, UNIT_MONSTER, UNIT_PLAYER};
+    use crate::mods::theorycrafter::hub::Hub;
+    let hub = Hub::new();
+    let host = |game| hub.set_hosted(Some(Hosted { game, character: "Mira".into(), edition: 3, ..Hosted::default() }));
+    let hit = |damage: i32| {
+        let parts = [damage * 256, 0, 0, 0, 0, 0];
+        let hit = Hit { attacker: 1, attacker_kind: UNIT_PLAYER, victim: 2, victim_kind: UNIT_MONSTER, victim_class: 0, parts, total: damage * 256, flags: 0 };
+        hub.damage(Message::Hit(hit), std::time::Instant::now());
+    };
+    let logs = || {
+        let dir = crate::mods::theorycrafter::settings::directory().unwrap().join("logs");
+        std::fs::read_dir(dir).map_or(0, |files| files.count())
+    };
+    let told = || crate::mods::clanker::chat::chat().lines().iter().filter(|l| l.text.starts_with("Damage log:")).count();
+    let total = |v: &Value| v["session"]["damage"].as_f64().unwrap();
+    host(1);
+    hit(11);
+    let old = hub.game();
+    host(2);
+    hit(222);
+    let (files, notices) = (logs(), told());
+    for arguments in [json!({}), json!({ "export": true }), json!({ "export": true, "reset": true }), json!({ "reset": true })] {
+        assert_eq!(tools::call(&old, "damage_report", &arguments).unwrap_err(), "the game this was asked for has ended", "{arguments}");
+    }
+    assert!(tools::export_log(&old).is_err() && tools::call(&old, "time_to_kill", &json!({ "monster": "Baal" })).is_err());
+    assert_eq!((logs(), told()), (files, notices));
+    let new = hub.game();
+    let ask = |arguments: Value| tools::call(&new, "damage_report", &arguments).unwrap();
+    assert_eq!(total(&ask(json!({}))), 222.0, "the old calls took nothing away");
+    let report = ask(json!({ "export": true, "reset": true }));
+    assert_eq!(total(&report), 222.0);
+    let file = report["file"].as_str().unwrap();
+    assert!(std::fs::read_to_string(file).unwrap().contains(",222.00,"));
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(total(&ask(json!({}))), 0.0);
+    hit(5);
+    assert_eq!(total(&ask(json!({ "reset": true }))), 5.0);
+    assert_eq!(total(&ask(json!({}))), 0.0);
 }
 
 /// Stats that affixes share with each other and with a recipe, from the window's item to the save and back.
@@ -1017,7 +1111,7 @@ fn installed_shared_rolls_change_by_the_difference() {
             let before = read(&bytes).1.items.player.remove(0);
 
             let hub = Hub::new();
-            let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, ..Hosted::default() };
+            let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, save: Some("start".into()), ..Hosted::default() };
             hub.set_hosted(Some(hero.clone()));
             hub.game().publish(&frame(&data, &made, &[7]), std::time::Instant::now());
             let shown = view::item(&hub.game().snapshot().unwrap(), 7).unwrap();

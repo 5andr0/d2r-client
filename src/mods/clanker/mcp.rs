@@ -83,6 +83,15 @@ impl Guests {
             Self::Passes => passes().iter().find(|p| same(token.as_bytes(), p.0.as_bytes())).map(|p| p.1),
         }
     }
+
+    /// The game for a request that began to arrive when that was `began`. Its program may have got the next message
+    /// since, for which it did not send this.
+    fn still(&self, token: &str, began: Option<u64>) -> Option<u64> {
+        match self {
+            Self::One(_) => began,
+            Self::Passes => self.game(token, 0).flatten().filter(|game| Some(*game) == began),
+        }
+    }
 }
 
 /// A token from the operating system's random hash keys, which hold 128 random bits.
@@ -156,9 +165,14 @@ impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|h| h.0 == name).map(|h| h.1.as_str())
     }
+
+    fn token(&self) -> &str {
+        self.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("")
+    }
 }
 
-fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
+/// Returns the next request with what `began` says once its header is here. The body can take much longer.
+fn read_request<T>(reader: &mut impl BufRead, began: impl FnOnce(&Request) -> T) -> std::io::Result<Option<(Request, T)>> {
     let bad = |text: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, text.to_string());
     let mut head = reader.take(16 * 1024);
     let mut line = String::new();
@@ -180,6 +194,7 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
     }
     let mut request = Request { method, headers, body: Vec::new() };
+    let began = began(&request);
     let reader = head.into_inner();
     if request.header("transfer-encoding").is_some_and(|e| e.eq_ignore_ascii_case("chunked")) {
         loop {
@@ -202,7 +217,7 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
         request.body.resize(length, 0);
         reader.read_exact(&mut request.body)?;
     }
-    Ok(Some(request))
+    Ok(Some((request, began)))
 }
 
 fn serve(stream: &TcpStream, guests: &Guests, tools: &Extensions) -> std::io::Result<()> {
@@ -210,8 +225,8 @@ fn serve(stream: &TcpStream, guests: &Guests, tools: &Extensions) -> std::io::Re
     stream.set_write_timeout(Some(Duration::from_secs(20)))?;
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream);
-    while let Some(request) = read_request(&mut reader)? {
-        let (status, body) = answer(&request, guests, tools);
+    while let Some((request, began)) = read_request(&mut reader, |r| guests.game(r.token(), crate::mods::private_game()))? {
+        let (status, body) = answer(&request, began, guests, tools);
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
         if !body.is_empty() {
@@ -231,13 +246,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn answer(request: &Request, guests: &Guests, tools: &Extensions) -> (&'static str, Option<Value>) {
+/// `began` is what [`Guests::game`] said when the request began to arrive.
+fn answer(request: &Request, began: Option<Option<u64>>, guests: &Guests, tools: &Extensions) -> (&'static str, Option<Value>) {
     let host = request.header("host").unwrap_or("").rsplit_once(':').map_or("", |h| h.0);
     if request.header("origin").is_some() || !matches!(host, "127.0.0.1" | "localhost") {
         return ("403 Forbidden", None);
     }
-    let given = request.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
-    let Some(game) = guests.game(given, crate::mods::private_game()) else {
+    let (Some(began), Some(_)) = (began, guests.game(request.token(), 0)) else {
         return ("401 Unauthorized", None);
     };
     if request.method != "POST" {
@@ -247,7 +262,10 @@ fn answer(request: &Request, guests: &Guests, tools: &Extensions) -> (&'static s
         return ("400 Bad Request", Some(failure(&Value::Null, -32700, "not JSON")));
     };
     match message.get("id") {
-        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id, chat().enabled(), game))),
+        Some(id) if message.get("method").is_some() => {
+            let game = guests.still(request.token(), began);
+            ("200 OK", Some(reply(tools, &message, id, chat().enabled(), game)))
+        }
         _ => ("202 Accepted", None),
     }
 }
@@ -364,6 +382,37 @@ mod tests {
         assert_eq!(Guests::One("own".into()).game("own", 9), Some(Some(9)));
     }
 
+    /// One program answers all messages. A request that it sent for the first one arrives in full only when the hero
+    /// plays the next game.
+    #[test]
+    fn a_late_request_does_not_act_for_the_next_message() {
+        struct Late<F: FnMut()>(&'static [u8], F);
+        impl<F: FnMut()> std::io::Read for Late<F> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                (self.1)();
+                self.0.read(out)
+            }
+        }
+        const BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test_mod_sum"}}"#;
+        let _one = crate::mods::hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        chat().set_enabled(true);
+        // The message that the program answers, before and after the header has arrived.
+        let text = |before: Option<u64>, after: Option<u64>| {
+            let pass = Pass::new();
+            set_game(pass.token(), before);
+            let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n", pass.token(), BODY.len());
+            let next = Late(BODY, || set_game(pass.token(), after));
+            let mut reader = BufReader::new(std::io::Read::chain(head.as_bytes(), next));
+            let (request, began) = read_request(&mut reader, |r| Guests::Passes.game(r.token(), 0)).unwrap().unwrap();
+            answer(&request, began, &Guests::Passes, tools()).1.unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let texts = [text(Some(5), Some(5)), text(Some(5), Some(6)), text(Some(5), None), text(None, Some(6))];
+        chat().set_enabled(false);
+        assert_eq!(texts[0], r#"{"game":5,"sum":3}"#);
+        assert!(texts[1..].iter().all(|t| t.contains("has been answered")), "{texts:?}");
+        assert_eq!(Guests::One("own".into()).still("own", Some(5)), Some(5), "the game in which it was sent");
+    }
+
     #[test]
     fn a_failing_tool_is_a_result_the_clanker_can_read() {
         let call = |name: &str, on| {
@@ -381,8 +430,8 @@ mod tests {
     #[test]
     fn chunked_bodies_are_read() {
         let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(read_request(&mut &raw[..]).unwrap().unwrap().body, b"abcde");
+        assert_eq!(read_request(&mut &raw[..], |_| ()).unwrap().unwrap().0.body, b"abcde");
         let large = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", BODY_LIMIT + 1);
-        assert!(read_request(&mut large.as_bytes()).is_err());
+        assert!(read_request(&mut large.as_bytes(), |_| ()).is_err());
     }
 }

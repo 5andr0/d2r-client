@@ -60,8 +60,16 @@ character again: it would write the older state over the newer one. The check ru
 another program that writes in that very moment can still be overwritten; the backup is the state before the edit.
 
 A waiting change belongs to the item you chose, not to its place. When the item was moved, the change follows it. When it
-was changed or is gone, the change is refused. Changes only ever reach the character they were made for. Another one with
-the same name (recreated, converted or from another folder) does not get them, and the chat says so.
+was changed or is gone, the change is refused. What shows about the item only later, for example when you identify it,
+counts too. Two items that look exactly the same cannot be told apart once they have left the client's sight, and
+neither can an item that showed nothing but its type and quality before another one took over its place and its id.
+
+Changes reach the character they were made for. The client applies them by itself when the save is byte for byte the one
+that the last game wrote. A 3.4 save also tells when the hero was created, and that is enough for changes of the hero, but
+not for changes of an item. In every other case they stay in the list and the chat says so: for a character that was
+deleted and made again, for a save from another program or folder, and for a hero who played on in a public game or with
+the mod off. Enter the game and open the editor: it shows each of these changes and applies it only after **Use for this
+hero**. A change made for another edition never fits. **Drop all** removes them.
 
 The window and Clanker act only on the game in which they were asked. What arrives after that game has ended is refused,
 also when the same hero plays again.

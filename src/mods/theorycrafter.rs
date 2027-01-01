@@ -147,7 +147,8 @@ fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
 /// The SHA-256 of every file that a client wrote into the directory of the server part, one in each line.
 const WRITTEN_FILES: &str = "written-by-client.sha256";
 
-fn digest(bytes: &[u8]) -> String {
+/// The SHA-256 in hexadecimal digits.
+pub fn digest(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -234,7 +235,7 @@ pub fn edited_save(hero: &hub::Hosted, save: &[u8]) -> Option<Result<Applied, St
     }
     let (queued, others) = hub.edits_for(hero);
     if others > 0 {
-        let text = format!("{others} waiting changes are for another hero called {}. They were not applied. The editor can drop them.", hero.character);
+        let text = format!("{others} waiting changes for {} were not applied: they may be for an earlier hero of this name or an older save. The editor asks you about each.", hero.character);
         super::clanker::chat::chat().line(super::clanker::chat::Speaker::Problem, text);
     }
     if queued.is_empty() {
@@ -366,6 +367,11 @@ mod tests {
         all.register(MOD_ID, extension(hub));
         let host = |game, character: &str| hub.set_hosted(Some(hub::Hosted { game, character: character.into(), edition: 3, ..Default::default() }));
         let edit = || hub.game().queue(edits::Edit::Hero(serde_json::json!({ "level": 5 }))).unwrap();
+        let logs = || {
+            let dir = settings::directory().map(|d| d.join("logs"));
+            dir.and_then(|d| std::fs::read_dir(d).ok()).map_or(0, |files| files.count())
+        };
+        let before = logs();
         for next in ["Mira", "Other"] {
             host(1, "Mira");
             edit();
@@ -376,6 +382,8 @@ mod tests {
             for now in [2, 1] {
                 for (tool, arguments) in [
                     ("pending_changes", all_gone()), ("hero_command", serde_json::json!({ "action": "heal" })), ("hero_status", serde_json::json!({})),
+                    ("damage_report", serde_json::json!({})), ("damage_report", serde_json::json!({ "export": true })),
+                    ("damage_report", serde_json::json!({ "export": true, "reset": true })), ("pending_changes", serde_json::json!({})),
                     ("damage_report", serde_json::json!({ "reset": true })),
                 ] {
                     let error = call(tool, arguments, 1, now).unwrap_err();
@@ -387,6 +395,7 @@ mod tests {
             assert_eq!(call("pending_changes", all_gone(), 2, 2).unwrap()["cancelled"], 2);
             hub.set_hosted(None);
         }
+        assert_eq!(logs(), before, "no damage log was written");
     }
 
     #[test]
@@ -415,21 +424,50 @@ mod tests {
 
     #[test]
     fn a_new_build_is_kept_only_with_its_save() {
-        let builds = || NewBuilds { files: BuildFiles(temp("new-builds")), new: Default::default() };
-        let b = builds();
-        b.files.store("Fire", b"old").unwrap();
-        b.store("fire", b"new").unwrap();
-        assert_eq!((b.load("FIRE").unwrap(), b.files.load("Fire").unwrap()), (b"new".to_vec(), b"old".to_vec()));
-        let (files, dir) = (BuildFiles(b.files.0.clone()), b.files.0.clone());
+        let dir = temp("new-builds");
+        let files = BuildFiles(dir.clone());
+        files.store("Fire", b"old").unwrap();
+        let hub = waiting_build();
+        let edited = || {
+            let builds = NewBuilds { files: BuildFiles(dir.clone()), new: Default::default() };
+            builds.store("fire", b"new").unwrap();
+            assert_eq!(builds.load("FIRE").unwrap(), b"new", "a later edit loads the new one");
+            Applied { bytes: Vec::new(), outcomes: Vec::new(), queued: hub.queued(), builds, hub }
+        };
+        // The save could not be written.
+        drop(edited());
+        assert_eq!((files.load("Fire").unwrap(), hub.queued().len()), (b"old".to_vec(), 1));
+        edited().done();
+        assert!(hub.queued().is_empty() && files.load("Fire").unwrap() == b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn waiting_build() -> &'static hub::Hub {
         let hub: &'static hub::Hub = Box::leak(Box::new(hub::Hub::new()));
         hub.set_hosted(Some(hub::Hosted { game: 1, character: "Mira".into(), ..Default::default() }));
         hub.game().queue(edits::Edit::SaveBuild("fire".into())).unwrap();
-        let edited = |builds| Applied { bytes: Vec::new(), outcomes: Vec::new(), queued: hub.queued(), builds, hub };
-        // The save could not be written.
-        drop(edited(builds()));
-        assert_eq!(hub.queued().len(), 1);
-        edited(b).done();
-        assert!(hub.queued().is_empty() && files.load("Fire").unwrap() == b"new");
+        hub
+    }
+
+    /// The save has its changes by then, so they must not come a second time.
+    #[test]
+    fn a_build_that_cannot_be_written_is_reported_and_not_tried_again() {
+        use crate::mods::clanker::chat::{Speaker, chat};
+        let _one = crate::mods::hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        chat().set_enabled(true);
+        let dir = temp("no-builds");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the directory of the builds would be.
+        let blocked = dir.join("mira");
+        std::fs::write(&blocked, b"mine").unwrap();
+        let hub = waiting_build();
+        let builds = NewBuilds { files: BuildFiles(blocked.clone()), new: Default::default() };
+        builds.store("fire", b"new").unwrap();
+        Applied { bytes: Vec::new(), outcomes: Vec::new(), queued: hub.queued(), builds, hub }.done();
+        let told = chat().lines().iter().any(|l| l.speaker == Speaker::Problem && l.text.contains("The build 'fire' was not stored"));
+        chat().set_enabled(false);
+        assert!(told && hub.queued().is_empty());
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"mine");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -128,8 +128,10 @@ impl Window {
     /// Sends what tools asked for as typed commands.
     pub(super) fn exchange(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Action> {
         if self.game.is_none() && !snapshot.hud.character_name.is_empty() {
-            self.game = Some(hub().game());
-            self.panel.play(hub().game());
+            // One look for both: what the window sends and what the panel asks for belong to the same game.
+            let game = hub().game();
+            self.game = Some(game);
+            self.panel.play(game);
         }
         let game = self.game.filter(|_| hub().enabled())?;
         game.publish(snapshot, now);
@@ -157,10 +159,11 @@ impl Window {
         let mut ui = Ui::new(&overlay.assets, &mut overlay.fonts, &input, &mut self.widgets, w, h);
         let scale = ui.px(1.0);
         let settings = hub().settings();
-        let (floaters, fight) = hub().log(|log| {
+        let log = self.game.map(|game| game.log(|log| {
             log.tick(now);
             (if settings.numbers { log.floaters.clone() } else { Default::default() }, settings.meter.then(|| log.fight.clone()))
-        });
+        }));
+        let (floaters, fight) = log.and_then(Result::ok).unwrap_or_default();
         let of_monster = |id: u32| floaters.iter().any(|f| f.victim == id && f.victim_kind != UNIT_PLAYER);
         self.seen.retain(|id, _| of_monster(*id));
         // The name anchor lies above the head. The box of a unit holds all its poses and reaches much higher.
@@ -217,6 +220,6 @@ impl Window {
 
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
-        hub().enabled() && (self.is_open() || hub().log(|log| !log.floaters.is_empty()))
+        hub().enabled() && (self.is_open() || self.game.is_some_and(|game| game.log(|log| !log.floaters.is_empty()).unwrap_or(false)))
     }
 }

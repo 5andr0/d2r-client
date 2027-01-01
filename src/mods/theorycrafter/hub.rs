@@ -1,7 +1,7 @@
 //! The state the game window, the local game worker and the tools share.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::damage::{Log, Message, UNIT_MONSTER, UNIT_PLAYER};
 use super::data::Data;
-use super::edits::{Edit, Outcome};
+use super::edits::{Edit, Outcome, PAGE_CUBE, PAGE_STASH, Place};
 use super::view;
 use super::settings::Settings;
 use crate::mods::NO_GAME;
@@ -36,14 +36,21 @@ pub struct Hosted {
     pub level: u8,
     /// When the hero was created. Saves of 1.14d do not tell it.
     pub birth: Option<u32>,
+    /// The digest of the save. `None` belongs to no save.
+    pub save: Option<String>,
 }
 
 impl Hosted {
-    /// Whether `later` can be the same hero. Another one can have the name and even the file of a deleted one.
-    fn lives_on_as(&self, later: &Self) -> bool {
+    /// Whether nothing speaks against `later` being the same hero. That is no proof: another one can have the name and
+    /// even the file of a deleted one.
+    fn resembles(&self, later: &Self) -> bool {
         let same = |h: &Self| (h.character.to_lowercase(), h.edition, h.file.clone(), h.class, h.hardcore, h.expansion, h.birth);
         // Nobody loses a level.
         same(self) == same(later) && self.level <= later.level
+    }
+
+    fn named(&self, other: &Self) -> bool {
+        self.character.eq_ignore_ascii_case(&other.character)
     }
 }
 
@@ -58,9 +65,31 @@ pub struct Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Queued {
     pub id: u64,
-    /// The hero, and the game it was asked for in. Unit ids mean nothing in another one.
+    /// The hero, with the game in which the edit was asked for or last followed its item, and the save after it.
     pub hero: Hosted,
     pub edit: Edit,
+}
+
+impl Queued {
+    /// Whether this is surely meant for `hero`: the save is the one that the last game left, or the creation time is
+    /// the same. The time says nothing about where an item went in the meantime.
+    fn is_for(&self, hero: &Hosted) -> bool {
+        let (same_save, same_birth) = (self.hero.save.is_some() && self.hero.save == hero.save, hero.birth.is_some());
+        self.hero.resembles(hero) && (same_save || (same_birth && self.edit.target().is_none()))
+    }
+
+    /// Whether it names `hero`, who plays now, without belonging to the game. Values of another edition never fit.
+    fn held_for(&self, hero: &Hosted) -> bool {
+        self.hero.game != hero.game && self.hero.named(hero) && self.hero.edition == hero.edition
+    }
+
+    /// Continues in the game of `hero`. Ids of the game before mean nothing there.
+    fn move_to(&mut self, hero: &Hosted) {
+        self.hero = hero.clone();
+        if let Some(t) = self.edit.target_mut() {
+            t.id = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -77,6 +106,10 @@ struct State {
 impl State {
     fn game(&self) -> u64 {
         self.hosted.as_ref().map_or(NO_GAME, |h| h.game)
+    }
+
+    fn edition(&self) -> u8 {
+        self.hosted.as_ref().map_or(3, |h| h.edition)
     }
 }
 
@@ -135,9 +168,44 @@ impl<'h> Game<'h> {
         Ok(std::mem::take(&mut self.current()?.queue).len())
     }
 
-    pub fn clear_log(&self) -> Result<(), String> {
-        self.current()?.log.clear();
-        Ok(())
+    /// The queued edits of every hero.
+    pub fn waiting(&self) -> Result<Vec<Queued>, String> {
+        Ok(self.current()?.queue.clone())
+    }
+
+    /// The edits of an earlier game that name this hero, but for which nothing proves that they mean it.
+    pub fn held(&self) -> Result<Vec<Queued>, String> {
+        let s = self.running()?;
+        let hero = s.hosted.as_ref().expect("the game runs");
+        Ok(s.queue.iter().filter(|q| q.held_for(hero)).cloned().collect())
+    }
+
+    /// The player says that a held edit is for the hero who plays now.
+    pub fn confirm(&self, id: u64) -> Result<Queued, String> {
+        let mut s = self.running()?;
+        let s = &mut *s;
+        let hero = s.hosted.as_ref().expect("the game runs");
+        let items = view::items(&s.snapshot.as_ref().ok_or("the game has not started yet")?.1);
+        let q = s.queue.iter_mut().find(|q| q.id == id && q.held_for(hero)).ok_or("no such change")?;
+        q.move_to(hero);
+        if let Some(t) = q.edit.target_mut() {
+            t.follow(&items);
+            // Only an item in a closed stash or cube can still show up at its place.
+            let closed = matches!(t.place, Place::At { page: PAGE_STASH | PAGE_CUBE, .. });
+            t.lost |= t.id.is_none() && !closed;
+        }
+        Ok(q.clone())
+    }
+
+    /// Reads or changes the damage log of this game.
+    pub fn log<T>(&self, work: impl FnOnce(&mut Log) -> T) -> Result<T, String> {
+        Ok(work(&mut self.current()?.log))
+    }
+
+    /// The installed tables of this game, for what is said about it. [`Hub::data`] has those of whatever runs.
+    pub fn own_data(&self) -> Result<Arc<Data>, String> {
+        let edition = self.current()?.edition();
+        Data::for_edition(edition)
     }
 
     /// The next chat command for the window that shows this game.
@@ -260,6 +328,10 @@ impl Hub {
         if s.hosted.is_none() && hosted.is_none() {
             return;
         }
+        // What could not be applied before this game follows its items in it.
+        if let Some(hero) = &hosted {
+            s.queue.iter_mut().filter(|q| q.is_for(hero)).for_each(|q| q.move_to(hero));
+        }
         s.hosted = hosted;
         s.log.clear();
         s.snapshot = None;
@@ -269,23 +341,36 @@ impl Hub {
         }
     }
 
+    /// The worker reports the digest of the last save that it wrote for a game. The hero's next game starts with it.
+    pub fn saved(&self, game: u64, save: &str) {
+        self.lock().queue.iter_mut().filter(|q| q.hero.game == game).for_each(|q| q.hero.save = Some(save.into()));
+    }
+
+    /// The hero in this file was deleted. Whoever is in it later is another one, however similar.
+    pub fn deleted(&self, file: &Path) {
+        for q in self.lock().queue.iter_mut().filter(|q| q.hero.file == file) {
+            (q.hero.save, q.hero.birth) = (None, None);
+        }
+    }
+
     /// The installed tables of the running game, else of the newest edition.
     pub fn data(&self) -> Result<Arc<Data>, String> {
-        Data::for_edition(self.hosted().map_or(3, |h| h.edition))
+        let edition = self.lock().edition();
+        Data::for_edition(edition)
     }
 
     // Queued save edits.
 
+    #[cfg(test)]
     pub fn queued(&self) -> Vec<Queued> {
         self.lock().queue.clone()
     }
 
-    /// The edits waiting for this hero, which leave the queue with [`Self::applied`], and the number of those that wait
-    /// for another hero of the same name.
+    /// The edits waiting for this hero, which leave the queue with [`Self::applied`], and the number of those for the
+    /// same name that may mean another hero or an older save.
     pub fn edits_for(&self, hero: &Hosted) -> (Vec<Queued>, usize) {
         let s = self.lock();
-        let named = s.queue.iter().filter(|q| q.hero.character.eq_ignore_ascii_case(&hero.character));
-        let (own, others): (Vec<_>, Vec<_>) = named.partition(|q| q.hero.lives_on_as(hero));
+        let (own, others): (Vec<_>, Vec<_>) = s.queue.iter().filter(|q| q.hero.named(hero)).partition(|q| q.is_for(hero));
         (own.into_iter().cloned().collect(), others.len())
     }
 
@@ -317,10 +402,6 @@ impl Hub {
             _ => false,
         });
     }
-
-    pub fn log<T>(&self, read: impl FnOnce(&mut Log) -> T) -> T {
-        read(&mut self.lock().log)
-    }
 }
 
 #[cfg(test)]
@@ -341,7 +422,7 @@ mod tests {
     /// Each call is another game.
     fn hosted(character: &str) -> Option<Hosted> {
         static GAMES: AtomicU64 = AtomicU64::new(1);
-        Some(Hosted { game: GAMES.fetch_add(1, Ordering::Relaxed), character: character.into(), edition: 3, ..Hosted::default() })
+        Some(Hosted { game: GAMES.fetch_add(1, Ordering::Relaxed), character: character.into(), edition: 3, save: Some("start".into()), ..Hosted::default() })
     }
 
     /// A tool takes its game first and asks later. The game can end, and the same hero can enter the next one, between
@@ -375,7 +456,11 @@ mod tests {
         new.queue(Edit::Hero(json!({}))).unwrap();
         assert_eq!(old.cancel_all().unwrap_err(), ended);
         assert_eq!(old.cancel(None).unwrap_err(), ended);
-        assert_eq!(old.clear_log().unwrap_err(), ended);
+        assert_eq!(old.log(Log::clear).unwrap_err(), ended);
+        assert_eq!(old.own_data().err().as_deref(), Some(ended));
+        assert_eq!(old.waiting().unwrap_err(), ended);
+        assert_eq!(old.held().unwrap_err(), ended);
+        assert_eq!(old.confirm(1).unwrap_err(), ended);
         assert_eq!((hub.queued().len(), new.cancel_all()), (1, Ok(1)));
         // A game that follows without a report of the end is another one too.
         new.say("/heal").unwrap();
@@ -465,11 +550,17 @@ mod tests {
         time.set(time.get() - Duration::from_millis(950));
         show(&[(7, 5)]);
         assert_eq!(target().place, at(5));
-        // Ids of the next game are others.
+        // The change could not be applied, and the hero plays on. The item has another id, and a twin comes to its
+        // place once it has been moved.
         hub.set_hosted(None);
         hub.set_hosted(hosted("Mira"));
+        assert_eq!(target().id, None, "ids of the next game are others");
         show(&[(7, 9)]);
-        assert_eq!(target().place, at(5));
+        assert_eq!((target().place, target().id, target().lost), (at(5), None, false), "the bag is not complete yet");
+        show(&[(7, 9), (20, 5)]);
+        assert_eq!(target().id, Some(20));
+        show(&[(7, 5), (20, 2)]);
+        assert_eq!((target().place, target().id, target().lost), (at(2), Some(20), false));
     }
 
     #[test]
@@ -507,7 +598,69 @@ mod tests {
         let mut vague = item(7, "rin", None, None, 3);
         vague.hover.durability = HoverField::Unknown;
         assert_eq!(after(std::slice::from_ref(&vague)), Target { place: at(3), ..chosen.clone() });
-        assert!(after(&[vague, item(7, "rin", Some(Rare), Some(61), 3)]).lost, "what was known at first still counts");
+        assert!(after(&[vague.clone(), item(7, "rin", Some(Rare), Some(61), 3)]).lost, "what was known at first still counts");
+        // Nothing but the type was known at first. What shows later counts from then on.
+        let chosen = view::Item::of(&item(7, "rin", None, None, 0), PAGE_INVENTORY).unwrap().target();
+        let mut learned = chosen.clone();
+        let look = |quality, level| [view::Item::of(&item(7, "rin", quality, level, 0), PAGE_INVENTORY).unwrap()];
+        learned.follow(&look(Some(Rare), Some(60)));
+        assert_eq!((learned.seen.quality, learned.seen.level, learned.lost), (Some("rare"), Some(60), false));
+        learned.follow(&look(None, None));
+        assert!(learned.seen.level == Some(60) && !learned.lost);
+        learned.follow(&look(Some(Rare), Some(61)));
+        assert!(learned.lost && learned.id.is_none());
+    }
+
+    /// Saves of 1.14d have no creation time: the save itself has to show that the hero is the same.
+    #[test]
+    fn a_recreated_legacy_hero_gets_changes_only_when_the_player_says_so() {
+        use super::super::edits::{PAGE_INVENTORY, Place, Target};
+        let hero = |game, save: &str| Hosted {
+            game, character: "Mira".into(), edition: 2, file: "a/Mira.d2s".into(), class: 1, level: 1, save: Some(save.into()), ..Hosted::default()
+        };
+        let hub = Hub::new();
+        let level = Edit::Hero(json!({ "level": 90 }));
+        let ring = Edit::Delete { target: Target { id: Some(7), ..Target::at(Place::At { page: PAGE_INVENTORY, x: 0, y: 0 }, "rin") } };
+        let count = |h: &Hosted| {
+            let (own, others) = hub.edits_for(h);
+            (own.len(), others)
+        };
+        hub.set_hosted(Some(hero(1, "one")));
+        hub.game().queue(level.clone()).unwrap();
+        hub.game().queue(ring).unwrap();
+        // The game ends and leaves its last save. Only that one goes on.
+        hub.set_hosted(None);
+        hub.saved(1, "two");
+        assert_eq!(count(&hero(0, "two")), (2, 0), "the same hero goes on");
+        assert_eq!(count(&hero(0, "one")), (0, 2), "another save with the same name, class and level");
+        // The changes cannot be written, and the hero plays on.
+        hub.set_hosted(Some(hero(2, "two")));
+        assert!(hub.game().held().unwrap().is_empty());
+        hub.set_hosted(None);
+        hub.saved(2, "three");
+        hub.saved(1, "old");
+        assert_eq!(count(&hero(0, "three")), (2, 0));
+        // Deleted and made again, down to the same bytes.
+        hub.deleted("b/Mira.d2s".as_ref());
+        assert_eq!(count(&hero(0, "three")), (2, 0));
+        hub.deleted("a/Mira.d2s".as_ref());
+        assert_eq!(count(&hero(0, "three")), (0, 2));
+        hub.set_hosted(Some(hero(3, "three")));
+        let game = hub.game();
+        let held = game.held().unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(game.confirm(held[0].id).is_err(), "nobody sees the hero yet");
+        let mut s = Snapshot::default();
+        s.hud.character_name = "Mira".into();
+        game.publish(&s, Instant::now());
+        assert_eq!(game.confirm(held[0].id).unwrap().edit, level);
+        assert!(game.confirm(held[0].id).is_err(), "once is enough");
+        assert!(game.confirm(held[1].id).unwrap().edit.target().unwrap().lost, "this hero has no such ring");
+        assert!(game.held().unwrap().is_empty());
+        assert_eq!(count(&hero(3, "three")), (2, 0));
+        // Not in the game of another edition, whatever the name.
+        hub.set_hosted(Some(Hosted { edition: 3, ..hero(4, "four") }));
+        assert!(hub.game().held().unwrap().is_empty() && hub.game().confirm(held[0].id).is_err());
     }
 
     #[test]
@@ -528,6 +681,12 @@ mod tests {
         ] {
             assert_eq!(waits(&other), (0, 1), "{other:?}");
         }
+        // The creation time proves the hero, but not that an item is still where it was.
+        let played = Hosted { save: Some("played elsewhere".into()), ..hero.clone() };
+        assert_eq!(waits(&played), (1, 0));
+        let target = super::super::edits::Target::at(super::super::edits::Place::Worn(1), "cap");
+        hub.game().queue(Edit::Delete { target }).unwrap();
+        assert_eq!((waits(&played), waits(&hero)), ((1, 1), (2, 0)));
         assert_eq!(waits(&Hosted { character: "Other".into(), ..hero }), (0, 0));
     }
 
@@ -539,7 +698,7 @@ mod tests {
         hub.set_hosted(hosted("Mira"));
         let first = hub.game().queue(Edit::Hero(json!({ "level": 5 }))).unwrap();
         hub.game().queue(Edit::Hero(json!({ "level": 6 }))).unwrap();
-        let hero = |name| Hosted { character: String::from(name), edition: 3, ..Hosted::default() };
+        let hero = |name| Hosted { character: String::from(name), edition: 3, save: Some("start".into()), ..Hosted::default() };
         assert!(hub.edits_for(&hero("Other")) == (Vec::new(), 0));
         assert_eq!(hub.game().cancel(None).unwrap().unwrap().edit, Edit::Hero(json!({ "level": 6 })));
         let (waiting, _) = hub.edits_for(&hero("mira"));

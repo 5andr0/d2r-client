@@ -109,7 +109,7 @@ impl Place {
     }
 }
 
-/// What the client knew about an item when it was chosen, to tell it from another one of its type. `None` is unknown.
+/// What the client knows about a chosen item, to tell it from another one of its type. `None` is unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub quality: Option<&'static str>,
@@ -142,6 +142,22 @@ impl Seen {
             && agree(&self.sockets, &now.sockets) && agree(&self.affixes, &now.affixes) && agree(&self.stats, &now.stats)
     }
 
+    /// Keeps what a later look at the same item tells for the first time, such as the affixes once it is identified.
+    /// From then on it counts like what was known when the item was chosen.
+    fn learn(&mut self, now: &Self) {
+        fn add<T: Clone>(known: &mut Option<T>, now: &Option<T>) {
+            if known.is_none() {
+                known.clone_from(now);
+            }
+        }
+        add(&mut self.quality, &now.quality);
+        add(&mut self.level, &now.level);
+        add(&mut self.ethereal, &now.ethereal);
+        add(&mut self.sockets, &now.sockets);
+        add(&mut self.affixes, &now.affixes);
+        add(&mut self.stats, &now.stats);
+    }
+
     /// The first thing in which a saved item differs.
     fn differs(&self, item: &SavedItem) -> Option<&'static str> {
         let ext = item.item.ext.as_ref()?;
@@ -171,12 +187,13 @@ impl Seen {
     }
 }
 
-/// An existing item: where it was seen last, and what it looked like when it was chosen.
+/// An existing item: where it was seen last, and everything that was seen of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub place: Place,
     pub code: String,
-    /// The server's id, as long as the game runs in which it was chosen and the id still means this item.
+    /// The server's id in the running game, as long as it means this item. In a new game it is `None` until the item
+    /// shows at its place.
     pub id: Option<u32>,
     pub seen: Seen,
     /// Another item lies at its place or has its id, or it has become another item itself.
@@ -195,16 +212,30 @@ impl Target {
         self.id == Some(now.id) && self.code == now.code && self.seen.fits(&now.seen)
     }
 
-    /// Keeps track of the item's place while the hero plays on. What was chosen never changes. An item that is not
-    /// among `items` may be in a closed stash.
+    /// Keeps track of the item's place while the hero plays on, and of what shows about it. What is known never
+    /// changes. An item that is not among `items` may be in a closed stash.
     pub fn follow(&mut self, items: &[view::Item]) {
-        let Some(id) = self.id else { return };
+        let Some(id) = self.id else { return self.find_again(items) };
         match items.iter().find(|i| i.id == id) {
-            Some(now) if self.is(now) => (self.place, self.lost) = (now.place, false),
+            Some(now) if self.is(now) => {
+                (self.place, self.lost) = (now.place, false);
+                self.seen.learn(&now.seen);
+            }
             // The id says nothing about the chosen item any more, whatever has it later.
             Some(_) => (self.id, self.lost) = (None, true),
             None if items.iter().any(|i| i.place == self.place) => self.lost = true,
             None => {}
+        }
+    }
+
+    /// The next game of the same save has it where it was, under another id.
+    fn find_again(&mut self, items: &[view::Item]) {
+        let Some(now) = items.iter().find(|i| i.place == self.place).filter(|_| !self.lost) else { return };
+        self.id = Some(now.id);
+        if self.is(now) {
+            self.seen.learn(&now.seen);
+        } else {
+            (self.id, self.lost) = (None, true);
         }
     }
 }
@@ -221,7 +252,7 @@ pub enum Edit {
 }
 
 impl Edit {
-    fn target(&self) -> Option<&Target> {
+    pub fn target(&self) -> Option<&Target> {
         match self {
             Self::Modify { target, .. } | Self::Delete { target } | Self::Copy { target, .. } => Some(target),
             _ => None,
