@@ -92,19 +92,34 @@ fn asked(v: &mut Value) -> Result<(), String> {
     let values = v["values"].as_object().into_iter().flatten()
         .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string)))
         .collect();
-    launch(text("mod")?, text("prompt")?, &values)
+    open_prompt(text("mod")?, text("prompt")?, &values, Launch::Hook)
 }
 
 /// Starts a conversation with a mod's prompt and shows it. `values` fill the `{name}` places of its texts.
 pub fn launch(mod_id: &str, prompt: &str, values: &HashMap<String, String>) -> Result<(), String> {
+    open_prompt(mod_id, prompt, values, Launch::Direct)
+}
+
+enum Launch {
+    Direct,
+    Hook,
+}
+
+impl Launch {
+    fn sends(self, send: bool, whole: bool, text: &str) -> bool {
+        matches!(self, Self::Direct) && send && whole && !text.trim().is_empty()
+    }
+}
+
+fn open_prompt(mod_id: &str, prompt: &str, values: &HashMap<String, String>, origin: Launch) -> Result<(), String> {
     if !chat().enabled() {
         return Err("the Clanker mod is switched off".into());
     }
     let prompt = extensions().prompt(mod_id, prompt).ok_or_else(|| format!("the mod {mod_id} has no prompt '{prompt}'"))?;
     let (text, whole) = filled(&prompt.text, values);
     let (instructions, _) = filled(&prompt.instructions, values);
-    // Otherwise something is left for the player to say.
-    let sends = prompt.send && whole && !text.trim().is_empty();
+    // Hook payloads cannot attest to a player gesture. Show the filled draft for review.
+    let sends = origin.sends(prompt.send, whole, &text);
     // An unfinished sentence of an earlier talk does not belong to this one.
     let draft = if sends { String::new() } else { text.clone() };
     let (ticket, _) = chat().begin(Some(Topic { title: prompt.title, instructions }), Some(draft)).ok_or("the Clanker mod is switched off")?;
@@ -136,6 +151,15 @@ mod tests {
         let m = bundled_manifest().unwrap();
         assert_eq!((m.id.as_str(), m.version.as_str(), m.enabled, m.builtin_plugin.as_deref()), (MOD_ID, VERSION, false, Some(MOD_ID)));
         assert!(m.is_client_only(), "the game server has nothing to do with it");
+    }
+
+    #[test]
+    fn a_hook_can_only_propose_a_draft() {
+        assert!(!Launch::Hook.sends(true, true, "Question"));
+        assert!(Launch::Direct.sends(true, true, "Question"));
+        assert!(!Launch::Direct.sends(false, true, "Question"));
+        assert!(!Launch::Direct.sends(true, false, "Question"));
+        assert!(!Launch::Direct.sends(true, true, "  "));
     }
 
     #[test]

@@ -57,6 +57,9 @@ impl Panel {
     /// Puts a message into the input field for the player to finish.
     pub fn draft(&mut self, text: &str) {
         self.show(Tab::Chat);
+        // A pending Enter or mouse press belonged to the previous input.
+        self.widgets.submitted = None;
+        self.state.clear_overlay_interaction();
         self.widgets.set("ask", text);
         self.widgets.focus = Some("ask".into());
     }
@@ -621,7 +624,10 @@ mod tests {
     #[test]
     fn a_draft_waits_in_the_input_field() {
         let mut p = Panel::default();
+        p.draft("Earlier");
+        p.key(Key::Enter);
         p.draft("About this: ");
+        assert!(p.widgets.submitted.is_none());
         p.typed("why?");
         assert!(p.is_open() && p.tab() == Tab::Chat);
         assert_eq!(p.widgets.value("ask"), "About this: why?");

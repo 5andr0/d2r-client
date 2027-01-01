@@ -581,7 +581,8 @@ The keys are stored in `keybindings-mods.json` in the settings folder. The game'
 
 With the bundled `clanker` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt
 templates and buttons that open a talk with a prepared prompt. Tools are declared in `mod.toml` and carried out by
-the hook `mod:<mod id>.clanker`; `mod:clanker.ask` opens a talk. See [clanker.md](clanker.md#for-mod-authors)
+the hook `mod:<mod id>.clanker`. The `mod:clanker.ask` hook opens a draft for the player to review and send.
+See [clanker.md](clanker.md#for-mod-authors)
 and the example [`mods/sdk/examples/rust-clanker-tools`](../mods/sdk/examples/rust-clanker-tools/).
 
 ---

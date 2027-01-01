@@ -1,7 +1,7 @@
 //! Tools and talks for the bundled Clanker mod.
 //!
 //! The `[clanker]` section of `mod.toml` describes the tools. [`export_clanker_tools!`](crate::export_clanker_tools)
-//! carries them out, [`listen`] switches them on, and [`ask`] opens a talk with one of the mod's prompts.
+//! carries them out, [`listen`] switches them on, and [`ask`] opens a draft for the player to review.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -293,7 +293,9 @@ pub fn listen(mod_id: &str) -> bool {
     host_register_hook(&hook, HookPhase::Before, 0, CALLBACK) > 0
 }
 
-/// Opens a talk with a prompt of `mod.toml`. `values` fill the `{name}` places of its text.
+/// Opens an editable draft from a `mod.toml` prompt. `values` fill the `{name}` places in its text.
+/// Even with `send = true`, the player must press Enter or click Send.
+/// `Ok(())` means Clanker accepted the draft. It does not indicate delivery to a provider.
 pub fn ask(mod_id: &str, prompt: &str, values: &[(&str, &str)]) -> Result<(), String> {
     let values = values.iter().map(|(k, v)| (k.to_string(), Json::from(*v))).collect();
     let payload = Json::object([("mod", mod_id.into()), ("prompt", prompt.into()), ("values", Json::Object(values))]).to_string();

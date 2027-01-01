@@ -180,6 +180,9 @@ export_clanker_tools!(run);
 
 ### Starting a talk from your own button
 
+A hook opens an editable draft, even when the prompt has `send = true`. The player sends it with Enter or Send.
+Acceptance means the draft was queued. Buttons and hotkeys still follow the prompt's send setting.
+
 Dispatch `mod:clanker.ask` with `{"mod": "kill-counter", "prompt": "goal", "values": {"name": "text"}}`. The
 answer has `"accepted": true` or an `"error"`. In the Rust SDK: `clanker::ask("kill-counter", "goal", &[])`. Ask
 once for each click: other languages must pass an output buffer at once, because a call that only asks for the

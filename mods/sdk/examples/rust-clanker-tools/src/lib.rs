@@ -36,8 +36,8 @@ fn init(app: &mut ModApp) {
         }
         PacketVerdict::Allow
     });
-    // `.hunt` in the game chat opens the talk, as the button in Clanker does. The client sends no unknown
-    // commands that start with `/` to the game, so those never get here.
+    // `.hunt` opens a draft for the player to send. The Clanker progress button sends directly.
+    // Unknown slash commands never reach this chat handler.
     app.on_chat(|_, chat| {
         if decode_utf8_nul(&chat.message).trim() != ".hunt" {
             return PacketVerdict::Allow;
