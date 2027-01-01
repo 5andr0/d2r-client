@@ -476,7 +476,22 @@ fn sign_in_text(why: &str, cause: &CloseCause) -> String {
     match cause {
         CloseCause::AccountLogon { code: logon::NO_ACCOUNT, .. } => "@straccountdoesnotexist".into(),
         CloseCause::AccountLogon { code: logon::WRONG_PASSWORD, .. } => "@strwrongpassword".into(),
-        CloseCause::AccountLogon { code: logon::CLOSED, info } => format!("This account has been closed. {}", info.as_deref().unwrap_or("")).trim_end().to_string(),
+        CloseCause::AccountLogon { code: logon::CLOSED, info } => {
+            // Some realms reuse this code for other refusals. Keep the supplied wording.
+            let reason = info.as_deref().unwrap_or("");
+            let refusals = [
+                "Account already in use.",
+                "Account banned.",
+                "Too many logon attempts. Try again later.",
+                "This realm requires a QUIC connection.",
+                "Realm temporarily unavailable.",
+            ];
+            if refusals.iter().any(|text| text.eq_ignore_ascii_case(reason)) {
+                return reason.to_owned();
+            }
+            let reason = if reason.eq_ignore_ascii_case("Account closed.") { "" } else { reason };
+            format!("This account has been closed. {reason}").trim_end().to_string()
+        }
         CloseCause::Connection => "@strcantconnectserver".into(),
         _ if why.trim().is_empty() => "Connection to the realm was lost.".into(),
         _ => why.to_string(),
@@ -670,6 +685,21 @@ mod tests {
         assert_eq!(text(refused_logon(logon::NO_ACCOUNT, None)), "@straccountdoesnotexist");
         assert_eq!(text(refused_logon(logon::CLOSED, Some("banned"))), "This account has been closed. banned");
         assert_eq!(text(refused_logon(logon::CLOSED, None)), "This account has been closed.");
+        for reason in [
+            "Account already in use.",
+            "ACCOUNT ALREADY IN USE.",
+            "Account banned.",
+            "Too many logon attempts. Try again later.",
+            "This realm requires a QUIC connection.",
+            "Realm temporarily unavailable.",
+        ] {
+            assert_eq!(text(refused_logon(logon::CLOSED, Some(reason))), reason);
+        }
+        for reason in ["Account closed.", "ACCOUNT CLOSED.", ""] {
+            assert_eq!(text(refused_logon(logon::CLOSED, Some(reason))), "This account has been closed.");
+        }
+        assert_eq!(text(refused_logon(logon::CLOSED, Some("Account closed. See support."))),
+            "This account has been closed. Account closed. See support.");
         assert_eq!(text(RealmError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))), "@strcantconnectserver");
         assert_eq!(text(RealmError::Timeout { step: "account logon" }), "@strcantconnectserver");
         assert_eq!(text(RealmError::Closed), "@strcantconnectserver");
