@@ -960,7 +960,7 @@ pub struct ItemHover {
     pub set_membership: Option<crate::set_membership::SetMembership>,
 }
 
-/// Physical bounds for the item card from installed bases and the item's confirmed facts.
+/// Item-card bounds from installed bases and confirmed facts, including static potion explosions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WeaponDamage {
     pub one_hand: Option<(i64, i64)>,
