@@ -12728,7 +12728,7 @@ impl App {
                         ui.show_items_keys.clear();
                         ui.moves.clear();
                         ui.bestiary_pointer.clear_keys();
-                        ui.overlay.options.cancel_capture();
+                        cancel_controls_capture(&mut ui.overlay.options);
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
                         ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
@@ -12943,8 +12943,7 @@ impl App {
                     ui.gold_keys.clear();
                     ui.show_items_keys.clear();
                     ui.bestiary_pointer.clear_keys();
-                    ui.overlay.options.cancel_capture();
-                    ui.overlay.options.capture_modifiers(false, false, false);
+                    cancel_controls_capture(&mut ui.overlay.options);
                     #[cfg(d2r_world_host)]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
@@ -14155,6 +14154,13 @@ fn pause_clean_resume_on() -> bool {
 fn party_click_outside_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_PARTY_CLICK_OUTSIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Focus loss and occlusion can both hide modifier releases from Controls.
+fn cancel_controls_capture(options: &mut d2r_ui::options::Options) {
+    // Cancel first so releasing a pending Shift cannot assign it to a game command.
+    options.cancel_capture();
+    options.capture_modifiers(false, false, false);
 }
 
 fn controls_capture_polish_on() -> bool {

@@ -239,6 +239,46 @@ mod tests {
     static INSTALLING: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn occlusion_clears_modifiers_before_the_next_mod_capture() {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore(Vec<ModCommand>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let store = std::sync::Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+                let _ = mod_keys::install(&store, std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(mod_keys::active().1.as_ref().clone());
+        let store = std::sync::Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+        let command = ModCommand {
+            mod_id: "capture-test".into(), mod_name: "Capture".into(), id: "open".into(),
+            title: "Open".into(), help: String::new(), default: None, on_item: false,
+        };
+        mod_keys::install(&store, vec![command]).unwrap();
+        let mut options = Options::new(store.clone());
+        let row = d2r_ui::bindings::COMMANDS.len();
+        options.begin_edit();
+        options.start_capture(row, 0);
+        options.capture_modifiers(true, false, false);
+        super::super::cancel_controls_capture(&mut options);
+        assert!(!options.capturing());
+        assert!(!options.dirty());
+
+        // Ctrl went up while occluded. No ModifiersChanged arrived on return.
+        options.start_capture(row, 0);
+        options.capture_key(Input::Key(0x4B));
+        options.apply();
+        assert_eq!(Options::new(store.clone()).mod_keys().1[0][0].key, Some(combo("K")));
+
+        options.begin_edit();
+        options.start_capture(row, 0);
+        options.capture_modifiers(true, false, false);
+        options.capture_key(Input::Key(0x4B));
+        options.apply();
+        assert_eq!(Options::new(store).mod_keys().1[0][0].key, Some(combo("Ctrl+K")));
+    }
+
+    #[test]
     fn an_open_window_keeps_the_keys_that_type() {
         for text in ["E", "Shift+E", "Ctrl+Alt+E", "Ctrl+V", "Ctrl+Backspace", "Space"] {
             assert!(types(combo(text)), "{text}");
