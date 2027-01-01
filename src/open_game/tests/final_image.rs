@@ -28,7 +28,9 @@ fn save(tag: u8) -> Vec<u8> {
 
 /// The report, the last save that the game proves, and the file.
 fn play(steps: &[Step]) -> (SinkReport, Option<Vec<u8>>, Vec<u8>) {
-    let d = dir("final-image");
+    // The tests run at the same time, each game in a directory of its own.
+    static GAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let d = dir(&format!("final-image-{}", GAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let path = d.join("Hero.d2s");
     fs::write(&path, b"uploaded").unwrap();
     let sink = SaveSink::with_target(path, Target::Classic);
