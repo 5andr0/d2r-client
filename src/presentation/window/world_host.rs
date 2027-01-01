@@ -468,7 +468,7 @@ struct RoomKey {
     difficulty: usize,
 }
 #[cfg(d2r_world_host)]
-type RoomJob = std::thread::JoinHandle<Vec<RoomRect>>;
+type RoomJob = std::thread::JoinHandle<Option<Vec<RoomRect>>>;
 
 #[cfg(d2r_world_host)]
 enum RoomLoad {
@@ -481,6 +481,7 @@ enum RoomLoad {
 struct ActRooms {
     cached: Option<(RoomKey, Vec<RoomRect>)>,
     jobs: Vec<(RoomKey, RoomJob)>,
+    failed: Vec<(RoomKey, std::time::Instant)>,
 }
 
 #[cfg(d2r_world_host)]
@@ -489,16 +490,34 @@ impl ActRooms {
         self.cached.as_ref().filter(|(k, _)| k == key).map(|(_, rooms)| rooms.as_slice())
     }
 
+    // Resolution can fail on every redraw until the data becomes available.
+    // Retry on demand, allowing a second seed while capacity permits.
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
     fn request(&mut self, key: RoomKey, load: impl FnOnce(&RoomKey) -> Option<RoomLoad>) -> Option<&[RoomRect]> {
+        self.request_at(key, std::time::Instant::now, load)
+    }
+
+    fn request_at(
+        &mut self,
+        key: RoomKey,
+        clock: impl Fn() -> std::time::Instant,
+        load: impl FnOnce(&RoomKey) -> Option<RoomLoad>,
+    ) -> Option<&[RoomRect]> {
+        if !self.failed.is_empty() {
+            let now = clock();
+            self.failed.retain(|(_, since)| now.saturating_duration_since(*since) < Self::RETRY_DELAY);
+        }
         // A new seed can start while its predecessor retires. Keep both handles
         // until completion, including when a quick return requests the old seed.
         // A third distinct request retries on a later redraw instead of waiting.
         for i in (0..self.jobs.len()).rev() {
             if self.jobs[i].1.is_finished() {
                 let (done, job) = self.jobs.swap_remove(i);
-                let rooms = job.join().unwrap_or_default();
-                if done == key {
-                    self.cached = Some((done, rooms));
+                match job.join() {
+                    Ok(Some(rooms)) if done == key => self.cached = Some((done, rooms)),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => self.failed.push((done, clock())),
                 }
             }
         }
@@ -506,7 +525,17 @@ impl ActRooms {
             if self.jobs.len() >= 2 || self.jobs.iter().any(|(running, _)| running == &key) {
                 return None;
             }
-            match load(&key)? {
+            // Reserve a failure record for each running job. Keep both active
+            // slots available even with two failed keys, without unbounded growth
+            // or evicting retry limits as the requested seed changes.
+            if self.failed.len() + self.jobs.len() >= 4 || self.failed.iter().any(|(k, _)| k == &key) {
+                return None;
+            }
+            let Some(result) = load(&key) else {
+                self.failed.push((key, clock()));
+                return None;
+            };
+            match result {
                 RoomLoad::Ready(rooms) => self.cached = Some((key, rooms)),
                 RoomLoad::Running(job) => {
                     self.jobs.push((key, job));
@@ -519,7 +548,7 @@ impl ActRooms {
 }
 
 #[cfg(d2r_world_host)]
-static ACT1_ROOMS: std::sync::Mutex<ActRooms> = std::sync::Mutex::new(ActRooms { cached: None, jobs: Vec::new() });
+static ACT1_ROOMS: std::sync::Mutex<ActRooms> = std::sync::Mutex::new(ActRooms { cached: None, jobs: Vec::new(), failed: Vec::new() });
 
 #[cfg(d2r_world_host)]
 fn drain_room_jobs(rooms: &std::sync::Mutex<ActRooms>, owner: std::thread::ThreadId, leaving: impl Fn() -> bool) {
@@ -577,23 +606,22 @@ fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Posit
     // D2R_CLIENT_ROOMS_THREAD=0: resolved on the window thread, as before.
     let resolve = |k: &RoomKey| {
         use d2r_render::world_host::client::connected_act1_room_rects;
-        connected_act1_room_rects(&k.root, k.seed, k.difficulty).unwrap_or_else(|e| {
+        connected_act1_room_rects(&k.root, k.seed, k.difficulty).map_err(|e| {
             eprintln!("d2r-client world: cannot resolve mixed Act I room reveals: {e}");
-            Vec::new()
-        })
+        }).ok()
     };
     let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
     let mut cache = ACT1_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
     let rooms = cache.request(key, |k| {
         if std::env::var("D2R_CLIENT_ROOMS_THREAD").is_ok_and(|v| v == "0") {
-            return Some(RoomLoad::Ready(resolve(k)));
+            return resolve(k).map(RoomLoad::Ready);
         }
         let k = k.clone();
         let started = std::time::Instant::now();
         crate::worker_stack::builder("act1 rooms").spawn(move || {
-            let rooms = resolve(&k);
+            let rooms = resolve(&k)?;
             eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
-            rooms
+            Some(rooms)
         }).ok().map(RoomLoad::Running)
     })?;
     revealed_act1_level(player, revealed, rooms)
@@ -3356,7 +3384,7 @@ mod tests {
     #[cfg(d2r_world_host)]
     fn pending_rooms() -> (RoomLoad, std::sync::mpsc::Sender<Vec<RoomRect>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = std::thread::spawn(move || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let job = std::thread::spawn(move || Some(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()));
         (RoomLoad::Running(job), tx)
     }
 
@@ -3387,10 +3415,212 @@ mod tests {
         while !state.jobs[0].1.is_finished() { std::thread::yield_now(); }
         assert_eq!(state.request(a.clone(), |_| panic!("lost cache")), Some(current.as_slice()));
         assert!(state.jobs.is_empty(), "completed stale job reaped even on a cache hit");
-        assert!(state.request(c.clone(), |_| None).is_none(), "refused spawn must not return stale rooms");
+        let now = std::time::Instant::now();
+        assert!(state.request_at(c.clone(), || now, |_| None).is_none(), "refused spawn must not return stale rooms");
         assert_eq!(state.get(&a), Some(current.as_slice()));
-        assert!(state.request(c, |_| Some(RoomLoad::Ready(vec![]))).unwrap().is_empty());
+        assert!(state.request_at(c.clone(), || now, |_| panic!("immediate retry")).is_none());
+        let next = now + ActRooms::RETRY_DELAY;
+        assert!(state.request_at(c, || next, |_| Some(RoomLoad::Ready(vec![]))).unwrap().is_empty());
         assert!(state.get(&a).is_none());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_observed_failure_reserves_space_and_retry_refusal_restarts_delay() {
+        use std::time::{Duration, Instant};
+        let key = |seed| RoomKey { root: ".".into(), seed, difficulty: 0 };
+        let mut state = ActRooms::default();
+        let start = Instant::now();
+        let delay = ActRooms::RETRY_DELAY;
+        let observed = start + delay;
+        // Two earlier failures and two jobs fill the budget. Hold the jobs
+        // until both are admitted, then reap both on a matching miss.
+        let mut releases = Vec::new();
+        for seed in 1..=2 {
+            assert!(state.request_at(key(seed), || start, |_| None).is_none());
+        }
+        for seed in 3..=4 {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            releases.push(tx);
+            assert!(state.request_at(key(seed), || start, |_| {
+                Some(RoomLoad::Running(std::thread::spawn(move || {
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    None
+                })))
+            }).is_none());
+        }
+        assert_eq!((state.failed.len(), state.jobs.len()), (2, 2));
+        for tx in releases { tx.send(()).unwrap(); }
+        let wait = Instant::now();
+        while state.jobs.iter().any(|(_, job)| !job.is_finished()) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let before = observed - Duration::from_nanos(1);
+        assert!(state.request_at(key(3), || before, |_| panic!("matching failure restarted")).is_none());
+        assert_eq!((state.failed.len(), state.jobs.len()), (4, 0));
+        assert!(state.request_at(key(5), || before, |_| panic!("fifth key admitted")).is_none());
+        assert!(state.request_at(key(5), || observed, |_| Some(RoomLoad::Ready(vec![]))).is_some());
+        let retry = before + delay;
+        for seed in [3, 4] {
+            assert!(state.request_at(key(seed), || retry - Duration::from_nanos(1), |_| panic!("early")).is_none());
+        }
+        let mut attempts = 0;
+        assert!(state.request_at(key(3), || retry, |_| { attempts += 1; None }).is_none());
+        assert_eq!(attempts, 1);
+        assert!(state.request_at(key(3), || retry + delay - Duration::from_nanos(1), |_| panic!("refusal loop")).is_none());
+        let valid = vec![(2, [904, 1128, 8, 8])];
+        assert_eq!(state.request_at(key(3), || retry + delay, |_| Some(RoomLoad::Ready(valid.clone()))), Some(valid.as_slice()));
+        assert_eq!(state.request_at(key(3), || retry + delay, |_| panic!("lost hit")), Some(valid.as_slice()));
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_owner_fallback_does_not_publish_a_panicked_load() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_secs(5);
+        let owner = std::thread::current().id();
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let job: RoomJob = std::thread::spawn(move || {
+            held.recv_timeout(limit).unwrap();
+            panic!("injected room lookup failure")
+        });
+        assert!(state.lock().unwrap().request(key.clone(), |_| Some(RoomLoad::Running(job))).is_none());
+
+        // The retained close runs inline on spawn refusal, with the job still running.
+        drain_room_jobs(&state, owner, || panic!("owner polled a room worker"));
+        let cache = state.lock().unwrap();
+        assert_eq!(cache.jobs.len(), 1);
+        assert!(!cache.jobs[0].1.is_finished());
+        drop(cache);
+        release.send(()).unwrap();
+        let mut cache = state.lock().unwrap();
+        let start = Instant::now();
+        while !cache.jobs[0].1.is_finished() {
+            assert!(start.elapsed() < limit, "room worker did not unwind");
+            std::thread::yield_now();
+        }
+        let now = Instant::now();
+        assert!(cache.request_at(key.clone(), || now, |_| panic!("relaunched on unwind")).is_none());
+        assert!(cache.jobs.is_empty());
+        let valid = vec![(1, [1, 2, 3, 4])];
+        let retry = now + ActRooms::RETRY_DELAY;
+        assert_eq!(cache.request_at(key, || retry, |_| Some(RoomLoad::Ready(valid.clone()))), Some(valid.as_slice()));
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_worker_panic_does_not_skip_the_next_job() {
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let owner = std::thread::current().id();
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let failed: RoomJob = std::thread::spawn(|| panic!("injected room lookup failure"));
+        let start = std::time::Instant::now();
+        while !failed.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let (pending, release) = pending_rooms();
+        {
+            let mut cache = state.lock().unwrap();
+            assert!(cache.request(key.clone(), |_| Some(pending)).is_none());
+            cache.jobs.insert(0, (RoomKey { seed: 2, ..key }, failed));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sent = std::cell::Cell::new(false);
+                drain_room_jobs(&state, owner, || {
+                    assert!(state.try_lock().unwrap().jobs.is_empty());
+                    if !sent.replace(true) { release.send(vec![]).unwrap(); }
+                    false
+                });
+                assert!(sent.get());
+            }).join().unwrap();
+        });
+        assert!(state.lock().unwrap().jobs.is_empty());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_native_exit_leaves_a_live_lookup_running() {
+        let owner = std::thread::current().id();
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let (load, release) = pending_rooms();
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        assert!(state.lock().unwrap().request(key, |_| Some(load)).is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| drain_room_jobs(&state, owner, || true)).join().unwrap();
+        });
+        assert!(state.lock().unwrap().jobs.is_empty());
+        release.send(vec![]).unwrap();
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_failures_are_bounded_by_key_and_recover_on_demand() {
+        use std::time::{Duration, Instant};
+        let now = std::cell::Cell::new(Instant::now());
+        let tick = || now.get();
+        let k = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let other = RoomKey { seed: 2, ..k.clone() };
+        let third = RoomKey { difficulty: 2, ..k.clone() };
+        let fourth = RoomKey { root: "other".into(), ..k.clone() };
+        let mut state = ActRooms::default();
+        assert!(state.request_at(k.clone(), tick, |_| {
+            now.set(tick() + ActRooms::RETRY_DELAY);
+            None
+        }).is_none());
+        let retry = tick() + ActRooms::RETRY_DELAY;
+        let empty = RoomKey { seed: 3, ..k.clone() };
+        assert_eq!(state.request_at(empty.clone(), tick, |_| Some(RoomLoad::Ready(vec![]))), Some([].as_slice()));
+        for key in [other, third, fourth] {
+            let mut called = false;
+            assert!(state.request_at(key, tick, |_| { called = true; None }).is_none());
+            assert!(called);
+        }
+        let fifth = RoomKey { seed: 4, ..k.clone() };
+        now.set(retry - Duration::from_nanos(1));
+        for key in [k.clone(), fifth.clone()] {
+            assert!(state.request_at(key, tick, |_| panic!("unbounded failure history")).is_none());
+        }
+        assert_eq!(state.request_at(empty, tick, |_| panic!("lost successful empty result")), Some([].as_slice()));
+        now.set(retry);
+        assert!(state.request_at(fifth, tick, |_| Some(RoomLoad::Ready(Vec::new()))).is_some());
+        assert!(state.failed.is_empty());
+        assert!(state.request_at(k, tick, |_| Some(RoomLoad::Ready(vec![(2, [1; 4])]))).is_some());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_stale_failure_reaped_on_hit_does_not_replace_it_or_restart() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut state = ActRooms::default();
+        let a = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let b = RoomKey { seed: 2, ..a.clone() };
+        assert!(state.request_at(a.clone(), || now, |_| Some(RoomLoad::Ready(vec![]))).is_some());
+        for attempt in 0..2 {
+            let t = now + ActRooms::RETRY_DELAY * attempt;
+            let job = std::thread::spawn(move || if attempt == 0 { None } else { Some(Vec::new()) });
+            assert!(state.request_at(b.clone(), || t, |_| Some(RoomLoad::Running(job))).is_none());
+            let started = Instant::now();
+            while !state.jobs[0].1.is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            if attempt == 0 {
+                assert!(state.request_at(a.clone(), || t, |_| panic!("lost hit")).is_some());
+                assert_eq!(state.get(&b), None);
+                for _ in 0..100 {
+                    assert!(state.request_at(b.clone(), || t, |_| panic!("retry storm")).is_none());
+                }
+            } else {
+                assert_eq!(state.request_at(b.clone(), || t, |_| panic!("restarted success")), Some([].as_slice()));
+                assert!(state.get(&a).is_none());
+            }
+        }
     }
 
     #[cfg(d2r_world_host)]
@@ -3647,6 +3877,44 @@ mod tests {
         assert_eq!(join_close_for_open(), Ok(()), "the open goes on");
         assert!(CLOSING.lock().unwrap_or_else(|p| p.into_inner()).is_none(), "the close was joined");
         assert_eq!(join_close_for_open(), Ok(()), "no close running");
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    #[ignore = "installed Act I generator with an isolated room cache"]
+    fn installed_room_error_does_not_hide_the_camp_moor_seam() {
+        use std::time::{Duration, Instant};
+        let messages = [
+            [0x07, 0x80, 0x03, 0x60, 0x04, 1],
+            [0x07, 0x80, 0x03, 0x68, 0x04, 1],
+            [0x07, 0x88, 0x03, 0x68, 0x04, 2],
+        ].map(|bytes| RoomMessage::parse(&bytes).unwrap());
+        let identity = WorldIdentity { act: 0, area: 1, seed: 179_150_518 };
+        let camp = Position { x: 4519, y: 5656 };
+        let moor = Position { x: 4520, y: 5656 };
+        let read = |difficulty, player| {
+            let start = Instant::now();
+            loop {
+                let found = act1_revealed_level(identity, difficulty, player, &messages);
+                let state = ACT1_ROOMS.lock().unwrap();
+                if state.jobs.is_empty() {
+                    let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
+                    return (found, state.get(&key).map(|rects| rects.len()));
+                }
+                drop(state);
+                assert!(start.elapsed() < Duration::from_secs(60), "room worker did not retire");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Unsupported difficulty takes the real resolver error path.
+        let failed = read(3, camp);
+        let before = read(0, camp);
+        let after = read(0, moor);
+        eprintln!("room error {failed:?}, camp {before:?}, moor {after:?}");
+        assert_eq!((before.0, after.0), (Some(1), Some(2)));
+        assert!(before.1.is_some_and(|n| n > 0));
+        assert_eq!(before.1, after.1);
+        assert_eq!(failed, (None, None), "resolver error became a cache hit");
     }
 
     #[test]
