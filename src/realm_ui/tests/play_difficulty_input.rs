@@ -570,6 +570,32 @@ fn opening_stage_dispatch_never_replays_wait_input_on_select_or_notice() {
         }
     }
 
+    // Escape belongs to the queue. An intervening Play click or Enter
+    // must not restart the request when the cancellation arrives.
+    for click in [false, true] {
+        let mut f = submitted_play();
+        let mut keys = Vec::new();
+        let mut p = Pointer { cursor: play, ..Pointer::default() };
+        f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+        f.queue_key(&mut keys, Some(Escape), None, false);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(matches!(f.outbox.pop(), Some(Cmd::CancelCreate)));
+        if click {
+            f.selection_left(&mut p, Pressed);
+            f.selection_left(&mut p, Released);
+        } else {
+            f.queue_key(&mut keys, Some(Enter), None, false);
+        }
+        f.reply_with_input(Reply::Characters(vec![row("Second")]), &mut keys, &mut p);
+        f.reply_with_input(Reply::CreateCancelled, &mut keys, &mut p);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(f.private_play.is_none() && f.outbox.is_empty() && !f.exit);
+        f.queue_key(&mut keys, Some(Enter), None, false);
+        frame(&mut f, &mut keys, &mut p);
+        assert!(matches!(f.outbox.as_slice(),
+            [Cmd::PlayPrivate { character, difficulty: 0, .. }] if character == "Second"));
+    }
+
     // A held Enter must not select Hell on the next acquired frame.
     let mut keys = Vec::new();
     let mut p = Pointer { cursor: play, ..Pointer::default() };
@@ -785,4 +811,227 @@ fn opening_stage_rechecks_roster_and_zone_boundaries() {
         adopted(&mut f);
         assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { difficulty: 1, terror_zones, .. }] if *terror_zones == preference));
     }
+}
+
+fn submitted_play() -> Frontend {
+    let mut f = select(Frontend::default(), 0);
+    f.on_select(crate::realm_ui::SelectEvent::EnterPlay(1));
+    assert!(matches!(f.outbox.pop(), Some(Cmd::PlayPrivate { character, difficulty: 0, .. }) if character == "Second"));
+    f
+}
+
+#[test]
+fn roster_owner_queue_cancel_drops_keys_even_after_blur() {
+    use TextKey::{Enter, Escape};
+    for blur in [true, false] {
+        let mut f = submitted_play();
+        let mut keys = Vec::new();
+        let mut p = Default::default();
+        f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+        f.queue_key(&mut keys, Some(Escape), None, false);
+        f.reply_with_input(Reply::Queued(Some(2)), &mut keys, &mut p);
+        assert_eq!(keys, [Escape]);
+        keys.clear();
+        f.queue_key(&mut keys, Some(Enter), None, false);
+        f.queue_key(&mut keys, Some(Escape), None, false);
+        if blur {
+            f.selection_focus_lost(&mut keys, &mut p);
+        }
+        f.reply_with_input(Reply::Characters(vec![row("Second")]), &mut keys, &mut p);
+        assert!(f.busy && f.queue.is_some());
+        f.reply_with_input(Reply::CreateCancelled, &mut keys, &mut p);
+        assert!(keys.is_empty() && f.roster_input() && !f.busy && f.outbox.is_empty());
+        f.queue_key(&mut keys, Some(Enter), None, true);
+        f.queue_key(&mut keys, Some(Escape), None, true);
+        f.queue_key(&mut keys, None, Some("nMH"), true);
+        f.queue_key(&mut keys, Some(Enter), None, false);
+        assert_eq!(keys, [Enter]);
+    }
+}
+
+#[test]
+fn roster_owner_queue_cancel_cuts_complete_and_held_clicks() {
+    use winit::event::ElementState::{Pressed, Released};
+    for held in [false, true] {
+        let mut f = submitted_play();
+        let mut keys = Vec::new();
+        let mut p = Default::default();
+        f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+        f.selection_left(&mut p, Pressed);
+        if !held {
+            f.selection_left(&mut p, Released);
+        }
+        f.reply_with_input(Reply::CreateCancelled, &mut keys, &mut p);
+        if held {
+            f.selection_left(&mut p, Released);
+        }
+        assert!(!p.down && !p.pressed && !p.released);
+        f.selection_left(&mut p, Pressed);
+        f.selection_left(&mut p, Released);
+        assert!(p.pressed && p.released);
+    }
+}
+
+#[test]
+fn roster_owner_wait_escape_does_not_cancel_a_new_queue() {
+    let mut f = submitted_play();
+    let mut keys = Vec::new();
+    let mut p = Default::default();
+    f.queue_key(&mut keys, Some(TextKey::Escape), None, false);
+    f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+    assert!(keys.is_empty() && f.busy && f.queue.is_some());
+}
+
+#[test]
+fn roster_owner_refusal_needs_its_own_acknowledgement() {
+    let mut f = submitted_play();
+    let mut keys = Vec::new();
+    let mut p = Default::default();
+    f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+    f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+    f.reply_with_input(Reply::Error("refused".into()), &mut keys, &mut p);
+    assert!(f.notice.is_some() && keys.is_empty());
+    f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+    f.reply_with_input(Reply::Characters(vec![row("Second")]), &mut keys, &mut p);
+    assert_eq!(keys, [TextKey::Enter]);
+}
+
+#[test]
+fn roster_owner_child_input_cannot_survive_private_return() {
+    use crate::realm_ui::{GameGeneration, GameTicket, JoinModal, ReturnTo, worker::ReturnedGame};
+    use winit::event::ElementState::{Pressed, Released};
+    for connected in [true, false] {
+        let mut f = submitted_play();
+        let mut keys = Vec::new();
+        let mut p = Default::default();
+        let Reply::Joined(mut game) = super::joined_fixture(GameTicket {
+            address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2,
+            game_name: String::new(), character: Some(("Second".into(), 1)),
+        }) else { unreachable!() };
+        game.destination = ReturnTo::CharacterSelect;
+        let generation = game.generation;
+        f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+        f.queue_key(&mut keys, Some(TextKey::Escape), None, false);
+        f.reply_with_input(Reply::Joined(game), &mut keys, &mut p);
+        f.joined.take();
+        if connected {
+            f.game_connected();
+        }
+        f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        f.selection_left(&mut p, Pressed);
+        f.game_ended(generation, connected);
+        assert!(matches!(f.outbox.pop(), Some(Cmd::GameEnded { .. })));
+        f.selection_left(&mut p, Released);
+        assert!(keys.is_empty() && !p.pressed && !p.released);
+        f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        if !connected {
+            f.selection_left(&mut p, Pressed);
+        }
+        let returned = |id| Reply::GameReturned(ReturnedGame::fixture(
+            id, ReturnTo::CharacterSelect, Vec::new(), vec![row("Second")],
+        ));
+        f.reply_with_input(returned(GameGeneration::fixture(2)), &mut keys, &mut p);
+        assert!(f.finish_worker_batch().is_none() && f.busy);
+        f.reply_with_input(returned(generation), &mut keys, &mut p);
+        f.finish_worker_batch().unwrap();
+        assert!(!f.busy && f.outbox.is_empty());
+        if connected {
+            assert!(keys.is_empty());
+        } else {
+            f.selection_left(&mut p, Released);
+            assert!(p.pressed && p.released);
+            assert_eq!(f.join_wait, Some(JoinModal::CannotConnect));
+            assert_eq!(keys, [TextKey::Enter]);
+        }
+    }
+}
+
+#[test]
+fn roster_owner_intro_skip_survives_characters_without_replay() {
+    use winit::event::ElementState::{Pressed, Released};
+    for click in [false, true] {
+        let mut f = Frontend::default();
+        let mut keys = Vec::new();
+        let mut p = Default::default();
+        if click {
+            f.selection_left(&mut p, Pressed);
+        } else {
+            f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        }
+        f.route_window_reply(Reply::Characters(vec![row("First")]), &mut keys, &mut p, true);
+        assert!(p.take_intro_skip(&mut keys));
+        if click {
+            f.selection_left(&mut p, Released);
+        }
+        assert!(keys.is_empty() && !p.pressed && !p.released && !p.down);
+        assert!(!p.take_intro_skip(&mut keys));
+        f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        assert_eq!(keys, [TextKey::Enter]);
+    }
+}
+
+#[test]
+fn roster_owner_tcpip_wait_cannot_authorize_return_or_failure() {
+    use crate::realm_ui::{GameTicket, JoinEvent, ReturnTo, SelectEvent};
+    use winit::event::ElementState::{Pressed, Released};
+    for joined in [true, false] {
+        let mut f = private(0);
+        f.on_select(SelectEvent::Join(1));
+        f.on_tcpip_join(JoinEvent::Join("127.0.0.1:4100".into()));
+        assert!(matches!(f.outbox.pop(), Some(Cmd::JoinTcpip { .. })));
+        let mut keys = Vec::new();
+        let mut p = Default::default();
+        f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        f.selection_left(&mut p, Pressed);
+        if joined {
+            let Reply::Joined(mut game) = super::joined_fixture(GameTicket {
+                address: std::net::Ipv4Addr::LOCALHOST, port: 4100, game_hash: 1, game_token: 2,
+                game_name: String::new(), character: Some(("Second".into(), 1)),
+            }) else { unreachable!() };
+            game.destination = ReturnTo::CharacterSelect;
+            f.reply_with_input(Reply::Joined(game), &mut keys, &mut p);
+            assert_eq!(f.screen, Screen::InGame);
+        } else {
+            f.reply_with_input(Reply::Error("refused".into()), &mut keys, &mut p);
+        }
+        assert!(keys.is_empty() && !p.pressed && !p.down);
+        f.selection_left(&mut p, Released);
+        assert!(!p.released);
+    }
+}
+
+#[test]
+fn roster_owner_replaced_notice_requires_fresh_input() {
+    use crate::realm_ui::JoinModal;
+    use winit::event::ElementState::{Pressed, Released};
+    let mut f = private(0);
+    f.join_wait = Some(JoinModal::CannotConnect);
+    let mut keys = Vec::new();
+    let mut p = Default::default();
+    for message in ["refused", "save failed"] {
+        f.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+        f.selection_left(&mut p, Pressed);
+        assert_eq!(keys, [TextKey::Enter]);
+        f.reply_with_input(Reply::Error(message.into()), &mut keys, &mut p);
+        f.selection_left(&mut p, Released);
+        assert!(keys.is_empty() && !p.pressed && !p.released);
+        assert_eq!(f.notice.as_ref().unwrap().prompt, message);
+    }
+}
+
+#[test]
+fn roster_owner_blur_during_wait_suppresses_captured_release() {
+    use winit::event::ElementState::{Pressed, Released};
+    let mut f = submitted_play();
+    let mut keys = Vec::new();
+    let mut p = crate::realm_ui::Pointer { down: true, ..Default::default() };
+    f.selection_focus_lost(&mut keys, &mut p);
+    p.down = false;
+    f.reply_with_input(Reply::Queued(None), &mut keys, &mut p);
+    f.reply_with_input(Reply::CreateCancelled, &mut keys, &mut p);
+    f.selection_left(&mut p, Released);
+    assert!(!p.released);
+    f.selection_left(&mut p, Pressed);
+    f.selection_left(&mut p, Released);
+    assert!(p.pressed && p.released);
 }

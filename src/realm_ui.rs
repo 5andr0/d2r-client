@@ -1748,6 +1748,15 @@ impl GameProcess {
     }
 }
 
+impl Pointer {
+    fn take_intro_skip(&mut self, keys: &mut Vec<TextKey>) -> bool {
+        let skip = self.pressed || !keys.is_empty();
+        keys.clear();
+        self.cut_cinema_gesture();
+        skip
+    }
+}
+
 #[derive(Default)]
 struct Pointer {
     cursor: [f32; 2],
@@ -2288,7 +2297,7 @@ impl App {
 
     fn dispatch_reply(&mut self, reply: Reply) {
         if self.overlay.screen == OverlayScreen::Closed && self.cinema.screen.is_none() {
-            self.front.reply_with_input(reply, &mut self.keys, &mut self.input);
+            self.front.route_window_reply(reply, &mut self.keys, &mut self.input, self.intro.active());
             return;
         }
         self.front.reply(reply);
@@ -2581,7 +2590,7 @@ impl App {
         }
         // The start-up logo movie is the whole frame until it ends; a key or a left click skips it.
         if self.intro.active() {
-            let skip = std::mem::take(&mut self.input.pressed) | !std::mem::take(&mut self.keys).is_empty();
+            let skip = self.input.take_intro_skip(&mut self.keys);
             if crate::ui::intro::realm_frame(&mut self.intro, &g.device, &g.queue, &frame.texture, g.config.format, g.renderer.device_epoch(), skip) {
                 #[cfg(d2r_world_host)]
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
@@ -2792,7 +2801,11 @@ impl Frontend {
     }
 
     fn disabled_selection(&self) -> bool {
-        self.roster_input() && (self.busy || self.return_fence.returning())
+        // The realm window can still receive events while the child runs.
+        // There may be no intervening draw before the return commits.
+        (self.roster_input() && (self.busy || self.return_fence.returning()))
+            || (self.screen == Screen::InGame && self.notice.is_none()
+                && self.return_fence.active().is_some_and(|game| game.destination == ReturnTo::CharacterSelect))
     }
 
     fn discard_selection_input(&self, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
@@ -2802,13 +2815,34 @@ impl Frontend {
         }
     }
 
+    fn route_window_reply(&mut self, reply: Reply, keys: &mut Vec<TextKey>, pointer: &mut Pointer, intro: bool) {
+        // The movie consumes its own skip before the first realm frame.
+        if intro {
+            self.reply(reply);
+        } else {
+            self.reply_with_input(reply, keys, pointer);
+        }
+    }
+
     fn reply_with_input(&mut self, reply: Reply, keys: &mut Vec<TextKey>, pointer: &mut Pointer) {
         let was_select = self.screen == Screen::Select;
+        // TCP/IP Join also submits Starting, while its panel still owns Wait.
+        let submitted = was_select && self.login.is_none() && self.notice.is_none()
+            && matches!(self.private_play, Some(PrivatePlay::Starting(_)));
+        // A specific return error can replace CannotConnect or an earlier notice.
+        let new_notice = self.selection_input() && matches!(&reply, Reply::Error(_));
+        let queued = self.queue.is_some();
         self.before_selection_reply(&reply, keys, pointer);
         self.reply(reply);
         // Login, Create or Lobby can give way to Select between draws. Drop
         // their queued input now, before the new screen receives its first key.
-        if !was_select && self.screen == Screen::Select {
+        // Wait, the cancellable queue and the result each own different
+        // gestures. A position update or roster refresh still belongs to
+        // the same queue and must keep a pending Escape.
+        if new_notice || (!was_select && self.screen == Screen::Select)
+            || (submitted && (self.screen != Screen::Select || self.queue.is_some() != queued
+                || !matches!(self.private_play, Some(PrivatePlay::Starting(_)))))
+        {
             keys.clear();
             pointer.cut_cinema_gesture();
         }
@@ -2855,6 +2889,11 @@ impl Frontend {
         // A roster key can arrive after Characters and before stage_entry
         // samples the first frame. Losing focus revokes that gesture too.
         self.discard_selection_input(keys, pointer);
+        // Keep the release suppressed even if blur clears down before the
+        // first queue reply. The previous frame may still have Play captured.
+        if self.screen == Screen::Select && matches!(self.private_play, Some(PrivatePlay::Starting(_))) {
+            pointer.cut_cinema_gesture();
+        }
         self.cancel_stage_choice();
     }
 
