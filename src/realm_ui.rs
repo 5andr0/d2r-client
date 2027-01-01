@@ -1109,6 +1109,9 @@ impl Frontend {
                 }
                 if self.select.tcpip.is_some() {
                     c.ladder = false;
+                } else if matches!(c.class, 5 | 6) {
+                    // Keep direct realm events consistent with the creator and the MCP failure subject.
+                    c.expansion = true;
                 }
                 self.pending_created_name = Some(c.name.clone());
                 self.send(Cmd::CreateCharacter(c));
@@ -4222,6 +4225,26 @@ mod tests {
         assert_eq!((f.screen, f.busy), (Screen::Create, true));
         assert!(matches!(f.outbox.as_slice(), [Cmd::CreateCharacter(sent)] if sent == &request));
         f.outbox.clear();
+    }
+
+    #[test]
+    fn classic_create_events_keep_realm_flags_consistent() {
+        use d2_bnet::mcp_client::char_flags;
+        for class in 0..=6 {
+            for expansion in [false, true] {
+                let mut front = Frontend::default();
+                front.screen = Screen::Create;
+                front.busy = false;
+                front.on_create(CreateEvent::Create(NewCharacter {
+                    name: "Willow".into(), class, expansion, hardcore: true, ladder: true,
+                }));
+                let [Cmd::CreateCharacter(sent)] = front.outbox.as_slice() else { panic!("missing create command") };
+                let expected = expansion || matches!(class, 5 | 6);
+                assert_eq!((sent.class, sent.expansion), (class, expected));
+                let edition = if expected { char_flags::EXPANSION } else { char_flags::CLASSIC };
+                assert_eq!(worker::creation_flags(sent), edition | char_flags::HARDCORE | char_flags::LADDER);
+            }
+        }
     }
 
     #[test]

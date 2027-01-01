@@ -1478,13 +1478,7 @@ impl Realm {
                 result: Err("Warlock creation requires offline TCP/IP with 3.4 rules.".into()),
             },
             Cmd::CreateCharacter(c) => {
-                let mut flags = if c.expansion { mc::char_flags::EXPANSION } else { mc::char_flags::CLASSIC };
-                if c.hardcore {
-                    flags |= mc::char_flags::HARDCORE;
-                }
-                if c.ladder {
-                    flags |= mc::char_flags::LADDER;
-                }
+                let flags = creation_flags(&c);
                 self.mcp_mut()?.char_create(u32::from(c.class), flags, &c.name)?;
                 self.preview_acts.forget(&c.name);
                 self.characters()?
@@ -1577,6 +1571,17 @@ impl Realm {
             Cmd::Quit => return Ok(None),
         }))
     }
+}
+
+pub(super) fn creation_flags(c: &NewCharacter) -> u16 {
+    let mut flags = if c.expansion { mc::char_flags::EXPANSION } else { mc::char_flags::CLASSIC };
+    if c.hardcore {
+        flags |= mc::char_flags::HARDCORE;
+    }
+    if c.ladder {
+        flags |= mc::char_flags::LADDER;
+    }
+    flags
 }
 
 fn is_rotw_character(roster: &[Character], name: &str, native_realm: bool) -> bool {
