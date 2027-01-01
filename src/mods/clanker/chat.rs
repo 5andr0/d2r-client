@@ -216,13 +216,26 @@ impl Chat {
     }
 
     /// A hook arriving after the frame's exchange must leave the visible input's topic alone.
-    pub(super) fn queue_hook(&self, topic: Topic, text: String) -> Option<()> {
+    pub(super) fn queue_hook(&self, topic: Topic, text: String) -> Result<(), String> {
         let mut s = self.lock();
         if !self.enabled() {
-            return None;
+            return Err("the Clanker mod is switched off".into());
+        }
+        if matches!(s.draft, Some(Draft::Direct(_))) {
+            return Err("a selected conversation is still opening".into());
         }
         s.draft = Some(Draft::Hook(topic, text));
-        Some(())
+        Ok(())
+    }
+
+    /// A direct selection changes the topic before the window replaces the old field.
+    /// A queued hook leaves the displayed conversation current.
+    pub(super) fn input_entry(&'static self) -> Option<(Ticket, Option<Topic>)> {
+        let s = self.lock();
+        if !self.enabled() || matches!(s.draft, Some(Draft::Direct(_))) {
+            return None;
+        }
+        Some((s.ticket(self), s.topic.clone()))
     }
 
     /// Take the text and activate its topic under one lock. Direct launches already started.
@@ -267,7 +280,7 @@ mod tests {
     fn a_manual_launch_or_switch_supersedes_a_pending_hook() {
         let chat: &'static Chat = Box::leak(Box::new(Chat::new()));
         let queue = || chat.queue_hook(Topic::default(), "proposed".into());
-        assert!(queue().is_none());
+        assert!(queue().is_err());
         chat.switch(Some(Settings::default()));
         queue().unwrap();
         let direct = chat.begin(None, Some(String::new())).unwrap().0;

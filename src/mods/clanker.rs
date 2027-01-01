@@ -121,7 +121,7 @@ fn open_prompt(mod_id: &str, prompt: &str, values: &HashMap<String, String>, ori
     let topic = Topic { title: prompt.title, instructions };
     // Only the window can replace the topic of the input it is showing.
     if matches!(origin, Launch::Hook) {
-        return chat().queue_hook(topic, text).ok_or_else(|| "the Clanker mod is switched off".into());
+        return chat().queue_hook(topic, text);
     }
     let sends = origin.sends(prompt.send, whole, &text);
     // An unfinished sentence of an earlier talk does not belong to this one.

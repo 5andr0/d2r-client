@@ -130,6 +130,12 @@ impl Clanker {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn ask_input(&self, text: String) {
+        if let Some(entry) = self.chat.input_entry() {
+            self.send(entry, Ask::Text(text));
+        }
+    }
+
     pub fn ask(&self, ask: Ask) {
         if let Some(entry) = self.chat.entry() {
             self.send(entry, ask);
@@ -764,6 +770,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_selected_prompt_keeps_its_draft_and_rejects_the_previous_input() {
+        for sends in [false, true] {
+            let (me, log) = mocked();
+            let topic = Topic { title: "selected".into(), instructions: String::new() };
+            let draft = if sends { "" } else { "review me" };
+            let ticket = me.chat.begin(Some(topic.clone()), Some(draft.into())).unwrap().0;
+            if sends {
+                me.ask_in(ticket, Ask::Text("intended".into()));
+                until("direct request", || !me.busy());
+            }
+            // Enter was buffered for the old field before the prompt row was clicked.
+            me.ask_input("earlier".into());
+            assert!(!me.busy());
+            assert!(me.chat.queue_hook(Topic::default(), "later".into()).is_err());
+            assert_eq!(me.chat.take_draft(|| unreachable!()).as_deref(), Some(draft));
+            assert!(ticket.valid());
+            assert_eq!(me.chat.topic(), Some(topic));
+            if sends {
+                assert_eq!(log.asked(), pairs(&[("selected", "intended")]));
+            } else {
+                assert!(log.asked().is_empty());
+                me.ask_input("edited".into());
+                until("edited request", || !me.busy());
+                assert_eq!(log.asked(), pairs(&[("selected", "edited")]));
+            }
+        }
+    }
+
+    #[test]
     fn a_hook_between_exchange_and_send_cannot_retopic_the_previous_input() {
         let (me, log) = mocked();
         let old = Topic { title: "old".into(), instructions: "original".into() };
@@ -772,7 +807,7 @@ pub(super) mod tests {
         assert!(me.chat.take_draft(|| unreachable!()).is_none());
         me.chat.queue_hook(new.clone(), "draft".into()).unwrap();
         assert_eq!(me.chat.topic(), Some(old));
-        me.ask(Ask::Text("earlier".into()));
+        me.ask_input("earlier".into());
         until("old submission", || !me.busy());
         assert_eq!(me.chat.take_draft(|| me.tidy()).as_deref(), Some("draft"));
         assert!(!ticket.valid());

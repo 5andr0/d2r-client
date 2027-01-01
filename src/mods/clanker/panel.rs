@@ -6,7 +6,7 @@ use d2r_ui::draw::Rect;
 use d2r_ui::text::HAlign;
 use d2r_ui::ui::{Input, Ui, UiState};
 
-use super::ai::{Ask, clanker};
+use super::ai::clanker;
 use super::chat::{Speaker, chat};
 use super::extensions::extensions;
 use super::settings::{Engine, Provider, Settings, Speech};
@@ -221,7 +221,7 @@ impl Panel {
         if (k.button("ask/send", rect(r.right() - 645.0, y, 205.0, 60.0), "Send", !busy) || entered) && !busy {
             let text = k.w.value("ask").trim().to_string();
             if !text.is_empty() {
-                clanker().ask(Ask::Text(text));
+                clanker().ask_input(text);
                 k.w.set("ask", "");
             }
         }
