@@ -1035,6 +1035,11 @@ struct GroundSample {
     accepted: GroundRouteOffer,
 }
 
+/// Item commands may reuse a draw only at its sampled window position.
+fn item_hover_at<T>(hover: Option<T>, sampled: [f32; 2], current: [f32; 2]) -> Option<T> {
+    hover.filter(|_| sampled == current && current[0] >= 0. && current[1] >= 0.)
+}
+
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
@@ -1445,7 +1450,9 @@ impl UiState {
     }
 
     fn cursor_moved(&mut self, [x, y]: [f64; 2]) {
-        self.cursor = [x as f32, y as f32];
+        let next = [x as f32, y as f32];
+        self.item_below = item_hover_at(self.item_below.take(), self.cursor, next);
+        self.cursor = next;
     }
 
     fn discard_presses(&mut self, reason: &'static str) {
@@ -4306,7 +4313,8 @@ impl App {
                 let window_px = [win_size.width as f32, win_size.height as f32];
                 let delta_x = panel_cursor_shift_delta(prev_shift, panel_shift, [w as f32, h as f32], window_px);
                 if delta_x.is_finite() && delta_x.abs() > 0.5 && window_px[0] > 1.0 {
-                    ui.cursor[0] = (ui.cursor[0] + delta_x).clamp(0.0, window_px[0] - 1.0);
+                    let x = (ui.cursor[0] + delta_x).clamp(0.0, window_px[0] - 1.0);
+                    ui.cursor_moved([f64::from(x), f64::from(ui.cursor[1])]);
                     if focus::window_focused(&g.window) && !hand::active() {
                         let _ = g.window.set_cursor_position(winit::dpi::PhysicalPosition::new(
                             f64::from(ui.cursor[0]),
@@ -4978,6 +4986,8 @@ impl App {
             ui.trace_input("left-dequeued", format_args!("original_edge={:?} queued_ground_edge={:?} queued_cast_edge={:?} queued_pixel={:?} ground_edge={:?} ground_owner={:?} queue_remaining={}",
                 p.trace.map(|e| e.id), p.ground_edge, p.edge, p.cursor, ui.ground_down_edge, ui.ground_owner, ui.mouse_presses.len()));
         }
+        // A queued press can draw at an older cursor even after CursorMoved cleared the hover.
+        let sampled_cursor = mouse_input.cursor;
         let pointer_moved_after_press = pointer.is_some_and(|p| p.cursor != ui.cursor);
         #[cfg(feature = "world")]
         let physical_cursor = ui.cursor;
@@ -7200,7 +7210,8 @@ impl App {
             .or_else(|| ui.hireling.hovered_item())
             .or_else(|| belt_hover.map(|h| h.item_id));
         // As it is drawn: until the next click its id can mean another item.
-        ui.item_below = item_below.and_then(|id| crate::mods::theorycrafter::view::item(&ui.snapshot, id));
+        ui.item_below = item_hover_at(item_below, sampled_cursor, ui.cursor)
+            .and_then(|id| crate::mods::theorycrafter::view::item(&ui.snapshot, id));
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -12760,7 +12771,7 @@ impl App {
                     if ui.held_input().is_some() {
                         ui.trace_input("cursor-left", format_args!("action=clear-cast-aim-and-holds"));
                     }
-                    ui.cursor = [-1., -1.];
+                    ui.cursor_moved([-1., -1.]);
                     ui.sorc.picker_hover = None;
                     ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
                     ui.sorc.fire_bolt_hold = None;
@@ -16109,6 +16120,28 @@ mod world_drop_tests {
         fn frame(&mut self, cursor: [f32; 2]) -> (Option<MousePress>, Input, bool) {
             MousePress::dequeue(&mut self.queue, self.latest, self.down, &mut self.released, cursor)
         }
+    }
+
+    #[test]
+    fn item_hover_expires_on_motion_and_cannot_return_from_a_queued_press() {
+        let (a, b) = ([10., 20.], [30., 40.]);
+        let mut mouse = GridMouse::default();
+        mouse.right(true, a);
+        mouse.right(false, a);
+        let drawn = item_hover_at(Some(7), a, a);
+        assert_eq!(drawn, Some(7));
+        assert_eq!(item_hover_at(drawn, a, [-1., -1.]), None);
+        let moved = item_hover_at(drawn, a, b);
+        assert_eq!(moved, None);
+        assert_eq!(item_hover_at(moved, b, a), None);
+
+        let (press, input, _) = mouse.frame(b);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert_eq!(input.cursor, a);
+        assert_eq!(item_hover_at(drawn, input.cursor, b), None);
+        let (press, input, _) = mouse.frame(b);
+        assert!(press.is_none());
+        assert_eq!(item_hover_at(Some(8), input.cursor, b), Some(8));
     }
 
     #[test]
