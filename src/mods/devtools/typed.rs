@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value};
 
-use super::link::{Session, link};
+use super::link::{NO_COMMANDS, Session, link};
 use super::tools::{Call, typed};
 use crate::mods::Origin;
 use crate::mods::clanker::extensions::Runner;
@@ -92,7 +92,7 @@ pub fn take(text: &str, game: Session<'static>) -> bool {
     let calls = typed(&game.specs(), game, asked);
     if text.trim().strip_prefix('/').is_some_and(|t| t.eq_ignore_ascii_case(LIST)) {
         let all: Vec<_> = calls.iter().map(usage).collect();
-        game.notice(!all.is_empty(), if all.is_empty() { "DevTools commands work only in a game that this client hosts".into() } else { all.join("  ") });
+        game.notice(!all.is_empty(), if all.is_empty() { NO_COMMANDS.into() } else { all.join("  ") });
         return true;
     }
     let Some((call, arguments)) = find(&calls, text) else { return false };
