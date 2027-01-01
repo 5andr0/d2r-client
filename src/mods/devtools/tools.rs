@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::link::{Session, Spec};
+use super::link::{ENDED, Session, Spec};
+use crate::mods::Origin;
 use crate::mods::clanker::extensions::{Extension, Runner, Tool};
 use crate::mods::theorycrafter::build::{flag, int, text};
 use crate::mods::theorycrafter::data::{Data, LEGACY};
@@ -151,7 +152,13 @@ pub struct Call {
     pub order: Vec<String>,
 }
 
-pub fn calls(specs: &[Spec], game: Session<'static>) -> Vec<Call> {
+/// A tool is looked up by its name when the request arrives, which can be after the next game has offered its own.
+fn bound(asked: Origin, here: Origin) -> Result<(), String> {
+    if asked == here { Ok(()) } else { Err(ENDED.into()) }
+}
+
+/// The calls of the game `here`, which refuse what was asked for anywhere else.
+pub fn calls(specs: &[Spec], game: Session<'static>, here: Origin) -> Vec<Call> {
     let has = |op: &str| specs.iter().any(|s| s.op == op);
     let named = NAMED.iter().filter(|t| has(t.op)).map(move |t| Call {
         tool: Tool {
@@ -160,7 +167,7 @@ pub fn calls(specs: &[Spec], game: Session<'static>) -> Vec<Call> {
             schema: (t.schema)(),
             writes: true,
             online: false,
-            run: Runner::Native(Arc::new(move |arguments, _| call(game, t.name, arguments))),
+            run: Runner::Native(Arc::new(move |arguments, asked| bound(asked, here).and_then(|()| call(game, t.name, arguments)))),
         },
         order: t.order.iter().map(|o| (*o).into()).collect(),
     });
@@ -176,7 +183,7 @@ pub fn calls(specs: &[Spec], game: Session<'static>) -> Vec<Call> {
                 schema: s.args.clone(),
                 writes,
                 online: !writes,
-                run: Runner::Native(Arc::new(move |arguments, _| game.run(&op, arguments))),
+                run: Runner::Native(Arc::new(move |arguments, asked| bound(asked, here).and_then(|()| game.run(&op, arguments)))),
             },
         }
     });
@@ -196,19 +203,19 @@ fn order(args: &Value) -> Vec<String> {
 }
 
 /// What the mod gives Clanker while the server offers `specs`.
-pub fn extension(specs: &[Spec], game: Session<'static>) -> Extension {
+pub fn extension(specs: &[Spec], game: Session<'static>, here: Origin) -> Extension {
     Extension {
         title: "DevTools".into(),
         instructions: INSTRUCTIONS.into(),
-        tools: calls(specs, game).into_iter().map(|c| c.tool).collect(),
+        tools: calls(specs, game, here).into_iter().map(|c| c.tool).collect(),
         prompts: Vec::new(),
         words: None,
     }
 }
 
 /// The calls that can be typed.
-pub fn typed(specs: &[Spec], game: Session<'static>) -> Vec<Call> {
-    calls(specs, game).into_iter().filter(|c| c.tool.name != PLAYERS).collect()
+pub fn typed(specs: &[Spec], game: Session<'static>, here: Origin) -> Vec<Call> {
+    calls(specs, game, here).into_iter().filter(|c| c.tool.name != PLAYERS).collect()
 }
 
 #[cfg(test)]
@@ -234,18 +241,18 @@ pub(super) mod tests {
 
     #[test]
     fn the_server_decides_which_tools_there_are() {
-        let tools = extension(&listed(), link().session()).tools;
+        let tools = extension(&listed(), link().session(), Origin::default()).tools;
         let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
         // No drop_item: this server has no spawn-item. A command the client has never heard of is offered as well.
         assert_eq!(names, ["spawn_monsters", "travel", "player", "heal", "god", "gold", "give_skill", "players"]);
         assert!(tools.iter().all(|t| t.writes != (t.name == "player") && t.online != t.writes));
-        assert!(extension(&[], link().session()).tools.is_empty());
+        assert!(extension(&[], link().session(), Origin::default()).tools.is_empty());
         for t in NAMED {
             let schema = (t.schema)();
             let all = schema["properties"].as_object().unwrap();
             assert!(t.order.len() == all.len() && t.order.iter().all(|o| all.contains_key(*o)), "{}", t.name);
         }
-        let skill = calls(&listed(), link().session()).into_iter().find(|c| c.tool.name == "give_skill").unwrap();
+        let skill = calls(&listed(), link().session(), Origin::default()).into_iter().find(|c| c.tool.name == "give_skill").unwrap();
         assert_eq!(skill.order, ["skill", "a"]);
     }
 

@@ -12,15 +12,15 @@ use d2_mod::HookRegistry;
 use d2r_ui::bindings::mod_keys::Combo;
 use serde_json::{Map, Value, json};
 
-use crate::mods::NO_GAME;
+use crate::mods::{NO_GAME, Origin};
 use crate::mods::section::{NAME_LIMIT, SHORT_LIMIT, Section};
 
 const TOOL_LIMIT: usize = 64;
 const PROMPT_LIMIT: usize = 32;
 const TEXT_LIMIT: usize = 8_000;
 
-/// Gets the arguments and the number of the game in which it was asked for, see [`crate::mods::private_game`].
-pub type Run = Arc<dyn Fn(&Value, u64) -> Result<Value, String> + Send + Sync>;
+/// Gets the arguments and the game in which it was asked for.
+pub type Run = Arc<dyn Fn(&Value, Origin) -> Result<Value, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub enum Runner {
@@ -226,14 +226,15 @@ impl Extensions {
         (lists, Words { names: Arc::default(), likely: all.into_iter().flat_map(|w| w.likely).collect(), orders })
     }
 
-    /// Runs a tool by Clanker's name for it. It was `asked` for in one game, and another one or none can run `now`.
-    /// Both are numbers as [`crate::mods::private_game`] gives them.
-    pub fn call(&self, hooks: &HookRegistry, name: &str, arguments: &Value, asked: u64, now: u64) -> Result<Value, String> {
+    /// Runs a tool by Clanker's name for it. It was `asked` for in one game, and another one or none can run `now`, a
+    /// number as [`crate::mods::private_game`] gives it. The next game can begin after that look and offer a tool of the
+    /// same name, so a tool that acts in one game compares `asked` with its own.
+    pub fn call(&self, hooks: &HookRegistry, name: &str, arguments: &Value, asked: Origin, now: u64) -> Result<Value, String> {
         let offered = self.tools().into_iter().find(|t| t.name == name).ok_or_else(|| format!("no tool '{name}'"))?;
-        if !offered.tool.online && asked == NO_GAME {
+        if !offered.tool.online && asked.game == NO_GAME {
             return Err("this tool works only in a private local game that this client hosts".into());
         }
-        if !offered.tool.online && asked != now {
+        if !offered.tool.online && asked.game != now {
             return Err("the game this was asked for has ended".into());
         }
         match &offered.tool.run {
@@ -489,7 +490,7 @@ hotkey = "Ctrl+F9"
     #[test]
     fn a_hook_carries_out_a_declared_tool() {
         let (e, hooks) = (with_counter(), HookRegistry::new());
-        let call = |name: &str, arguments: Value, private| e.call(&hooks, name, &arguments, u64::from(private), u64::from(private));
+        let call = |name: &str, arguments: Value, private| e.call(&hooks, name, &arguments, Origin { game: u64::from(private), session: 0 }, u64::from(private));
         assert!(call("kill_counter_kills", json!({}), true).unwrap_err().contains("does not listen"));
         hooks.register_json("mod:kill-counter.clanker", "kill-counter", Phase::Replace, 0, |v: &mut Value| {
             match v["tool"].as_str() {
@@ -501,7 +502,7 @@ hotkey = "Ctrl+F9"
         assert_eq!(call("kill_counter_kills", json!({ "monster": "Fallen" }), true).unwrap(), json!({ "kills": 7, "of": "Fallen" }));
         assert!(call("kill_counter_kills", json!({}), false).unwrap_err().contains("private local game"));
         for now in [NO_GAME, 8] {
-            assert!(e.call(&hooks, "kill_counter_kills", &json!({}), 7, now).unwrap_err().contains("has ended"));
+            assert!(e.call(&hooks, "kill_counter_kills", &json!({}), Origin { game: 7, session: 0 }, now).unwrap_err().contains("has ended"));
         }
         assert_eq!(call("kill_counter_set_goal", json!({ "count": 3 }), false).unwrap_err(), "not now");
         assert_eq!(call("kill_counter_set_goal", json!({}), false).unwrap_err(), "'count' is missing");

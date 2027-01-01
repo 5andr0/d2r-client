@@ -470,7 +470,8 @@ fn create_item(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     // Without DevTools nothing can be dropped, so the item comes with the next game.
     if when == "now" || (when != "next_game" && text(v, "place").is_none() && commands.has("spawn-item")) {
         if let Some((code, quality, level)) = drop {
-            // The commands were taken first: when this game still runs now, they are those of this game.
+            // Only a game that runs offers it. When this game still runs after that look, it was this one.
+            commands.need("spawn-item")?;
             hub.character()?;
             let count = drop_items(commands, &code, quality, level, int(spec, "count").unwrap_or(1))?;
             return Ok(json!({ "dropped": spec_name(spec, &data), "count": count, "note": "on the ground next to the hero, with random rolls" }));

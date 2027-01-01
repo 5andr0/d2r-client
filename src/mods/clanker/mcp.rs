@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::chat::chat;
 use super::extensions::{Extensions, extensions};
+use crate::mods::Origin;
 
 pub const SERVER_NAME: &str = "d2r";
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -20,9 +21,9 @@ const BODY_LIMIT: usize = 1 << 20;
 const CONNECTION_LIMIT: usize = 16;
 
 /// The tokens of the programs that run now, each with the game of the message it is answering.
-static PASSES: Mutex<Vec<(String, Option<u64>)>> = Mutex::new(Vec::new());
+static PASSES: Mutex<Vec<(String, Option<Origin>)>> = Mutex::new(Vec::new());
 
-fn passes() -> MutexGuard<'static, Vec<(String, Option<u64>)>> {
+fn passes() -> MutexGuard<'static, Vec<(String, Option<Origin>)>> {
     PASSES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -41,13 +42,13 @@ impl Pass {
     }
 
     /// The program may use tools, for this game, as long as the result exists.
-    pub fn asked(&self, game: u64) -> Asked {
+    pub fn asked(&self, game: Origin) -> Asked {
         set_game(&self.0, Some(game));
         Asked(self.0.clone())
     }
 }
 
-fn set_game(token: &str, game: Option<u64>) {
+fn set_game(token: &str, game: Option<Origin>) {
     passes().iter_mut().filter(|p| p.0 == token).for_each(|p| p.1 = game);
 }
 
@@ -77,7 +78,7 @@ enum Guests {
 impl Guests {
     /// The game for which the holder of the token may use tools, if it is a guest. A program outside the game asks for
     /// the one that runs `now`.
-    fn game(&self, token: &str, now: u64) -> Option<Option<u64>> {
+    fn game(&self, token: &str, now: Origin) -> Option<Option<Origin>> {
         match self {
             Self::One(t) => same(token.as_bytes(), t.as_bytes()).then_some(Some(now)),
             Self::Passes => passes().iter().find(|p| same(token.as_bytes(), p.0.as_bytes())).map(|p| p.1),
@@ -86,10 +87,10 @@ impl Guests {
 
     /// The game for a request that began to arrive when that was `began`. Its program may have got the next message
     /// since, for which it did not send this.
-    fn still(&self, token: &str, began: Option<u64>) -> Option<u64> {
+    fn still(&self, token: &str, began: Option<Origin>) -> Option<Origin> {
         match self {
             Self::One(_) => began,
-            Self::Passes => self.game(token, 0).flatten().filter(|game| Some(*game) == began),
+            Self::Passes => self.game(token, Origin::default()).flatten().filter(|game| Some(*game) == began),
         }
     }
 }
@@ -225,7 +226,7 @@ fn serve(stream: &TcpStream, guests: &Guests, tools: &Extensions) -> std::io::Re
     stream.set_write_timeout(Some(Duration::from_secs(20)))?;
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream);
-    while let Some((request, began)) = read_request(&mut reader, |r| guests.game(r.token(), crate::mods::private_game()))? {
+    while let Some((request, began)) = read_request(&mut reader, |r| guests.game(r.token(), Origin::now()))? {
         let (status, body) = answer(&request, began, guests, tools);
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
@@ -247,12 +248,12 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// `began` is what [`Guests::game`] said when the request began to arrive.
-fn answer(request: &Request, began: Option<Option<u64>>, guests: &Guests, tools: &Extensions) -> (&'static str, Option<Value>) {
+fn answer(request: &Request, began: Option<Option<Origin>>, guests: &Guests, tools: &Extensions) -> (&'static str, Option<Value>) {
     let host = request.header("host").unwrap_or("").rsplit_once(':').map_or("", |h| h.0);
     if request.header("origin").is_some() || !matches!(host, "127.0.0.1" | "localhost") {
         return ("403 Forbidden", None);
     }
-    let (Some(began), Some(_)) = (began, guests.game(request.token(), 0)) else {
+    let (Some(began), Some(_)) = (began, guests.game(request.token(), Origin::default())) else {
         return ("401 Unauthorized", None);
     };
     if request.method != "POST" {
@@ -275,7 +276,7 @@ fn failure(id: &Value, code: i32, text: &str) -> Value {
 }
 
 /// One JSON-RPC request. Tools run only while the mod is `on`, and for the `game` in which they were asked for.
-fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool, game: Option<u64>) -> Value {
+fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool, game: Option<Origin>) -> Value {
     let params = message.get("params").unwrap_or(&Value::Null);
     let result = match message["method"].as_str().unwrap_or("") {
         "initialize" => {
@@ -327,12 +328,16 @@ mod tests {
         (head.lines().next().unwrap().to_string(), body.to_string())
     }
 
+    fn at(game: u64) -> Origin {
+        Origin { game, session: 0 }
+    }
+
     fn tools() -> &'static Extensions {
         let tools = Box::leak(Box::<Extensions>::default());
-        let tool = |name: &str, run: fn(&Value, u64) -> Result<Value, String>| Tool {
+        let tool = |name: &str, run: fn(&Value, Origin) -> Result<Value, String>| Tool {
             name: name.into(), description: "Counts.".into(), schema: json!({ "type": "object", "properties": {} }), writes: true, online: true, run: Runner::Native(Arc::new(run)),
         };
-        tools.register("test-mod", Extension { tools: vec![tool("count", |_, _| Err("nothing to count".into())), tool("sum", |_, game| Ok(json!({ "sum": 3, "game": game })))], ..Default::default() });
+        tools.register("test-mod", Extension { tools: vec![tool("count", |_, _| Err("nothing to count".into())), tool("sum", |_, game| Ok(json!({ "sum": 3, "game": game.game })))], ..Default::default() });
         tools
     }
 
@@ -371,15 +376,15 @@ mod tests {
     fn a_program_uses_tools_for_the_game_of_its_message() {
         let pass = Pass::new();
         let call = || {
-            let game = Guests::Passes.game(pass.token(), 9).expect("it is a guest");
+            let game = Guests::Passes.game(pass.token(), at(9)).expect("it is a guest");
             reply(tools(), &json!({ "method": "tools/call", "params": { "name": "test_mod_sum" } }), &json!(1), true, game)["result"]["content"][0]["text"].as_str().unwrap().to_string()
         };
         assert!(call().contains("has been answered"));
-        let asked = pass.asked(5);
+        let asked = pass.asked(at(5));
         assert_eq!(call(), r#"{"game":5,"sum":3}"#, "whatever runs now");
         drop(asked);
         assert!(call().contains("has been answered"));
-        assert_eq!(Guests::One("own".into()).game("own", 9), Some(Some(9)));
+        assert_eq!(Guests::One("own".into()).game("own", at(9)), Some(Some(at(9))));
     }
 
     /// One program answers all messages. A request that it sent for the first one arrives in full only when the hero
@@ -397,32 +402,32 @@ mod tests {
         let _one = crate::mods::hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
         chat().set_enabled(true);
         // The message that the program answers, before and after the header has arrived.
-        let text = |before: Option<u64>, after: Option<u64>| {
+        let text = |before: Option<Origin>, after: Option<Origin>| {
             let pass = Pass::new();
             set_game(pass.token(), before);
             let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n", pass.token(), BODY.len());
             let next = Late(BODY, || set_game(pass.token(), after));
             let mut reader = BufReader::new(std::io::Read::chain(head.as_bytes(), next));
-            let (request, began) = read_request(&mut reader, |r| Guests::Passes.game(r.token(), 0)).unwrap().unwrap();
+            let (request, began) = read_request(&mut reader, |r| Guests::Passes.game(r.token(), at(0))).unwrap().unwrap();
             answer(&request, began, &Guests::Passes, tools()).1.unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string()
         };
-        let texts = [text(Some(5), Some(5)), text(Some(5), Some(6)), text(Some(5), None), text(None, Some(6))];
+        let texts = [text(Some(at(5)), Some(at(5))), text(Some(at(5)), Some(at(6))), text(Some(at(5)), None), text(None, Some(at(6))), text(Some(at(5)), Some(Origin { game: 5, session: 1 }))];
         chat().set_enabled(false);
         assert_eq!(texts[0], r#"{"game":5,"sum":3}"#);
         assert!(texts[1..].iter().all(|t| t.contains("has been answered")), "{texts:?}");
-        assert_eq!(Guests::One("own".into()).still("own", Some(5)), Some(5), "the game in which it was sent");
+        assert_eq!(Guests::One("own".into()).still("own", Some(at(5))), Some(at(5)), "the game in which it was sent");
     }
 
     #[test]
     fn a_failing_tool_is_a_result_the_clanker_can_read() {
         let call = |name: &str, on| {
-            let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": name } }), &json!(1), on, Some(0))["result"].clone();
+            let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": name } }), &json!(1), on, Some(at(0)))["result"].clone();
             (called["content"][0]["text"].as_str().unwrap().to_string(), called["isError"].as_bool().unwrap())
         };
         assert_eq!(call("test_mod_count", true), ("nothing to count".into(), true));
         assert_eq!(call("test_mod_sum", true), (r#"{"game":0,"sum":3}"#.into(), false));
         assert_eq!(call("test_mod_sum", false), ("the Clanker mod is switched off".into(), true));
-        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1), true, Some(0))["error"]["code"], -32602);
+        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1), true, Some(at(0)))["error"]["code"], -32602);
         let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1), true, None);
         assert_eq!(hello["result"]["protocolVersion"], VERSIONS[1]);
     }

@@ -64,7 +64,7 @@ impl ModPlugin for TheorycrafterPlugin {
     }
 
     fn on_enable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
-        if let Some(dir) = crate::mods_ui::current_config().effective_dir() {
+        if let Some(dir) = crate::mods::startup_dir() {
             install_server_part(&dir, true).map_err(ModError::Plugin)?;
         }
         hub().set_enabled(true);
@@ -75,7 +75,7 @@ impl ModPlugin for TheorycrafterPlugin {
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
         hub().set_enabled(false);
         extensions().remove(MOD_ID);
-        if let Some(dir) = crate::mods_ui::current_config().effective_dir() {
+        if let Some(dir) = crate::mods::startup_dir() {
             // The mod is off either way. Only the server could still load what is not ours.
             if let Err(error) = install_server_part(&dir, false) {
                 crate::mods::record_startup_warning(format!("Theorycrafter: {error} Until then the game server can still load it."));
@@ -94,7 +94,7 @@ fn extension(hub: &'static hub::Hub) -> Extension {
         writes: t.writes,
         // The tables can be read anywhere. What needs the hero says so itself.
         online: !t.writes,
-        run: Runner::Native(Arc::new(|arguments, game| tools::call(&hub.numbered(game), t.name, arguments))),
+        run: Runner::Native(Arc::new(|arguments, asked| tools::call(&hub.numbered(asked.game), t.name, arguments))),
     });
     Extension {
         title: "Theorycrafter".into(),
@@ -106,7 +106,7 @@ fn extension(hub: &'static hub::Hub) -> Extension {
 }
 
 /// The server has no Clanker, so its copy of the mod does not ask for one.
-fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
+pub(super) fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
     let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
     crate::mods::files::install_server_part(mods, MOD_ID, &manifest, SERVER_MODULE, &[BUNDLED_MANIFEST_TOML.as_bytes()], on)
 }
@@ -326,7 +326,7 @@ mod tests {
             host(1, "Mira");
             edit();
             host(2, next);
-            let call = |tool: &str, arguments, asked, now| all.call(d2_mod::global_hooks(), &format!("theorycrafter_{tool}"), &arguments, asked, now);
+            let call = |tool: &str, arguments, asked, now| all.call(d2_mod::global_hooks(), &format!("theorycrafter_{tool}"), &arguments, crate::mods::Origin { game: asked, session: 0 }, now);
             let all_gone = || serde_json::json!({ "cancel_all": true });
             // The second look at the number is that of the hub: the game can end after the first.
             for now in [2, 1] {

@@ -12,7 +12,6 @@ pub mod typed;
 
 use d2_mod::{ModContext, ModError, ModManifest, ModPlugin, ModResult, PluginMetadata};
 
-use crate::mods::files::install_server_part;
 use link::link;
 
 pub const MOD_ID: &str = "devtools";
@@ -38,15 +37,17 @@ pub fn bundled_display_meta(id: &str) -> Option<super::ragdoll_physics::BundledM
     })
 }
 
+/// The server's copy of the mod follows the switch.
+pub(super) fn install_server_part(mods: &std::path::Path, on: bool) -> Result<(), String> {
+    crate::mods::files::install_server_part(mods, MOD_ID, BUNDLED_MANIFEST_TOML, SERVER_MODULE, &[], on)
+}
+
 #[derive(Default)]
 pub struct DevToolsPlugin;
 
 impl DevToolsPlugin {
     fn install(on: bool) -> ModResult<()> {
-        match crate::mods_ui::current_config().effective_dir() {
-            Some(dir) => install_server_part(&dir, MOD_ID, BUNDLED_MANIFEST_TOML, SERVER_MODULE, &[], on).map_err(ModError::Plugin),
-            None => Ok(()),
-        }
+        crate::mods::startup_dir().map_or(Ok(()), |dir| install_server_part(&dir, on)).map_err(ModError::Plugin)
     }
 }
 

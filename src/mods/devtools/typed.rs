@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::link::{Session, link};
 use super::tools::{Call, typed};
+use crate::mods::Origin;
 use crate::mods::clanker::extensions::Runner;
 
 /// Lists the commands.
@@ -87,7 +88,8 @@ pub fn take(text: &str, game: Session<'static>) -> bool {
     if !link().enabled() {
         return false;
     }
-    let calls = typed(&game.specs(), game);
+    let asked = Origin { game: crate::mods::private_game(), session: game.number() };
+    let calls = typed(&game.specs(), game, asked);
     if text.trim().strip_prefix('/').is_some_and(|t| t.eq_ignore_ascii_case(LIST)) {
         let all: Vec<_> = calls.iter().map(usage).collect();
         game.notice(!all.is_empty(), if all.is_empty() { "DevTools commands work only in a game that this client hosts".into() } else { all.join("  ") });
@@ -99,7 +101,7 @@ pub fn take(text: &str, game: Session<'static>) -> bool {
         (Err(e), _) => game.notice(false, e),
         (Ok(arguments), Runner::Native(run)) => {
             // The answer comes over the network, so the window does not wait for it.
-            let _ = std::thread::Builder::new().name("devtools command".into()).spawn(move || match run(&arguments, crate::mods::private_game()) {
+            let _ = std::thread::Builder::new().name("devtools command".into()).spawn(move || match run(&arguments, asked) {
                 Ok(result) => game.notice(true, answered(&name, &line(&result))),
                 Err(e) => game.notice(false, format!("{name}: {e}")),
             });
@@ -116,7 +118,7 @@ mod tests {
 
     #[test]
     fn chat_lines_become_commands() {
-        let calls = typed(&super::super::tools::tests::listed(), link().session());
+        let calls = typed(&super::super::tools::tests::listed(), link().session(), Origin::default());
         let found = |text: &str| find(&calls, text).map(|(c, a)| (c.tool.name.clone(), a));
         let ok = |name: &str, arguments: Value| Some((name.to_string(), Ok(arguments)));
         assert_eq!(found("/heal"), ok("heal", json!({})));

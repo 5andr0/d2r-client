@@ -707,7 +707,7 @@ pub(super) mod tests {
             while text == "wait" && !self.0.released.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            self.0.games.lock().unwrap().push(turn.ticket.game());
+            self.0.games.lock().unwrap().push(turn.ticket.game().game);
             turn.ticket.line(Speaker::Clanker, &format!("answer to {text}"));
             if (turn.stopped)() { Err("stopped".into()) } else { Ok(()) }
         }

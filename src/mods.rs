@@ -34,6 +34,21 @@ pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
 /// Environment variable disabling mod loading (`1`, `true`, `yes`).
 pub const MODS_DISABLE_ENV: &str = "D2R_NO_MODS";
 
+/// Where and in which game something was asked for. Work that takes time keeps it, so that it never reaches another game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// What [`private_game`] said, [`NO_GAME`] also in a game with others.
+    pub game: u64,
+    /// The number of the connection to a game, which also tells games with others apart.
+    pub session: u64,
+}
+
+impl Origin {
+    pub fn now() -> Self {
+        Self { game: private_game(), session: devtools::link::link().session().number() }
+    }
+}
+
 const MAX_RUNTIME_ERRORS_PER_MOD: usize = 8;
 
 /// Snapshot of captured mod load, initialization, and runtime/Wasm errors for UI diagnostics.
@@ -235,6 +250,11 @@ pub fn active_server_mod_args() -> ServerModArgs {
     }
 }
 
+/// The mods directory with which the mods were started, also while they start and end. None before that and without mods.
+pub fn startup_dir() -> Option<PathBuf> {
+    ACTIVE_STARTUP_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.effective_dir()
+}
+
 /// Startup configuration parsed from CLI flags and environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModsStartupConfig {
@@ -376,7 +396,7 @@ fn plain_id(id: &str) -> String {
 /// Keeps one mod of each id. A second one would share the first one's switch, tools and keys, also when the two ids
 /// differ only in signs or capitals. The ids of the client's own mods belong to these and to copies of them.
 fn drop_doubles(found: &mut Vec<FoundMod>, load_errors: &mut Vec<(String, String)>) {
-    let own = [ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID];
+    let own = [ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID, devtools::MOD_ID];
     let mut first: BTreeMap<String, String> = BTreeMap::new();
     found.retain(|f| {
         let id = &f.manifest.id;
@@ -510,6 +530,21 @@ pub fn set_private_game(on: bool) -> u64 {
     number
 }
 
+/// The game server goes by the copies in the mods directory. After a client that did not end properly they can still be
+/// on while the mod is off.
+fn switch_off_server_parts(mods_dir: &Path, enabled: &[PluginId]) {
+    let parts: [(&str, fn(&Path, bool) -> Result<(), String>); 2] =
+        [(theorycrafter::MOD_ID, theorycrafter::install_server_part), (devtools::MOD_ID, devtools::install_server_part)];
+    for (mod_id, install) in parts {
+        if !enabled.iter().any(|id| id.as_str() == mod_id)
+            && let Err(error) = install(mods_dir, false)
+        {
+            // Somebody's own mod may well be there.
+            eprintln!("d2r-client: {error}");
+        }
+    }
+}
+
 /// Initializes the process-wide client [`ModManager`] from `config`.
 ///
 /// Applies persisted enable/disable and load-order overrides from `<mods_dir>/mods-state.json`
@@ -569,6 +604,9 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     let discovered_count = found.len() + load_errors.len();
     *MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = found.iter().map(|f| (f.manifest.id.clone(), f.toml.clone())).collect();
     let enabled = register_and_activate(&mut manager, found, &mut load_errors);
+    if dir_exists {
+        switch_off_server_parts(&mods_dir, &enabled);
+    }
     for (mod_id, err) in load_errors {
         record_mod_load_error(&mod_id, err);
     }
@@ -2187,18 +2225,73 @@ value = "25"
         let texts = [
             ("a", manifest("kill.counter", "one")), ("b", manifest("kill.counter", "two")), ("c", manifest("Kill-Counter", "three")),
             ("d", manifest("killcounter", "four")), ("e", manifest("Clanker", "five")), ("f", manifest("theorycrafter", "six")),
-            ("g", manifest("theorycrafter", "seven")),
+            ("g", manifest("theorycrafter", "seven")), ("h", manifest("DevTools", "eight")),
         ];
         let dir = mods_dir("doubles", &texts.each_ref().map(|(folder, toml)| (*folder, toml.as_str())));
         let mut errors = Vec::new();
         let found = gather(Some(&dir), &Default::default(), &mut errors).unwrap();
         let ids: Vec<_> = found.iter().map(|f| f.manifest.id.as_str()).collect();
-        assert_eq!(ids, ["kill.counter", "killcounter", ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID]);
+        assert_eq!(ids, ["kill.counter", "killcounter", ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID, devtools::MOD_ID]);
         assert!(found[0].toml.contains("\"one\""));
         assert_eq!(found[4].toml, theorycrafter::BUNDLED_MANIFEST_TOML);
+        let tools = &found[5];
+        assert_eq!(tools.toml, devtools::BUNDLED_MANIFEST_TOML);
+        assert!(!tools.manifest.enabled && tools.manifest.wasm_module.is_none() && tools.dir.is_none());
         let refused: Vec<_> = errors.iter().map(|e| e.0.as_str()).collect();
-        assert_eq!(refused, ["kill.counter", "Kill-Counter", "Clanker", "theorycrafter"]);
+        assert_eq!(refused, ["kill.counter", "Kill-Counter", "Clanker", "theorycrafter", "DevTools"]);
         assert!(errors[1].1.contains("kill.counter in "), "{errors:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The command line wins over the environment, also for the copies that the game server reads. It runs in a process
+    /// of its own, because the started mods belong to the whole process.
+    #[test]
+    fn server_parts_go_where_the_mods_were_started() {
+        const CHOSEN: &str = "D2R_TEST_CHOSEN_MODS";
+        let on = |dir: &Path, id: &str| ModManifest::parse_toml(&std::fs::read_to_string(dir.join(id).join("mod.toml")).unwrap()).unwrap().enabled;
+        let parts = [theorycrafter::MOD_ID, devtools::MOD_ID];
+        if let Some(chosen) = std::env::var_os(CHOSEN).map(PathBuf::from) {
+            let other = PathBuf::from(std::env::var_os(MODS_DIR_ENV).unwrap());
+            let empty = || std::fs::read_dir(&other).unwrap().next().is_none();
+            let config = ModsStartupConfig { dir: Some(chosen.clone()), disabled: false };
+            let started = initialize(&config).unwrap();
+            assert!(parts.iter().all(|p| started.iter().any(|s| s.as_str() == *p) && on(&chosen, p)), "{started:?}");
+            crate::mods_ui::configure_runtime(&config);
+            assert!(empty());
+            shutdown("test");
+            assert!(parts.iter().all(|p| !on(&chosen, p)) && empty());
+            initialize(&ModsStartupConfig { disabled: true, ..config }).unwrap();
+            assert_eq!(startup_dir(), None);
+            return;
+        }
+        let [chosen, other, settings] = ["chosen", "other", "settings"].map(|n| mods_dir(&format!("start-{n}"), &[]));
+        for dir in [&chosen, &other, &settings] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(chosen.join("mods-state.json"), r#"{"version":1,"enabled":{"theorycrafter":true,"devtools":true}}"#).unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mods::tests::server_parts_go_where_the_mods_were_started", "--nocapture"])
+            .env(CHOSEN, &chosen).env(MODS_DIR_ENV, &other).env_remove(MODS_DISABLE_ENV)
+            .env("D2R_SETTINGS_DIR", &settings).env("LOCALAPPDATA", &settings)
+            .output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        assert!(ran.status.success() && text.contains("1 passed"), "{text}");
+        for dir in [chosen, other, settings] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_part_left_on_goes_off_with_its_mod() {
+        let dir = mods_dir("left-on", &[]);
+        for install in [theorycrafter::install_server_part, devtools::install_server_part] {
+            install(&dir, true).unwrap();
+        }
+        let on = |id: &str| ModManifest::parse_toml(&std::fs::read_to_string(dir.join(id).join("mod.toml")).unwrap()).unwrap().enabled;
+        switch_off_server_parts(&dir, &[PluginId::from(theorycrafter::MOD_ID)]);
+        assert!(on(theorycrafter::MOD_ID) && !on(devtools::MOD_ID));
+        switch_off_server_parts(&dir, &[]);
+        assert!(!on(theorycrafter::MOD_ID));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

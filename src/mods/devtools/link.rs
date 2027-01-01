@@ -13,6 +13,7 @@ use d2_mod::{ModNetSender, ModNetTarget};
 use serde_json::{Value, json};
 
 use super::{MOD_ID, tools};
+use crate::mods::Origin;
 use crate::mods::clanker::extensions::extensions;
 
 /// How long a command waits for the server.
@@ -22,6 +23,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// The request number of the command list.
 const LIST: u32 = 0;
 const NUMBER: usize = 4;
+/// What a request hears that comes after its game.
+pub const ENDED: &str = "the game this was asked for has ended";
 
 pub type Reply = Result<Value, String>;
 type Out = Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
@@ -162,7 +165,8 @@ impl Link {
                 let found = specs(&answer);
                 let session = Session { link: self, number: s.game };
                 // Under the lock, so that the end of the game cannot come before it and leave the tools behind.
-                extensions().register(MOD_ID, tools::extension(&found, session));
+                let here = Origin { game: crate::mods::private_game(), session: s.game };
+                extensions().register(MOD_ID, tools::extension(&found, session, here));
                 s.specs = Arc::new(found);
             }
             Err(e) => s.refused = Some(e),
@@ -209,9 +213,13 @@ pub struct Session<'l> {
 }
 
 impl<'l> Session<'l> {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     fn current(&self) -> Result<MutexGuard<'l, State>, String> {
         let s = self.link.lock();
-        if s.game == self.number { Ok(s) } else { Err("the game this was asked for has ended".into()) }
+        if s.game == self.number { Ok(s) } else { Err(ENDED.into()) }
     }
 
     /// What the server of this game offers. Nothing once it ended.
@@ -221,6 +229,12 @@ impl<'l> Session<'l> {
 
     pub fn has(&self, op: &str) -> bool {
         self.specs().iter().any(|s| s.op == op)
+    }
+
+    /// Why the command cannot run in this game now.
+    pub fn need(&self, op: &str) -> Result<(), String> {
+        let s = self.current()?;
+        if s.specs.iter().any(|s| s.op == op) { Ok(()) } else { Err(self.link.missing(&s, op)) }
     }
 
     fn post(&self, op: &str, arguments: &Value) -> Result<(u32, Receiver<Reply>), String> {
@@ -348,15 +362,16 @@ pub(super) mod tests {
         let (link, sent) = linked();
         link.receive(&message(0, &list())).unwrap();
         let old = link.session();
-        let tool = tools::calls(&old.specs(), old).into_iter().find(|c| c.tool.name == "heal").unwrap().tool.run;
+        let here = Origin { game: 0, session: old.number() };
+        let tool = tools::calls(&old.specs(), old, here).into_iter().find(|c| c.tool.name == "heal").unwrap().tool.run;
         let crate::mods::clanker::extensions::Runner::Native(tool) = tool else { panic!() };
         old.notice(true, "of the old game");
         link.ended();
         link.receive(&message(0, &list())).unwrap();
         let new = link.session();
-        let ended = Err("the game this was asked for has ended".to_string());
+        let ended = Err(ENDED.to_string());
         assert_eq!(old.run("heal", &json!({})), ended);
-        assert_eq!(tool(&json!({}), crate::mods::NO_GAME), ended);
+        assert_eq!(tool(&json!({}), here), ended);
         old.notice(false, "too late");
         assert!(!old.has("heal") && old.take_notices().is_empty() && new.take_notices().is_empty());
         assert!(sent.lock().unwrap().is_empty(), "nothing was sent");
@@ -364,6 +379,55 @@ pub(super) mod tests {
         assert!(old.take_notices().is_empty());
         assert_eq!(new.take_notices(), [(true, "here".to_string())]);
         assert!(new.post("heal", &json!({})).is_ok() && sent.lock().unwrap().len() == 1);
+    }
+
+    /// Clanker's tools are found by name when a request arrives. The next game offers the same names.
+    #[test]
+    fn a_late_request_does_not_run_the_same_tool_of_the_next_game() {
+        use crate::mods::clanker::extensions::Extensions;
+        let (link, sent) = linked();
+        let all = Extensions::default();
+        let offered = json!({ "ok": true, "commands": [{ "op": "player" }, { "op": "monster" }, { "op": "heal" }, { "op": "spawn-item" }] });
+        // A game offers its tools; its private number is 0 when others can join.
+        let begin = |game: u64| {
+            link.receive(&message(0, &offered)).unwrap();
+            let here = Origin { game, session: link.session().number() };
+            all.register(MOD_ID, tools::extension(&link.session().specs(), link.session(), here));
+            here
+        };
+        let call = |tool: &str, asked, now| all.call(d2_mod::global_hooks(), &format!("devtools_{tool}"), &json!({ "item": "Cap" }), asked, now);
+        for (first, second) in [(0, 0), (5, 6), (5, 0), (0, 6)] {
+            let asked = begin(first);
+            link.ended();
+            all.remove(MOD_ID);
+            let here = begin(second);
+            assert_ne!(asked, here);
+            for tool in ["player", "monster"] {
+                assert_eq!(call(tool, asked, second), Err(ENDED.into()), "{tool} {first} {second}");
+            }
+            if first != 0 {
+                // The look at the running game was before the next one began.
+                for tool in ["heal", "drop_item"] {
+                    assert_eq!(call(tool, asked, first), Err(ENDED.into()), "{tool} {first} {second}");
+                }
+            }
+            assert!(sent.lock().unwrap().is_empty(), "nothing is sent to the next game");
+            // What is asked for here runs, also after the mod was off and on.
+            link.set_enabled(false);
+            link.set_enabled(true);
+            assert_eq!(begin(second), here);
+            std::thread::scope(|scope| {
+                let answer = scope.spawn(|| call("player", here, second));
+                let until = Instant::now() + Duration::from_secs(8);
+                while sent.lock().unwrap().is_empty() && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                let request = sent.lock().unwrap().pop().expect("it is sent");
+                link.receive(&[&request[..4], b"{\"ok\":true,\"level\":3}"].concat()).unwrap();
+                assert_eq!(answer.join().unwrap(), Ok(json!({ "level": 3 })));
+            });
+            link.ended();
+        }
     }
 
     #[test]
@@ -418,7 +482,8 @@ pub(super) mod tests {
                 // What was sent after that look ends with the game.
                 let mut s = link.lock();
                 sent.lock().unwrap().clear();
-                let old = std::mem::replace(&mut *s, State { next: s.next, game: s.game + 1, ..State::default() });
+                let new = State { next: s.next, game: s.game + 1, ..State::default() };
+                let old = std::mem::replace(&mut *s, new);
                 drop(s);
                 old.waiting.into_values().for_each(|w| drop(w.try_send(Err("the game ended".into()))));
             }

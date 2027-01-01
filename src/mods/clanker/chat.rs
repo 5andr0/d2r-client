@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::settings::Settings;
+use crate::mods::Origin;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speaker {
@@ -56,7 +57,7 @@ pub struct Ticket {
     /// None for work that serves every conversation.
     talk: Option<u64>,
     /// The game in which it was asked for. A conversation can go on in the next one.
-    game: u64,
+    game: Origin,
 }
 
 impl PartialEq for Ticket {
@@ -70,8 +71,8 @@ impl Ticket {
         self.chat.enabled() && self.life == s.life && self.talk.is_none_or(|t| t == s.talk)
     }
 
-    /// What is asked for reaches only this game, see [`crate::mods::private_game`].
-    pub fn game(self) -> u64 {
+    /// What is asked for reaches only this game.
+    pub fn game(self) -> Origin {
         self.game
     }
 
@@ -95,7 +96,7 @@ impl Ticket {
 
 impl State {
     fn ticket(&self, chat: &'static Chat) -> Ticket {
-        Ticket { chat, life: self.life, talk: Some(self.talk), game: crate::mods::private_game() }
+        Ticket { chat, life: self.life, talk: Some(self.talk), game: Origin::now() }
     }
 
     fn line(&mut self, speaker: Speaker, text: &str) {
