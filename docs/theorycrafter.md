@@ -45,7 +45,9 @@ roll. **max** sets the best roll, **x** removes only this affix, and **+ prefix*
 to exchange the affix for another one. The rest of the item stays as it is.
 
 A save stores which affixes an item has, but only the sum of their stats. When two affixes give the same stat, the
-editor splits the sum in a way that fits both ranges and says that the split is estimated. The total is always exact.
+editor splits the sum in a way that fits both ranges and says that the split is estimated. The sums themselves are
+exact, unless sockets or the recipe of a crafted item added to the same stat: then the editor says what it cannot tell
+apart.
 
 ### When a change arrives
 
@@ -53,6 +55,16 @@ The game server owns a running character. Simple items (base and quality) drop b
 monsters and commands such as healing. Exact items and hero values wait in a list. **Apply: save and leave** ends
 the game; the changes are written when you enter it again. The client first copies the save to
 `<name>.d2s.edited.<time>.bak`. If one change fails, the others are still applied and the chat names the reason.
+A save that another program changed in the meantime is left as it is.
+
+A waiting change belongs to the item you chose, not to its place. When the item was moved, the change follows it. When it
+was changed or is gone, the change is refused. Changes only ever reach the character they were made for.
+
+### Files for the game server
+
+While the mod is on, it keeps its server part in `mods/theorycrafter`. It replaces only files that the client itself
+wrote there, which it lists in `written-by-client.sha256`. When you have your own files there, they stay and the mod does
+not switch on.
 
 ### Limits of the save formats
 

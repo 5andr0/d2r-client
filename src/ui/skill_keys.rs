@@ -388,6 +388,14 @@ mod loot_tests {
 
     #[test]
     fn keys_without_a_row_are_known_to_the_controls_page() {
+        /// The key file is one for the process. A failure must not leave this test's.
+        struct Restore(Option<GameKeys>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+            }
+        }
+        let _restore = Restore(KEY_FILE.write().unwrap().take());
         let name = |vk| hidden_inputs(&client_defaults()).into_iter().find(|h| h.0 == Input::Key(vk)).map(|h| h.1);
         assert_eq!(name(0x70).as_deref(), Some("CfgSkill1"), "F1 is the second key of Skill 1");
         assert_eq!(name(0x0D).as_deref(), Some("CfgChat"));
@@ -400,6 +408,5 @@ mod loot_tests {
         keep_key_file(&file);
         assert_eq!(name(0x4D).as_deref(), Some("CfgMessageLog"));
         assert_eq!(name(0x79), None, "the client does nothing with spoken messages");
-        *KEY_FILE.write().unwrap() = None;
     }
 }

@@ -14,7 +14,7 @@ use super::clanker::{self, Scene};
 use super::{ElementState, MouseButton, Overlay, WindowEvent, theorycrafter};
 use crate::mods::hotkeys::{self, Target, target};
 use crate::mods::kit;
-use crate::mods::theorycrafter::{hub::hub, view};
+use crate::mods::theorycrafter::view;
 
 type Input = d2r_ui::bindings::Input;
 
@@ -51,16 +51,16 @@ fn types(combo: Combo) -> bool {
 
 /// Whether a command on items may have this press over an item. A right click also drinks a potion, opens the cube or,
 /// with Shift, shows the next worn item to compare with. It keeps those meanings unless the player chose a modifier.
-fn takes(command: &ModCommand, combo: Combo, exact: bool, usable: bool, compares: bool) -> bool {
+fn takes(combo: Combo, exact: bool, usable: bool, compares: bool) -> bool {
     let right = combo.input() == Input::Mouse(2);
     let plain = !combo.ctrl && !combo.shift && !combo.alt;
-    let works_here = target(command) != Target::EditItem || hub().hosted().is_some();
-    works_here && !(right && plain && usable) && !(right && !exact && combo.shift && compares)
+    !(right && plain && usable) && !(right && !exact && combo.shift && compares)
 }
 
 #[derive(Default)]
 pub(super) struct Hotkeys {
-    held: Vec<(Source, ModCommand)>,
+    /// With the revision since which the command was on offer when it was pressed.
+    held: Vec<(Source, ModCommand, u64)>,
     /// The list of commands that was looked through for waiting keys.
     revision: u64,
     /// Mods that do not listen to their keys.
@@ -76,12 +76,18 @@ impl Hotkeys {
         }
     }
 
-    fn up(&mut self, command: &ModCommand, clanker: &mut clanker::Window) {
+    fn up(&mut self, command: &ModCommand, since: u64, clanker: &mut clanker::Window) {
         match target(command) {
             Target::Voice => clanker.talk(false),
-            // A mod that was switched off meanwhile does not listen any more.
-            Target::Hook if mod_keys::active().1.contains(command) => self.tell(command, false, None),
-            _ => {}
+            _ => self.hook_up(command, since),
+        }
+    }
+
+    /// Tells a mod of the release. One that was switched off meanwhile has lost its listener, and when it is on again
+    /// it knows nothing of the press.
+    fn hook_up(&mut self, command: &ModCommand, since: u64) {
+        if target(command) == Target::Hook && mod_keys::since(command) == Some(since) {
+            self.tell(command, false, None);
         }
     }
 
@@ -94,16 +100,16 @@ impl Hotkeys {
                 None => return false,
             },
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
-                for (_, command) in std::mem::take(&mut self.held) {
-                    self.up(&command, clanker);
+                for (_, command, since) in std::mem::take(&mut self.held) {
+                    self.up(&command, since, clanker);
                 }
                 return false;
             }
             _ => return false,
         };
         let Some(at) = self.held.iter().position(|h| h.0 == source) else { return false };
-        let (_, command) = self.held.remove(at);
-        self.up(&command, clanker);
+        let (_, command, since) = self.held.remove(at);
+        self.up(&command, since, clanker);
         true
     }
 
@@ -133,11 +139,16 @@ impl Hotkeys {
         // A window of a mod lies over the items.
         let item = scene.item.filter(|_| !clanker.is_open() && !editor.is_open())
             .and_then(|id| view::items(scene.snapshot).into_iter().find(|i| i.id == id));
-        let Some(command) = self.down(source, combo, options, |c, exact| !c.on_item || item.as_ref().is_some_and(|i| takes(c, combo, exact, i.usable, scene.compares))) else {
-            return false;
+        let works = |c: &ModCommand, exact| {
+            target(c).ready() && (!c.on_item || item.as_ref().is_some_and(|i| takes(combo, exact, i.usable, scene.compares)))
         };
+        let Some(command) = self.down(source, combo, options, works) else { return false };
         match target(&command) {
-            Target::EditItem => editor.open_item(&item.expect("the command needs one")),
+            Target::EditItem => {
+                if let Some(item) = &item {
+                    editor.open_item(item);
+                }
+            }
             Target::Clanker => clanker.toggle(),
             Target::Voice => clanker.talk(true),
             Target::Editor => {
@@ -164,9 +175,11 @@ impl Hotkeys {
             return None;
         }
         let command = commands[at].clone();
+        // The mod can be switched off since the keys were read.
+        let since = mod_keys::since(&command)?;
         // A lost release must not leave it twice.
         self.held.retain(|h| h.0 != source);
-        self.held.push((source, command.clone()));
+        self.held.push((source, command.clone(), since));
         Some(command)
     }
 
@@ -195,10 +208,8 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        for (_, command) in std::mem::take(&mut self.held) {
-            if target(&command) == Target::Hook {
-                self.tell(&command, false, None);
-            }
+        for (_, command, since) in std::mem::take(&mut self.held) {
+            self.hook_up(&command, since);
         }
     }
 }
@@ -212,6 +223,9 @@ mod tests {
         Combo::parse(text).unwrap()
     }
 
+    /// The commands on offer are one list for the process.
+    static INSTALLING: Mutex<()> = Mutex::new(());
+
     #[test]
     fn an_open_window_keeps_the_keys_that_type() {
         for text in ["E", "Shift+E", "Ctrl+Alt+E", "Ctrl+V", "Ctrl+Backspace", "Space"] {
@@ -224,6 +238,7 @@ mod tests {
 
     #[test]
     fn a_held_command_gets_one_release() {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
         let command = ModCommand {
             mod_id: "hold-test".into(), mod_name: "Hold".into(), id: "hold".into(), title: "Hold".into(), help: String::new(), default: Combo::parse("Ctrl+F10"), on_item: false,
         };
@@ -247,11 +262,56 @@ mod tests {
     }
 
     #[test]
-    fn a_right_click_keeps_what_it_does_already() {
-        let command = ModCommand {
-            mod_id: "marker".into(), mod_name: "Marker".into(), id: "mark".into(), title: "Mark".into(), help: String::new(), default: Combo::parse("Mouse2"), on_item: true,
+    fn a_mod_hears_a_release_only_for_a_press_it_heard() {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let command = |id: &str| ModCommand {
+            mod_id: id.into(), mod_name: id.into(), id: "hold".into(), title: "Hold".into(), help: String::new(), default: combo("Ctrl+F10").into(), on_item: false,
         };
-        let took = |key: &str, exact, usable, compares| takes(&command, combo(key), exact, usable, compares);
+        let (held, other) = (command("release-test"), command("release-test-other"));
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        d2_mod::global_hooks().register_json(&hotkeys::hook(&held.mod_id), "release-test", d2_mod::Phase::Replace, 0, move |v| {
+            log.lock().unwrap().push(v["pressed"].as_bool().unwrap());
+            d2_mod::HookFlow::Continue
+        });
+        let take = || std::mem::take(&mut *heard.lock().unwrap());
+        let store = std::sync::Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+        let install = |list: &[&ModCommand]| mod_keys::install(&store, list.iter().map(|c| (*c).clone()).collect()).unwrap();
+        install(&[&held]);
+        let mut options = Options::new(store.clone());
+        let source = Source::Key(PhysicalKey::Code(KeyCode::F10));
+        let (mut keys, mut clanker) = (Hotkeys::default(), clanker::Window::default());
+        let mut press = |keys: &mut Hotkeys| {
+            let command = keys.down(source, combo("Ctrl+F10"), &mut options, |_, _| true).unwrap();
+            keys.tell(&command, true, None);
+        };
+        // Another mod is switched on while the key is held.
+        press(&mut keys);
+        install(&[&other, &held]);
+        keys.release(&WindowEvent::Focused(false), &mut clanker);
+        assert_eq!(take(), [true, false]);
+        // The mod itself is switched off, or off and on again.
+        press(&mut keys);
+        install(&[&other]);
+        keys.release(&WindowEvent::Focused(false), &mut clanker);
+        assert_eq!(take(), [true]);
+        install(&[&held]);
+        press(&mut keys);
+        mod_keys::suspend();
+        install(&[&held]);
+        keys.release(&WindowEvent::Focused(false), &mut clanker);
+        assert_eq!(take(), [true]);
+        // The game ends.
+        press(&mut keys);
+        drop(keys);
+        assert_eq!(take(), [true, false]);
+        install(&[]);
+        d2_mod::global_hooks().deregister_plugin("release-test");
+    }
+
+    #[test]
+    fn a_right_click_keeps_what_it_does_already() {
+        let took = |key: &str, exact, usable, compares| takes(combo(key), exact, usable, compares);
         assert!(took("Mouse2", true, false, false) && !took("Mouse2", true, true, false), "a potion is drunk");
         assert!(took("Ctrl+Mouse2", false, true, false) && took("E", true, true, false));
         assert!(!took("Shift+Mouse2", false, false, true) && took("Shift+Mouse2", true, true, true), "only when the player chose it");

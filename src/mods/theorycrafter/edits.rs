@@ -6,10 +6,12 @@
 use d2_items::item_codec::*;
 use d2_save::character::{self, Character, SavedItem};
 use d2_save::layout::char_stats::CharStat;
+use d2r_ui::item_stat_lines::StatValue;
 use serde_json::Value;
 
 use super::build::{Builder, Roll, flag, int, text};
 use super::data::{Data, LEGACY};
+use super::{affixes, describe, view};
 use crate::mods::clanker::names::norm;
 
 pub const PAGE_INVENTORY: u32 = 1;
@@ -107,11 +109,87 @@ impl Place {
     }
 }
 
-/// An existing item: where it was seen and its base code.
+/// What the client knew about an item when it was chosen, to tell it from another one of its type. `None` is unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub quality: Option<&'static str>,
+    pub level: Option<u8>,
+    pub ethereal: Option<bool>,
+    pub sockets: Option<u8>,
+    pub affixes: Option<[Option<u32>; 6]>,
+    /// Own stats and those of a runeword, as [`Self::comparable`] leaves them.
+    pub stats: Option<Vec<StatValue>>,
+}
+
+impl Seen {
+    /// Stats in a fixed order, without values that playing changes: charges, quantity and durability.
+    pub fn comparable(stats: impl Iterator<Item = StatValue>) -> Vec<StatValue> {
+        const CHARGED_SKILL: u16 = 204;
+        let mut out: Vec<_> = stats
+            .filter(|s| !(70..=73).contains(&s.id))
+            .map(|s| if s.id == CHARGED_SKILL { StatValue { value: 0, ..s } } else { s })
+            .collect();
+        out.sort_by_key(|s| (s.id, s.param, s.value));
+        out
+    }
+
+    /// The first thing in which a saved item differs.
+    fn differs(&self, item: &SavedItem) -> Option<&'static str> {
+        let ext = item.item.ext.as_ref()?;
+        let other = |seen: Option<bool>| seen == Some(false);
+        if other(self.quality.map(|q| q == describe::quality_name(&ext.quality))) {
+            return Some("quality");
+        }
+        if other(self.level.map(|l| u32::from(l) == ext.ilvl)) {
+            return Some("item level");
+        }
+        if other(self.ethereal.map(|e| e == (item.item.flags & F_ETHEREAL != 0))) {
+            return Some("ethereal state");
+        }
+        // The game shows fewer sockets than the save has when the item level allows no more.
+        let sockets = ext.sockets.unwrap_or(0);
+        if other(self.sockets.map(|s| (s > 0) == (sockets > 0) && u32::from(s) <= sockets)) {
+            return Some("number of sockets");
+        }
+        if other(self.affixes.map(|a| affixes::stored(&ext.quality) == Some(a))) {
+            return Some("affixes");
+        }
+        let own = ext.lists.first().into_iter().chain(ext.runeword.and(ext.lists.last()).filter(|_| ext.lists.len() > 1));
+        if other(self.stats.as_ref().map(|s| *s == Self::comparable(own.flat_map(|l| describe::values(l))))) {
+            return Some("stats");
+        }
+        None
+    }
+}
+
+/// An existing item: where it was seen and what it looked like.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub place: Place,
     pub code: String,
+    /// The server's id, as long as the game runs in which it was chosen.
+    pub id: Option<u32>,
+    pub seen: Seen,
+    /// Another item lies at its place, and it was not seen anywhere since.
+    pub lost: bool,
+}
+
+impl Target {
+    /// An item of which only place and type are known.
+    #[cfg(test)]
+    pub fn at(place: Place, code: &str) -> Self {
+        Self { place, code: code.into(), id: None, seen: Seen::default(), lost: false }
+    }
+
+    /// Keeps track of the item while the hero plays on. An item that is not among `items` may be in a closed stash.
+    pub fn follow(&mut self, items: &[view::Item]) {
+        let Some(id) = self.id else { return };
+        if let Some(now) = items.iter().find(|i| i.id == id) {
+            *self = now.target();
+        } else if items.iter().any(|i| i.place == self.place) {
+            self.lost = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +204,20 @@ pub enum Edit {
 }
 
 impl Edit {
+    fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Modify { target, .. } | Self::Delete { target } | Self::Copy { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    pub fn target_mut(&mut self) -> Option<&mut Target> {
+        match self {
+            Self::Modify { target, .. } | Self::Delete { target } | Self::Copy { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
     pub fn describe(&self, data: &Data) -> String {
         let base = |code: &str| data.bases.get(code).map_or(code.to_string(), |b| b.name.clone());
         match self {
@@ -225,8 +317,11 @@ fn wearable(data: &Data, code: &str, loc: u32) -> bool {
     data.bases.get(code).is_some_and(|b| b.types.iter().filter_map(|t| data.types.get(t)).any(|t| t.body_locs.iter().any(|l| l == wanted)))
 }
 
+/// Items that changed their place, in order, and `None` for one that was deleted. No two items share a place.
+type Moves = Vec<(Place, Option<Place>)>;
+
 /// Finds a spot for `item` and puts it there. An item worn at the spot moves to the inventory or stash.
-fn put(items: &mut Vec<SavedItem>, mut new: SavedItem, place: Place, data: &Data, expansion: bool) -> Result<Place, String> {
+fn put(items: &mut Vec<SavedItem>, mut new: SavedItem, place: Place, data: &Data, expansion: bool, moves: &mut Moves) -> Result<Place, String> {
     if !expansion && let Some(name) = expansion_only(data, &new) {
         return Err(format!("{name} needs a character of the expansion"));
     }
@@ -252,9 +347,12 @@ fn put(items: &mut Vec<SavedItem>, mut new: SavedItem, place: Place, data: &Data
             }
             if let Some(i) = items.iter().position(|i| i.item.mode == MODE_EQUIP && i.item.body_loc == loc) {
                 let old = items.remove(i);
-                if let Err(e) = put(items, old.clone(), Place::Auto, data, expansion) {
-                    items.insert(i, old);
-                    return Err(format!("no room for the item worn on {}: {e}", place.describe()));
+                match put(items, old.clone(), Place::Auto, data, expansion, moves) {
+                    Ok(now) => moves.push((place, Some(now))),
+                    Err(e) => {
+                        items.insert(i, old);
+                        return Err(format!("no room for the item worn on {}: {e}", place.describe()));
+                    }
                 }
             }
             place
@@ -303,21 +401,27 @@ fn items_at(c: &mut Character, place: Place) -> Result<&mut Vec<SavedItem>, Stri
     }
 }
 
-fn find(items: &[SavedItem], target: &Target) -> Result<usize, String> {
-    let place = match target.place {
+/// The index of the item at a place in the list of [`items_at`].
+fn index_at(items: &[SavedItem], place: Place) -> Result<usize, String> {
+    let within = match place {
         Place::Mercenary(loc) => Place::Worn(loc),
         place => place,
     };
-    let exact = items.iter().position(|i| Place::of(&i.item) == Some(place) && i.item.code_str() == target.code);
-    if let Some(i) = exact {
-        return Ok(i);
+    items.iter().position(|i| Place::of(&i.item) == Some(within)).ok_or_else(|| format!("the item at {} is gone", place.describe()))
+}
+
+/// Where the chosen item is in the save. Nothing that only resembles it is taken.
+fn locate(c: &mut Character, target: &Target) -> Result<Place, String> {
+    let place = target.place.describe();
+    if target.lost {
+        return Err(format!("the item is gone, another one is at {place}"));
     }
-    // The item may have been moved after the edit was queued.
-    let mut same = items.iter().enumerate().filter(|(_, i)| i.item.code_str() == target.code);
-    match (same.next(), same.next()) {
-        (Some((i, _)), None) => Ok(i),
-        (Some(_), Some(_)) => Err(format!("the item at {} moved and several have its type", target.place.describe())),
-        (None, _) => Err(format!("the item at {} is gone", target.place.describe())),
+    let items = items_at(c, target.place)?;
+    let item = &items[index_at(items, target.place)?];
+    let differs = if item.item.code_str() == target.code { target.seen.differs(item) } else { Some("type") };
+    match differs {
+        Some(what) => Err(format!("the item at {place} is not the chosen one, its {what} differs")),
+        None => Ok(target.place),
     }
 }
 
@@ -503,6 +607,9 @@ pub trait Builds {
 }
 
 /// Applies `edits` in order. A failed edit leaves the character as it was before that edit.
+///
+/// All of them were chosen in the game as it was left, so every item is looked up before the first change and then
+/// followed through the changes.
 pub fn apply(data: &Data, bytes: &[u8], edits: &[Edit], builds: &dyn Builds) -> Result<(Vec<u8>, Vec<Outcome>), String> {
     if data.edition == LEGACY && bytes.len() == d2_save::save_header::HEADER_LEN {
         // The server gives such a character its first values and items when it enters a game.
@@ -514,13 +621,29 @@ pub fn apply(data: &Data, bytes: &[u8], edits: &[Edit], builds: &dyn Builds) -> 
         return Err("the save has another format than the loaded tables".into());
     }
     let mut outcomes = Vec::new();
-    for edit in edits {
-        let mut trial = c.clone();
-        let result = apply_one(data, &mut trial, edit, builds).and_then(|text| {
+    let locate_all = |c: &mut Character, edits: &[Edit]| -> Vec<Result<Place, String>> {
+        edits.iter().map(|e| e.target().map_or(Ok(Place::Auto), |t| locate(c, t))).collect()
+    };
+    let mut places = locate_all(&mut c, edits);
+    for (n, edit) in edits.iter().enumerate() {
+        let (mut trial, mut moves) = (c.clone(), Moves::new());
+        let result = places[n].clone().and_then(|at| apply_one(data, &mut trial, edit, at, builds, &mut moves)).and_then(|text| {
             // Every edit must survive the codec on its own, so that one bad item cannot spoil the others.
             write(&trial, data)?;
             Ok(text)
         });
+        if result.is_ok() {
+            let later = &mut places[n + 1..];
+            if matches!(edit, Edit::LoadBuild(_)) {
+                // The build has its own items. One of them can be the chosen one.
+                later.clone_from_slice(&locate_all(&mut trial, &edits[n + 1..]));
+            }
+            for (from, to) in moves {
+                for place in later.iter_mut().filter(|p| **p == Ok(from)) {
+                    *place = to.ok_or_else(|| "an earlier change deleted the item".into());
+                }
+            }
+        }
         outcomes.push(match result {
             Ok(text) => {
                 c = trial;
@@ -542,7 +665,8 @@ pub fn write(c: &Character, data: &Data) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn apply_one(data: &Data, c: &mut Character, edit: &Edit, builds: &dyn Builds) -> Result<String, String> {
+/// `at` is the present place of the item that the edit is about.
+fn apply_one(data: &Data, c: &mut Character, edit: &Edit, at: Place, builds: &dyn Builds, moves: &mut Moves) -> Result<String, String> {
     let mut builder = Builder::new(data, Some(c.header.class), Roll::Max);
     let has_expansion = expansion(c);
     let warned = |text: String, b: &Builder<'_>| if b.warnings.is_empty() { text } else { format!("{text} (note: {})", b.warnings.join("; ")) };
@@ -552,38 +676,39 @@ fn apply_one(data: &Data, c: &mut Character, edit: &Edit, builds: &dyn Builds) -
             let mut at = *place;
             for _ in 0..count {
                 let new = builder.create(spec)?;
-                at = put(&mut c.items.player, new, *place, data, has_expansion)?;
+                at = put(&mut c.items.player, new, *place, data, has_expansion, moves)?;
             }
             let count = if count > 1 { format!("{count} x ") } else { String::new() };
             Ok(warned(format!("Created {count}{} ({})", spec_name(spec, data), at.describe()), &builder))
         }
-        Edit::Modify { target, spec } => {
-            let items = items_at(c, target.place)?;
-            let i = find(items, target)?;
+        Edit::Modify { spec, .. } => {
+            let items = items_at(c, at)?;
+            let i = index_at(items, at)?;
             let old = items.remove(i);
             let mut new = builder.modify(&old, spec)?;
-            let at = Place::of(&old.item).unwrap_or(Place::Auto);
             new.socketed.iter_mut().for_each(|s| s.item.format = old.item.format);
             if !has_expansion && let Some(name) = expansion_only(data, &new) {
                 return Err(format!("{name} needs a character of the expansion"));
             }
-            if item_size(data, &new.item) == item_size(data, &old.item) || matches!(at, Place::Worn(_)) {
+            if item_size(data, &new.item) == item_size(data, &old.item) || matches!(at, Place::Worn(_) | Place::Mercenary(_)) {
                 super::build::place_like(&mut new.item, &old.item);
                 items.insert(i, new);
-            } else if put(items, new.clone(), at, data, has_expansion).is_err() {
-                put(items, new, Place::Auto, data, has_expansion)?;
+            } else if put(items, new.clone(), at, data, has_expansion, moves).is_err() {
+                let now = put(items, new, Place::Auto, data, has_expansion, moves)?;
+                moves.push((at, Some(now)));
             }
             Ok(warned(edit.describe(data).replacen("Change", "Changed", 1), &builder))
         }
-        Edit::Delete { target } => {
-            let items = items_at(c, target.place)?;
-            items.remove(find(items, target)?);
+        Edit::Delete { .. } => {
+            let items = items_at(c, at)?;
+            items.remove(index_at(items, at)?);
+            moves.push((at, None));
             Ok(edit.describe(data).replacen("Delete", "Deleted", 1))
         }
-        Edit::Copy { target, place } => {
-            let items = items_at(c, target.place)?;
-            let copy = items[find(items, target)?].clone();
-            put(&mut c.items.player, copy, *place, data, has_expansion)?;
+        Edit::Copy { place, .. } => {
+            let items = items_at(c, at)?;
+            let copy = items[index_at(items, at)?].clone();
+            put(&mut c.items.player, copy, *place, data, has_expansion, moves)?;
             Ok(edit.describe(data).replacen("Copy", "Copied", 1))
         }
         Edit::Hero(v) => {

@@ -18,7 +18,7 @@ pub const CALLBACK: u32 = 0xA552;
 pub struct Press {
     /// The command's id in `mod.toml`.
     pub hotkey: String,
-    /// False for the release. Every press gets one.
+    /// False for the release. Every press gets one, unless the mod was switched off in between.
     pub pressed: bool,
     /// The unit id of the item under the cursor, for the press of a command with `on_item = true`.
     pub item: Option<u32>,

@@ -116,9 +116,10 @@ impl Draft {
             return Some(Solved { slots, ..Solved::default() });
         }
         if self.kept.is_none() {
-            let ids = self.target.as_ref()?.affixes?;
+            // Affixes without all stats would be stored with values that do not belong to them.
+            let ids = self.target.as_ref().filter(|t| t.complete)?.affixes?;
             let base = self.base(data)?;
-            self.kept = Some(self.builder(data).solve(base, self.level(), ids, &plain(&self.stats)));
+            self.kept = Some(self.builder(data).solve(base, self.level(), quality == "crafted", ids, &plain(&self.stats)));
         }
         self.kept.clone()
     }
@@ -144,11 +145,16 @@ impl Draft {
         });
         let old = slots[slot].as_ref().map(|c| b.affix_gain(base, ilvl, slot, c)).transpose()?.unwrap_or_default();
         let new = chosen.as_ref().map(|c| b.affix_gain(base, ilvl, slot, c)).transpose()?.unwrap_or_default();
+        let has = self.sockets();
+        let sockets = affixes::sockets_after(has, old.1, new.1);
+        if sockets < self.filled() {
+            return Err("the affix gave the sockets: empty them first".into());
+        }
         let mut stats = plain(&self.stats);
         affixes::exchange(data, &mut stats, &old.0, &new.0);
         self.stats = stats.iter().map(|s| StatValue { id: s.id as u16, param: s.param, value: s.value }).collect();
-        if let Some(n) = new.1.filter(|n| *n > self.sockets()) {
-            self.set("sockets", n);
+        if sockets != has {
+            self.set("sockets", sockets);
         }
         if let Some(kept) = &mut self.kept {
             kept.slots[slot] = chosen;
@@ -165,6 +171,19 @@ impl Draft {
 
     pub fn sockets(&self) -> i64 {
         self.number("sockets").or_else(|| self.target.as_ref().filter(|_| !self.replaces()).and_then(|t| t.sockets).map(|s| s.1.into())).unwrap_or(0)
+    }
+
+    /// How many sockets have something in them.
+    fn filled(&self) -> i64 {
+        if self.spec.contains_key("socketed") {
+            return self.socketed().len() as i64;
+        }
+        self.target.as_ref().filter(|_| !self.replaces()).and_then(|t| t.sockets).map_or(0, |s| s.0.into())
+    }
+
+    /// Whether single stats and affixes can be changed: what the server has not told cannot be kept.
+    pub fn knows_stats(&self) -> bool {
+        self.replaces() || self.target.as_ref().is_none_or(|t| t.complete)
     }
 
     pub fn socketed(&self) -> Vec<Value> {
@@ -211,11 +230,15 @@ impl Draft {
         self.finished().as_object().is_some_and(|o| !o.is_empty())
     }
 
-    pub fn edit(&self, place: Place) -> Edit {
-        match &self.target {
-            Some(t) => Edit::Modify { target: t.target(), spec: self.finished() },
-            None => Edit::Create { spec: self.finished(), place },
+    pub fn edit(&self, place: Place) -> Result<Edit, String> {
+        let spec = self.finished();
+        if !self.knows_stats() && ["stats", "remove_stats", "affix_ids"].iter().any(|k| spec.get(k).is_some()) {
+            return Err("the server has not told all stats of this item, so none of them can be changed".into());
         }
+        Ok(match &self.target {
+            Some(t) => Edit::Modify { target: t.target(), spec },
+            None => Edit::Create { spec, place },
+        })
     }
 
     /// Name, base, quality, text lines and notes of the finished item, or why it cannot be made.
@@ -235,6 +258,7 @@ impl Draft {
     fn preview_change(&self, data: &Data, target: &view::Item) -> Result<Preview, String> {
         let mut shown = target.clone();
         let spec = self.finished();
+        self.edit(Place::Auto)?;
         // Values that the save's fields cannot hold are refused here as they are when the change is applied.
         finish_list(data, plain(&self.stats))?;
         shown.stats.clone_from(&self.stats);
@@ -321,6 +345,7 @@ mod tests {
             place: Place::Worn(6), name: "Test Ring".into(), base: "Ring".into(), code: "rin".into(), quality, level: Some(50), ethereal: false, art: None,
             identified: true, sockets: None, defense: None, durability: None, quantity: None, stats: vec![stat(0, 10), stat(48, 5), stat(49, 9)],
             set_bonuses: Vec::new(), usable: false, id: 1, affixes: None,
+            complete: true, seen: Default::default(),
         }
     }
 
@@ -336,6 +361,17 @@ mod tests {
         draft.stats[2].value = 9;
         draft.remove_stat(stat(0, 10));
         assert_eq!(draft.finished(), json!({ "remove_stats": [{ "stat": 0, "param": 0 }] }));
+    }
+
+    #[test]
+    fn stats_that_are_not_known_stay_as_they_are() {
+        let mut draft = Draft::of(&view::Item { complete: false, ..ring("rare") });
+        draft.set("quantity", 3);
+        assert!(draft.edit(Place::Auto).is_ok(), "other values can change");
+        draft.stats[0].value = 11;
+        assert!(draft.edit(Place::Auto).unwrap_err().contains("not told"));
+        draft.identify("magic", json!({}));
+        assert!(draft.edit(Place::Auto).is_ok(), "a new identity keeps nothing of the old stats");
     }
 
     #[test]

@@ -223,9 +223,10 @@ fn installed_items_can_be_changed_copied_and_deleted() {
         let (data, c) = read(&bytes);
         let bytes = emptied(&data, &c);
         let (sword, at) = ("crs", Place::At { page: PAGE_INVENTORY, x: 0, y: 0 });
-        let target = || edits::Target { place: at, code: sword.into() };
+        let target = || edits::Target::at(at, sword);
+        let made = applied(&data, &bytes, &[Edit::Create { spec: json!({ "code": sword, "sockets": 3 }), place: Place::Auto }]);
+        let bytes = edits::write(&made, &data).unwrap();
         let after = applied(&data, &bytes, &[
-            Edit::Create { spec: json!({ "code": sword, "sockets": 3 }), place: Place::Auto },
             Edit::Modify { target: target(), spec: json!({ "ethereal": true, "max_durability": 33, "durability": 33 }) },
             Edit::Copy { target: target(), place: Place::Page(PAGE_STASH) },
             Edit::Create { spec: json!({ "unique": "The Stone of Jordan" }), place: Place::Worn(6) },
@@ -252,7 +253,7 @@ fn installed_items_can_be_changed_on_the_mercenary_and_in_the_belt() {
         let level = |i: &SavedItem| i.item.ext.as_ref().map(|e| e.ilvl);
         for item in c.items.mercenary.iter().flatten().flatten().filter(|i| i.item.ext.is_some()) {
             let Some(Place::Worn(slot)) = Place::of(&item.item) else { panic!("{name}: a mercenary only wears items") };
-            let target = || edits::Target { place: Place::Mercenary(slot), code: item.item.code_str() };
+            let target = || edits::Target::at(Place::Mercenary(slot), &item.item.code_str());
             let worn = |c: &Character| c.items.mercenary.clone().flatten().unwrap_or_default();
             let after = applied(&data, &bytes, &[Edit::Modify { target: target(), spec: json!({ "ilvl": 77 }) }]);
             let changed = worn(&after).into_iter().find(|i| i.item.body_loc == slot).unwrap();
@@ -263,7 +264,7 @@ fn installed_items_can_be_changed_on_the_mercenary_and_in_the_belt() {
             seen[0] += 1;
         }
         if let Some(item) = c.items.player.iter().find(|i| i.item.mode == MODE_BELT) {
-            let target = edits::Target { place: Place::of(&item.item).unwrap(), code: item.item.code_str() };
+            let target = edits::Target::at(Place::of(&item.item).unwrap(), &item.item.code_str());
             let after = applied(&data, &bytes, &[Edit::Delete { target }]);
             assert_eq!(after.items.player.len() + 1, c.items.player.len(), "{name}");
             seen[1] += 1;
@@ -281,7 +282,173 @@ fn seen(data: &Data, item: &SavedItem, place: Place) -> view::Item {
         place, name: words.name, base: words.base, code: item.item.code_str(), quality: words.quality, level: Some(ext.ilvl as u8), ethereal: false, identified: true,
         sockets: ext.sockets.map(|n| (0, n as u8)), defense: ext.defense, durability: ext.max_dur.map(|m| (ext.cur_dur.unwrap_or(m), m)), quantity: None,
         stats: describe::values(&ext.lists[0]), set_bonuses: Vec::new(), usable: false, id: 1, art: None, affixes: affixes::stored(&ext.quality),
+        complete: true,
+        seen: edits::Seen {
+            quality: Some(words.quality), level: Some(ext.ilvl as u8), ethereal: Some(false), sockets: Some(ext.sockets.unwrap_or(0) as u8),
+            affixes: affixes::stored(&ext.quality), stats: Some(edits::Seen::comparable(describe::values(&ext.lists[0]).into_iter())),
+        },
     }
+}
+
+/// An edit changes the item that was chosen or nothing, whatever the hero and the other edits did with its place.
+#[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_edits_find_the_chosen_item() {
+    for (name, bytes) in saves() {
+        let (data, c) = read(&bytes);
+        let bytes = emptied(&data, &c);
+        let ring = |prefix: &str, place| Edit::Create { spec: json!({ "code": "rin", "ilvl": 60, "rare": { "prefixes": [prefix] } }), place };
+        let bag = |x| Place::At { page: PAGE_INVENTORY, x, y: 0 };
+        let made = applied(&data, &bytes, &[ring("Crimson", bag(0)), ring("Azure", bag(1)), ring("Crimson", Place::Worn(6))]);
+        let bytes = edits::write(&made, &data).unwrap();
+        let at = |c: &Character, place| c.items.player.iter().find(|i| Place::of(&i.item) == Some(place)).cloned();
+        let affix = |c: &Character, place| at(c, place).map(|i| affixes::stored(&i.item.ext.unwrap().quality).unwrap()[0].unwrap());
+        let chosen = |place| seen(&data, &at(&made, place).unwrap(), place).target();
+        let (red, blue) = (affix(&made, bag(0)), affix(&made, bag(1)));
+        assert_ne!(red, blue);
+
+        // The two rings changed places after the choice.
+        let mut swapped = made.clone();
+        for i in swapped.items.player.iter_mut().filter(|i| matches!(Place::of(&i.item), Some(Place::At { .. }))) {
+            i.item.x = 1 - i.item.x;
+        }
+        let swapped = edits::write(&swapped, &data).unwrap();
+        for edit in [
+            Edit::Delete { target: chosen(bag(0)) }, Edit::Copy { target: chosen(bag(0)), place: Place::Auto },
+            Edit::Modify { target: chosen(bag(0)), spec: json!({ "ilvl": 5 }) },
+        ] {
+            let error = refused(&data, &swapped, edit);
+            assert!(error.contains("not the chosen one, its affixes differs"), "{name}: {error}");
+        }
+        // It is gone, and the only ring that is left is no stand-in.
+        let mut alone = made.clone();
+        alone.items.player.retain(|i| Place::of(&i.item) == Some(bag(1)));
+        let alone = edits::write(&alone, &data).unwrap();
+        assert!(refused(&data, &alone, Edit::Delete { target: chosen(bag(0)) }).contains("is gone"), "{name}");
+        let lost = edits::Target { lost: true, ..chosen(bag(0)) };
+        assert!(refused(&data, &bytes, Edit::Delete { target: lost }).contains("another one is at"), "{name}");
+
+        // Several edits of one item: each was chosen before the first is applied.
+        let after = applied(&data, &bytes, &[
+            Edit::Modify { target: chosen(bag(0)), spec: json!({ "ilvl": 70, "affixes": { "prefixes": ["Azure"] } }) },
+            Edit::Modify { target: chosen(bag(0)), spec: json!({ "ilvl": 71 }) },
+            Edit::Copy { target: chosen(bag(0)), place: bag(5) },
+        ]);
+        assert_eq!(at(&after, bag(5)).unwrap().item.ext.unwrap().ilvl, 71, "{name}");
+        assert_eq!(affix(&after, bag(5)), blue, "{name}");
+        // A new ring takes the finger. The edit that follows is for the one that was worn.
+        let after = applied(&data, &bytes, &[ring("Azure", Place::Worn(6)), Edit::Delete { target: chosen(Place::Worn(6)) }]);
+        assert_eq!((affix(&after, Place::Worn(6)), after.items.player.len()), (blue, 3), "{name}");
+        // Nothing changes an item that an earlier edit deleted, nor the one that came to its place.
+        let (after, o) = edits::apply(&data, &bytes, &[
+            Edit::Delete { target: chosen(bag(0)) }, ring("Azure", bag(0)), Edit::Modify { target: chosen(bag(0)), spec: json!({ "ilvl": 5 }) },
+        ], &Shelf::default()).unwrap();
+        assert_eq!(o.iter().map(|o| o.ok).collect::<Vec<_>>(), [true, true, false], "{name}");
+        assert!(o[2].text.contains("an earlier change deleted"), "{}", o[2].text);
+        let (_, after) = read(&after);
+        assert_eq!(at(&after, bag(0)).unwrap().item.ext.unwrap().ilvl, 60, "{name}");
+        // A build brings its own items.
+        let shelf = Shelf::default();
+        edits::apply(&data, &swapped, &[Edit::SaveBuild("other".into())], &shelf).unwrap();
+        let (_, o) = edits::apply(&data, &bytes, &[Edit::LoadBuild("other".into()), Edit::Delete { target: chosen(bag(0)) }], &shelf).unwrap();
+        assert!(o[0].ok && !o[1].ok, "{name}: {o:?}");
+    }
+}
+
+/// What is not known about an item stays, and mistakes in a request show before it waits.
+#[test]
+#[ignore = "needs the installed game"]
+fn installed_affix_requests_are_checked() {
+    let data = Data::for_edition(3).unwrap();
+    let hub = crate::mods::theorycrafter::hub::Hub::new();
+    hub.set_hosted(Some(Hosted { character: "Mira".into(), edition: 3 }));
+    let mut b = Builder { data: &data, rng: Rng::seeded(1), class: None, roll: Roll::Max, warnings: Vec::new() };
+    let ring = b.create(&json!({ "code": "rin", "ilvl": 60, "rare": { "prefixes": ["Crimson"] } })).unwrap();
+    let place = Place::At { page: PAGE_INVENTORY, x: 0, y: 0 };
+    let target = seen(&data, &ring, place).target();
+    let ask = |target: &edits::Target, spec: Value| tools::queued(&hub.game(), Edit::Modify { target: target.clone(), spec }).map(|_| ());
+    let changes = |entry: Value| ask(&target, json!({ "affixes": { "prefixes": [entry] } }));
+    for good in [json!("Azure"), json!(null), json!("keep"), json!({ "name": "Azure", "roll": "min" }), json!({ "name": "Azure", "value": 5 })] {
+        assert_eq!(changes(good.clone()), Ok(()), "{good}");
+    }
+    for bad in [
+        json!({ "nam": "Azure" }), json!({}), json!({ "name": null }), json!({ "name": "" }), json!({ "id": 3, "name": "Azure" }), json!({ "id": -3 }), json!(-1),
+        json!({ "id": 0 }), json!({ "name": "Azure", "valeus": [5] }), json!({ "name": "Azure", "value": 5, "values": [5] }), json!({ "name": "Azure", "value": "five" }),
+        json!({ "name": "Azure", "roll": 3 }), json!({ "name": "Azure", "values": [99] }), json!("Azzure"), json!([]),
+    ] {
+        assert!(changes(bad.clone()).is_err(), "{bad}");
+        let new = json!({ "code": "rin", "magic": { "prefix": bad } });
+        assert!(tools::queued(&hub.game(), Edit::Create { spec: new.clone(), place: Place::Auto }).is_err(), "{new}");
+    }
+    for bad in [json!({ "prefixes": ["Azure"], "prefix": "Azure" }), json!({ "prefixs": ["Azure"] }), json!({ "prefixes": "Azure" }), json!(["Azure"])] {
+        assert!(ask(&target, json!({ "affixes": bad })).is_err(), "{bad}");
+    }
+    let plain = seen(&data, &b.create(&json!({ "code": "crs" })).unwrap(), place).target();
+    assert!(ask(&plain, json!({ "affixes": { "prefixes": ["Azure"] } })).unwrap_err().contains("only magic, rare and crafted"));
+    assert_eq!(hub.queued().len(), 5);
+
+    // An affix that the tables do not have: looking changes nothing, and it cannot be taken off without its stats.
+    let mut item = seen(&data, &ring, place);
+    let ids = item.affixes.unwrap();
+    item.affixes = Some([ids[0], Some(60_000), None, None, None, None]);
+    let mut draft = Draft::of(&item);
+    let solved = draft.slots(&data).unwrap();
+    assert_eq!(affixes::ids(&solved.slots), item.affixes.unwrap());
+    assert!(!draft.changed());
+    assert!(draft.set_affix(&data, 1, None).is_err() && !draft.changed());
+    draft.set_affix(&data, 0, None).unwrap();
+    assert_eq!(draft.finished()["affix_ids"], affixes::lists([None, Some(60_000), None, None, None, None]));
+    // Affixes are told but not all stats.
+    let mut draft = Draft::of(&view::Item { complete: false, ..seen(&data, &ring, place) });
+    assert!(draft.slots(&data).is_none() && draft.set_affix(&data, 0, None).is_err() && !draft.changed());
+}
+
+/// Stats that an affix shares with something else, and sockets that it opened.
+#[test]
+#[ignore = "needs the installed game"]
+fn installed_affixes_leave_what_others_gave() {
+    use d2_items::item_codec::Stat;
+    let data = Data::for_edition(3).unwrap();
+    let mut b = Builder { data: &data, rng: Rng::seeded(1), class: None, roll: Roll::Min, warnings: Vec::new() };
+    // One skill at two levels, as two affixes can give it.
+    let hit = data.stat_id("item_skillonhit").unwrap();
+    let proc = |level: u32, value| Stat { id: hit, param: (40 << 6) | level, value };
+    let mut stats = vec![proc(3, 5), proc(7, 10)];
+    affixes::exchange(&data, &mut stats, &[proc(7, 10)], &[]);
+    assert_eq!(stats, [proc(3, 5)]);
+    let mut stats = vec![proc(3, 15)];
+    affixes::exchange(&data, &mut stats, &[proc(3, 5)], &[]);
+    assert_eq!(stats, [proc(3, 10)], "chances of one skill and level add up");
+
+    let place = Place::At { page: PAGE_INVENTORY, x: 0, y: 0 };
+    // The recipe of a crafted item can give a part of every stat.
+    for quality in ["rare", "crafted"] {
+        let ring = b.create(&json!({ "code": "rin", "ilvl": 77, quality: { "suffixes": [{ "name": "of the Giant", "roll": "max" }] } })).unwrap();
+        let solved = Draft::of(&seen(&data, &ring, place)).slots(&data).unwrap();
+        assert_eq!(solved.estimated[1], quality == "crafted", "{quality}");
+    }
+    // Sockets come and go with their affix, but never with something in them.
+    let shield = data.base("Large Shield").unwrap();
+    let (id, n) = data.prefixes.iter().filter(|a| a.spawnable && data.fits(&shield.code, &a.include, &a.exclude))
+        .find_map(|a| Some((a.id, b.affix_gain(shield, 60, 0, &affixes::Chosen { id: a.id, values: Vec::new() }).ok()?.1?))).unwrap();
+    let item = b.create(&json!({ "code": shield.code, "ilvl": 60, "magic": { "prefix": id } })).unwrap();
+    let sockets = |i: &SavedItem| i.item.ext.as_ref().unwrap().sockets;
+    assert_eq!(sockets(&item).map(i64::from), Some(n));
+    let mut draft = Draft::of(&seen(&data, &item, place));
+    draft.set_affix(&data, 0, None).unwrap();
+    let bare = b.modify(&item, &draft.finished()).unwrap();
+    assert_eq!((sockets(&bare), bare.item.flags & d2_items::item_codec::F_SOCKETED), (None, 0));
+    let by_tool = b.modify(&item, &json!({ "affixes": { "prefixes": [null] } })).unwrap();
+    assert_eq!(sockets(&by_tool), None);
+    draft.set_affix(&data, 0, Some(affixes::Chosen { id, values: Vec::new() })).unwrap();
+    let shown = draft.sockets();
+    assert!(shown >= n, "the editor can choose a better roll");
+    assert_eq!(sockets(&b.modify(&item, &draft.finished()).unwrap()).map(i64::from), Some(shown));
+    let full = b.modify(&item, &json!({ "socketed": ["El Rune"] })).unwrap();
+    assert!(b.modify(&full, &json!({ "affixes": { "prefixes": [null] } })).unwrap_err().contains("empty them first"));
+    let mut view = seen(&data, &full, place);
+    view.sockets = Some((1, n as u8));
+    assert!(Draft::of(&view).set_affix(&data, 0, None).unwrap_err().contains("empty them first"));
 }
 
 /// Every affix that can roll: what it rolled is found again from the item's stats, and clearing it leaves no trace.
@@ -311,7 +478,7 @@ fn installed_affixes_are_found_and_taken_off() {
                 };
                 let stats = item.item.ext.as_ref().unwrap().lists[0].clone();
                 let ids = affixes::stored(&item.item.ext.as_ref().unwrap().quality).unwrap();
-                let solved = b.solve(base, 99, ids, &stats);
+                let solved = b.solve(base, 99, false, ids, &stats);
                 let chosen = solved.slots[slot].clone().unwrap();
                 variable += chosen.values.len();
                 // The same values make the same item.
@@ -367,7 +534,7 @@ fn installed_affixes_of_an_item_change_one_by_one() {
             assert!(draft.slots(&data).is_some() && !draft.changed(), "looking changes nothing");
             work(&mut draft);
             let preview = draft.preview(&data).unwrap();
-            let after = applied(&data, &bytes, &[draft.edit(Place::Auto)]);
+            let after = applied(&data, &bytes, &[draft.edit(Place::Auto).unwrap()]);
             let new = after.items.player.into_iter().next().unwrap();
             assert_eq!(describe::item_text(&data, &new).lines, preview.lines, "{name}");
             let (a, b) = (ring.item.ext.as_ref().unwrap(), new.item.ext.as_ref().unwrap());
@@ -401,7 +568,7 @@ fn installed_affixes_of_an_item_change_one_by_one() {
         assert_eq!(ids(&new), [Some(cold), Some(weak), None, Some(strong), None, None]);
         assert!(of(&new, data.stat_id("coldresist").unwrap()).is_some() && of(&new, fireresist).is_none());
         // The tool of Clanker does the same by name.
-        let target = edits::Target { place: Place::of(&ring.item).unwrap(), code: "rin".into() };
+        let target = edits::Target::at(Place::of(&ring.item).unwrap(), "rin");
         let after = applied(&data, &bytes, &[Edit::Modify { target: target.clone(), spec: json!({ "affixes": { "prefixes": [{ "name": "Azure", "roll": "min" }], "suffixes": ["keep", null] } }) }]);
         assert_eq!(ids(&after.items.player[0])[3], None);
         assert!(of(&after.items.player[0], strength).is_some() && of(&after.items.player[0], fireresist).is_none());
@@ -543,7 +710,7 @@ fn installed_panel_pictures() {
     owned.set_affix(&data, 1, Some(affixes::Chosen { id: id(1, "of the Whale"), values: Vec::new() })).unwrap();
     panel.draft = Some(owned);
     shoot(&mut |u| { panel.draw(u, [w, h], &Input::default(), &snapshot); }, "items-changed");
-    hub().queue(Edit::Create { spec: json!({ "unique": "Harlequin Crest" }), place: Place::Auto }).unwrap();
+    hub().game().queue(Edit::Create { spec: json!({ "unique": "Harlequin Crest" }), place: Place::Auto }).unwrap();
     for (tab, name) in [(Tab::Hero, "hero"), (Tab::Monsters, "monsters"), (Tab::Damage, "damage"), (Tab::Settings, "settings")] {
         panel.show(tab);
         if tab == Tab::Monsters {
@@ -554,7 +721,8 @@ fn installed_panel_pictures() {
     // Clanker with what this mod gives it.
     use crate::mods::clanker::{chat, extensions, panel as talk};
     extensions::extensions().register(MOD_ID, extension());
-    chat::chat().begin(Some(chat::Topic { title: "Check my hero".into(), instructions: String::new() }));
+    chat::chat().set_enabled(true);
+    chat::chat().begin(Some(chat::Topic { title: "Check my hero".into(), instructions: String::new() }), None).unwrap();
     for (who, text) in [
         (Speaker::Player, "How much cast rate do I need for the next step?"), (Speaker::Tool, "breakpoints"),
         (Speaker::Clanker, "This is a sample answer to show the layout."),
@@ -566,6 +734,7 @@ fn installed_panel_pictures() {
         clanker.show(tab);
         shoot(&mut |u| clanker.draw(u, [w, h], &Input::default()), name);
     }
+    chat::chat().set_enabled(false);
     extensions::extensions().remove(MOD_ID);
     hub().set_hosted(None);
 }
@@ -630,10 +799,14 @@ fn installed_controls_list_the_commands_of_mods() {
     let counter = include_str!("../../../mods/sdk/examples/rust-clanker-tools/mod.toml");
     // It wants the key of another mod and one of the game.
     let late = "[[hotkeys]]\nid = \"roll\"\ntitle = \"Roll the Dice\"\nkey = \"Ctrl+F10\"\n[[hotkeys]]\nid = \"map\"\ntitle = \"Large Map\"\nkey = \"F1\"";
-    let (commands, wrong) = hotkeys::commands(&[
+    let manifests = vec![
         manifest(clanker::MOD_ID, "Clanker", clanker::BUNDLED_MANIFEST_TOML), manifest(MOD_ID, "Theorycrafter", crate::mods::theorycrafter::BUNDLED_MANIFEST_TOML),
         manifest("kill-counter", "Kill Counter", counter), manifest("late", "Late Mod", late),
-    ]);
+    ];
+    // The keys of prompts come from Clanker's side.
+    let declare = |all| clanker::extensions::extensions().declare(all);
+    assert_eq!(declare(manifests.clone()), []);
+    let (commands, wrong) = hotkeys::commands(&manifests);
     assert!(wrong.is_empty(), "{wrong:?}");
     let store = Arc::new(std::sync::RwLock::new(Store::memory()));
     mod_keys::install(&store, commands).unwrap();
@@ -643,6 +816,7 @@ fn installed_controls_list_the_commands_of_mods() {
     let works: Vec<_> = commands.iter().zip(&slots).map(|(c, pair)| (c.title.as_str(), pair[0].works())).collect();
     assert_eq!(works, [
         ("Open Clanker", true), ("Hold to Talk", true), ("Open the Editor", true), ("Edit Hovered Item", true), ("Reset the Count", true),
+        ("How is my hunt going?", true),
         ("Roll the Dice", false), ("Large Map", false),
     ]);
     overlay.open(Screen::Options);
@@ -661,5 +835,6 @@ fn installed_controls_list_the_commands_of_mods() {
         d2r_ui::draw::raster(&list.unwrap(), overlay.glyphs(), &mut rgba, w, h);
         std::fs::write(dir.join(format!("{name}.rgba")), &rgba).unwrap();
     }
+    declare(Vec::new());
     mod_keys::install(&store, Vec::new()).unwrap();
 }

@@ -5,6 +5,7 @@ knowledge of its own: other mods give it tools, prompts and instructions. [Theor
 and is the first mod that uses it.
 
 It is off by default. Turn it on with `Esc` -> **Mods** -> **Clanker**, or turn on a mod that needs it.
+Turning it off ends the conversation, a running answer and a running recording, and closes the access for programs.
 
 
 ## Talking to it

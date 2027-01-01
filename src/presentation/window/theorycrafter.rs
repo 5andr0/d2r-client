@@ -120,7 +120,7 @@ impl Window {
             return None;
         }
         hub().publish(snapshot, now);
-        let command = hub().take_say()?;
+        let command = hub().take_say(&snapshot.hud.character_name)?;
         let text = crate::wire::commands::ChatMessage::new(&command).ok()?;
         Some(Action::Wire(WireCommand::Say { text }))
     }

@@ -41,6 +41,65 @@ struct State {
     /// A message for the input field. The window opens for it.
     draft: Option<String>,
     open: bool,
+    /// Counts how often the mod was switched on or off.
+    life: u64,
+    /// Counts the conversations.
+    talk: u64,
+}
+
+/// What work for Clanker belongs to. Its results count only as long as that lasts, so nothing passes from one
+/// conversation to the next or over a time in which the mod was off.
+#[derive(Clone, Copy)]
+pub struct Ticket {
+    chat: &'static Chat,
+    life: u64,
+    /// None for work that serves every conversation.
+    talk: Option<u64>,
+}
+
+impl PartialEq for Ticket {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.chat, other.chat) && (self.life, self.talk) == (other.life, other.talk)
+    }
+}
+
+impl Ticket {
+    fn holds(self, s: &State) -> bool {
+        self.chat.enabled() && self.life == s.life && self.talk.is_none_or(|t| t == s.talk)
+    }
+
+    pub fn valid(self) -> bool {
+        self.holds(&self.chat.lock())
+    }
+
+    /// For work that goes on in the next conversation, until the mod is switched off.
+    pub fn for_every_talk(self) -> Self {
+        Self { talk: None, ..self }
+    }
+
+    /// Adds a line unless this has ended.
+    pub fn line(self, speaker: Speaker, text: &str) {
+        let mut s = self.chat.lock();
+        if self.holds(&s) {
+            s.line(speaker, text);
+        }
+    }
+}
+
+impl State {
+    fn line(&mut self, speaker: Speaker, text: &str) {
+        let line = Line { speaker, text: drawable(text) };
+        if line.text.trim().is_empty() {
+            return;
+        }
+        for lines in [&mut self.lines, &mut self.fresh] {
+            if lines.len() >= 400 {
+                lines.pop_front();
+            }
+        }
+        self.fresh.push_back(line.clone());
+        self.lines.push_back(line);
+    }
 }
 
 pub struct Chat {
@@ -54,7 +113,7 @@ pub fn chat() -> &'static Chat {
 }
 
 impl Chat {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { enabled: AtomicBool::new(false), state: Mutex::default() }
     }
 
@@ -66,11 +125,22 @@ impl Chat {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// Every switch ends the conversation, and nothing of it is left.
     pub fn set_enabled(&self, on: bool) {
-        if on {
-            self.lock().settings = Settings::load();
-        }
-        self.enabled.store(on, Ordering::Relaxed);
+        self.switch(on.then(Settings::load));
+    }
+
+    pub(super) fn switch(&self, on: Option<Settings>) {
+        let s = &mut *self.lock();
+        let enabled = on.is_some();
+        *s = State { settings: on.unwrap_or_else(|| s.settings.clone()), life: s.life + 1, talk: s.talk + 1, ..State::default() };
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// For work in the present conversation, and its topic. None while the mod is off.
+    pub fn entry(&'static self) -> Option<(Ticket, Option<Topic>)> {
+        let s = self.lock();
+        self.enabled().then(|| (Ticket { chat: self, life: s.life, talk: Some(s.talk) }, s.topic.clone()))
     }
 
     pub fn settings(&self) -> Settings {
@@ -89,18 +159,10 @@ impl Chat {
     }
 
     pub fn line(&self, speaker: Speaker, text: impl Into<String>) {
-        let line = Line { speaker, text: drawable(&text.into()) };
-        if line.text.trim().is_empty() {
-            return;
+        let mut s = self.lock();
+        if self.enabled() {
+            s.line(speaker, &text.into());
         }
-        let s = &mut *self.lock();
-        for lines in [&mut s.lines, &mut s.fresh] {
-            if lines.len() >= 400 {
-                lines.pop_front();
-            }
-        }
-        s.fresh.push_back(line.clone());
-        s.lines.push_back(line);
     }
 
     pub fn lines(&self) -> Vec<Line> {
@@ -111,22 +173,28 @@ impl Chat {
         self.lock().fresh.drain(..).collect()
     }
 
-    /// Empties the conversation for the next one.
-    pub fn begin(&self, topic: Option<Topic>) {
+    /// Empties the conversation for the next one. With `show` the window opens with that text in its input field.
+    pub fn begin(&'static self, topic: Option<Topic>, show: Option<String>) -> Option<(Ticket, Option<Topic>)> {
         let mut s = self.lock();
+        if !self.enabled() {
+            return None;
+        }
         s.lines.clear();
         s.topic = topic;
+        s.talk += 1;
+        if show.is_some() {
+            (s.open, s.draft) = (true, show);
+        }
+        Some((Ticket { chat: self, life: s.life, talk: Some(s.talk) }, s.topic.clone()))
+    }
+
+    /// Changed settings count from the next message on, which starts a new conversation with the same topic.
+    pub fn renew(&self) {
+        self.lock().talk += 1;
     }
 
     pub fn topic(&self) -> Option<Topic> {
         self.lock().topic.clone()
-    }
-
-    /// Opens the window on the conversation, with a message to finish if there is one.
-    pub fn show(&self, draft: Option<String>) {
-        let mut s = self.lock();
-        s.open = true;
-        s.draft = draft;
     }
 
     pub fn take_open(&self) -> bool {
@@ -169,16 +237,30 @@ mod tests {
 
     #[test]
     fn a_new_conversation_starts_empty_with_its_topic() {
-        let chat = Chat::new();
+        let chat: &'static Chat = Box::leak(Box::new(Chat::new()));
+        chat.line(Speaker::Player, "nobody is there");
+        assert!(chat.begin(None, Some(String::new())).is_none() && !chat.take_open() && chat.lines().is_empty(), "the mod is off");
+        chat.switch(Some(Settings::default()));
         chat.line(Speaker::Player, "hello");
         chat.line(Speaker::Clanker, "  ");
         assert_eq!(chat.lines().len(), 1);
-        chat.begin(Some(Topic { title: "Farming".into(), instructions: String::new() }));
-        assert!(chat.lines().is_empty());
+        let old = chat.entry().unwrap().0;
+        let (now, topic) = chat.begin(Some(Topic { title: "Farming".into(), instructions: String::new() }), Some("I farm".into())).unwrap();
+        assert!(chat.lines().is_empty() && topic == chat.topic());
         assert_eq!(chat.topic().unwrap().title, "Farming");
         assert_eq!(chat.take_fresh().len(), 1, "the game's chat still shows what was said");
-        chat.show(Some("I farm".into()));
         assert!(chat.take_open() && !chat.take_open());
         assert_eq!(chat.take_draft().as_deref(), Some("I farm"));
+        // What belongs to an old conversation has no voice in the next one.
+        old.line(Speaker::Clanker, "late");
+        now.line(Speaker::Clanker, "in time");
+        assert_eq!(chat.lines().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["in time"]);
+        assert!(old.for_every_talk().valid() && !old.valid() && now.valid());
+        for on in [None, Some(Settings::default())] {
+            chat.switch(on);
+            now.line(Speaker::Clanker, "late");
+            assert!(!now.valid() && !now.for_every_talk().valid());
+            assert!(chat.lines().is_empty() && chat.take_fresh().is_empty() && chat.topic().is_none());
+        }
     }
 }

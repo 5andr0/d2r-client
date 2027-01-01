@@ -329,14 +329,19 @@ fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&st
     }
 }
 
-fn apply_bundled_env_override(manifest: &mut ModManifest) {
+/// Returns whether the environment keeps the mod off.
+fn apply_bundled_env_override(manifest: &mut ModManifest, ragdolls: ragdoll_physics::EnvOverride) -> bool {
     if manifest.id == ragdoll_physics::MOD_ID {
-        match ragdoll_physics::env_override() {
-            ragdoll_physics::EnvOverride::ForceDisabled => manifest.enabled = false,
+        match ragdolls {
+            ragdoll_physics::EnvOverride::ForceDisabled => {
+                manifest.enabled = false;
+                return true;
+            }
             ragdoll_physics::EnvOverride::ForceEnabled { .. } => manifest.enabled = true,
             ragdoll_physics::EnvOverride::Unset => {}
         }
     }
+    false
 }
 
 /// A manifest that is read but not registered yet.
@@ -344,6 +349,8 @@ struct FoundMod {
     manifest: ModManifest,
     dir: Option<PathBuf>,
     toml: String,
+    /// The environment keeps it off, whoever needs it.
+    forced_off: bool,
 }
 
 /// Applies the player's switches and load order and the environment to a manifest.
@@ -355,11 +362,35 @@ fn found_mod(mut manifest: ModManifest, dir: Option<PathBuf>, toml: String, pers
     if let Some(&order) = persisted.load_order.get(&manifest.id) {
         manifest.load_order = order;
     }
-    apply_bundled_env_override(&mut manifest);
-    FoundMod { manifest, dir, toml }
+    let forced_off = apply_bundled_env_override(&mut manifest, ragdoll_physics::env_override());
+    FoundMod { manifest, dir, toml, forced_off }
 }
 
-/// Adds the mods that come with the client, unless the mods directory has its own copy.
+/// The form of a mod's id in the names of its tools and hooks, which have no signs.
+fn plain_id(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
+}
+
+/// Keeps one mod of each id. A second one would share the first one's switch, tools and keys, also when the two ids
+/// differ only in signs or capitals. The ids of the client's own mods belong to these and to copies of them.
+fn drop_doubles(found: &mut Vec<FoundMod>, load_errors: &mut Vec<(String, String)>) {
+    let own = [ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID];
+    let mut first: BTreeMap<String, String> = BTreeMap::new();
+    found.retain(|f| {
+        let id = &f.manifest.id;
+        let name = format!("{id} in {}", f.dir.as_ref().map_or_else(String::new, |d| d.display().to_string()));
+        let plain = plain_id(id);
+        let other = first.get(&plain).cloned().or_else(|| own.iter().find(|o| plain_id(o) == plain && *o != id).map(|o| format!("{o} in the client")));
+        if let Some(other) = other {
+            load_errors.push((id.clone(), format!("{name} is not loaded: its id is the same as that of {other}")));
+            return false;
+        }
+        first.insert(plain, name);
+        true
+    });
+}
+
+/// Adds the mods that come with the client, unless the mods directory has its own copy. Call it after [`drop_doubles`].
 fn add_bundled_mods(found: &mut Vec<FoundMod>, persisted: &crate::mods_ui::PersistedModsState, load_errors: &mut Vec<(String, String)>) {
     let bundled = [
         (ragdoll_physics::MOD_ID, ragdoll_physics::BUNDLED_MANIFEST_TOML, ragdoll_physics::bundled_manifest()),
@@ -389,13 +420,22 @@ fn want_dependencies(found: &mut [FoundMod], persisted: &crate::mods_ui::Persist
     loop {
         let needed: Vec<String> = found.iter().filter(|f| f.manifest.enabled).flat_map(|f| f.manifest.dependencies.clone()).collect();
         let next = found.iter_mut().find(|f| {
-            !f.manifest.enabled && needed.contains(&f.manifest.id) && persisted.enabled.get(&f.manifest.id) != Some(&false)
+            !f.manifest.enabled && !f.forced_off && needed.contains(&f.manifest.id) && persisted.enabled.get(&f.manifest.id) != Some(&false)
         });
         match next {
             Some(f) => f.manifest.enabled = true,
             None => return,
         }
     }
+}
+
+/// Reads all mods and decides which of them are wanted.
+fn gather(mods_dir: Option<&Path>, persisted: &crate::mods_ui::PersistedModsState, load_errors: &mut Vec<(String, String)>) -> ModResult<Vec<FoundMod>> {
+    let mut found = mods_dir.map_or_else(|| Ok(Vec::new()), |dir| read_manifests(dir, persisted, load_errors))?;
+    drop_doubles(&mut found, load_errors);
+    add_bundled_mods(&mut found, persisted, load_errors);
+    want_dependencies(&mut found, persisted);
+    Ok(found)
 }
 
 /// Registers the manifests and switches the wanted ones on.
@@ -514,9 +554,7 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     register_client_builtins(&mut manager);
 
     let mut load_errors = Vec::new();
-    let mut found = if dir_exists { read_manifests(&mods_dir, &persisted, &mut load_errors)? } else { Vec::new() };
-    add_bundled_mods(&mut found, &persisted, &mut load_errors);
-    want_dependencies(&mut found, &persisted);
+    let found = gather(dir_exists.then_some(&*mods_dir), &persisted, &mut load_errors)?;
     let discovered_count = found.len() + load_errors.len();
     *MANIFEST_TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = found.iter().map(|f| (f.manifest.id.clone(), f.toml.clone())).collect();
     let enabled = register_and_activate(&mut manager, found, &mut load_errors);
@@ -646,6 +684,9 @@ fn activate_wanted_resilient(
 
 /// Dispatches `lifecycle.shutdown` and disables all active mods cleanly on process exit.
 pub fn shutdown(reason: &str) {
+    // First, so that no key reaches a mod that ends. The commands keep their places: the same mods come back at the
+    // next start. When that fails, none of them works.
+    d2r_ui::bindings::mod_keys::suspend();
     let mut slot = CLIENT_MOD_MANAGER
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -662,7 +703,6 @@ pub fn shutdown(reason: &str) {
         wasm_host::deregister_host_services(manager.hooks());
     }
     drop(slot);
-    // The commands keep their keys: the same mods come back at the next start.
     sync_clanker();
 }
 
@@ -2116,6 +2156,78 @@ value = "25"
         assert!(text.contains("Hand Axe\thax\t10"), "expected alpha (order 50) to win over beta (order 5): {text}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn mods_dir(name: &str, mods: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("d2r-mods-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (folder, toml) in mods {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("mod.toml"), toml).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn of_two_mods_with_one_id_only_the_first_is_there() {
+        let manifest = |id: &str, prompt: &str| {
+            format!("id = \"{id}\"\nname = \"{prompt}\"\n[[clanker.prompts]]\nid = \"p\"\ntitle = \"{prompt}\"\ntext = \"{prompt}\"\n")
+        };
+        let texts = [
+            ("a", manifest("kill.counter", "one")), ("b", manifest("kill.counter", "two")), ("c", manifest("Kill-Counter", "three")),
+            ("d", manifest("killcounter", "four")), ("e", manifest("Clanker", "five")), ("f", manifest("theorycrafter", "six")),
+            ("g", manifest("theorycrafter", "seven")),
+        ];
+        let dir = mods_dir("doubles", &texts.each_ref().map(|(folder, toml)| (*folder, toml.as_str())));
+        let mut errors = Vec::new();
+        let found = gather(Some(&dir), &Default::default(), &mut errors).unwrap();
+        let ids: Vec<_> = found.iter().map(|f| f.manifest.id.as_str()).collect();
+        assert_eq!(ids, ["kill.counter", "killcounter", ragdoll_physics::MOD_ID, clanker::MOD_ID, theorycrafter::MOD_ID]);
+        assert!(found[0].toml.contains("\"one\""));
+        assert_eq!(found[4].toml, theorycrafter::BUNDLED_MANIFEST_TOML);
+        let refused: Vec<_> = errors.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(refused, ["kill.counter", "Kill-Counter", "Clanker", "theorycrafter"]);
+        assert!(errors[1].1.contains("kill.counter in "), "{errors:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mod_the_environment_keeps_off_is_no_dependency() {
+        let found = |ragdolls| {
+            let mut found: Vec<_> = [ragdoll_physics::BUNDLED_MANIFEST_TOML, "id = \"needs\"\nname = \"Needs\"\ndependencies = [\"ragdoll-physics\"]\n"]
+                .into_iter()
+                .map(|toml| {
+                    let mut manifest = ModManifest::parse_toml(toml).unwrap();
+                    let forced_off = apply_bundled_env_override(&mut manifest, ragdolls);
+                    FoundMod { manifest, dir: None, toml: toml.to_owned(), forced_off }
+                })
+                .collect();
+            want_dependencies(&mut found, &Default::default());
+            found[0].manifest.enabled
+        };
+        assert!(found(ragdoll_physics::EnvOverride::Unset));
+        assert!(!found(ragdoll_physics::EnvOverride::ForceDisabled));
+    }
+
+    #[test]
+    fn no_key_of_a_mod_works_after_the_mods_end() {
+        use d2r_ui::bindings::mod_keys;
+        let _one = hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let store = Arc::new(std::sync::RwLock::new(d2r_ui::options::store::Store::memory()));
+        let command = |id: &str| mod_keys::ModCommand {
+            mod_id: id.into(), mod_name: id.into(), id: "go".into(), title: "Go".into(), help: String::new(),
+            default: mod_keys::Combo::parse("Ctrl+F10"), on_item: false,
+        };
+        let (first, second) = (command("first"), command("second"));
+        mod_keys::install(&store, vec![first.clone()]).unwrap();
+        mod_keys::install(&store, vec![first.clone(), second.clone()]).unwrap();
+        let order = store.write().unwrap().held_doc(mod_keys::DOC).unwrap();
+        // A start that fails after this leaves it so.
+        shutdown("test");
+        assert!(mod_keys::active().1.is_empty());
+        mod_keys::install(&store, vec![second, first]).unwrap();
+        assert_eq!(store.write().unwrap().held_doc(mod_keys::DOC).unwrap(), order, "every command keeps its place");
+        mod_keys::install(&store, Vec::new()).unwrap();
     }
 
     #[test]

@@ -73,8 +73,10 @@ impl ModPlugin for ClankerPlugin {
     }
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
+        // First, so that nothing starts any more.
         chat().set_enabled(false);
-        clanker().renew();
+        clanker().tidy();
+        speech::voice().cancel(true);
         speech::voice().renew();
         Ok(())
     }
@@ -101,23 +103,28 @@ pub fn launch(mod_id: &str, prompt: &str, values: &HashMap<String, String>) -> R
     let prompt = extensions().prompt(mod_id, prompt).ok_or_else(|| format!("the mod {mod_id} has no prompt '{prompt}'"))?;
     let (text, whole) = filled(&prompt.text, values);
     let (instructions, _) = filled(&prompt.instructions, values);
-    chat().begin(Some(Topic { title: prompt.title, instructions }));
-    if prompt.send && whole && !text.trim().is_empty() {
-        // An unfinished sentence of an earlier talk does not belong to this one.
-        chat().show(Some(String::new()));
-        clanker().begin(Some(Ask::Text(text)));
-    } else {
-        // Something is left for the player to say.
-        chat().show(Some(text));
-        clanker().begin(None);
+    // Otherwise something is left for the player to say.
+    let sends = prompt.send && whole && !text.trim().is_empty();
+    // An unfinished sentence of an earlier talk does not belong to this one.
+    let draft = if sends { String::new() } else { text.clone() };
+    let (ticket, _) = chat().begin(Some(Topic { title: prompt.title, instructions }), Some(draft)).ok_or("the Clanker mod is switched off")?;
+    ended();
+    if sends {
+        clanker().ask_in(ticket, Ask::Text(text));
     }
     Ok(())
 }
 
+/// The programs and the recording of the last conversation end.
+fn ended() {
+    clanker().tidy();
+    speech::voice().cancel(false);
+}
+
 /// Ends the conversation. The next message starts one without a topic.
 pub fn new_conversation() {
-    chat().begin(None);
-    clanker().begin(None);
+    chat().begin(None, None);
+    ended();
 }
 
 #[cfg(test)]

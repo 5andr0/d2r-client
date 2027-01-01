@@ -2,12 +2,13 @@
 //!
 //! An item stores its affixes and its stats apart, and adds up stats that several affixes give. What one affix
 //! rolled therefore follows from the sums: each affix gets what it gives at least, then as much of the rest as its
-//! table row allows, in slot order. With one affix per stat that is exact.
+//! table row allows, in slot order. With one source per stat that is exact. Other sources are a second affix, the
+//! recipe of a crafted item and the automatic bonus of some types.
 
 use d2_items::item_codec::*;
 use serde_json::{Value, json};
 
-use super::build::{Builder, Roll, int, text};
+use super::build::{Builder, Roll, text};
 use super::data::{Affix, Base, Data};
 
 /// An affix in a slot and the values of its variable properties, in the order of the affix. `None` follows the roll
@@ -59,6 +60,22 @@ pub fn store(quality: &mut Quality, ids: [Option<u32>; 6]) -> Result<(), String>
     Ok(())
 }
 
+/// An item's sockets after an affix that opened `old` of them made way for one that opens `new`. Sockets that the item
+/// has beyond those of the affix stay.
+pub fn sockets_after(has: i64, old: Option<i64>, new: Option<i64>) -> i64 {
+    let rest = if old.is_some_and(|o| o >= has) { 0 } else { has };
+    rest.max(new.unwrap_or(0))
+}
+
+/// Refuses fields that nothing reads.
+pub fn fields(what: &str, v: &Value, known: &[&str]) -> Result<(), String> {
+    let all = v.as_object().ok_or_else(|| format!("{what}: {v} is no object"))?;
+    match all.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(format!("{what}: no field '{k}', only {}", known.join(", "))),
+        None => Ok(()),
+    }
+}
+
 /// Affixes by slot as a specification names them: `{"prefixes": [..], "suffixes": [..]}`.
 pub fn lists(ids: [Option<u32>; 6]) -> Value {
     let side = |k: usize| (0..3).map(|j| ids[j * 2 + k]).collect::<Vec<_>>();
@@ -104,6 +121,11 @@ fn same(data: &Data, a: &Stat, b: &Stat) -> bool {
     a.id == b.id && skill(a.param) == skill(b.param)
 }
 
+/// What one source of a packed stat gives adds up only for chances of the very same skill and level.
+fn adds(data: &Data, s: &Stat) -> bool {
+    packed(data, s.id).is_none_or(|e| e == 2)
+}
+
 fn group(id: u32) -> u32 {
     (0..id).find(|l| grouped(*l).contains(&id)).unwrap_or(id)
 }
@@ -111,14 +133,17 @@ fn group(id: u32) -> u32 {
 /// Takes `old` out of an item's stats and adds `new`. Stats that reach zero disappear with their group.
 pub fn exchange(data: &Data, stats: &mut Vec<Stat>, old: &[Stat], new: &[Stat]) {
     for o in old {
-        let Some(at) = stats.iter().position(|s| same(data, s, o)) else { continue };
+        // Two affixes can give one skill at two levels. Only the entry of this one goes.
+        let exact = stats.iter().position(|s| s.id == o.id && s.param == o.param);
+        let Some(at) = exact.or_else(|| stats.iter().position(|s| same(data, s, o))) else { continue };
         let left = stats[at].value - o.value;
         // An item that had less than the affix gives was edited before: nothing negative stays behind.
-        stats[at].value = if packed(data, o.id).is_some() || left.signum() != stats[at].value.signum() { 0 } else { left };
+        let keeps = exact.is_some() && adds(data, o) && left.signum() == stats[at].value.signum();
+        stats[at].value = if keeps { left } else { 0 };
     }
     for n in new {
         match stats.iter_mut().find(|s| s.id == n.id && s.param == n.param) {
-            Some(s) if packed(data, n.id).is_some_and(|e| e != 2) => s.value = n.value,
+            Some(s) if !adds(data, n) => s.value = n.value,
             Some(s) => s.value += n.value,
             None => stats.push(n.clone()),
         }
@@ -136,7 +161,7 @@ pub fn exchange(data: &Data, stats: &mut Vec<Stat>, old: &[Stat], new: &[Stat]) 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Solved {
     pub slots: Slots,
-    /// Slots whose values could also be split in another way between the affixes that share a stat.
+    /// Slots whose values could also be split in another way between the sources that share a stat.
     pub estimated: [bool; 6],
 }
 
@@ -196,15 +221,23 @@ impl Builder<'_> {
         }).collect()
     }
 
-    /// The values the affixes of an item rolled, from the sums it has.
-    pub fn solve(&mut self, base: &Base, ilvl: i64, ids: [Option<u32>; 6], stats: &[Stat]) -> Solved {
+    /// The values the affixes of an item rolled, from the sums it has. An affix that the tables do not have keeps its
+    /// slot and cannot be changed, because nothing says which stats are its own.
+    pub fn solve(&mut self, base: &Base, ilvl: i64, crafted: bool, ids: [Option<u32>; 6], stats: &[Stat]) -> Solved {
         let data = self.data;
         let mut out = Solved::default();
         let mut left = stats.to_vec();
         // (slot, index of the value, range, stats at least, stats at most)
         let mut open = Vec::new();
+        // Something that is no known affix may give a part of any stat.
+        let mut others = crafted || base.auto_prefix;
         for (slot, id) in ids.into_iter().enumerate() {
-            let Some(affix) = id.and_then(|i| affix(data, slot, i)) else { continue };
+            let Some(id) = id else { continue };
+            let Some(affix) = affix(data, slot, id) else {
+                others = true;
+                out.slots[slot] = Some(Chosen { id, values: Vec::new() });
+                continue;
+            };
             let mut values = Vec::new();
             for (p, range) in affix.mods.iter().zip(self.ranges(base, ilvl, affix)) {
                 let low = range.map_or(self.roll, |r| Roll::At(r[0]));
@@ -252,21 +285,28 @@ impl Builder<'_> {
         }
         for (n, o) in open.iter().enumerate() {
             let partners_full = (0..open.len()).filter(|m| *m == n || open[*m].3.iter().any(|x| o.3.iter().any(|y| same(data, x, y)))).all(|m| picked[m]);
-            out.estimated[o.0] |= shared[n] && !bottom[n] && !partners_full;
+            // More than the affixes can give comes from elsewhere, and then so can any part of it.
+            let rest = o.3.iter().any(|l| left.iter().any(|s| same(data, s, l) && s.value != 0));
+            out.estimated[o.0] |= !bottom[n] && (others || rest || shared[n] && !partners_full);
         }
         out
     }
 
-    /// Changes single affixes of an item that stays. `"keep"` leaves a slot, null clears it.
+    /// Changes single affixes of an item that stays. `"keep"` leaves a slot, null clears it. Returns the number of
+    /// sockets when an affix with sockets came or went.
     pub(super) fn change_affixes(&mut self, base: &Base, ext: &mut Extended, change: &Value) -> Result<Option<i64>, String> {
         let data = self.data;
         let before = stored(&ext.quality).ok_or("only magic, rare and crafted items have affixes")?;
         let ilvl = i64::from(ext.ilvl);
-        let had = self.solve(base, ilvl, before, &ext.lists[0]).slots;
-        let (mut after, mut sockets) = (before, None);
+        let crafted = matches!(ext.quality, Quality::Crafted { .. });
+        let had = self.solve(base, ilvl, crafted, before, &ext.lists[0]).slots;
+        let (mut after, mut sockets) = (before, i64::from(ext.sockets.unwrap_or(0)));
+        let magic = matches!(ext.quality, Quality::Magic { .. });
+        fields("affixes", change, &["prefixes", "prefix", "suffixes", "suffix"])?;
         for (k, keys) in [["prefixes", "prefix"], ["suffixes", "suffix"]].into_iter().enumerate() {
             let one;
             let wanted = match (change.get(keys[0]), change.get(keys[1])) {
+                (Some(_), Some(_)) => return Err(format!("give '{}' or '{}', not both", keys[0], keys[1])),
                 (Some(Value::Array(list)), _) => list.as_slice(),
                 (Some(_), _) => return Err(format!("'{}' is a list", keys[0])),
                 (None, Some(v)) => {
@@ -283,22 +323,25 @@ impl Builder<'_> {
                     continue;
                 }
                 let slot = j * 2 + k;
+                if magic && j > 0 && !v.is_null() {
+                    return Err("a magic item has one prefix and one suffix".into());
+                }
                 let new = self.chosen(slot, &base.code, ilvl, Some(v))?;
                 let old = match &had[slot] {
-                    Some(c) => self.affix_gain(base, ilvl, slot, c)?.0,
-                    None => Vec::new(),
+                    Some(c) => self.affix_gain(base, ilvl, slot, c)?,
+                    None => Default::default(),
                 };
                 let gain = match &new {
                     Some(c) => self.affix_gain(base, ilvl, slot, c)?,
                     None => Default::default(),
                 };
-                exchange(data, &mut ext.lists[0], &old, &gain.0);
-                sockets = sockets.max(gain.1);
+                exchange(data, &mut ext.lists[0], &old.0, &gain.0);
+                sockets = sockets_after(sockets, old.1, gain.1);
                 after[slot] = new.map(|c| c.id);
             }
         }
         store(&mut ext.quality, after)?;
-        Ok(sockets)
+        Ok((sockets != i64::from(ext.sockets.unwrap_or(0))).then_some(sockets))
     }
 
     /// An affix of a specification: a name or id, or `{"id" or "name", "values": [..]}` with `"roll"` for all its values.
@@ -306,15 +349,30 @@ impl Builder<'_> {
         let data = self.data;
         let list = table(data, slot);
         let Some(Value::Object(entry)) = v else { return Ok(self.affix(list, code, ilvl, v)?.map(|id| Chosen { id, values: Vec::new() })) };
-        let Some(id) = self.affix(list, code, ilvl, entry.get("id").or_else(|| entry.get("name")))? else { return Ok(None) };
         let v = Value::Object(entry.clone());
-        let mut values: Vec<Option<i64>> = match entry.get("values") {
-            None | Some(Value::Null) => int(&v, "value").map(|n| vec![Some(n)]).unwrap_or_default(),
-            Some(Value::Array(l)) => l.iter().map(|n| match n {
-                Value::Null => Ok(None),
-                n => n.as_i64().map(Some).ok_or_else(|| format!("bad affix value {n}")),
-            }).collect::<Result<_, _>>()?,
-            Some(other) => return Err(format!("the values of an affix are a list, not {other}")),
+        // A field that is not read would leave another item than the one asked for, or clear the slot.
+        fields("an affix", &v, &["id", "name", "values", "value", "roll"])?;
+        let which = match (entry.get("id"), entry.get("name")) {
+            (Some(id), None) => id,
+            (None, Some(name)) => name,
+            (Some(_), Some(_)) => return Err("an affix has an 'id' or a 'name', not both".into()),
+            (None, None) => return Err("an affix needs its 'id' or its 'name'; null alone clears the slot".into()),
+        };
+        let id = self.affix(list, code, ilvl, Some(which))?.ok_or_else(|| format!("{which} is no affix; null alone clears the slot"))?;
+        if entry.get("roll").is_some_and(|r| !r.is_string()) {
+            return Err("the 'roll' of an affix is max, min, average or random".into());
+        }
+        let mut values: Vec<Option<i64>> = match (entry.get("values"), entry.get("value")) {
+            (Some(_), Some(_)) => return Err("an affix has a 'value' or 'values', not both".into()),
+            (None, Some(n)) => vec![Some(n.as_i64().ok_or_else(|| format!("bad affix value {n}"))?)],
+            (values, None) => match values {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(l)) => l.iter().map(|n| match n {
+                    Value::Null => Ok(None),
+                    n => n.as_i64().map(Some).ok_or_else(|| format!("bad affix value {n}")),
+                }).collect::<Result<_, _>>()?,
+                Some(other) => return Err(format!("the values of an affix are a list, not {other}")),
+            },
         };
         if let (Some(roll), Some(base), Some(affix)) = (text(&v, "roll"), data.bases.get(code), affix(data, slot, id)) {
             let roll = Roll::parse(roll)?;
@@ -325,5 +383,26 @@ impl Builder<'_> {
             }
         }
         Ok(Some(Chosen { id, values }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sockets_of_an_affix_go_with_it() {
+        assert_eq!(sockets_after(2, Some(2), None), 0);
+        assert_eq!(sockets_after(2, Some(2), Some(1)), 1);
+        assert_eq!(sockets_after(2, Some(1), None), 2, "more than the affix gave came from elsewhere");
+        assert_eq!(sockets_after(0, None, Some(3)), 3);
+        assert_eq!(sockets_after(2, None, None), 2);
+    }
+
+    #[test]
+    fn misspelled_fields_are_refused() {
+        assert_eq!(fields("an affix", &json!({ "id": 3 }), &["id"]), Ok(()));
+        assert!(fields("an affix", &json!({ "valeus": [3] }), &["id", "values"]).unwrap_err().contains("'valeus'"));
+        assert!(fields("affixes", &json!([1]), &["prefixes"]).is_err());
     }
 }

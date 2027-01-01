@@ -87,6 +87,8 @@ pub struct Base {
     pub max_stack: i64,
     pub size: [u32; 2],
     pub gem_sockets: i64,
+    /// Every item of this type gets a bonus that is no affix of its name.
+    pub auto_prefix: bool,
     pub ac: [i64; 2],
     pub damage: [i64; 2],
     pub damage_two_hand: [i64; 2],
@@ -513,6 +515,7 @@ impl Data {
                     stackable: t.int(row, "stackable") != 0,
                     max_stack: t.int(row, "maxstack"),
                     size: [t.int(row, "invwidth").max(1) as u32, t.int(row, "invheight").max(1) as u32],
+                    auto_prefix: t.int(row, "auto prefix") > 0,
                     gem_sockets: if t.int(row, "hasinv") != 0 { t.int(row, "gemsockets") } else { 0 },
                     ac: pair("minac", "maxac"),
                     damage: pair("mindam", "maxdam"),

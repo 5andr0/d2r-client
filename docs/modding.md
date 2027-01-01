@@ -83,7 +83,7 @@ keys and compose cleanly across mods.
 ### Complete `mod.toml` Reference
 
 ```toml
-id = "better-axes"            # Required unique ID: ASCII alphanumeric, '-', '_', '.'
+id = "better-axes"            # Required unique ID: ASCII alphanumeric, '-', '_', '.'; signs and capitals alone do not make it unique
 name = "Better Axes"          # Required display name
 version = "0.2.0"             # Default: "0.1.0"
 author = "Sanctuary Forge"    # Optional display metadata shown in the Mods panel
@@ -516,8 +516,8 @@ does without the mod, so such a command can also have the right mouse button: `M
 A plain right click on an item that it uses, such as a potion, still uses it.
 
 The hook `mod:<mod id>.hotkey`, with dots of the id written as `-`, gets `{"hotkey": "reset", "pressed": true}` and,
-when the key goes up, the same with `false`. Every press gets one release, also when the window loses the focus. Keys do
-nothing while the player types or while a menu covers the game. With the Rust SDK:
+when the key goes up, the same with `false`. Every press gets one release, also when the window loses the focus, unless
+the mod was switched off in between. Keys do nothing while the player types or while a menu covers the game. With the Rust SDK:
 
 ```rust
 fn init(app: &mut ModApp) {

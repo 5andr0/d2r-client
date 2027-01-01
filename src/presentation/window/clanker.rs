@@ -140,12 +140,12 @@ impl Window {
 
     /// The voice key went down or up.
     pub(super) fn talk(&mut self, on: bool) {
-        if self.talking == on {
+        if self.talking == on || (on && !chat().enabled()) {
             return;
         }
         self.talking = on;
         if on {
-            voice().begin(Recording::start(), self.tries_voice());
+            voice().begin(Recording::start, self.tries_voice());
         } else {
             self.playing = false;
             voice().end();
@@ -160,7 +160,7 @@ impl Window {
     /// Speaks a sound file with the voice key held until its end.
     pub(super) fn speak(&mut self, file: std::path::PathBuf) {
         (self.talking, self.playing) = (true, true);
-        voice().begin(Recording::play(file), self.tries_voice());
+        voice().begin(|| Recording::play(file), self.tries_voice());
     }
 
     /// The keys that edit the words before they are sent.

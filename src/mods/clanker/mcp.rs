@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -19,10 +19,49 @@ const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const BODY_LIMIT: usize = 1 << 20;
 const CONNECTION_LIMIT: usize = 16;
 
-#[derive(Clone, Debug)]
-pub struct Endpoint {
-    pub url: String,
-    pub token: String,
+/// The tokens of the programs that run now.
+static PASSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn passes() -> MutexGuard<'static, Vec<String>> {
+    PASSES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Opens the local server to one program for as long as this exists.
+pub(super) struct Pass(String);
+
+impl Pass {
+    pub fn new() -> Self {
+        let token = random_token();
+        passes().push(token.clone());
+        Self(token)
+    }
+
+    pub fn token(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        passes().retain(|t| *t != self.0);
+    }
+}
+
+/// Whose token opens a server.
+#[derive(Clone)]
+enum Guests {
+    One(String),
+    /// Every holder of a [`Pass`].
+    Passes,
+}
+
+impl Guests {
+    fn has(&self, token: &str) -> bool {
+        match self {
+            Self::One(t) => same(token.as_bytes(), t.as_bytes()),
+            Self::Passes => passes().iter().any(|t| same(token.as_bytes(), t.as_bytes())),
+        }
+    }
 }
 
 /// A token from the operating system's random hash keys, which hold 128 random bits.
@@ -38,9 +77,10 @@ pub(super) fn random_token() -> String {
         .collect()
 }
 
-fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Result<Endpoint> {
+/// Returns the address.
+fn listen(port: u16, guests: Guests, tools: &'static Extensions) -> std::io::Result<String> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
-    let endpoint = Endpoint { url: format!("http://127.0.0.1:{}/mcp", listener.local_addr()?.port()), token: token.clone() };
+    let address = format!("http://127.0.0.1:{}/mcp", listener.local_addr()?.port());
     std::thread::Builder::new().name("clanker mcp".into()).spawn(move || {
         static OPEN: AtomicUsize = AtomicUsize::new(0);
         for stream in listener.incoming().flatten() {
@@ -48,9 +88,9 @@ fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Resu
                 continue;
             }
             OPEN.fetch_add(1, Ordering::Relaxed);
-            let token = token.clone();
+            let guests = guests.clone();
             let served = std::thread::Builder::new().name("clanker mcp client".into()).spawn(move || {
-                let _ = serve(&stream, &token, tools);
+                let _ = serve(&stream, &guests, tools);
                 OPEN.fetch_sub(1, Ordering::Relaxed);
             });
             if served.is_err() {
@@ -58,18 +98,18 @@ fn listen(port: u16, token: String, tools: &'static Extensions) -> std::io::Resu
             }
         }
     })?;
-    Ok(endpoint)
+    Ok(address)
 }
 
-/// The server Clanker uses: a free port and a token of this process.
-pub fn local() -> Result<Endpoint, String> {
-    static LOCAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
-    LOCAL.get_or_init(|| listen(0, random_token(), extensions()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
+/// The address of the server Clanker uses, on a free port. Each of its programs needs a [`Pass`].
+pub(super) fn local() -> Result<String, String> {
+    static LOCAL: OnceLock<Result<String, String>> = OnceLock::new();
+    LOCAL.get_or_init(|| listen(0, Guests::Passes, extensions()).map_err(|e| format!("the tool server cannot start: {e}"))).clone()
 }
 
 /// The server for programs outside the game. Its token stays the same, so that a program is connected only once.
-pub fn external(port: u16) -> Result<Endpoint, String> {
-    static EXTERNAL: OnceLock<Result<Endpoint, String>> = OnceLock::new();
+pub fn external(port: u16) -> Result<String, String> {
+    static EXTERNAL: OnceLock<Result<String, String>> = OnceLock::new();
     let start = || {
         let path = super::settings::directory().ok_or("no settings directory")?.join("mcp-token.txt");
         let token = match std::fs::read_to_string(&path) {
@@ -80,7 +120,7 @@ pub fn external(port: u16) -> Result<Endpoint, String> {
                 token
             }
         };
-        listen(port, token, extensions()).map_err(|e| format!("port {port}: {e}"))
+        listen(port, Guests::One(token), extensions()).map_err(|e| format!("port {port}: {e}"))
     };
     EXTERNAL.get_or_init(start).clone()
 }
@@ -144,13 +184,13 @@ fn read_request(reader: &mut impl BufRead) -> std::io::Result<Option<Request>> {
     Ok(Some(request))
 }
 
-fn serve(stream: &TcpStream, token: &str, tools: &Extensions) -> std::io::Result<()> {
+fn serve(stream: &TcpStream, guests: &Guests, tools: &Extensions) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(20)))?;
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream);
     while let Some(request) = read_request(&mut reader)? {
-        let (status, body) = answer(&request, token, tools);
+        let (status, body) = answer(&request, guests, tools);
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
         if !body.is_empty() {
@@ -170,13 +210,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn answer(request: &Request, token: &str, tools: &Extensions) -> (&'static str, Option<Value>) {
+fn answer(request: &Request, guests: &Guests, tools: &Extensions) -> (&'static str, Option<Value>) {
     let host = request.header("host").unwrap_or("").rsplit_once(':').map_or("", |h| h.0);
     if request.header("origin").is_some() || !matches!(host, "127.0.0.1" | "localhost") {
         return ("403 Forbidden", None);
     }
     let given = request.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
-    if !same(given.as_bytes(), token.as_bytes()) {
+    if !guests.has(given) {
         return ("401 Unauthorized", None);
     }
     if request.method != "POST" {
@@ -186,7 +226,7 @@ fn answer(request: &Request, token: &str, tools: &Extensions) -> (&'static str, 
         return ("400 Bad Request", Some(failure(&Value::Null, -32700, "not JSON")));
     };
     match message.get("id") {
-        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id))),
+        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id, chat().enabled()))),
         _ => ("202 Accepted", None),
     }
 }
@@ -195,15 +235,15 @@ fn failure(id: &Value, code: i32, text: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } })
 }
 
-/// One JSON-RPC request.
-pub fn reply(tools: &Extensions, message: &Value, id: &Value) -> Value {
+/// One JSON-RPC request. Tools run only while the mod is `on`.
+fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool) -> Value {
     let params = message.get("params").unwrap_or(&Value::Null);
     let result = match message["method"].as_str().unwrap_or("") {
         "initialize" => {
             let wanted = params["protocolVersion"].as_str().unwrap_or("");
             let version = VERSIONS.iter().find(|v| **v == wanted).unwrap_or(&VERSIONS[1]);
             json!({ "protocolVersion": version, "capabilities": { "tools": {} },
-                "serverInfo": { "name": SERVER_NAME, "version": super::VERSION }, "instructions": super::ai::instructions() })
+                "serverInfo": { "name": SERVER_NAME, "version": super::VERSION }, "instructions": super::ai::instructions(None) })
         }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools.tools().into_iter().map(|t| json!({
@@ -215,7 +255,7 @@ pub fn reply(tools: &Extensions, message: &Value, id: &Value) -> Value {
                 return failure(id, -32602, "no such tool");
             }
             let empty = json!({});
-            let called = if chat().enabled() {
+            let called = if on {
                 tools.call(d2_mod::global_hooks(), name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty), crate::mods::private_game())
             } else {
                 Err("the Clanker mod is switched off".into())
@@ -237,9 +277,9 @@ mod tests {
     use super::super::extensions::{Extension, Runner, Tool};
     use std::sync::Arc;
 
-    fn post(endpoint: &Endpoint, extra: &str, body: &str) -> (String, String) {
-        let address = endpoint.url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
-        let mut stream = TcpStream::connect(&address).unwrap();
+    fn post(address: &str, extra: &str, body: &str) -> (String, String) {
+        let address = address.trim_start_matches("http://").trim_end_matches("/mcp");
+        let mut stream = TcpStream::connect(address).unwrap();
         write!(stream, "POST /mcp HTTP/1.1\r\nHost: {address}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut out = String::new();
         stream.read_to_string(&mut out).unwrap();
@@ -249,17 +289,19 @@ mod tests {
 
     fn tools() -> &'static Extensions {
         let tools = Box::leak(Box::<Extensions>::default());
-        let tool = Tool { name: "count".into(), description: "Counts.".into(), schema: json!({ "type": "object", "properties": {} }), writes: true, online: true,
-            run: Runner::Native(Arc::new(|_| Err("no".into()))) };
-        tools.register("test-mod", Extension { tools: vec![tool], ..Default::default() });
+        let tool = |name: &str, run: fn(&Value) -> Result<Value, String>| Tool {
+            name: name.into(), description: "Counts.".into(), schema: json!({ "type": "object", "properties": {} }), writes: true, online: true, run: Runner::Native(Arc::new(run)),
+        };
+        tools.register("test-mod", Extension { tools: vec![tool("count", |_| Err("nothing to count".into())), tool("sum", |_| Ok(json!({ "sum": 3 })))], ..Default::default() });
         tools
     }
 
     #[test]
     fn only_the_token_opens_the_server_and_web_pages_stay_out() {
-        let endpoint = listen(0, random_token(), tools()).unwrap();
+        let secret = random_token();
+        let endpoint = listen(0, Guests::One(secret.clone()), tools()).unwrap();
         let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
-        let token = format!("Authorization: Bearer {}\r\n", endpoint.token);
+        let token = format!("Authorization: Bearer {secret}\r\n");
         assert!(post(&endpoint, "", list).0.contains("401"));
         assert!(post(&endpoint, "Authorization: Bearer no\r\n", list).0.contains("401"));
         assert!(post(&endpoint, &format!("{token}Origin: http://example.org\r\n"), list).0.contains("403"));
@@ -273,11 +315,29 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_has_ended_reaches_no_tool() {
+        let endpoint = listen(0, Guests::Passes, tools()).unwrap();
+        let (old, new) = (Pass::new(), Pass::new());
+        let header = |p: &Pass| format!("Authorization: Bearer {}\r\n", p.token());
+        let (old_header, ping) = (header(&old), r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        assert!(post(&endpoint, &old_header, ping).0.contains("200"));
+        drop(old);
+        assert!(post(&endpoint, &old_header, ping).0.contains("401"));
+        assert!(post(&endpoint, &header(&new), ping).0.contains("200"));
+        assert!(post(&endpoint, "", ping).0.contains("401"));
+    }
+
+    #[test]
     fn a_failing_tool_is_a_result_the_clanker_can_read() {
-        let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": "test_mod_count" } }), &json!(1));
-        assert_eq!(called["result"]["isError"], true);
-        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1))["error"]["code"], -32602);
-        let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1));
+        let call = |name: &str, on| {
+            let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": name } }), &json!(1), on)["result"].clone();
+            (called["content"][0]["text"].as_str().unwrap().to_string(), called["isError"].as_bool().unwrap())
+        };
+        assert_eq!(call("test_mod_count", true), ("nothing to count".into(), true));
+        assert_eq!(call("test_mod_sum", true), (r#"{"sum":3}"#.into(), false));
+        assert_eq!(call("test_mod_sum", false), ("the Clanker mod is switched off".into(), true));
+        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1), true)["error"]["code"], -32602);
+        let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1), true);
         assert_eq!(hello["result"]["protocolVersion"], VERSIONS[1]);
     }
 

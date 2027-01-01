@@ -12,7 +12,7 @@ const POISON_LENGTH: u16 = 59;
 
 /// The level that values growing with the character are worded for: the hero's, else the highest.
 fn viewer_level() -> u32 {
-    hub().snapshot().ok().and_then(|s| s.hud.attributes.get(&12).copied()).filter(|l| *l > 0).map_or(99, |l| l as u32)
+    hub().game().snapshot().ok().and_then(|s| s.hud.attributes.get(&12).copied()).filter(|l| *l > 0).map_or(99, |l| l as u32)
 }
 
 pub fn stat_texts(data: &Data, stats: &[StatValue]) -> Vec<String> {

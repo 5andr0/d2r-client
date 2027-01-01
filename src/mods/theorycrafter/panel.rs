@@ -147,7 +147,13 @@ impl Card {
     fn new(k: &Kit, data: &Data, base: &super::data::Base, ilvl: i64, roll: Option<Roll>, slot: usize, solved: &Solved, width: f32) -> Self {
         let chosen = solved.slots[slot].clone();
         let mut card = Self { slot, chosen, name: String::new(), parts: Vec::new(), note: Vec::new() };
-        let Some(affix) = card.chosen.as_ref().and_then(|c| affixes::affix(data, slot, c.id)) else { return card };
+        let Some(affix) = card.chosen.as_ref().and_then(|c| affixes::affix(data, slot, c.id)) else {
+            if let Some(c) = &card.chosen {
+                card.name = format!("Affix {}", c.id);
+                card.note = k.wrapped_as("Not in the installed tables. It stays as it is.", width - 28.0, NOTE);
+            }
+            return card;
+        };
         card.name.clone_from(&affix.name);
         let given = card.chosen.as_ref().map(|c| c.values.clone()).unwrap_or_default();
         let mut b = Builder { data, rng: Rng::seeded(1), class: None, roll: roll.unwrap_or_default(), warnings: Vec::new() };
@@ -165,7 +171,7 @@ impl Card {
             card.parts.push((k.wrapped(&text, width - 28.0), range.map(|r| (r, value))));
         }
         if solved.estimated[slot] {
-            card.note = k.wrapped_as("Shares a stat with another affix, so this split is estimated.", width - 28.0, NOTE);
+            card.note = k.wrapped_as("Another bonus of the item gives this stat too, so the split is estimated.", width - 28.0, NOTE);
         }
         card
     }
@@ -346,11 +352,6 @@ impl Panel {
         self.state.clear_overlay_interaction();
     }
 
-    /// A game ended or started: nothing of the old hero stays.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     pub fn open_item(&mut self, item: &view::Item) {
         self.show(Tab::Items);
         self.source = Source::Carried;
@@ -383,8 +384,10 @@ impl Panel {
     /// Runs a tool on its own thread: it waits for the game server, the window must not.
     fn run(&self, tool: &'static str, arguments: Value, done: &'static str) {
         let status = self.status.clone();
+        // The player means this game, not the one that runs when the thread gets its turn.
+        let game = hub().game();
         let _ = std::thread::Builder::new().name("theorycrafter action".into()).spawn(move || {
-            let result = match tools::call(hub(), tool, &arguments) {
+            let result = match tools::call_in(&game, tool, &arguments) {
                 Ok(v) => (true, v.get("queued").and_then(Value::as_str).map_or_else(|| done.to_string(), |q| format!("Waiting for the next game: {q}"))),
                 Err(e) => (false, e),
             };
@@ -401,7 +404,7 @@ impl Panel {
     }
 
     fn queue(&self, edit: Edit) {
-        self.say(tools::queued(hub(), edit).map(|v| format!("Waiting for the next game: {}", v["queued"].as_str().unwrap_or(""))));
+        self.say(tools::queued(&hub().game(), edit).map(|v| format!("Waiting for the next game: {}", v["queued"].as_str().unwrap_or(""))));
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, size: [u32; 2], input: &Input, snapshot: &Snapshot) -> Option<Wish> {
@@ -895,12 +898,18 @@ impl Panel {
                 let cards = [pair * 2, pair * 2 + 1].map(|i| Card::new(k, data, base, ilvl, roll, i, solved, half));
                 rows.push(FormRow::Cards(cards));
             }
-        } else if matches!(quality.as_str(), "magic" | "rare" | "crafted") {
+        } else if matches!(quality.as_str(), "magic" | "rare" | "crafted") && draft.knows_stats() {
             rows.push(FormRow::Note(k.wrapped("The server has not told the affixes of this item. Identify it to see them.", width - 28.0)));
         }
-        rows.push(FormRow::Title);
+        if !draft.knows_stats() {
+            let unidentified = draft.target.as_ref().is_some_and(|t| !t.identified);
+            let text = if unidentified { "Identify the item to see and change its stats." } else { "The server has not told all stats of this item, so they cannot be changed." };
+            rows.push(FormRow::Note(k.wrapped(text, width - 28.0)));
+        } else {
+            rows.push(FormRow::Title);
+        }
         let wide = width * 0.34;
-        let stats = draft.stats.clone();
+        let stats = if draft.knows_stats() { draft.stats.clone() } else { Vec::new() };
         for stat in &stats {
             rows.push(FormRow::Stat(*stat, k.wrapped(&draft.stat_text(data, *stat), width - wide - 90.0)));
         }
@@ -1034,7 +1043,10 @@ impl Panel {
         let place = self.place(data, draft);
         if let Some(target) = draft.target.clone() {
             if k.button("do/change", rect(r.x, y, r.w, 58.0), "Change the item", ready && draft.changed()) {
-                self.queue(draft.edit(Place::Auto));
+                match draft.edit(Place::Auto) {
+                    Ok(edit) => self.queue(edit),
+                    Err(e) => self.say(Err(e)),
+                }
             }
             y += 66.0;
             if k.button("do/copy", rect(r.x, y, half, 58.0), "Copy it", true) {
@@ -1048,9 +1060,9 @@ impl Panel {
             }
         } else {
             if k.button("do/create", rect(r.x, y, r.w, 58.0), "Create with these values", ready) {
-                match &place {
-                    Ok(place) => self.queue(draft.edit(*place)),
-                    Err(e) => self.say(Err(e.clone())),
+                match place.clone().and_then(|place| draft.edit(place)) {
+                    Ok(edit) => self.queue(edit),
+                    Err(e) => self.say(Err(e)),
                 }
             }
             y += 66.0;
@@ -1347,7 +1359,7 @@ impl Panel {
             hub().log(|log| log.clear());
         }
         if k.button("damage/export", rect(r.x + third + 10.0, r.bottom() - 58.0, third, 58.0), "Write CSV", true) {
-            self.say(tools::export_log(hub()).map(|p| format!("Written: {p}")));
+            self.say(tools::export_log(&hub().game()).map(|p| format!("Written: {p}")));
         }
         let settings = hub().settings();
         if k.check("damage/numbers", rect(r.x + 2.0 * (third + 10.0), r.bottom() - 58.0, third, 58.0), "Numbers in the world", settings.numbers) {

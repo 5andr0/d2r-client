@@ -75,7 +75,10 @@ impl ModPlugin for TheorycrafterPlugin {
         hub().set_enabled(false);
         extensions().remove(MOD_ID);
         if let Some(dir) = crate::mods_ui::current_config().effective_dir() {
-            install_server_part(&dir, false).map_err(ModError::Plugin)?;
+            // The mod is off either way. Only the server could still load what is not ours.
+            if let Err(error) = install_server_part(&dir, false) {
+                crate::mods::record_startup_warning(format!("Theorycrafter: {error}"));
+            }
         }
         Ok(())
     }
@@ -103,18 +106,59 @@ fn extension() -> Extension {
 
 /// The game server reads mods only from the mods directory and only the `enabled` value of their manifests. It has no
 /// Clanker, so its copy does not ask for one.
+///
+/// Only files that the client wrote itself are replaced, also those of another version of it. When one of them is
+/// somebody else's, nothing is written.
 fn install_server_part(mods: &Path, on: bool) -> Result<(), String> {
     let dir = mods.join(MOD_ID);
-    let manifest = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
-    let manifest = if on { manifest.replace("enabled = false", "enabled = true") } else { manifest };
-    for (name, bytes) in [("server.wasm", SERVER_MODULE), ("mod.toml", manifest.as_bytes())] {
+    let off_text = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []");
+    let on_text = off_text.replace("enabled = false", "enabled = true");
+    let record = dir.join(WRITTEN_FILES);
+    let mut written: Vec<String> = match read_present(&record)? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).lines().map(|l| l.trim().to_string()).collect(),
+        None => Vec::new(),
+    };
+    let known = [SERVER_MODULE, off_text.as_bytes(), on_text.as_bytes(), BUNDLED_MANIFEST_TOML.as_bytes()];
+    let mut stale = Vec::new();
+    for (name, bytes) in [("server.wasm", SERVER_MODULE), ("mod.toml", if on { on_text.as_bytes() } else { off_text.as_bytes() })] {
         let path = dir.join(name);
-        let present = std::fs::read(&path).ok();
+        let present = read_present(&path)?;
+        if present.as_deref().is_some_and(|p| !known.contains(&p) && !written.contains(&digest(p))) {
+            return Err(format!("{} was changed or comes from somebody else, so it stays as it is. Move it away to use the one of the client.", path.display()));
+        }
         if present.as_deref() != Some(bytes) && (on || present.is_some()) {
-            write_file(&path, bytes)?;
+            stale.push((path, bytes));
         }
     }
-    Ok(())
+    // First the record: a stop in between must not make the files look like somebody else's.
+    let before = written.len();
+    for (_, bytes) in &stale {
+        let hash = digest(bytes);
+        if !written.contains(&hash) {
+            written.push(hash);
+        }
+    }
+    if written.len() > before {
+        write_file(&record, (written.join("\n") + "\n").as_bytes())?;
+    }
+    stale.into_iter().try_for_each(|(path, bytes)| write_file(&path, bytes))
+}
+
+/// The SHA-256 of every file that a client wrote into the directory of the server part, one in each line.
+const WRITTEN_FILES: &str = "written-by-client.sha256";
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `None` only when there is no such file.
+fn read_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// A build name that is safe as a file name.
@@ -216,6 +260,50 @@ mod tests {
             assert!(manifest.enabled == on && manifest.dependencies.is_empty(), "the server has no Clanker");
         }
         assert_eq!(std::fs::read(mods.join(MOD_ID).join("server.wasm")).unwrap(), SERVER_MODULE);
+        std::fs::remove_dir_all(mods).unwrap();
+    }
+
+    #[test]
+    fn files_of_others_in_the_server_part_stay() {
+        for (name, other) in [("mod.toml", "server.wasm"), ("server.wasm", "mod.toml")] {
+            let mods = temp(&format!("foreign-{}", name.replace('.', "-")));
+            let dir = mods.join(MOD_ID);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), b"my own").unwrap();
+            for on in [true, false] {
+                let error = install_server_part(&mods, on).unwrap_err();
+                assert!(error.contains(name), "{error}");
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"my own");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{other} is not written alone");
+            }
+            // The player edits a file that the client wrote.
+            std::fs::remove_file(dir.join(name)).unwrap();
+            install_server_part(&mods, true).unwrap();
+            std::fs::write(dir.join(name), b"edited").unwrap();
+            assert!(install_server_part(&mods, false).is_err());
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"edited");
+            std::fs::remove_dir_all(mods).unwrap();
+        }
+    }
+
+    #[test]
+    fn files_of_another_client_version_are_replaced() {
+        let mods = temp("older");
+        let dir = mods.join(MOD_ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old: [(&str, &[u8]); 2] = [("server.wasm", b"old module"), ("mod.toml", b"old manifest")];
+        for (name, bytes) in old {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        std::fs::write(dir.join(WRITTEN_FILES), old.map(|o| digest(o.1)).join("\r\n")).unwrap();
+        install_server_part(&mods, true).unwrap();
+        assert_eq!(std::fs::read(dir.join("server.wasm")).unwrap(), SERVER_MODULE);
+        // That version replaces them in turn.
+        let record = std::fs::read_to_string(dir.join(WRITTEN_FILES)).unwrap();
+        for name in ["server.wasm", "mod.toml"] {
+            assert!(record.contains(&digest(&std::fs::read(dir.join(name)).unwrap())), "{name}");
+        }
+        assert!(record.contains(&digest(b"old module")));
         std::fs::remove_dir_all(mods).unwrap();
     }
 

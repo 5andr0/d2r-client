@@ -18,6 +18,7 @@ struct Taken {
     rate: u32,
     peak: f32,
     ended: bool,
+    cancelled: bool,
     failed: Option<String>,
 }
 
@@ -32,13 +33,19 @@ impl Sound {
 
     fn push(&self, samples: impl Iterator<Item = f32>) {
         let mut s = self.lock();
-        if s.samples.len() >= LONGEST.as_secs() as usize * s.rate as usize {
+        if s.cancelled || s.samples.len() >= LONGEST.as_secs() as usize * s.rate as usize {
             return;
         }
         for v in samples {
             s.peak = s.peak.max(v.abs());
             s.samples.push(v);
         }
+    }
+
+    /// Forgets the recording. Whoever waits for its end gets an error.
+    pub fn cancel(&self) {
+        let mut s = self.lock();
+        *s = Taken { rate: s.rate, ended: true, cancelled: true, failed: Some("The recording was cancelled.".into()), ..Taken::default() };
     }
 
     /// Nothing follows any more.
@@ -114,21 +121,29 @@ impl Recording {
         })
     }
 
-    fn with(record: impl FnOnce(&Arc<Sound>, &Receiver<()>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
+    pub(super) fn with(record: impl FnOnce(&Arc<Sound>, &Receiver<()>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
         let (stop, stopped) = channel::<()>();
         let sound = Arc::new(Sound::default());
         let taken = sound.clone();
         std::thread::Builder::new()
             .name("clanker microphone".into())
             .spawn(move || {
-                let done = record(&taken, &stopped);
+                // The key can be up again before the device is open.
+                let done = if gone(&stopped) { Ok(()) } else { record(&taken, &stopped) };
                 let mut s = taken.lock();
-                s.failed = done.err();
+                if !s.cancelled {
+                    s.failed = done.err();
+                }
                 s.ended = true;
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { _stop: stop, sound })
     }
+}
+
+/// The recording was dropped.
+fn gone(stopped: &Receiver<()>) -> bool {
+    matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -164,6 +179,9 @@ fn microphone(sound: &Arc<Sound>, stopped: &Receiver<()>) -> Result<(), String> 
         other => return Err(format!("The microphone's sample format {other} is not supported.")),
     }
     .map_err(|e| format!("The microphone cannot be used: {e}"))?;
+    if gone(stopped) {
+        return Ok(());
+    }
     stream.play().map_err(|e| format!("The microphone cannot be used: {e}"))?;
     // The key was released, or the longest time is over.
     let _ = stopped.recv_timeout(LONGEST);

@@ -46,6 +46,18 @@ pub enum Target<'c> {
     Hook,
 }
 
+impl Target<'_> {
+    /// The mod behind it can carry it out now.
+    pub fn ready(self) -> bool {
+        match self {
+            Self::Clanker | Self::Voice | Self::Talk(_) => clanker::chat::chat().enabled(),
+            Self::Editor => super::theorycrafter::hub::hub().enabled(),
+            Self::EditItem => super::theorycrafter::hub::hub().hosted().is_some(),
+            Self::Hook => true,
+        }
+    }
+}
+
 pub fn target(command: &ModCommand) -> Target<'_> {
     match (command.mod_id.as_str(), command.id.as_str()) {
         (clanker::MOD_ID, "open") => Target::Clanker,
@@ -64,6 +76,10 @@ pub fn parse(mod_id: &str, mod_name: &str, manifest: &str) -> Result<Vec<ModComm
     for (i, v) in all.list("hotkeys", LIMIT)?.iter().enumerate() {
         let mut s = Section::of(format!("hotkeys[{i}]"), v)?;
         let on_item = s.flag("on_item", false)?;
+        // It opens the item under the cursor, so it can do nothing without one.
+        if (mod_id, v["id"].as_str()) == (super::theorycrafter::MOD_ID, Some("edit-item")) && !on_item {
+            return Err(s.wrong("on_item", "must be true for edit-item"));
+        }
         let command = ModCommand {
             on_item,
             mod_id: mod_id.into(),
@@ -218,9 +234,13 @@ title = "Show the count"
 
     #[test]
     fn the_bundled_mods_have_their_commands() {
+        let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<ModCommand> = [(clanker::MOD_ID, clanker::BUNDLED_MANIFEST_TOML), (super::super::theorycrafter::MOD_ID, super::super::theorycrafter::BUNDLED_MANIFEST_TOML)]
             .into_iter().flat_map(|(id, toml)| parse(id, id, toml).unwrap()).collect();
         assert_eq!(all.iter().map(target).collect::<Vec<_>>(), [Target::Clanker, Target::Voice, Target::Editor, Target::EditItem]);
+        let careless = super::super::theorycrafter::BUNDLED_MANIFEST_TOML.replace("on_item = true", "").replace("Mouse2", "F10");
+        assert!(parse(super::super::theorycrafter::MOD_ID, "", &careless).unwrap_err().contains("on_item must be true"));
+        assert!(all.iter().all(|c| !target(c).ready()), "both mods are off");
         // None of them takes a key that the game or another one of them uses by default.
         let game: Vec<Input> = crate::ui::skill_keys::client_defaults().slots.iter().flatten().flatten().copied().collect();
         let slots = ModKeys::default().resolve(&all, &game);

@@ -8,7 +8,7 @@ use super::affixes;
 use super::calc::{DIFFICULTIES, Speed, breakpoints, position};
 use super::data::Data;
 use super::describe::stat_texts;
-use super::edits::{PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, Target};
+use super::edits::{PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, Seen, Target};
 use crate::cast_sounds::AnimData;
 use crate::presentation::{HoverField, HoverQuality, HoverStat, ItemView, Snapshot};
 
@@ -29,6 +29,8 @@ pub struct Item {
     pub quantity: Option<i64>,
     /// Own stats and those of a runeword.
     pub stats: Vec<StatValue>,
+    /// The server told the quality and all stats. Without that single values cannot be changed.
+    pub complete: bool,
     pub set_bonuses: Vec<Vec<StatValue>>,
     pub usable: bool,
     /// The server's id of the item.
@@ -37,6 +39,8 @@ pub struct Item {
     pub art: Option<String>,
     /// The affixes by slot as a save orders them, when the server told them.
     pub affixes: Option<[Option<u32>; 6]>,
+    /// What tells it from other items of its type.
+    pub seen: Seen,
 }
 
 fn known<T: Clone>(field: &HoverField<T>) -> Option<T> {
@@ -44,6 +48,21 @@ fn known<T: Clone>(field: &HoverField<T>) -> Option<T> {
         HoverField::Value(v) => Some(v.clone()),
         _ => None,
     }
+}
+
+/// The same words as [`super::describe`] has for a saved item.
+fn quality_word(quality: HoverQuality) -> Option<&'static str> {
+    Some(match quality {
+        HoverQuality::Inferior => "low quality",
+        HoverQuality::Normal => "normal",
+        HoverQuality::Superior => "superior",
+        HoverQuality::Magic => "magic",
+        HoverQuality::Set => "set",
+        HoverQuality::Rare => "rare",
+        HoverQuality::Unique => "unique",
+        HoverQuality::Crafted => "crafted",
+        _ => return None,
+    })
 }
 
 fn values(stats: &[HoverStat]) -> Vec<StatValue> {
@@ -57,22 +76,28 @@ impl Item {
             Location::Equipment(slot) => Place::Worn(slot.into()),
         };
         let h = &view.hover;
+        // Unknown stats are not the same as none: a compact item has none, an unidentified one keeps them to itself.
         let lists = known(&h.stats);
+        let complete = lists.as_ref().is_some_and(|l| l.complete);
+        let quality = h.quality.and_then(quality_word);
+        let affixes = h.affixes.map(|a| {
+            let id = |i: u16| (i > 0).then_some(u32::from(i));
+            std::array::from_fn(|i| id(if affixes::is_prefix(i) { a.prefixes[i / 2] } else { a.suffixes[i / 2] }))
+        });
+        let seen = Seen {
+            quality,
+            level: h.item_level,
+            ethereal: h.ethereal,
+            sockets: known(&h.sockets).map(|s| s.total),
+            affixes,
+            stats: lists.as_ref().filter(|_| complete).map(|l| Seen::comparable(values(&l.base).into_iter().chain(values(&l.runeword)))),
+        };
         Some(Self {
             place,
             name: super::data::plain(&view.label),
             base: super::data::plain(h.base_name.as_deref().unwrap_or(&view.label)),
             code: h.base_code.clone()?,
-            quality: match h.quality {
-                Some(HoverQuality::Inferior) => "low quality",
-                Some(HoverQuality::Superior) => "superior",
-                Some(HoverQuality::Magic) => "magic",
-                Some(HoverQuality::Set) => "set",
-                Some(HoverQuality::Rare) => "rare",
-                Some(HoverQuality::Unique) => "unique",
-                Some(HoverQuality::Crafted) => "crafted",
-                _ => "normal",
-            },
+            quality: quality.unwrap_or("normal"),
             level: h.item_level,
             ethereal: h.ethereal == Some(true),
             identified: h.identified != Some(false),
@@ -81,19 +106,18 @@ impl Item {
             durability: known(&h.durability).map(|d| (d.current, d.max)),
             quantity: known(&h.quantity).map(|q| q.current),
             stats: lists.as_ref().map(|l| values(&l.base).into_iter().chain(values(&l.runeword)).collect()).unwrap_or_default(),
+            complete: complete && quality.is_some(),
             set_bonuses: lists.map(|l| l.sets.iter().map(|s| values(&s.1)).collect()).unwrap_or_default(),
             usable: view.usable,
             id: view.id,
             art: view.art.clone(),
-            affixes: h.affixes.map(|a| {
-                let id = |i: u16| (i > 0).then_some(u32::from(i));
-                std::array::from_fn(|i| id(if affixes::is_prefix(i) { a.prefixes[i / 2] } else { a.suffixes[i / 2] }))
-            }),
+            affixes,
+            seen,
         })
     }
 
     pub fn target(&self) -> Target {
-        Target { place: self.place, code: self.code.clone() }
+        Target { place: self.place, code: self.code.clone(), id: Some(self.id), seen: self.seen.clone(), lost: false }
     }
 }
 

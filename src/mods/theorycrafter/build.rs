@@ -466,10 +466,7 @@ impl<'a> Builder<'a> {
         match v {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(n)) => {
-                let id = n.as_u64().unwrap_or(0) as u32;
-                if id as usize > affixes.len() {
-                    return Err(format!("affix {id} is not in the tables"));
-                }
+                let id = n.as_u64().filter(|id| *id <= affixes.len() as u64).ok_or_else(|| format!("affix {n} is not in the tables"))? as u32;
                 Ok((id != 0).then_some(id))
             }
             Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
@@ -559,6 +556,11 @@ impl<'a> Builder<'a> {
     }
 
     fn create_rolled(&mut self, v: &Value, data: &'a Data) -> Result<SavedItem, String> {
+        for only in ["affixes", "affix_ids", "remove_stats", "clear_stats"] {
+            if v.get(only).is_some_and(|x| !x.is_null()) {
+                return Err(format!("'{only}' changes an item that stays as it is otherwise, not a new one"));
+            }
+        }
         let quality = match text(v, "quality") {
             Some(q) => norm(q),
             None => ["unique", "set", "magic", "rare", "crafted"].into_iter().find(|k| v.get(k).is_some()).unwrap_or("normal").into(),
@@ -872,6 +874,9 @@ impl<'a> Builder<'a> {
         let mut opened = None;
         if let Some(change) = v.get("affixes") {
             opened = self.change_affixes(base, &mut ext, change)?;
+            if v.get("sockets").is_none() && v.get("socketed").is_none() && opened.is_some_and(|n| n < new.socketed.len() as i64) {
+                return Err("the affix gave the sockets: empty them first".into());
+            }
         }
         if let Some(ids) = v.get("affix_ids") {
             // The editor names the finished stats itself.
@@ -921,7 +926,7 @@ impl<'a> Builder<'a> {
             new.item.flags |= F_RUNEWORD;
             ext.sockets = Some(children.len() as u32);
         }
-        let sockets = int(v, "sockets").or(acc.sockets).or(opened.max(ext.sockets.map(i64::from))).unwrap_or(0).max(
+        let sockets = int(v, "sockets").or(acc.sockets).or(opened).or(ext.sockets.map(i64::from)).unwrap_or(0).max(
             // Filling an item opens the sockets it needs.
             if v.get("sockets").is_none() { children.len() as i64 } else { 0 },
         );

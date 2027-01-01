@@ -589,15 +589,23 @@ pub(crate) fn convert_edition1_file(path: &Path, expected_name: &str, expected_c
 /// Replaces a save with its edited version. The file must still hold `original`, which stays beside it as
 /// `<name>.d2s.edited.<time>.bak`.
 pub(crate) fn write_edited(path: &Path, original: &[u8], edited: &[u8], name: &str, class: u8, edition: Option<u8>) -> Result<PathBuf, String> {
+    validate_upload(edited, name, class, edition)?;
+    install_edited(path, original, edited, name, || {})
+}
+
+/// [`write_edited`] for a checked save. `before_install` runs when everything is ready.
+fn install_edited(path: &Path, original: &[u8], edited: &[u8], name: &str, before_install: impl FnOnce()) -> Result<PathBuf, String> {
     if !d2r_client_core::save_path::ordinary(path) {
         return Err("Refused to edit the save: unsafe save path.".into());
     }
     check_write_back_ready(path)?;
     let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
-    if existing(path).map_err(|e| format!("Cannot read save file: {e}"))?.as_deref() != Some(original) {
-        return Err(format!("{name}'s save file changed. Nothing was edited."));
-    }
-    validate_upload(edited, name, class, edition)?;
+    let unchanged = || match existing(path) {
+        Ok(Some(now)) if now == original => Ok(()),
+        Ok(_) => Err(format!("{name}'s save file changed. Nothing was edited.")),
+        Err(e) => Err(format!("Cannot read save file: {e}")),
+    };
+    unchanged()?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let backup = sibling(path, &format!("edited.{stamp}.bak"));
     let copied = std::fs::File::create_new(&backup).and_then(|mut f| f.write_all(original).and_then(|()| f.sync_all()));
@@ -606,6 +614,9 @@ pub(crate) fn write_edited(path: &Path, original: &[u8], edited: &[u8], name: &s
         return Err(format!("Backup verification failed for {}. Nothing was edited.", backup.display()));
     }
     let mut staged = Staged::new(sibling(path, "tmp"), edited).map_err(|e| format!("Failed to stage the edited save: {e}"))?;
+    before_install();
+    // Writing the copies took a while. Another program may have saved the character meanwhile.
+    unchanged()?;
     staged.install(path).map_err(|e| format!("Failed to install the edited save (backup at {}): {e}", backup.display()))?;
     Ok(backup)
 }
@@ -1579,6 +1590,25 @@ mod tests {
     mod supersede;
     #[cfg(all(windows, feature = "world"))]
     mod power_loss;
+
+    #[test]
+    fn an_edited_save_never_replaces_a_newer_one() {
+        let d = dir("edited-save");
+        let hero = d.join("Hero.d2s");
+        std::fs::write(&hero, b"before").unwrap();
+        let newer = || std::fs::write(&hero, b"newer").unwrap();
+        let error = install_edited(&hero, b"before", b"edited", "Hero", newer).unwrap_err();
+        assert!(error.contains("Hero's save file changed"), "{error}");
+        assert_eq!(std::fs::read(&hero).unwrap(), b"newer");
+        assert!(install_edited(&hero, b"before", b"edited", "Hero", || panic!("it was different from the start")).is_err());
+        let gone = || std::fs::remove_file(&hero).unwrap();
+        assert!(install_edited(&hero, b"newer", b"edited", "Hero", gone).is_err());
+        assert!(!hero.exists(), "a deleted character does not come back");
+        std::fs::write(&hero, b"before").unwrap();
+        let backup = install_edited(&hero, b"before", b"edited", "Hero", || {}).unwrap();
+        assert_eq!((std::fs::read(&hero).unwrap(), std::fs::read(backup).unwrap()), (b"edited".to_vec(), b"before".to_vec()));
+        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.path().to_string_lossy().ends_with("tmp")));
+    }
 
     #[cfg(all(unix, d2r_world_host))]
     #[test]

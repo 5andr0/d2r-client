@@ -28,7 +28,7 @@ pub fn words(hub: &Hub) -> Option<Words> {
     let data = hub.data().ok()?;
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let names = made.get_or_insert_default().entry(data.edition).or_insert_with(|| Arc::new(all(&data))).clone();
-    Some(Words { names, likely: likely(&data, hub.snapshot().ok().as_deref()), orders: ORDERS.into() })
+    Some(Words { names, likely: likely(&data, hub.game().snapshot().ok().as_deref()), orders: ORDERS.into() })
 }
 
 /// Every installed name.

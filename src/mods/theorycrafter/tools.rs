@@ -1,14 +1,17 @@
 //! The tools the mod gives Clanker. The editor panel calls the same functions.
 
+use d2_items::item_codec::{Quality, Stat};
+use d2_save::character::SavedItem;
 use serde_json::{Map, Value, json};
 
+use super::affixes;
 use super::build::{Builder, Roll, flag, int, text};
 use super::calc::{self, DIFFICULTIES, Speed};
 use super::damage::{ELEMENTS, Fight};
 use super::data::Data;
 use super::describe::{item_text, stat_texts};
 use super::edits::{self, Edit, Place, Target, spec_name};
-use super::hub::Hub;
+use super::hub::{Game, Hub};
 use super::kb::{self, Kind};
 use super::view;
 use crate::cast_sounds::AnimData;
@@ -21,7 +24,7 @@ pub struct Tool {
     /// Changes the character or the game.
     pub writes: bool,
     schema: fn() -> Value,
-    run: fn(&Hub, &Value) -> Result<Value, String>,
+    run: fn(&Game<'_>, &Value) -> Result<Value, String>,
 }
 
 impl Tool {
@@ -105,6 +108,9 @@ fn known_fields(spec: &Value, known: &Value) -> Result<(), String> {
     only("rare", &["prefix", "suffix", "prefixes", "suffixes"])?;
     only("crafted", &["prefix", "suffix", "prefixes", "suffixes"])?;
     only("affixes", &["prefix", "suffix", "prefixes", "suffixes"])?;
+    if spec.get("affixes").is_some() && Builder::is_replacement(spec) {
+        return Err("give 'affixes' to change single ones, or a quality with its own affixes for a new item, not both".into());
+    }
     // An item in a socket is a specification too.
     spec["socketed"].as_array().into_iter().flatten().filter(|s| s.is_object()).try_for_each(|s| known_fields(s, known))
 }
@@ -291,7 +297,7 @@ pub const TOOLS: &[Tool] = &[
         writes: true,
         schema: || object(json!({ "action": { "type": "string", "enum": ["list", "store", "load"] }, "name": { "type": "string" } }), &["action"]),
         run: |hub, v| match need(v, "action")? {
-            "list" => Ok(json!({ "builds": super::builds_of(&hosted_name(hub)?) })),
+            "list" => Ok(json!({ "builds": super::builds_of(&hub.character()?) })),
             "store" => queued(hub, Edit::SaveBuild(super::build_name(need(v, "name")?)?)),
             "load" => queued(hub, Edit::LoadBuild(super::build_name(need(v, "name")?)?)),
             other => Err(format!("unknown action '{other}'")),
@@ -393,7 +399,12 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
+/// Runs a tool for the game that is hosted now.
 pub fn call(hub: &Hub, name: &str, arguments: &Value) -> Result<Value, String> {
+    call_in(&hub.game(), name, arguments)
+}
+
+pub fn call_in(hub: &Game<'_>, name: &str, arguments: &Value) -> Result<Value, String> {
     let tool = TOOLS.iter().find(|t| t.name == name).ok_or_else(|| format!("no tool '{name}'"))?;
     (tool.run)(hub, arguments)
 }
@@ -406,23 +417,19 @@ fn need_object<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
     v.get(key).filter(|o| o.is_object() || o.is_string()).ok_or_else(|| format!("'{key}' is missing"))
 }
 
-fn hosted_name(hub: &Hub) -> Result<String, String> {
-    hub.hosted().map(|h| h.character).ok_or_else(|| "no local game is running".into())
-}
-
 /// Runs a debug operation of the local server for the hosted hero.
-pub fn live(hub: &Hub, mut body: Value) -> Result<Value, String> {
-    body["name"] = json!(hosted_name(hub)?);
+pub fn live(hub: &Game<'_>, mut body: Value) -> Result<Value, String> {
+    body["name"] = json!(hub.character()?);
     hub.run(body)
 }
 
-fn said(hub: &Hub, command: &str, done: &str) -> Result<Value, String> {
+fn said(hub: &Game<'_>, command: &str, done: &str) -> Result<Value, String> {
     hub.say(command)?;
     Ok(json!({ "result": done }))
 }
 
 /// Queues an edit after trying the item it makes, so that a mistake shows at once and not at the next join.
-pub fn queued(hub: &Hub, edit: Edit) -> Result<Value, String> {
+pub fn queued(hub: &Game<'_>, edit: Edit) -> Result<Value, String> {
     let data = hub.data()?;
     let mut notes = Vec::new();
     match &edit {
@@ -441,6 +448,9 @@ pub fn queued(hub: &Hub, edit: Edit) -> Result<Value, String> {
                 .map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>().into();
             b.warnings.clear();
             b.modify(&plain, &checked)?;
+            if let Some(change) = spec.get("affixes") {
+                b.modify(&stand_in(plain, target)?, &json!({ "affixes": change }))?;
+            }
             notes = b.warnings;
         }
         _ => {}
@@ -450,8 +460,27 @@ pub fn queued(hub: &Hub, edit: Edit) -> Result<Value, String> {
     Ok(json!({ "queued": text, "id": id, "notes": notes, "applies": "when the hero leaves the game and enters it again" }))
 }
 
+/// The chosen item as far as it is known, to try a change of its affixes.
+fn stand_in(mut plain: SavedItem, target: &Target) -> Result<SavedItem, String> {
+    let ext = plain.item.ext.as_mut().ok_or("this item has no affixes")?;
+    let seen = &target.seen;
+    ext.quality = match seen.quality {
+        Some("magic") => Quality::Magic { prefix: 0, suffix: 0 },
+        Some("rare") | None => Quality::Rare { name1: 0, name2: 0, affixes: [None; 6] },
+        Some("crafted") => Quality::Crafted { name1: 0, name2: 0, affixes: [None; 6] },
+        Some(_) => return Err("only magic, rare and crafted items have affixes".into()),
+    };
+    if let (Some(ids), Some(stats)) = (seen.affixes, &seen.stats) {
+        affixes::store(&mut ext.quality, ids)?;
+        ext.lists = vec![stats.iter().map(|s| Stat { id: s.id.into(), param: s.param, value: s.value }).collect()];
+    }
+    ext.ilvl = seen.level.map_or(99, u32::from);
+    ext.sockets = seen.sockets.filter(|n| *n > 0).map(u32::from);
+    Ok(plain)
+}
+
 /// Finds an item by its place or by its name.
-fn target(hub: &Hub, wanted: &str) -> Result<Target, String> {
+fn target(hub: &Game<'_>, wanted: &str) -> Result<Target, String> {
     let items = view::items(&*hub.snapshot()?);
     if let Ok(place) = Place::parse(wanted) {
         return items.iter().find(|i| i.place == place).map(view::Item::target).ok_or_else(|| format!("no item at {wanted}"));
@@ -487,7 +516,7 @@ pub fn droppable(data: &Data, spec: &Value) -> Option<(String, &'static str, i64
     only(&["code"]).then_some((code, quality, level))
 }
 
-fn create_item(hub: &Hub, v: &Value) -> Result<Value, String> {
+fn create_item(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     let data = hub.data()?;
     let spec = item_spec(v, "item")?;
     let when = text(v, "when").unwrap_or("auto");
@@ -514,7 +543,7 @@ fn ring(index: i64, count: i64, distance: i64) -> (i64, i64) {
     ((radius * angle.cos()).round() as i64, (radius * angle.sin()).round() as i64)
 }
 
-pub fn spawn_monsters(hub: &Hub, v: &Value) -> Result<Value, String> {
+pub fn spawn_monsters(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     let data = hub.data()?;
     let name = need(v, "monster")?;
     let monster = data.monster(name).ok_or_else(|| format!("no monster '{name}', search for it first"))?;
@@ -540,7 +569,7 @@ pub fn spawn_monsters(hub: &Hub, v: &Value) -> Result<Value, String> {
     }
 }
 
-fn breakpoints(hub: &Hub, v: &Value) -> Result<Value, String> {
+fn breakpoints(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     let data = hub.data()?;
     let wanted = need(v, "speed")?;
     let speed = Speed::ALL.iter().find(|s| s.1 == wanted).map(|s| s.0).ok_or("unknown speed")?;
@@ -565,7 +594,7 @@ fn breakpoints(hub: &Hub, v: &Value) -> Result<Value, String> {
     }))
 }
 
-fn time_to_kill(hub: &Hub, v: &Value) -> Result<Value, String> {
+fn time_to_kill(hub: &Game<'_>, v: &Value) -> Result<Value, String> {
     let data = hub.data()?;
     let name = need(v, "monster")?;
     let m = data.monster(name).ok_or_else(|| format!("no monster '{name}', search for it first"))?;
@@ -605,7 +634,7 @@ fn fight_json(data: &Data, f: &Fight) -> Value {
 }
 
 /// Writes the damage log to the mod's directory and returns the file's path.
-pub fn export_log(hub: &Hub) -> Result<String, String> {
+pub fn export_log(hub: &Game<'_>) -> Result<String, String> {
     let data = hub.data()?;
     let csv = hub.log(|log| log.csv(|class| u32::try_from(class).ok().and_then(|c| data.monsters.iter().find(|m| m.id == c)).map_or_else(|| class.to_string(), |m| m.name.clone())));
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -636,6 +665,12 @@ mod tests {
         assert!(check(json!({ "base": "Ring" })).unwrap_err().contains("'base'"));
         assert!(check(json!({ "code": "Ring", "magic": { "prefixes": ["Cobalt"] } })).unwrap_err().contains("only prefix, suffix"));
         assert!(check(json!({ "code": "Cap", "socketed": ["El Rune", { "code": "Jewel", "suffix": "of Fervor" }] })).is_err());
+    }
+
+    #[test]
+    fn single_affixes_and_a_new_identity_do_not_mix() {
+        let both = json!({ "item": { "affixes": { "prefixes": ["Cobalt"] }, "rare": { "prefixes": ["Azure"] } } });
+        assert!(item_spec(&both, "item").unwrap_err().contains("not both"));
     }
 
     #[test]
