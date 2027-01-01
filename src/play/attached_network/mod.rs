@@ -363,6 +363,14 @@ fn open_logon_failed(route: &LogonRoute<'_>, sink: &crate::open_game::SaveSink, 
     }
 }
 
+/// A lost realm session has no local save to settle; an open game's save stays unverified.
+fn session_failed(open: Option<&OpenGame>) -> Cleanup {
+    match open {
+        None => Cleanup::Complete,
+        Some(_) => Cleanup::Unverified(NetworkUnverified::Session),
+    }
+}
+
 /// The handshake requires an exact match before logon. Publish only that same profile.
 fn negotiated_caps(expected: Profile, accepted: Option<Profile>) -> io::Result<u32> {
     let Some(profile) = accepted else {
@@ -602,7 +610,10 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
             report.cleanup = Cleanup::Complete;
             Ended { sent_leave }
         }
-        Err(error) => Failed { phase: Playing, error },
+        Err(error) => {
+            report.cleanup = session_failed(open.as_ref());
+            Failed { phase: Playing, error }
+        }
     }
 }
 
