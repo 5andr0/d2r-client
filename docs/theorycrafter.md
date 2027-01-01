@@ -55,10 +55,16 @@ The game server owns a running character. Simple items (base and quality) drop b
 monsters and commands such as healing. Exact items and hero values wait in a list. **Apply: save and leave** ends
 the game; the changes are written when you enter it again. The client first copies the save to
 `<name>.d2s.edited.<time>.bak`. If one change fails, the others are still applied and the chat names the reason.
-A save that another program changed in the meantime is left as it is.
+A save that another program changed in the meantime is left as it is, and the game does not start until you choose the
+character again: it would write the older state over the newer one. The check runs right before the file is replaced, but
+another program that writes in that very moment can still be overwritten; the backup is the state before the edit.
 
 A waiting change belongs to the item you chose, not to its place. When the item was moved, the change follows it. When it
-was changed or is gone, the change is refused. Changes only ever reach the character they were made for.
+was changed or is gone, the change is refused. Changes only ever reach the character they were made for. Another one with
+the same name (recreated, converted or from another folder) does not get them, and the chat says so.
+
+The window and Clanker act only on the game in which they were asked. What arrives after that game has ended is refused,
+also when the same hero plays again.
 
 ### Files for the game server
 

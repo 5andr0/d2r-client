@@ -1041,7 +1041,7 @@ struct UiState {
     theorycrafter: theorycrafter::Window,
     mod_hotkeys: mod_hotkeys::Hotkeys,
     /// The item under the cursor in the last drawn frame: in a panel, worn by the mercenary or in the belt.
-    item_below: Option<u32>,
+    item_below: Option<crate::mods::theorycrafter::view::Item>,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -2452,7 +2452,7 @@ impl UiState {
         }
         self.chronicle = Default::default();
         self.clanker = Default::default();
-        self.theorycrafter = Default::default();
+        self.theorycrafter.reset();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
         self.tree = SkillTreePanel::default();
@@ -2654,7 +2654,7 @@ impl UiState {
                 }
                 self.chronicle = Default::default();
                 self.clanker = Default::default();
-                self.theorycrafter = Default::default();
+                self.theorycrafter.reset();
                 self.belt_pointer = BeltPointer::default();
                 self.close_gold();
                 self.tree = SkillTreePanel::default();
@@ -7190,12 +7190,14 @@ impl App {
             .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten());
-        ui.item_below = legacy_res.as_ref().and_then(|r| r.hovered_item.map(|h| h.item_id))
+        let item_below = legacy_res.as_ref().and_then(|r| r.hovered_item.map(|h| h.item_id))
             .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
             .or_else(|| ui.stash.is_open().then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| ui.cube.is_open().then(|| ui.cube.hovered_item()).flatten())
             .or_else(|| ui.hireling.hovered_item())
             .or_else(|| belt_hover.map(|h| h.item_id));
+        // As it is drawn: until the next click its id can mean another item.
+        ui.item_below = item_below.and_then(|id| crate::mods::theorycrafter::view::item(&ui.snapshot, id));
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -12590,7 +12592,7 @@ impl App {
                 shift: ui.shift,
                 alt: ui.alt,
                 // A carried item, a shop, a trade or a scroll in use gives the buttons another meaning.
-                item: ui.item_below.filter(|_| ui.snapshot.cursor_item.is_none() && ui.snapshot.item_targeting.is_none()
+                item: ui.item_below.as_ref().filter(|_| ui.snapshot.cursor_item.is_none() && ui.snapshot.item_targeting.is_none()
                     && !ui.vendor.is_open() && !ui.trade.ui_flag),
                 compares: ui.quick.compare_cycle_shown,
             };

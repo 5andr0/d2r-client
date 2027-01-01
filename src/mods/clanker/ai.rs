@@ -138,8 +138,8 @@ impl Clanker {
 
     /// Asks only if the conversation of the ticket still goes on.
     pub fn ask_in(&self, ticket: Ticket, ask: Ask) {
-        if let Some(entry) = self.chat.entry().filter(|e| e.0 == ticket) {
-            self.send(entry, ask);
+        if let Some((_, topic)) = self.chat.entry().filter(|e| e.0 == ticket) {
+            self.send((ticket, topic), ask);
         }
     }
 
@@ -303,7 +303,7 @@ struct Process {
     /// It works only as long as this lasts.
     ticket: Ticket,
     /// Opens the tool server to it, and to nobody once it has ended.
-    _pass: mcp::Pass,
+    pass: mcp::Pass,
     child: Child,
     input: Option<ChildStdin>,
     output: Receiver<Value>,
@@ -344,7 +344,7 @@ impl Process {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { ticket, _pass: pass, input: child.stdin.take(), child, output })
+        Ok(Self { ticket, pass, input: child.stdin.take(), child, output })
     }
 
     fn send(&mut self, v: &Value) -> Result<(), String> {
@@ -549,6 +549,7 @@ impl Program for Codex {
                 (&settings.voice_model, input, Some(file))
             }
         };
+        let _asked = self.process.pass.asked(turn.ticket.game());
         self.run(&thread, model, &input, turn.stopped, |text| {
             let (heard, rest) = split_heard(text);
             if let Some(heard) = heard {
@@ -633,6 +634,7 @@ impl Program for Claude {
             self.process = Some(Self::start(settings, self.ticket, turn.topic)?);
         }
         let process = self.process.as_mut().expect("started above");
+        let _asked = process.pass.asked(turn.ticket.game());
         process.send(&json!({ "type": "user", "message": { "role": "user", "content": text } }))?;
         let mut last = Instant::now();
         loop {
@@ -685,6 +687,8 @@ pub(super) mod tests {
     pub(in super::super) struct Log {
         /// The topic and the text of every message that reached a program.
         asked: Mutex<Vec<(String, String)>>,
+        /// The game of every answered message.
+        games: Mutex<Vec<u64>>,
         started: AtomicU64,
         ended: AtomicU64,
         /// A message "wait" is answered when this is set, whatever has happened to its conversation.
@@ -703,6 +707,7 @@ pub(super) mod tests {
             while text == "wait" && !self.0.released.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+            self.0.games.lock().unwrap().push(turn.ticket.game());
             turn.ticket.line(Speaker::Clanker, &format!("answer to {text}"));
             if (turn.stopped)() { Err("stopped".into()) } else { Ok(()) }
         }
@@ -800,6 +805,28 @@ pub(super) mod tests {
         until("it is answered", || !me.busy());
         assert_eq!(log.asked(), pairs(&[("old", "wait"), ("", "new")]));
         assert_eq!(texts(me), ["new", "answer to new"]);
+    }
+
+    /// The conversation goes on in the next game, but what was asked before is not meant for it.
+    #[test]
+    fn a_message_belongs_to_the_game_in_which_it_was_written() {
+        let _one = crate::mods::hotkeys::INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        let (me, log) = mocked();
+        let first = crate::mods::set_private_game(true);
+        me.ask(Ask::Text("wait".into()));
+        let spoken = me.chat.entry().unwrap().0;
+        until("the message is out", || log.asked().len() == 1);
+        let next = crate::mods::set_private_game(true);
+        assert_ne!(first, next);
+        log.released.store(true, Ordering::Release);
+        until("it is answered", || !me.busy());
+        me.ask_in(spoken, Ask::Text("spoken before".into()));
+        until("it is answered", || !me.busy());
+        me.ask(Ask::Text("now".into()));
+        until("it is answered", || !me.busy());
+        assert_eq!(*log.games.lock().unwrap(), [first, first, next]);
+        assert_eq!(log.started.load(Ordering::Acquire), 1, "it is one conversation");
+        crate::mods::set_private_game(false);
     }
 
     #[test]

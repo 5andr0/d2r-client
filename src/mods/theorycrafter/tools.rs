@@ -11,7 +11,7 @@ use super::damage::{ELEMENTS, Fight};
 use super::data::Data;
 use super::describe::{item_text, stat_texts};
 use super::edits::{self, Edit, Place, Target, spec_name};
-use super::hub::{Game, Hub};
+use super::hub::Game;
 use super::kb::{self, Kind};
 use super::view;
 use crate::cast_sounds::AnimData;
@@ -310,14 +310,14 @@ pub const TOOLS: &[Tool] = &[
         schema: || object(json!({ "cancel": { "type": "integer" }, "cancel_all": { "type": "boolean" } }), &[]),
         run: |hub, v| {
             if flag(v, "cancel_all") == Some(true) {
-                return Ok(json!({ "cancelled": hub.cancel_all() }));
+                return Ok(json!({ "cancelled": hub.cancel_all()? }));
             }
             let data = hub.data()?;
             if let Some(id) = int(v, "cancel") {
-                let q = hub.cancel(Some(id as u64)).ok_or("no such change")?;
+                let q = hub.cancel(Some(id as u64))?.ok_or("no such change")?;
                 return Ok(json!({ "cancelled": q.edit.describe(&data) }));
             }
-            Ok(hub.queued().iter().map(|q| json!({ "id": q.id, "character": q.character, "change": q.edit.describe(&data) })).collect())
+            Ok(hub.queued().iter().map(|q| json!({ "id": q.id, "character": q.hero.character, "change": q.edit.describe(&data) })).collect())
         },
     },
     Tool {
@@ -392,19 +392,15 @@ pub const TOOLS: &[Tool] = &[
                 out["file"] = json!(export_log(hub)?);
             }
             if flag(v, "reset") == Some(true) {
-                hub.log(|log| log.clear());
+                hub.clear_log()?;
             }
             Ok(out)
         },
     },
 ];
 
-/// Runs a tool for the game that is hosted now.
-pub fn call(hub: &Hub, name: &str, arguments: &Value) -> Result<Value, String> {
-    call_in(&hub.game(), name, arguments)
-}
-
-pub fn call_in(hub: &Game<'_>, name: &str, arguments: &Value) -> Result<Value, String> {
+/// Runs a tool for the game in which it was asked for.
+pub fn call(hub: &Game<'_>, name: &str, arguments: &Value) -> Result<Value, String> {
     let tool = TOOLS.iter().find(|t| t.name == name).ok_or_else(|| format!("no tool '{name}'"))?;
     (tool.run)(hub, arguments)
 }

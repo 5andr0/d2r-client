@@ -361,7 +361,7 @@ fn installed_edits_find_the_chosen_item() {
 fn installed_affix_requests_are_checked() {
     let data = Data::for_edition(3).unwrap();
     let hub = crate::mods::theorycrafter::hub::Hub::new();
-    hub.set_hosted(Some(Hosted { character: "Mira".into(), edition: 3 }));
+    hub.set_hosted(Some(Hosted { game: 1, character: "Mira".into(), edition: 3, ..Hosted::default() }));
     let mut b = Builder { data: &data, rng: Rng::seeded(1), class: None, roll: Roll::Max, warnings: Vec::new() };
     let ring = b.create(&json!({ "code": "rin", "ilvl": 60, "rare": { "prefixes": ["Crimson"] } })).unwrap();
     let place = Place::At { page: PAGE_INVENTORY, x: 0, y: 0 };
@@ -665,7 +665,7 @@ fn installed_panel_pictures() {
         snapshot.hud.attributes.insert(id, v);
     }
     snapshot.gold = Some(412_000);
-    hub().set_hosted(Some(Hosted { character: "Preview".into(), edition: 3 }));
+    hub().set_hosted(Some(Hosted { game: 1, character: "Preview".into(), edition: 3, ..Hosted::default() }));
     let (w, h) = (1920u32, 1080u32);
     let mut shoot = |draw: &mut dyn FnMut(&mut d2r_ui::ui::Ui<'_>), name: &str| {
         // The second frame has the sizes the first one measured.
@@ -720,7 +720,7 @@ fn installed_panel_pictures() {
     }
     // Clanker with what this mod gives it.
     use crate::mods::clanker::{chat, extensions, panel as talk};
-    extensions::extensions().register(MOD_ID, extension());
+    extensions::extensions().register(MOD_ID, extension(hub()));
     chat::chat().set_enabled(true);
     chat::chat().begin(Some(chat::Topic { title: "Check my hero".into(), instructions: String::new() }), None).unwrap();
     for (who, text) in [
@@ -837,4 +837,207 @@ fn installed_controls_list_the_commands_of_mods() {
     }
     declare(Vec::new());
     mod_keys::install(&store, Vec::new()).unwrap();
+}
+
+/// What the window gets from the server for a saved item.
+fn drawn(data: &Data, saved: &SavedItem, id: u32) -> crate::presentation::ItemView {
+    use crate::presentation::{HoverAffixes, HoverField, HoverQuality, HoverSockets, HoverStat, HoverStatLists, ItemHover, ItemView};
+    let words = describe::item_text(data, saved);
+    let ext = saved.item.ext.as_ref().unwrap();
+    let quality = match words.quality {
+        "rare" => HoverQuality::Rare,
+        "crafted" => HoverQuality::Crafted,
+        "magic" => HoverQuality::Magic,
+        other => panic!("{other}"),
+    };
+    let ids = affixes::stored(&ext.quality).unwrap().map(|i| i.unwrap_or(0) as u16);
+    let base = describe::values(&ext.lists[0]).into_iter().map(|s| HoverStat { id: s.id, param: s.param, value: s.value }).collect();
+    let filled = saved.socketed.len() as u8;
+    ItemView {
+        id, label: words.name, size: [1, 1], art: None, usable: false,
+        location: d2r_ui::inventory::Location::Bag { column: saved.item.x as u8, row: saved.item.y as u8 },
+        hover: ItemHover {
+            base_code: Some(saved.item.code_str()), base_name: Some(words.base), quality: Some(quality), item_level: Some(ext.ilvl as u8), ethereal: Some(false),
+            sockets: ext.sockets.map_or(HoverField::Absent, |n| HoverField::Value(HoverSockets { total: n as u8, filled })),
+            affixes: Some(HoverAffixes { prefixes: [ids[0], ids[2], ids[4]], suffixes: [ids[1], ids[3], ids[5]] }),
+            stats: HoverField::Value(HoverStatLists { base, complete: true, ..Default::default() }), ..Default::default()
+        },
+    }
+}
+
+/// A frame of the window with everything in the bag of a save. The ids follow the order of `ids`.
+fn frame(data: &Data, c: &Character, ids: &[u32]) -> Snapshot {
+    use crate::presentation::InventoryView;
+    let bag = c.items.player.iter().zip(ids).filter(|(i, _)| i.item.page == PAGE_INVENTORY).map(|(i, id)| drawn(data, i, *id)).collect();
+    let mut s = Snapshot { inventory: Some(Arc::new(InventoryView { size: [10, 4], items: bag })), ..Default::default() };
+    s.hud.character_name = "Mira".into();
+    s
+}
+
+/// From the choice in the window over the frames of the game to the save: a change reaches the chosen item or nothing.
+#[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_waiting_changes_reach_their_item_or_nothing() {
+    use crate::mods::theorycrafter::hub::Hub;
+    let now = std::time::Instant::now();
+    for (name, bytes) in saves() {
+        let (data, c) = read(&bytes);
+        let bytes = emptied(&data, &c);
+        let bag = |x| Place::At { page: PAGE_INVENTORY, x, y: 0 };
+        let ring = |prefix: &str, place| Edit::Create { spec: json!({ "code": "rin", "ilvl": 60, "rare": { "prefixes": [prefix] } }), place };
+        // Charges and durability that playing uses up.
+        let sword = Edit::Create { spec: json!({ "code": "ssd", "ilvl": 60, "rare": {}, "stats": [{ "stat": 204, "param": (40 << 6) | 3, "value": (20 << 8) | 20 }] }), place: bag(2) };
+        let start = applied(&data, &bytes, &[ring("Crimson", bag(0)), ring("Azure", bag(1)), sword]);
+        let ids = [7, 8, 9];
+        let with = |work: &dyn Fn(&mut Vec<SavedItem>)| {
+            let mut c = start.clone();
+            work(&mut c.items.player);
+            read(&edits::write(&c, &data).unwrap()).1
+        };
+        // The chosen item is the first of `first`. The hero sees the frames, leaves, and the changes meet the save `last`.
+        let play = |first: &Character, n: usize, kind: usize, frames: &[(&Character, [u32; 3])], last: &Character| {
+            let hub = Hub::new();
+            let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, ..Hosted::default() };
+            hub.set_hosted(Some(hero.clone()));
+            let game = hub.game();
+            game.publish(&frame(&data, first, &ids), now);
+            let target = view::item(&game.snapshot().unwrap(), ids[n]).unwrap().target();
+            game.queue(match kind {
+                0 => Edit::Modify { target, spec: json!({ "ilvl": 5 }) },
+                1 => Edit::Delete { target },
+                _ => Edit::Copy { target, place: bag(9) },
+            }).unwrap();
+            for (c, ids) in frames {
+                game.publish(&frame(&data, c, ids), now);
+            }
+            let (waiting, _) = hub.edits_for(&hero);
+            let wanted: Vec<_> = waiting.into_iter().map(|q| q.edit).collect();
+            let before = edits::write(last, &data).unwrap();
+            let (bytes, o) = edits::apply(&data, &before, &wanted, &Shelf::default()).unwrap();
+            (o[0].clone(), read(&bytes).1.items.player)
+        };
+        // What became of the items of `before` when the one at `x` was meant.
+        let reached = |what: &str, kind: usize, before: &Character, x: u32, (o, after): (edits::Outcome, Vec<SavedItem>)| {
+            assert!(o.ok, "{name}, {what}: {}", o.text);
+            let mut wanted = before.items.player.clone();
+            let n = wanted.iter().position(|i| i.item.x == x).unwrap();
+            match kind {
+                0 => wanted[n].item.ext.as_mut().unwrap().ilvl = 5,
+                1 => drop(wanted.remove(n)),
+                _ => {
+                    let copy = after.iter().find(|i| i.item.x == 9).unwrap();
+                    let (a, b) = (copy.item.ext.as_ref().unwrap(), wanted[n].item.ext.as_ref().unwrap());
+                    assert!(a.quality == b.quality && a.lists == b.lists, "{name}, {what}");
+                    wanted.push(copy.clone());
+                }
+            }
+            assert!(wanted.len() == after.len() && wanted.iter().all(|i| after.contains(i)), "{name}, {what}: something else changed");
+        };
+        let moved = with(&|items| items[0].item.x = 5);
+        let used = with(&|items| {
+            let ext = items[2].item.ext.as_mut().unwrap();
+            ext.cur_dur = ext.cur_dur.map(|d| d - 1);
+            ext.lists[0].iter_mut().find(|s| s.id == 204).unwrap().value = (20 << 8) | 7;
+        });
+        let twins = with(&|items| {
+            let x = items[1].item.x;
+            items[1] = items[0].clone();
+            items[1].item.x = x;
+        });
+        let crossed = with(&|items| {
+            items[1] = items[0].clone();
+            (items[0].item.x, items[1].item.x) = (1, 0);
+        });
+        // The id 7 means the other ring now, at the place of the chosen one or elsewhere.
+        let other = with(&|items| {
+            items.remove(0);
+            items[0].item.x = 0;
+        });
+        for kind in 0..3 {
+            reached("moved", kind, &moved, 5, play(&start, 0, kind, &[(&moved, ids)], &moved));
+            reached("used", kind, &used, 2, play(&start, 2, kind, &[(&used, ids)], &used));
+            reached("twins changed places", kind, &crossed, 1, play(&twins, 0, kind, &[(&crossed, ids)], &crossed));
+            for frames in [&[(&other, [7, 9, 0])][..], &[(&other, [7, 9, 0]), (&start, ids)]] {
+                let (o, after) = play(&start, 0, kind, frames, &other);
+                assert!(!o.ok && o.text.contains("the chosen item changed"), "{name}: {}", o.text);
+                assert!(after == other.items.player, "{name}: a refused change changes nothing");
+            }
+        }
+        // The stash is closed while the hero plays on.
+        let stored = with(&|items| items[0].item.page = PAGE_STASH);
+        let mut target = seen(&data, &stored.items.player[0], Place::At { page: PAGE_STASH, x: 0, y: 0 }).target();
+        target.id = Some(7);
+        let hub = Hub::new();
+        hub.set_hosted(Some(Hosted { game: 1, character: "Mira".into(), edition: data.edition, ..Hosted::default() }));
+        hub.game().queue(Edit::Delete { target: target.clone() }).unwrap();
+        hub.game().publish(&frame(&data, &stored, &ids), now);
+        assert_eq!(hub.queued()[0].edit, Edit::Delete { target });
+        let after = applied(&data, &edits::write(&stored, &data).unwrap(), &[hub.queued().remove(0).edit]);
+        assert!(after.items.player == stored.items.player[1..], "{name}");
+    }
+}
+
+/// Stats that affixes share with each other and with a recipe, from the window's item to the save and back.
+#[test]
+#[ignore = "needs the installed game and saves"]
+fn installed_shared_rolls_change_by_the_difference() {
+    use crate::mods::theorycrafter::hub::Hub;
+    use d2_items::item_codec::Stat;
+    for (name, bytes) in saves() {
+        let (data, c) = read(&bytes);
+        if !expansion(&data, &c) {
+            continue;
+        }
+        let bytes = emptied(&data, &c);
+        let strength = data.stat_id("strength").unwrap();
+        // Two suffixes of strength alone, each with several rolls.
+        let base = data.base("Breast Plate").unwrap();
+        let mut b = Builder { data: &data, rng: Rng::seeded(1), class: None, roll: Roll::Max, warnings: Vec::new() };
+        let giants: Vec<_> = affixes::table(&data, 1).iter().filter(|a| a.spawnable && data.fits(&base.code, &a.include, &a.exclude)).filter_map(|a| {
+            let (gain, _) = b.affix_gain(base, 77, 1, &affixes::Chosen { id: a.id, values: Vec::new() }).ok()?;
+            let &[Some([min, max])] = b.ranges(base, 77, a).as_slice() else { return None };
+            (gain.len() == 1 && gain[0].id == strength && max - min >= 2).then_some((a.id, min, max))
+        }).take(2).collect();
+        let &[(weak, low, _), (strong, high, _)] = giants.as_slice() else { panic!("{name}: {giants:?}") };
+        let hit = data.stat_id("item_skillonhit").unwrap();
+        let procs = json!([{ "stat": hit, "param": (40 << 6) | 3, "value": 5 }, { "stat": hit, "param": (40 << 6) | 7, "value": 10 }]);
+        let at = |id, v: i64| json!({ "id": id, "values": [v] });
+        let cases = [
+            // The recipe gives strength too.
+            ("crafted", json!({ "suffixes": [at(weak, low + 1)] }), 1, 4),
+            // Empty slots lie between the affixes, and neither roll is the least or the best.
+            ("rare", json!({ "suffixes": [null, at(weak, low + 1), at(strong, high + 1)] }), 5, 0),
+        ];
+        for (quality, rolled, slot, recipe) in cases {
+            let spec = json!({ "code": base.code, "ilvl": 77, quality: rolled, "stats": procs, "socketed": ["El Rune"], "sockets": 2 });
+            let mut made = applied(&data, &bytes, &[Edit::Create { spec, place: Place::At { page: PAGE_INVENTORY, x: 0, y: 0 } }]);
+            let lists = &mut made.items.player[0].item.ext.as_mut().unwrap().lists;
+            lists[0].iter_mut().find(|s| s.id == strength).unwrap().value += recipe;
+            let bytes = edits::write(&made, &data).unwrap();
+            let before = read(&bytes).1.items.player.remove(0);
+
+            let hub = Hub::new();
+            let hero = Hosted { game: 1, character: "Mira".into(), edition: data.edition, ..Hosted::default() };
+            hub.set_hosted(Some(hero.clone()));
+            hub.game().publish(&frame(&data, &made, &[7]), std::time::Instant::now());
+            let shown = view::item(&hub.game().snapshot().unwrap(), 7).unwrap();
+            let mut draft = Draft::of(&shown);
+            let solved = draft.slots(&data).unwrap();
+            assert!(solved.estimated[slot], "{name} {quality}: the split is a guess, and the editor says so");
+            let mut new = solved.slots[slot].clone().unwrap();
+            let [_, top] = b.ranges(base, 77, affixes::affix(&data, slot, new.id).unwrap())[0].unwrap();
+            let old = new.values[0].unwrap();
+            let step = if old < top { 1 } else { -1 };
+            new.values[0] = Some(old + step);
+            draft.set_affix(&data, slot, Some(new)).unwrap();
+            tools::queued(&hub.game(), draft.edit(Place::Auto).unwrap()).unwrap();
+            let wanted: Vec<_> = hub.edits_for(&hero).0.into_iter().map(|q| q.edit).collect();
+            let after = applied(&data, &bytes, &wanted).items.player.remove(0);
+
+            let mut expected = before.clone();
+            expected.item.ext.as_mut().unwrap().lists[0].iter_mut().filter(|s| s.id == strength).for_each(|s: &mut Stat| s.value += step);
+            assert_eq!(after, expected, "{name} {quality}: only the sum changes, by the difference");
+            assert_eq!((after.socketed.len(), after.item.ext.as_ref().unwrap().sockets), (1, Some(2)), "{name} {quality}");
+        }
+    }
 }

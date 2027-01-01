@@ -13,13 +13,15 @@ use super::{Action, ElementState, Input, MouseButton, Overlay, Snapshot, Ui, Win
 use d2r_ui::draw::Rect;
 use crate::mods::kit::{self, style};
 use crate::mods::theorycrafter::damage::{FLOAT_TIME, UNIT_PLAYER};
-use crate::mods::theorycrafter::hub::hub;
+use crate::mods::theorycrafter::hub::{Game, hub};
 use crate::mods::theorycrafter::panel::{self, Panel, Wish, element_color, thousands};
 use crate::mods::theorycrafter::view;
 use crate::wire::commands::WireCommand;
 
 #[derive(Default)]
 pub(super) struct Window {
+    /// The game that this window shows. Its last frames can come when the next game of the same hero runs already.
+    game: Option<Game<'static>>,
     panel: Panel,
     pointer: Pointer,
     widgets: UiState,
@@ -32,6 +34,15 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn is_open(&self) -> bool {
         self.panel.is_open()
+    }
+
+    /// Forgets everything but the game: a window never shows a second one.
+    pub(super) fn reset(&mut self) {
+        let game = self.game;
+        *self = Self { game, ..Self::default() };
+        if let Some(game) = game {
+            self.panel.play(game);
+        }
     }
 
     fn reset_pointer(&mut self) {
@@ -116,11 +127,13 @@ impl Window {
 
     /// Sends what tools asked for as typed commands.
     pub(super) fn exchange(&mut self, snapshot: &Snapshot, now: Instant) -> Option<Action> {
-        if !hub().enabled() {
-            return None;
+        if self.game.is_none() && !snapshot.hud.character_name.is_empty() {
+            self.game = Some(hub().game());
+            self.panel.play(hub().game());
         }
-        hub().publish(snapshot, now);
-        let command = hub().take_say(&snapshot.hud.character_name)?;
+        let game = self.game.filter(|_| hub().enabled())?;
+        game.publish(snapshot, now);
+        let command = game.take_say()?;
         let text = crate::wire::commands::ChatMessage::new(&command).ok()?;
         Some(Action::Wire(WireCommand::Say { text }))
     }

@@ -19,10 +19,10 @@ const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const BODY_LIMIT: usize = 1 << 20;
 const CONNECTION_LIMIT: usize = 16;
 
-/// The tokens of the programs that run now.
-static PASSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The tokens of the programs that run now, each with the game of the message it is answering.
+static PASSES: Mutex<Vec<(String, Option<u64>)>> = Mutex::new(Vec::new());
 
-fn passes() -> MutexGuard<'static, Vec<String>> {
+fn passes() -> MutexGuard<'static, Vec<(String, Option<u64>)>> {
     PASSES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -32,18 +32,37 @@ pub(super) struct Pass(String);
 impl Pass {
     pub fn new() -> Self {
         let token = random_token();
-        passes().push(token.clone());
+        passes().push((token.clone(), None));
         Self(token)
     }
 
     pub fn token(&self) -> &str {
         &self.0
     }
+
+    /// The program may use tools, for this game, as long as the result exists.
+    pub fn asked(&self, game: u64) -> Asked {
+        set_game(&self.0, Some(game));
+        Asked(self.0.clone())
+    }
+}
+
+fn set_game(token: &str, game: Option<u64>) {
+    passes().iter_mut().filter(|p| p.0 == token).for_each(|p| p.1 = game);
+}
+
+/// The message that a program is answering.
+pub(super) struct Asked(String);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        set_game(&self.0, None);
+    }
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        passes().retain(|t| *t != self.0);
+        passes().retain(|p| p.0 != self.0);
     }
 }
 
@@ -56,10 +75,12 @@ enum Guests {
 }
 
 impl Guests {
-    fn has(&self, token: &str) -> bool {
+    /// The game for which the holder of the token may use tools, if it is a guest. A program outside the game asks for
+    /// the one that runs `now`.
+    fn game(&self, token: &str, now: u64) -> Option<Option<u64>> {
         match self {
-            Self::One(t) => same(token.as_bytes(), t.as_bytes()),
-            Self::Passes => passes().iter().any(|t| same(token.as_bytes(), t.as_bytes())),
+            Self::One(t) => same(token.as_bytes(), t.as_bytes()).then_some(Some(now)),
+            Self::Passes => passes().iter().find(|p| same(token.as_bytes(), p.0.as_bytes())).map(|p| p.1),
         }
     }
 }
@@ -216,9 +237,9 @@ fn answer(request: &Request, guests: &Guests, tools: &Extensions) -> (&'static s
         return ("403 Forbidden", None);
     }
     let given = request.header("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("");
-    if !guests.has(given) {
+    let Some(game) = guests.game(given, crate::mods::private_game()) else {
         return ("401 Unauthorized", None);
-    }
+    };
     if request.method != "POST" {
         return ("405 Method Not Allowed", None);
     }
@@ -226,7 +247,7 @@ fn answer(request: &Request, guests: &Guests, tools: &Extensions) -> (&'static s
         return ("400 Bad Request", Some(failure(&Value::Null, -32700, "not JSON")));
     };
     match message.get("id") {
-        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id, chat().enabled()))),
+        Some(id) if message.get("method").is_some() => ("200 OK", Some(reply(tools, &message, id, chat().enabled(), game))),
         _ => ("202 Accepted", None),
     }
 }
@@ -235,8 +256,8 @@ fn failure(id: &Value, code: i32, text: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } })
 }
 
-/// One JSON-RPC request. Tools run only while the mod is `on`.
-fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool) -> Value {
+/// One JSON-RPC request. Tools run only while the mod is `on`, and for the `game` in which they were asked for.
+fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool, game: Option<u64>) -> Value {
     let params = message.get("params").unwrap_or(&Value::Null);
     let result = match message["method"].as_str().unwrap_or("") {
         "initialize" => {
@@ -255,10 +276,11 @@ fn reply(tools: &Extensions, message: &Value, id: &Value, on: bool) -> Value {
                 return failure(id, -32602, "no such tool");
             }
             let empty = json!({});
-            let called = if on {
-                tools.call(d2_mod::global_hooks(), name, params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty), crate::mods::private_game())
-            } else {
-                Err("the Clanker mod is switched off".into())
+            let arguments = params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty);
+            let called = match game {
+                _ if !on => Err("the Clanker mod is switched off".into()),
+                Some(game) => tools.call(d2_mod::global_hooks(), name, arguments, game, crate::mods::private_game()),
+                None => Err("the message this was asked for has been answered".into()),
             };
             let (text, error) = match called {
                 Ok(v) => (v.to_string(), false),
@@ -289,10 +311,10 @@ mod tests {
 
     fn tools() -> &'static Extensions {
         let tools = Box::leak(Box::<Extensions>::default());
-        let tool = |name: &str, run: fn(&Value) -> Result<Value, String>| Tool {
+        let tool = |name: &str, run: fn(&Value, u64) -> Result<Value, String>| Tool {
             name: name.into(), description: "Counts.".into(), schema: json!({ "type": "object", "properties": {} }), writes: true, online: true, run: Runner::Native(Arc::new(run)),
         };
-        tools.register("test-mod", Extension { tools: vec![tool("count", |_| Err("nothing to count".into())), tool("sum", |_| Ok(json!({ "sum": 3 })))], ..Default::default() });
+        tools.register("test-mod", Extension { tools: vec![tool("count", |_, _| Err("nothing to count".into())), tool("sum", |_, game| Ok(json!({ "sum": 3, "game": game })))], ..Default::default() });
         tools
     }
 
@@ -328,16 +350,31 @@ mod tests {
     }
 
     #[test]
+    fn a_program_uses_tools_for_the_game_of_its_message() {
+        let pass = Pass::new();
+        let call = || {
+            let game = Guests::Passes.game(pass.token(), 9).expect("it is a guest");
+            reply(tools(), &json!({ "method": "tools/call", "params": { "name": "test_mod_sum" } }), &json!(1), true, game)["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        assert!(call().contains("has been answered"));
+        let asked = pass.asked(5);
+        assert_eq!(call(), r#"{"game":5,"sum":3}"#, "whatever runs now");
+        drop(asked);
+        assert!(call().contains("has been answered"));
+        assert_eq!(Guests::One("own".into()).game("own", 9), Some(Some(9)));
+    }
+
+    #[test]
     fn a_failing_tool_is_a_result_the_clanker_can_read() {
         let call = |name: &str, on| {
-            let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": name } }), &json!(1), on)["result"].clone();
+            let called = reply(tools(), &json!({ "method": "tools/call", "params": { "name": name } }), &json!(1), on, Some(0))["result"].clone();
             (called["content"][0]["text"].as_str().unwrap().to_string(), called["isError"].as_bool().unwrap())
         };
         assert_eq!(call("test_mod_count", true), ("nothing to count".into(), true));
-        assert_eq!(call("test_mod_sum", true), (r#"{"sum":3}"#.into(), false));
+        assert_eq!(call("test_mod_sum", true), (r#"{"game":0,"sum":3}"#.into(), false));
         assert_eq!(call("test_mod_sum", false), ("the Clanker mod is switched off".into(), true));
-        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1), true)["error"]["code"], -32602);
-        let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1), true);
+        assert_eq!(reply(tools(), &json!({ "method": "tools/call", "params": { "name": "format_disk" } }), &json!(1), true, Some(0))["error"]["code"], -32602);
+        let hello = reply(tools(), &json!({ "method": "initialize", "params": { "protocolVersion": "1999-01-01" } }), &json!(1), true, None);
         assert_eq!(hello["result"]["protocolVersion"], VERSIONS[1]);
     }
 

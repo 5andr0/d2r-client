@@ -97,6 +97,9 @@ Clanker reaches the game through an MCP server on `127.0.0.1` with a random port
 another program, set a port on the Settings tab. The same tab shows the address; the token is in
 `mcp-token.txt` in the mod's settings directory.
 
+A message belongs to the game in which you wrote or spoke it. When that game ends before the answer is finished, tools
+that need a private local game refuse, even if the next game runs already. Ask again there; the conversation goes on.
+
 Tool names are the mod's id, `_` and the tool's own name, for example `theorycrafter_search`. The list changes as
 mods are switched on and off.
 

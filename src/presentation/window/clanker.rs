@@ -18,6 +18,7 @@ use crate::mods::clanker::panel::{self, Panel};
 use crate::mods::clanker::speech::{Phase, voice};
 use crate::mods::clanker::voice::Recording;
 use crate::mods::kit::{self, style};
+use crate::mods::theorycrafter::view;
 use winit::event::KeyEvent;
 
 const KEY_V: u16 = 0x56;
@@ -34,8 +35,8 @@ pub(super) struct Scene<'a> {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
-    /// The item under the cursor in a panel or the belt, while nothing is carried, traded or sold.
-    pub item: Option<u32>,
+    /// The item that was drawn under the cursor in a panel or the belt, while nothing is carried, traded or sold.
+    pub item: Option<&'a view::Item>,
     /// Shift and a right click show the next worn item to compare with.
     pub compares: bool,
 }
@@ -101,8 +102,8 @@ pub(super) struct Window {
     widgets: UiState,
     /// The buttons of prompts that were drawn, with mod and prompt.
     buttons: Vec<(Rect, String, String)>,
-    /// The voice key is held.
-    talking: bool,
+    /// The recording that the held voice key started.
+    talking: Option<u64>,
     /// A recording in place of the microphone, for test drivers.
     playing: bool,
 }
@@ -140,15 +141,14 @@ impl Window {
 
     /// The voice key went down or up.
     pub(super) fn talk(&mut self, on: bool) {
-        if self.talking == on || (on && !chat().enabled()) {
-            return;
-        }
-        self.talking = on;
         if on {
-            voice().begin(Recording::start, self.tries_voice());
-        } else {
+            // One that was cancelled meanwhile makes way for the next.
+            if !self.talking.is_some_and(|n| voice().records(n)) {
+                self.talking = voice().begin(Recording::start, self.tries_voice());
+            }
+        } else if let Some(number) = self.talking.take() {
             self.playing = false;
-            voice().end();
+            voice().end(number);
         }
     }
 
@@ -159,8 +159,8 @@ impl Window {
 
     /// Speaks a sound file with the voice key held until its end.
     pub(super) fn speak(&mut self, file: std::path::PathBuf) {
-        (self.talking, self.playing) = (true, true);
-        voice().begin(|| Recording::play(file), self.tries_voice());
+        self.talking = voice().begin(|| Recording::play(file), self.tries_voice());
+        self.playing = self.talking.is_some();
     }
 
     /// The keys that edit the words before they are sent.
@@ -316,7 +316,7 @@ impl Window {
 
     /// Something of it moves.
     pub(super) fn animates(&self) -> bool {
-        chat().enabled() && (self.is_open() || self.talking || voice().phase() != Phase::Idle || clanker().busy())
+        chat().enabled() && (self.is_open() || self.talking.is_some() || voice().phase() != Phase::Idle || clanker().busy())
     }
 }
 

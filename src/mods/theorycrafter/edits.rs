@@ -133,6 +133,15 @@ impl Seen {
         out
     }
 
+    /// Whether a later look at the same item agrees in everything that both looks told.
+    pub fn fits(&self, now: &Self) -> bool {
+        fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        agree(&self.quality, &now.quality) && agree(&self.level, &now.level) && agree(&self.ethereal, &now.ethereal)
+            && agree(&self.sockets, &now.sockets) && agree(&self.affixes, &now.affixes) && agree(&self.stats, &now.stats)
+    }
+
     /// The first thing in which a saved item differs.
     fn differs(&self, item: &SavedItem) -> Option<&'static str> {
         let ext = item.item.ext.as_ref()?;
@@ -162,15 +171,15 @@ impl Seen {
     }
 }
 
-/// An existing item: where it was seen and what it looked like.
+/// An existing item: where it was seen last, and what it looked like when it was chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub place: Place,
     pub code: String,
-    /// The server's id, as long as the game runs in which it was chosen.
+    /// The server's id, as long as the game runs in which it was chosen and the id still means this item.
     pub id: Option<u32>,
     pub seen: Seen,
-    /// Another item lies at its place, and it was not seen anywhere since.
+    /// Another item lies at its place or has its id, or it has become another item itself.
     pub lost: bool,
 }
 
@@ -181,13 +190,21 @@ impl Target {
         Self { place, code: code.into(), id: None, seen: Seen::default(), lost: false }
     }
 
-    /// Keeps track of the item while the hero plays on. An item that is not among `items` may be in a closed stash.
+    /// Whether `now` is the item that was chosen, wherever it is.
+    pub fn is(&self, now: &view::Item) -> bool {
+        self.id == Some(now.id) && self.code == now.code && self.seen.fits(&now.seen)
+    }
+
+    /// Keeps track of the item's place while the hero plays on. What was chosen never changes. An item that is not
+    /// among `items` may be in a closed stash.
     pub fn follow(&mut self, items: &[view::Item]) {
         let Some(id) = self.id else { return };
-        if let Some(now) = items.iter().find(|i| i.id == id) {
-            *self = now.target();
-        } else if items.iter().any(|i| i.place == self.place) {
-            self.lost = true;
+        match items.iter().find(|i| i.id == id) {
+            Some(now) if self.is(now) => (self.place, self.lost) = (now.place, false),
+            // The id says nothing about the chosen item any more, whatever has it later.
+            Some(_) => (self.id, self.lost) = (None, true),
+            None if items.iter().any(|i| i.place == self.place) => self.lost = true,
+            None => {}
         }
     }
 }
@@ -414,7 +431,7 @@ fn index_at(items: &[SavedItem], place: Place) -> Result<usize, String> {
 fn locate(c: &mut Character, target: &Target) -> Result<Place, String> {
     let place = target.place.describe();
     if target.lost {
-        return Err(format!("the item is gone, another one is at {place}"));
+        return Err(format!("the chosen item changed in the game, or another one is at {place} now"));
     }
     let items = items_at(c, target.place)?;
     let item = &items[index_at(items, target.place)?];

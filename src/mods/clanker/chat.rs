@@ -55,6 +55,8 @@ pub struct Ticket {
     life: u64,
     /// None for work that serves every conversation.
     talk: Option<u64>,
+    /// The game in which it was asked for. A conversation can go on in the next one.
+    game: u64,
 }
 
 impl PartialEq for Ticket {
@@ -66,6 +68,11 @@ impl PartialEq for Ticket {
 impl Ticket {
     fn holds(self, s: &State) -> bool {
         self.chat.enabled() && self.life == s.life && self.talk.is_none_or(|t| t == s.talk)
+    }
+
+    /// What is asked for reaches only this game, see [`crate::mods::private_game`].
+    pub fn game(self) -> u64 {
+        self.game
     }
 
     pub fn valid(self) -> bool {
@@ -87,6 +94,10 @@ impl Ticket {
 }
 
 impl State {
+    fn ticket(&self, chat: &'static Chat) -> Ticket {
+        Ticket { chat, life: self.life, talk: Some(self.talk), game: crate::mods::private_game() }
+    }
+
     fn line(&mut self, speaker: Speaker, text: &str) {
         let line = Line { speaker, text: drawable(text) };
         if line.text.trim().is_empty() {
@@ -140,7 +151,7 @@ impl Chat {
     /// For work in the present conversation, and its topic. None while the mod is off.
     pub fn entry(&'static self) -> Option<(Ticket, Option<Topic>)> {
         let s = self.lock();
-        self.enabled().then(|| (Ticket { chat: self, life: s.life, talk: Some(s.talk) }, s.topic.clone()))
+        self.enabled().then(|| (s.ticket(self), s.topic.clone()))
     }
 
     pub fn settings(&self) -> Settings {
@@ -185,7 +196,7 @@ impl Chat {
         if show.is_some() {
             (s.open, s.draft) = (true, show);
         }
-        Some((Ticket { chat: self, life: s.life, talk: Some(s.talk) }, s.topic.clone()))
+        Some((s.ticket(self), s.topic.clone()))
     }
 
     /// Changed settings count from the next message on, which starts a new conversation with the same topic.

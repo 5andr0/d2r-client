@@ -117,15 +117,16 @@ impl Voice {
         self.lock().view.phase
     }
 
-    /// The voice key went down. A `trial` only shows the words. Nothing is recorded while the mod is off.
-    pub fn begin(&self, record: impl FnOnce() -> Result<Recording, String>, trial: bool) {
+    /// The voice key went down. A `trial` only shows the words. Nothing is recorded while the mod is off. Returns the
+    /// number of the recording.
+    pub fn begin(&self, record: impl FnOnce() -> Result<Recording, String>, trial: bool) -> Option<u64> {
         // Held until the recording can be found here, so that `cancel` never misses it.
         let mut held = self.held();
-        let Some((ticket, _)) = self.chat.entry() else { return };
+        let (ticket, _) = self.chat.entry()?;
         let number = {
             let mut s = self.lock();
             if matches!(s.view.phase, Phase::Listening | Phase::Writing) {
-                return;
+                return None;
             }
             s.view = View { phase: Phase::Listening, last: std::mem::take(&mut s.view.last), ..Default::default() };
             s.number += 1;
@@ -140,13 +141,25 @@ impl Voice {
             *held = None;
             self.lock().view.phase = Phase::Idle;
             ticket.line(Speaker::Problem, &e);
+            return None;
         }
+        Some(number)
     }
 
-    /// The voice key went up.
-    pub fn end(&self) {
-        drop(self.held().take());
-        let v = &mut self.lock().view;
+    /// This recording goes on.
+    pub fn records(&self, number: u64) -> bool {
+        self.held().is_some() && self.lock().number == number
+    }
+
+    /// The voice key went up that started this recording. A later one goes on.
+    pub fn end(&self, number: u64) {
+        let mut held = self.held();
+        let mut s = self.lock();
+        if s.number != number {
+            return;
+        }
+        held.take();
+        let v = &mut s.view;
         if v.phase == Phase::Listening {
             v.phase = Phase::Writing;
         }
@@ -414,27 +427,31 @@ mod tests {
     fn a_mod_that_is_off_never_opens_the_microphone() {
         let (me, log, mic, words, begun) = recognizing();
         me.chat.switch(None);
-        me.begin(|| mic.record(), false);
-        me.end();
+        assert_eq!(me.begin(|| mic.record(), false), None);
         assert_eq!((mic.count(), me.phase()), ((0, 0), Phase::Idle));
         me.chat.switch(Some(Settings::default()));
-        me.begin(|| mic.record(), false);
+        let old = me.begin(|| mic.record(), false).unwrap();
+        assert!(me.records(old));
         // The key repeats.
-        me.begin(|| mic.record(), false);
+        assert_eq!(me.begin(|| mic.record(), false), None);
         until("the recognizer works", || begun.load(Ordering::Acquire) == 1);
         // The mod is switched off while the key is held and the recognizer is busy.
         me.chat.switch(None);
         me.cancel(true);
         until("the microphone stops", || mic.count() == (1, 1));
-        me.end();
+        assert!(!me.records(old));
+        me.end(old);
         me.cancel(true);
         me.chat.switch(Some(Settings::default()));
-        me.begin(|| mic.record(), false);
+        let new = me.begin(|| mic.record(), false).unwrap();
+        // The key that started the old recording goes up only now.
+        me.end(old);
+        assert!(me.records(new) && me.phase() == Phase::Listening && mic.count() == (2, 1));
         // The old words come while the new recording runs.
         words.send(()).unwrap();
         until("the next recording is read", || begun.load(Ordering::Acquire) == 2);
         until("only its words are shown", || me.view().words.first().is_some_and(|w| w.text == "so far"));
-        me.end();
+        me.end(new);
         words.send(()).unwrap();
         until("the new words are answered", || texts(me.clanker).len() == 2);
         assert_eq!(texts(me.clanker), ["word 2", "answer to word 2"]);
@@ -445,17 +462,17 @@ mod tests {
     #[test]
     fn words_for_an_old_conversation_are_dropped() {
         let (me, log, mic, words, begun) = recognizing();
-        me.begin(|| mic.record(), false);
-        me.end();
+        let old = me.begin(|| mic.record(), false).unwrap();
+        me.end(old);
         until("the recognizer works", || begun.load(Ordering::Acquire) == 1);
         launch(me.clanker, "topic", "hello");
         me.cancel(false);
         assert_eq!(me.phase(), Phase::Idle);
         words.send(()).unwrap();
-        me.begin(|| mic.record(), false);
+        let new = me.begin(|| mic.record(), false).unwrap();
         until("the next recording is read", || begun.load(Ordering::Acquire) == 2);
         until("the first message is answered", || !me.clanker.busy());
-        me.end();
+        me.end(new);
         words.send(()).unwrap();
         until("the words are sent", || log.asked().len() == 2);
         assert_eq!(log.asked(), [("topic".to_string(), "hello".to_string()), ("topic".into(), "word 2".into())]);

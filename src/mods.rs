@@ -14,7 +14,7 @@ pub mod wasm_host;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -488,15 +488,23 @@ fn sync_clanker() -> Vec<clanker::extensions::Manifest> {
     manifests
 }
 
-static PRIVATE_GAME: AtomicBool = AtomicBool::new(false);
+/// The number of no game.
+pub const NO_GAME: u64 = 0;
 
-/// This client hosts the running game for itself alone.
-pub fn private_game() -> bool {
-    PRIVATE_GAME.load(Ordering::Relaxed)
+static PRIVATE_GAME: AtomicU64 = AtomicU64::new(NO_GAME);
+
+/// The number of the running game when this client hosts it for itself alone, else [`NO_GAME`]. Work that takes time
+/// keeps the number with which it was asked for, so that it never reaches the next game.
+pub fn private_game() -> u64 {
+    PRIVATE_GAME.load(Ordering::Acquire)
 }
 
-pub fn set_private_game(on: bool) {
-    PRIVATE_GAME.store(on, Ordering::Relaxed);
+/// A game starts or ends. Each private one gets a number of its own.
+pub fn set_private_game(on: bool) -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(NO_GAME);
+    let number = if on { LAST.fetch_add(1, Ordering::AcqRel) + 1 } else { NO_GAME };
+    PRIVATE_GAME.store(number, Ordering::Release);
+    number
 }
 
 /// Initializes the process-wide client [`ModManager`] from `config`.

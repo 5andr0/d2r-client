@@ -346,30 +346,62 @@ fn choose_inner(listed: &[LocalCharacter], saves: &[LocalCharacter], name: &str,
     Ok((selected, bytes))
 }
 
-/// Applies what the theorycrafter mod queued for this character to its save file. A failure leaves the save as it is,
-/// and the game starts with it.
-fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> (LocalCharacter, Vec<u8>) {
-    use crate::mods::clanker::chat::{Speaker, chat};
-    let Some(edited) = theorycrafter::edited_save(&c.row.name, c.native_edition.unwrap_or(theorycrafter::data::LEGACY), &save) else {
-        return (c, save);
+/// The hero that `save` holds, in the private game with this number.
+fn hosted_hero(c: &LocalCharacter, save: &[u8], game: u64) -> theorycrafter::hub::Hosted {
+    use d2_save::layout::head::{Header, Params, Reader};
+    // The listed row of a classic hero is older than an edit.
+    let level = match c.native_edition {
+        Some(_) => None,
+        None => Header::read(&mut Reader::new(save), &Params::default()).ok().map(|h| h.level),
     };
-    let written = edited.and_then(|edited| {
-        check_upload_size(crate::ruleset::d2r(), &c.row.name, edited.bytes.len())?;
-        let backup = open::write_edited(&c.path, &save, &edited.bytes, &c.row.name, c.row.class, c.native_edition)?;
-        eprintln!("theorycrafter: edited {}, backup {}", c.path.display(), backup.display());
-        Ok(edited)
-    });
-    match written {
-        Ok(edited) => {
-            let bytes = edited.bytes.clone();
-            edited.done();
-            let c = c.native_edition.and_then(|_| LocalCharacter::native(c.path.clone(), &bytes)).unwrap_or(c);
-            (c, bytes)
+    theorycrafter::hub::Hosted {
+        game,
+        character: c.row.name.clone(),
+        edition: c.native_edition.unwrap_or(theorycrafter::data::LEGACY),
+        file: c.path.clone(),
+        class: c.row.class,
+        hardcore: c.row.hardcore,
+        expansion: c.row.expansion,
+        level: level.unwrap_or(c.row.level),
+        birth: c.native_birth,
+    }
+}
+
+/// Applies what the theorycrafter mod queued for this hero to its save file. After a failure the game starts with the
+/// save as it was, if that is still the one in the file.
+fn with_queued_edits(c: LocalCharacter, save: Vec<u8>) -> Result<(LocalCharacter, Vec<u8>), String> {
+    let Some(edited) = theorycrafter::edited_save(&hosted_hero(&c, &save, crate::mods::NO_GAME), &save) else {
+        return Ok((c, save));
+    };
+    let install = |bytes: &[u8]| {
+        check_upload_size(crate::ruleset::d2r(), &c.row.name, bytes.len())?;
+        open::write_edited(&c.path, &save, bytes, &c.row.name, c.row.class, c.native_edition)
+    };
+    let bytes = installed(&c.path, &save, edited.as_ref().map(|e| e.bytes.as_slice()).map_err(String::as_str), install)?;
+    if let (Some(_), Ok(edited)) = (&bytes, edited) {
+        edited.done();
+    }
+    let Some(bytes) = bytes else { return Ok((c, save)) };
+    let c = c.native_edition.and_then(|_| LocalCharacter::native(c.path.clone(), &bytes)).unwrap_or(c);
+    Ok((c, bytes))
+}
+
+/// Puts the edited bytes into the save `file`, which held `save`, and returns them. `install` does that and returns the
+/// backup. `None` when it failed and the file is still as it was.
+fn installed(file: &std::path::Path, save: &[u8], edited: Result<&[u8], &str>, install: impl FnOnce(&[u8]) -> Result<PathBuf, String>) -> Result<Option<Vec<u8>>, String> {
+    use crate::mods::clanker::chat::{Speaker, chat};
+    let error = match edited.map_err(str::to_string).and_then(|bytes| Ok((bytes, install(bytes)?))) {
+        Ok((bytes, backup)) => {
+            eprintln!("theorycrafter: edited {}, backup {}", file.display(), backup.display());
+            return Ok(Some(bytes.to_vec()));
         }
-        Err(e) => {
-            chat().line(Speaker::Problem, format!("The waiting changes were not applied: {e}"));
-            (c, save)
-        }
+        Err(e) => e,
+    };
+    chat().line(Speaker::Problem, format!("The waiting changes were not applied: {error}"));
+    // The game writes its saves over the file, so it must not start with anything older than that.
+    match offline_roster::create_scan::read_selected(file) {
+        Ok(now) if now == save => Ok(None),
+        _ => Err("The save file changed while the waiting changes were applied. Refresh the character list.".into()),
     }
 }
 
@@ -476,11 +508,15 @@ impl<L: server::Launch> Tcpip<L> {
             Err(e) => return failure(e),
         };
         let editable = theorycrafter::hub::hub().enabled() && !choice.public;
+        // Nothing is edited while a game can still write the save.
+        let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
         if editable {
-            (c, save) = with_queued_edits(c, save);
+            (c, save) = match with_queued_edits(c, save) {
+                Ok(x) => x,
+                Err(e) => return failure(e),
+            };
         }
         self.warm.allow_debug(editable, SHUTDOWN_WAIT);
-        let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
         let spec = host_spec(&c, difficulty, choice, terror_zones);
         let mut status = |w: Waiting| {
             let text = match w {
@@ -503,13 +539,12 @@ impl<L: server::Launch> Tcpip<L> {
         let plan = if choice.public { StopPlan::PUBLIC } else { StopPlan::PRIVATE };
         let local = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
         let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
-        let reply = self.hand_over(game, &c, save, local, Some(run));
-        crate::mods::set_private_game(!choice.public);
+        // Before the window gets the game: it remembers which one it shows.
+        let number = crate::mods::set_private_game(!choice.public);
         if editable {
-            let edition = c.native_edition.unwrap_or(theorycrafter::data::LEGACY);
-            theorycrafter::hub::hub().set_hosted(Some(theorycrafter::hub::Hosted { character: c.row.name.clone(), edition }));
+            theorycrafter::hub::hub().set_hosted(Some(hosted_hero(&c, &save, number)));
         }
-        reply
+        self.hand_over(game, &c, save, local, Some(run))
     }
 
     fn join(&mut self, character: &str, address: &str) -> Reply {
@@ -1211,6 +1246,29 @@ mod tests {
 
     fn character(name: &str, path: PathBuf, progression: u8) -> LocalCharacter {
         LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
+    }
+
+    /// What a game starts with is written over the file later, so it must be what the file holds.
+    #[test]
+    fn a_failed_edit_never_starts_a_game_with_an_older_save() {
+        let root = std::env::temp_dir().join(format!("d2r-failed-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Mira.d2s");
+        let start = |edited, install: &dyn Fn() -> Result<(), &'static str>| {
+            std::fs::write(&file, b"old").unwrap();
+            installed(&file, b"old", edited, |_| install().map(|()| file.clone()).map_err(str::to_string))
+        };
+        // Another program saved the hero, or deleted it.
+        let newer = || { std::fs::write(&file, b"newer").unwrap(); Err("conflict") };
+        assert!(start(Ok(b"edited"), &newer).unwrap_err().contains("save file changed"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+        assert!(start(Ok(b"edited"), &|| { std::fs::remove_file(&file).unwrap(); Err("conflict") }).is_err());
+        // The disk is full, or the changes could not even be tried.
+        assert_eq!(start(Ok(b"edited"), &|| Err("no space")).unwrap(), None);
+        assert_eq!(start(Err("no tables"), &|| panic!("nothing to install")).unwrap(), None);
+        assert_eq!(start(Ok(b"edited"), &|| Ok(())).unwrap().unwrap(), b"edited");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -116,6 +116,11 @@ impl Item {
         })
     }
 
+    /// Whether this is the same item, unchanged and at the same place.
+    pub fn stayed(&self, now: &Self) -> bool {
+        self.place == now.place && self.target().is(now)
+    }
+
     pub fn target(&self) -> Target {
         Target { place: self.place, code: self.code.clone(), id: Some(self.id), seen: self.seen.clone(), lost: false }
     }
@@ -123,8 +128,16 @@ impl Item {
 
 /// Everything known: what the hero and the mercenary wear and carry always, stash and cube while they are open.
 pub fn items(s: &Snapshot) -> Vec<Item> {
+    select(s, |_| true)
+}
+
+pub fn item(s: &Snapshot, id: u32) -> Option<Item> {
+    select(s, |v| v.id == id).pop()
+}
+
+fn select(s: &Snapshot, wanted: impl Fn(&ItemView) -> bool) -> Vec<Item> {
     let mut out = Vec::new();
-    let mut add = |views: &[ItemView], page| out.extend(views.iter().filter_map(|v| Item::of(v, page)));
+    let mut add = |views: &[ItemView], page| out.extend(views.iter().filter(|v| wanted(v)).filter_map(|v| Item::of(v, page)));
     if let Some(v) = &s.inventory {
         add(&v.items, PAGE_INVENTORY);
     }
@@ -138,10 +151,10 @@ pub fn items(s: &Snapshot) -> Vec<Item> {
     let at = |view: &ItemView, place| Item::of(view, PAGE_INVENTORY).map(|i| Item { place, ..i });
     if let Some(belt) = &s.belt {
         let slot = |view: &ItemView| belt.items.iter().find(|i| i.id == view.id).map(|i| Place::Belt(i.slot.into()));
-        out.extend(belt.tips.iter().filter_map(|v| at(v, slot(v)?)));
+        out.extend(belt.tips.iter().filter(|v| wanted(v)).filter_map(|v| at(v, slot(v)?)));
     }
     if let Some(hireling) = &s.hireling {
-        out.extend(hireling.equipment.iter().filter_map(|v| match v.location {
+        out.extend(hireling.equipment.iter().filter(|v| wanted(v)).filter_map(|v| match v.location {
             Location::Equipment(slot) => at(v, Place::Mercenary(slot.into())),
             _ => None,
         }));

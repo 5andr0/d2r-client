@@ -17,7 +17,7 @@ use super::build::{Builder, Rng, Roll};
 use super::describe::{property_text, stat_texts, values};
 use super::draft::{Draft, Preview};
 use super::edits::{Edit, PAGE_CUBE, PAGE_INVENTORY, PAGE_STASH, Place, class_skills};
-use super::hub::hub;
+use super::hub::{Game, hub};
 use super::kb::{self, Hit, Kind};
 use super::{tools, view};
 use d2r_ui::inventory::icon_sheet;
@@ -268,6 +268,8 @@ struct HeroForm {
 }
 
 pub struct Panel {
+    /// The game that the window shows: what the player does here is meant for it.
+    game: Option<Game<'static>>,
     open: bool,
     tab: Tab,
     widgets: Widgets,
@@ -293,7 +295,7 @@ pub struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
-            open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
+            game: None, open: false, tab: Tab::Items, widgets: Widgets::default(), state: UiState::default(), source: Source::Carried, class: 0,
             found: Found::default(), picking: None, draft: None, preview: (String::new(), Ok(Preview::default())), place: 0, hero: HeroForm::default(),
             monster: None, level: None, count: 5, distance: 6, players: 1, areas: false, builds: Vec::new(),
             status: Arc::default(),
@@ -329,6 +331,14 @@ pub fn thousands(n: i64) -> String {
 }
 
 impl Panel {
+    pub fn play(&mut self, game: Game<'static>) {
+        self.game = Some(game);
+    }
+
+    fn game(&self) -> Game<'static> {
+        self.game.unwrap_or_else(|| hub().game())
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -385,9 +395,9 @@ impl Panel {
     fn run(&self, tool: &'static str, arguments: Value, done: &'static str) {
         let status = self.status.clone();
         // The player means this game, not the one that runs when the thread gets its turn.
-        let game = hub().game();
+        let game = self.game();
         let _ = std::thread::Builder::new().name("theorycrafter action".into()).spawn(move || {
-            let result = match tools::call_in(&game, tool, &arguments) {
+            let result = match tools::call(&game, tool, &arguments) {
                 Ok(v) => (true, v.get("queued").and_then(Value::as_str).map_or_else(|| done.to_string(), |q| format!("Waiting for the next game: {q}"))),
                 Err(e) => (false, e),
             };
@@ -404,7 +414,7 @@ impl Panel {
     }
 
     fn queue(&self, edit: Edit) {
-        self.say(tools::queued(&hub().game(), edit).map(|v| format!("Waiting for the next game: {}", v["queued"].as_str().unwrap_or(""))));
+        self.say(tools::queued(&self.game(), edit).map(|v| format!("Waiting for the next game: {}", v["queued"].as_str().unwrap_or(""))));
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, size: [u32; 2], input: &Input, snapshot: &Snapshot) -> Option<Wish> {
@@ -453,10 +463,11 @@ impl Panel {
         if !waiting.is_empty() {
             leave = button(k, "apply", "Apply: save and leave");
             if button(k, "clear", "Drop all") {
-                self.say(Ok(format!("{} changes dropped", hub().cancel_all())));
+                self.say(self.game().cancel_all().map(|n| format!("{n} changes dropped")));
             }
-            if button(k, "undo", "Undo last") && let Some(q) = hub().cancel(None) {
-                self.say(hub().data().map(|d| format!("Taken back: {}", q.edit.describe(&d))));
+            if button(k, "undo", "Undo last") {
+                let undone = self.game().cancel(None).and_then(|q| Ok((q.ok_or("Nothing waits any more")?, hub().data()?)));
+                self.say(undone.map(|(q, d)| format!("Taken back: {}", q.edit.describe(&d))));
             }
             let text = format!("{} waiting", waiting.len());
             let w = k.width(&text, SIZE) + 20.0;
@@ -1356,10 +1367,12 @@ impl Panel {
         }
         let third = (half - 20.0) / 3.0;
         if k.button("damage/reset", rect(r.x, r.bottom() - 58.0, third, 58.0), "Start again", true) {
-            hub().log(|log| log.clear());
+            if let Err(e) = self.game().clear_log() {
+                self.say(Err(e));
+            }
         }
         if k.button("damage/export", rect(r.x + third + 10.0, r.bottom() - 58.0, third, 58.0), "Write CSV", true) {
-            self.say(tools::export_log(&hub().game()).map(|p| format!("Written: {p}")));
+            self.say(tools::export_log(&self.game()).map(|p| format!("Written: {p}")));
         }
         let settings = hub().settings();
         if k.check("damage/numbers", rect(r.x + 2.0 * (third + 10.0), r.bottom() - 58.0, third, 58.0), "Numbers in the world", settings.numbers) {

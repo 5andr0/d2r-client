@@ -11,7 +11,7 @@ use winit::keyboard::PhysicalKey;
 
 use super::super::{chat_window::ChatWindow, message_log::MessageLogPresenter};
 use super::clanker::{self, Scene};
-use super::{ElementState, MouseButton, Overlay, WindowEvent, theorycrafter};
+use super::{ElementState, MouseButton, Overlay, Snapshot, WindowEvent, theorycrafter};
 use crate::mods::hotkeys::{self, Target, target};
 use crate::mods::kit;
 use crate::mods::theorycrafter::view;
@@ -57,6 +57,12 @@ fn takes(combo: Combo, exact: bool, usable: bool, compares: bool) -> bool {
     !(right && plain && usable) && !(right && !exact && combo.shift && compares)
 }
 
+/// The item as it is now, if it is still the one that the player saw under the cursor: it can have moved or made way
+/// for another one since the last picture.
+fn still(snapshot: &Snapshot, drawn: &view::Item) -> Option<view::Item> {
+    view::item(snapshot, drawn.id).filter(|now| drawn.stayed(now))
+}
+
 #[derive(Default)]
 pub(super) struct Hotkeys {
     /// With the revision since which the command was on offer when it was pressed.
@@ -76,8 +82,15 @@ impl Hotkeys {
         }
     }
 
+    /// A voice key is held that counts.
+    fn speaks(&self) -> bool {
+        self.held.iter().any(|(_, command, since)| target(command) == Target::Voice && mod_keys::since(command) == Some(*since))
+    }
+
     fn up(&mut self, command: &ModCommand, since: u64, clanker: &mut clanker::Window) {
         match target(command) {
+            // The key can be lost while it is held, and another one speaks since.
+            Target::Voice if self.speaks() => {}
             Target::Voice => clanker.talk(false),
             _ => self.hook_up(command, since),
         }
@@ -137,8 +150,7 @@ impl Hotkeys {
             return false;
         }
         // A window of a mod lies over the items.
-        let item = scene.item.filter(|_| !clanker.is_open() && !editor.is_open())
-            .and_then(|id| view::items(scene.snapshot).into_iter().find(|i| i.id == id));
+        let item = scene.item.filter(|_| !clanker.is_open() && !editor.is_open()).and_then(|drawn| still(scene.snapshot, drawn));
         let works = |c: &ModCommand, exact| {
             target(c).ready() && (!c.on_item || item.as_ref().is_some_and(|i| takes(combo, exact, i.usable, scene.compares)))
         };
@@ -307,6 +319,37 @@ mod tests {
         assert_eq!(take(), [true, false]);
         install(&[]);
         d2_mod::global_hooks().deregister_plugin("release-test");
+    }
+
+    #[test]
+    fn a_click_means_the_item_that_was_drawn() {
+        use crate::presentation::{BeltItemView, BeltView, HoverQuality, InventoryView, ItemHover, ItemView};
+        use d2r_ui::inventory::Location;
+        use std::sync::Arc;
+        let item = |id, code: &str, location| ItemView {
+            id, label: code.into(), size: [1, 1], location, art: None, usable: false,
+            hover: ItemHover { base_code: Some(code.into()), quality: Some(HoverQuality::Rare), ..Default::default() },
+        };
+        let bag = |column| Location::Bag { column, row: 0 };
+        let shows = |items: Vec<ItemView>, other: Vec<ItemView>| Snapshot {
+            inventory: Some(Arc::new(InventoryView { size: [10, 4], items })), other_weapons: other.into(), ..Default::default()
+        };
+        let before = shows(vec![item(1, "swor", Location::Equipment(4)), item(2, "rin", bag(0))], vec![item(3, "axe", Location::Equipment(11))]);
+        let (sword, ring) = (view::item(&before, 1).unwrap(), view::item(&before, 2).unwrap());
+        assert!(still(&before, &sword).is_some() && still(&before, &ring).is_some());
+        // The weapons are swapped, the ring has moved, or its id means another item.
+        let swapped = shows(vec![item(3, "axe", Location::Equipment(4)), item(2, "rin", bag(1))], vec![item(1, "swor", Location::Equipment(11))]);
+        assert!(view::item(&swapped, 1).is_some() && still(&swapped, &sword).is_none());
+        assert!(still(&swapped, &ring).is_none());
+        assert!(still(&shows(vec![item(2, "amu", bag(0))], Vec::new()), &ring).is_none());
+        assert!(still(&shows(Vec::new(), Vec::new()), &ring).is_none());
+        // The belt closes up when a potion is drunk.
+        let belt = |slot| Snapshot {
+            belt: Some(Arc::new(BeltView { items: vec![BeltItemView { id: 5, slot, label: String::new(), art: None }], tips: vec![item(5, "hp5", bag(0))], ..Default::default() })),
+            ..Default::default()
+        };
+        let potion = view::item(&belt(4), 5).unwrap();
+        assert!(still(&belt(4), &potion).is_some() && still(&belt(0), &potion).is_none());
     }
 
     #[test]

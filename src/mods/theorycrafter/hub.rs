@@ -1,6 +1,7 @@
 //! The state the game window, the local game worker and the tools share.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -13,17 +14,37 @@ use super::data::Data;
 use super::edits::{Edit, Outcome};
 use super::view;
 use super::settings::Settings;
+use crate::mods::NO_GAME;
 use crate::mods::clanker::chat::{Speaker, chat};
 use crate::presentation::Snapshot;
 
 /// How long a tool waits for the game server.
 const REPLY_TIME: Duration = Duration::from_secs(10);
 
-/// The private local game this client hosts. Nothing else may be changed by the mod.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The private local game this client hosts, and its hero. Nothing else may be changed by the mod.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hosted {
+    /// The number of the game, see [`crate::mods::private_game`].
+    pub game: u64,
     pub character: String,
     pub edition: u8,
+    /// The save, and what it says about the hero as the game starts.
+    pub file: PathBuf,
+    pub class: u8,
+    pub hardcore: bool,
+    pub expansion: bool,
+    pub level: u8,
+    /// When the hero was created. Saves of 1.14d do not tell it.
+    pub birth: Option<u32>,
+}
+
+impl Hosted {
+    /// Whether `later` can be the same hero. Another one can have the name and even the file of a deleted one.
+    fn lives_on_as(&self, later: &Self) -> bool {
+        let same = |h: &Self| (h.character.to_lowercase(), h.edition, h.file.clone(), h.class, h.hardcore, h.expansion, h.birth);
+        // Nobody loses a level.
+        same(self) == same(later) && self.level <= later.level
+    }
 }
 
 pub type Reply = Result<Value, String>;
@@ -37,9 +58,8 @@ pub struct Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Queued {
     pub id: u64,
-    pub character: String,
-    /// The game it was asked for in. Unit ids mean nothing in another one.
-    session: u64,
+    /// The hero, and the game it was asked for in. Unit ids mean nothing in another one.
+    pub hero: Hosted,
     pub edit: Edit,
 }
 
@@ -47,13 +67,17 @@ pub struct Queued {
 struct State {
     settings: Settings,
     hosted: Option<Hosted>,
-    /// Counts the hosted games.
-    session: u64,
     queue: Vec<Queued>,
     commands: VecDeque<Command>,
     say: VecDeque<String>,
     log: Log,
     snapshot: Option<(Instant, Arc<Snapshot>)>,
+}
+
+impl State {
+    fn game(&self) -> u64 {
+        self.hosted.as_ref().map_or(NO_GAME, |h| h.game)
+    }
 }
 
 pub struct Hub {
@@ -67,7 +91,7 @@ pub struct Hub {
 #[derive(Clone, Copy)]
 pub struct Game<'h> {
     hub: &'h Hub,
-    session: u64,
+    number: u64,
 }
 
 impl std::ops::Deref for Game<'_> {
@@ -78,26 +102,73 @@ impl std::ops::Deref for Game<'_> {
     }
 }
 
-impl Game<'_> {
-    /// The shared state while this game runs. Checks and changes belong under one lock: the worker ends the game at
-    /// any moment.
-    fn running(&self) -> Result<MutexGuard<'_, State>, String> {
+impl<'h> Game<'h> {
+    /// The shared state while nothing has changed since: the same game runs, or still none. Checks and changes belong
+    /// under one lock: the worker ends the game at any moment.
+    fn current(&self) -> Result<MutexGuard<'h, State>, String> {
         let s = self.hub.lock();
-        if s.hosted.is_none() {
-            return Err("this works only in a private local game that this client hosts".into());
-        }
-        if s.session != self.session {
+        if s.game() != self.number {
             return Err("the game this was asked for has ended".into());
         }
         Ok(s)
     }
 
+    /// The shared state while this game runs.
+    fn running(&self) -> Result<MutexGuard<'h, State>, String> {
+        if self.number == NO_GAME {
+            return Err("this works only in a private local game that this client hosts".into());
+        }
+        self.current()
+    }
+
+    /// Takes back one queued edit, or the latest one.
+    pub fn cancel(&self, id: Option<u64>) -> Result<Option<Queued>, String> {
+        let queue = &mut self.current()?.queue;
+        let at = match id {
+            Some(id) => queue.iter().position(|q| q.id == id),
+            None => queue.len().checked_sub(1),
+        };
+        Ok(at.map(|i| queue.remove(i)))
+    }
+
+    pub fn cancel_all(&self) -> Result<usize, String> {
+        Ok(std::mem::take(&mut self.current()?.queue).len())
+    }
+
+    pub fn clear_log(&self) -> Result<(), String> {
+        self.current()?.log.clear();
+        Ok(())
+    }
+
+    /// The next chat command for the window that shows this game.
+    pub fn take_say(&self) -> Option<String> {
+        self.running().ok()?.say.pop_front()
+    }
+
+    /// The window that shows this game publishes what it draws. Others see it a few times a second.
+    pub fn publish(&self, snapshot: &Snapshot, now: Instant) {
+        let Ok(mut s) = self.running() else { return };
+        let s = &mut *s;
+        if !s.hosted.as_ref().is_some_and(|h| h.character.eq_ignore_ascii_case(&snapshot.hud.character_name)) {
+            return;
+        }
+        // The hero goes on playing with items that have a change waiting. The last move before the end counts too.
+        let mut waiting: Vec<_> = s.queue.iter_mut().filter(|q| q.hero.game == self.number).filter_map(|q| q.edit.target_mut()).collect();
+        if !waiting.is_empty() {
+            let items = view::items(snapshot);
+            waiting.iter_mut().for_each(|t| t.follow(&items));
+        }
+        if s.snapshot.as_ref().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(200)) {
+            s.snapshot = Some((now, Arc::new(snapshot.clone())));
+        }
+    }
+
     /// Queues a change of the hero's save.
     pub fn queue(&self, edit: Edit) -> Result<u64, String> {
         let mut s = self.running()?;
-        let character = s.hosted.as_ref().expect("the game runs").character.clone();
+        let hero = s.hosted.clone().expect("the game runs");
         let id = self.hub.next.fetch_add(1, Ordering::Relaxed);
-        s.queue.push(Queued { id, character, session: self.session, edit });
+        s.queue.push(Queued { id, hero, edit });
         Ok(id)
     }
 
@@ -175,7 +246,12 @@ impl Hub {
 
     /// The game that runs now. Take it when the player or Clanker asks for something, not when the answer is ready.
     pub fn game(&self) -> Game<'_> {
-        Game { hub: self, session: self.lock().session }
+        self.numbered(self.lock().game())
+    }
+
+    /// The game with the number that [`crate::mods::private_game`] gave when something was asked for.
+    pub fn numbered(&self, number: u64) -> Game<'_> {
+        Game { hub: self, number }
     }
 
     /// The worker reports each game it starts to host, and `None` when that ended.
@@ -184,7 +260,6 @@ impl Hub {
         if s.hosted.is_none() && hosted.is_none() {
             return;
         }
-        s.session += 1;
         s.hosted = hosted;
         s.log.clear();
         s.snapshot = None;
@@ -205,23 +280,13 @@ impl Hub {
         self.lock().queue.clone()
     }
 
-    /// Takes back one queued edit, or the latest one.
-    pub fn cancel(&self, id: Option<u64>) -> Option<Queued> {
-        let queue = &mut self.lock().queue;
-        let i = match id {
-            Some(id) => queue.iter().position(|q| q.id == id)?,
-            None => queue.len().checked_sub(1)?,
-        };
-        Some(queue.remove(i))
-    }
-
-    pub fn cancel_all(&self) -> usize {
-        std::mem::take(&mut self.lock().queue).len()
-    }
-
-    /// The edits waiting for `character`. They leave the queue with [`Self::applied`].
-    pub fn edits_for(&self, character: &str) -> Vec<Queued> {
-        self.lock().queue.iter().filter(|q| q.character.eq_ignore_ascii_case(character)).cloned().collect()
+    /// The edits waiting for this hero, which leave the queue with [`Self::applied`], and the number of those that wait
+    /// for another hero of the same name.
+    pub fn edits_for(&self, hero: &Hosted) -> (Vec<Queued>, usize) {
+        let s = self.lock();
+        let named = s.queue.iter().filter(|q| q.hero.character.eq_ignore_ascii_case(&hero.character));
+        let (own, others): (Vec<_>, Vec<_>) = named.partition(|q| q.hero.lives_on_as(hero));
+        (own.into_iter().cloned().collect(), others.len())
     }
 
     pub fn applied(&self, done: &[Queued], outcomes: &[Outcome]) {
@@ -235,35 +300,6 @@ impl Hub {
 
     pub fn take_commands(&self) -> Vec<Command> {
         self.lock().commands.drain(..).collect()
-    }
-
-    /// The next chat command for the window in which `character` plays. Another game than the hosted one gets none.
-    pub fn take_say(&self, character: &str) -> Option<String> {
-        let mut s = self.lock();
-        let plays = s.hosted.as_ref().is_some_and(|h| h.character.eq_ignore_ascii_case(character));
-        if plays { s.say.pop_front() } else { None }
-    }
-
-    // What the game shows.
-
-    /// The window publishes what it draws a few times a second.
-    pub fn publish(&self, snapshot: &Snapshot, now: Instant) {
-        let mut s = self.lock();
-        let s = &mut *s;
-        // The window can still show the last frames of another hero's game.
-        if !s.hosted.as_ref().is_some_and(|h| h.character.eq_ignore_ascii_case(&snapshot.hud.character_name)) {
-            return;
-        }
-        if s.snapshot.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) < Duration::from_millis(200)) {
-            return;
-        }
-        s.snapshot = Some((now, Arc::new(snapshot.clone())));
-        // The hero goes on playing with items that have a change waiting.
-        let mut waiting: Vec<_> = s.queue.iter_mut().filter(|q| q.session == s.session).filter_map(|q| q.edit.target_mut()).collect();
-        if !waiting.is_empty() {
-            let items = view::items(snapshot);
-            waiting.iter_mut().for_each(|t| t.follow(&items));
-        }
     }
 
     // Damage.
@@ -302,8 +338,10 @@ mod tests {
         assert!(game.snapshot().is_err());
     }
 
+    /// Each call is another game.
     fn hosted(character: &str) -> Option<Hosted> {
-        Some(Hosted { character: character.into(), edition: 3 })
+        static GAMES: AtomicU64 = AtomicU64::new(1);
+        Some(Hosted { game: GAMES.fetch_add(1, Ordering::Relaxed), character: character.into(), edition: 3, ..Hosted::default() })
     }
 
     /// A tool takes its game first and asks later. The game can end, and the same hero can enter the next one, between
@@ -316,7 +354,7 @@ mod tests {
         old.say("/killall").unwrap();
         hub.set_hosted(None);
         hub.set_hosted(hosted("Mira"));
-        assert_eq!(hub.take_say("Mira"), None, "what waited ends with its game");
+        assert_eq!(hub.game().take_say(), None, "what waited ends with its game");
         let ended = "the game this was asked for has ended";
         assert_eq!(old.say("/killall").unwrap_err(), ended);
         assert_eq!(old.post(json!({})).unwrap_err(), ended);
@@ -325,12 +363,24 @@ mod tests {
         assert!(hub.take_commands().is_empty() && hub.queued().is_empty());
         let new = hub.game();
         new.say("/heal").unwrap();
-        assert_eq!(hub.take_say("Other"), None, "the window shows another hero's game");
-        assert_eq!(hub.take_say("mira").as_deref(), Some("/heal"));
+        // The window of the old game draws its last frames.
+        let mut last = Snapshot::default();
+        last.hud.character_name = "Mira".into();
+        old.publish(&last, Instant::now());
+        assert!(old.take_say().is_none() && new.snapshot().is_err(), "the hero has the same name");
+        new.publish(&last, Instant::now());
+        assert!(new.snapshot().is_ok());
+        assert_eq!(new.take_say().as_deref(), Some("/heal"));
+        // Nor does it take back what was asked for in the new one.
+        new.queue(Edit::Hero(json!({}))).unwrap();
+        assert_eq!(old.cancel_all().unwrap_err(), ended);
+        assert_eq!(old.cancel(None).unwrap_err(), ended);
+        assert_eq!(old.clear_log().unwrap_err(), ended);
+        assert_eq!((hub.queued().len(), new.cancel_all()), (1, Ok(1)));
         // A game that follows without a report of the end is another one too.
         new.say("/heal").unwrap();
         hub.set_hosted(hosted("Mira"));
-        assert!(new.say("/heal").is_err() && hub.take_say("Mira").is_none());
+        assert!(new.say("/heal").is_err() && hub.game().take_say().is_none());
     }
 
     /// Many tools ask while the worker ends one game after the other: each request belongs to the game that runs, or
@@ -344,10 +394,10 @@ mod tests {
                 scope.spawn(|| {
                     for _ in 0..500 {
                         let game = hub.game();
-                        let _ = game.say(game.session.to_string());
-                        if let Ok(reply) = game.post(json!(game.session)) {
+                        let _ = game.say(game.number.to_string());
+                        if let Ok(reply) = game.post(json!(game.number)) {
                             let answer = reply.recv_timeout(Duration::from_secs(20)).expect("everyone gets an answer");
-                            assert!(answer == Ok(json!(game.session)) || answer == Err("the game ended".into()), "{answer:?}");
+                            assert!(answer == Ok(json!(game.number)) || answer == Err("the game ended".into()), "{answer:?}");
                         }
                     }
                     asking.fetch_sub(1, Ordering::Release);
@@ -359,12 +409,12 @@ mod tests {
                 while asking.load(Ordering::Acquire) > 0 && Instant::now() < until {
                     round += 1;
                     hub.set_hosted(hosted("Mira").filter(|_| round % 3 != 0));
-                    let now = hub.game().session;
+                    let now = hub.game().number;
                     for c in hub.take_commands() {
                         assert_eq!(c.body, json!(now));
                         let _ = c.reply.try_send(Ok(json!(now)));
                     }
-                    while let Some(said) = hub.take_say("Mira") {
+                    while let Some(said) = hub.game().take_say() {
                         assert_eq!(said, now.to_string());
                     }
                     std::thread::yield_now();
@@ -381,17 +431,18 @@ mod tests {
         use d2r_ui::inventory::Location;
         let hub = Hub::new();
         hub.set_hosted(hosted("Mira"));
-        let mut now = Instant::now();
+        let start = Instant::now();
+        let time = std::cell::Cell::new(Duration::ZERO);
         // Rings by id, each at a column of the first row.
-        let mut show = |rings: &[(u32, u8)]| {
-            now += Duration::from_secs(1);
+        let show = |rings: &[(u32, u8)]| {
+            time.set(time.get() + Duration::from_secs(1));
             let ring = |&(id, column): &(u32, u8)| ItemView {
                 id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, usable: false,
                 hover: ItemHover { base_code: Some("rin".into()), quality: Some(HoverQuality::Rare), ..Default::default() },
             };
             let mut s = Snapshot { inventory: Some(Arc::new(InventoryView { size: [10, 4], items: rings.iter().map(ring).collect() })), ..Default::default() };
             s.hud.character_name = "Mira".into();
-            hub.publish(&s, now);
+            hub.game().publish(&s, start + time.get());
         };
         show(&[(7, 0), (8, 1)]);
         let first = view::items(&hub.game().snapshot().unwrap()).remove(0);
@@ -410,11 +461,74 @@ mod tests {
         assert_eq!((target().place, target().lost), (at(4), false), "it was only on the cursor");
         show(&[]);
         assert_eq!((target().place, target().lost), (at(4), false), "a closed stash tells nothing");
+        // The last move before the end, sooner than the next copy of the snapshot.
+        time.set(time.get() - Duration::from_millis(950));
+        show(&[(7, 5)]);
+        assert_eq!(target().place, at(5));
         // Ids of the next game are others.
         hub.set_hosted(None);
         hub.set_hosted(hosted("Mira"));
         show(&[(7, 9)]);
-        assert_eq!(target().place, at(4));
+        assert_eq!(target().place, at(5));
+    }
+
+    #[test]
+    fn a_waiting_change_never_takes_over_another_item() {
+        use super::super::edits::{PAGE_INVENTORY, Place, Target};
+        use crate::presentation::HoverQuality::{Magic, Rare};
+        use crate::presentation::{HoverField, InventoryView, ItemHover, ItemView};
+        use d2r_ui::inventory::Location;
+        let item = |id, code: &str, quality, level, column| ItemView {
+            id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, usable: false,
+            hover: ItemHover { base_code: Some(code.into()), quality, item_level: level, ..Default::default() },
+        };
+        let first = item(7, "rin", Some(Rare), Some(60), 0);
+        let chosen = view::Item::of(&first, PAGE_INVENTORY).unwrap().target();
+        // What a queued change is about after the window has shown these in turn.
+        let after = |shown: &[ItemView]| -> Target {
+            let hub = Hub::new();
+            hub.set_hosted(hosted("Mira"));
+            hub.game().queue(Edit::Delete { target: chosen.clone() }).unwrap();
+            for view in shown {
+                let mut s = Snapshot { inventory: Some(Arc::new(InventoryView { size: [10, 4], items: vec![view.clone()] })), ..Default::default() };
+                s.hud.character_name = "Mira".into();
+                hub.game().publish(&s, Instant::now());
+            }
+            let Edit::Delete { target } = hub.queued().remove(0).edit else { panic!() };
+            target
+        };
+        let at = |x| Place::At { page: PAGE_INVENTORY, x, y: 0 };
+        for other in [item(7, "amu", Some(Rare), Some(60), 1), item(7, "rin", Some(Magic), Some(60), 1), item(7, "rin", Some(Rare), Some(61), 1)] {
+            let gone = Target { id: None, lost: true, ..chosen.clone() };
+            assert_eq!(after(std::slice::from_ref(&other)), gone, "its id belongs to another item");
+            assert_eq!(after(&[other, item(7, "rin", Some(Rare), Some(60), 2)]), gone, "and is not trusted again");
+        }
+        // Less is told about it now, and it used up some charges and durability.
+        let mut vague = item(7, "rin", None, None, 3);
+        vague.hover.durability = HoverField::Unknown;
+        assert_eq!(after(std::slice::from_ref(&vague)), Target { place: at(3), ..chosen.clone() });
+        assert!(after(&[vague, item(7, "rin", Some(Rare), Some(61), 3)]).lost, "what was known at first still counts");
+    }
+
+    #[test]
+    fn a_change_waits_for_its_hero_and_no_namesake() {
+        let hub = Hub::new();
+        let hero = Hosted { character: "Mira".into(), edition: 3, file: "a/Mira.d2s".into(), class: 1, level: 20, birth: Some(7), ..hosted("Mira").unwrap() };
+        hub.set_hosted(Some(hero.clone()));
+        hub.game().queue(Edit::Hero(json!({ "level": 90 }))).unwrap();
+        let waits = |now: &Hosted| {
+            let (own, others) = hub.edits_for(now);
+            (own.len(), others)
+        };
+        assert_eq!(waits(&Hosted { game: 900, character: "mira".into(), level: 21, ..hero.clone() }), (1, 0));
+        for other in [
+            Hosted { birth: Some(8), ..hero.clone() }, Hosted { edition: 2, ..hero.clone() }, Hosted { file: "b/Mira.d2s".into(), ..hero.clone() },
+            Hosted { class: 2, ..hero.clone() }, Hosted { hardcore: true, ..hero.clone() }, Hosted { expansion: true, ..hero.clone() },
+            Hosted { level: 1, ..hero.clone() },
+        ] {
+            assert_eq!(waits(&other), (0, 1), "{other:?}");
+        }
+        assert_eq!(waits(&Hosted { character: "Other".into(), ..hero }), (0, 0));
     }
 
     #[test]
@@ -425,15 +539,16 @@ mod tests {
         hub.set_hosted(hosted("Mira"));
         let first = hub.game().queue(Edit::Hero(json!({ "level": 5 }))).unwrap();
         hub.game().queue(Edit::Hero(json!({ "level": 6 }))).unwrap();
-        assert!(hub.edits_for("Other").is_empty());
-        assert_eq!(hub.cancel(None).unwrap().edit, Edit::Hero(json!({ "level": 6 })));
-        let waiting = hub.edits_for("mira");
+        let hero = |name| Hosted { character: String::from(name), edition: 3, ..Hosted::default() };
+        assert!(hub.edits_for(&hero("Other")) == (Vec::new(), 0));
+        assert_eq!(hub.game().cancel(None).unwrap().unwrap().edit, Edit::Hero(json!({ "level": 6 })));
+        let (waiting, _) = hub.edits_for(&hero("mira"));
         assert_eq!(waiting.iter().map(|q| q.id).collect::<Vec<_>>(), [first]);
         let reply = hub.game().post(json!({ "op": "player" })).unwrap();
         hub.set_hosted(None);
         assert_eq!(reply.recv().unwrap(), Err("the game ended".into()));
         // The queue outlives the game: it is applied when the character is opened again.
-        assert_eq!(hub.edits_for("Mira").len(), 1);
+        assert_eq!(hub.edits_for(&hero("Mira")).0.len(), 1);
         hub.applied(&waiting, &[Outcome { ok: true, text: "the edit is done".into() }]);
         assert!(hub.queued().is_empty());
         let told = chat().lines().iter().any(|l| l.text == "the edit is done");

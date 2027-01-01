@@ -67,7 +67,7 @@ impl ModPlugin for TheorycrafterPlugin {
             install_server_part(&dir, true).map_err(ModError::Plugin)?;
         }
         hub().set_enabled(true);
-        extensions().register(MOD_ID, extension());
+        extensions().register(MOD_ID, extension(hub()));
         Ok(())
     }
 
@@ -77,7 +77,7 @@ impl ModPlugin for TheorycrafterPlugin {
         if let Some(dir) = crate::mods_ui::current_config().effective_dir() {
             // The mod is off either way. Only the server could still load what is not ours.
             if let Err(error) = install_server_part(&dir, false) {
-                crate::mods::record_startup_warning(format!("Theorycrafter: {error}"));
+                crate::mods::record_startup_warning(format!("Theorycrafter: {error} Until then the game server can still load it."));
             }
         }
         Ok(())
@@ -85,7 +85,7 @@ impl ModPlugin for TheorycrafterPlugin {
 }
 
 /// What the mod gives Clanker. Its prompts are in the manifest.
-fn extension() -> Extension {
+fn extension(hub: &'static hub::Hub) -> Extension {
     let tools = tools::TOOLS.iter().map(|t| Tool {
         name: t.name.into(),
         description: t.description.into(),
@@ -93,14 +93,14 @@ fn extension() -> Extension {
         writes: t.writes,
         // The tables can be read anywhere. What needs the hero says so itself.
         online: !t.writes,
-        run: Runner::Native(Arc::new(|arguments| tools::call(hub(), t.name, arguments))),
+        run: Runner::Native(Arc::new(|arguments, game| tools::call(&hub.numbered(game), t.name, arguments))),
     });
     Extension {
         title: "Theorycrafter".into(),
         instructions: tools::INSTRUCTIONS.into(),
         tools: tools.collect(),
         prompts: Vec::new(),
-        words: Some(Arc::new(|| words::words(hub()))),
+        words: Some(Arc::new(|| words::words(hub))),
     }
 }
 
@@ -205,20 +205,43 @@ pub fn builds_of(character: &str) -> Vec<String> {
     BuildFiles::of(character).map(|b| b.names()).unwrap_or_default()
 }
 
-/// Applies the queued edits of a character to its save image. `None` when nothing waits for it.
-pub fn edited_save(character: &str, edition: u8, save: &[u8]) -> Option<Result<Applied, String>> {
+/// Builds as they will be once the edited save is written. Until then no file changes, so that a failure can be tried
+/// again.
+struct NewBuilds {
+    files: BuildFiles,
+    /// By the lower case name: Windows has one file for both.
+    new: std::cell::RefCell<std::collections::BTreeMap<String, (String, Vec<u8>)>>,
+}
+
+impl edits::Builds for NewBuilds {
+    fn store(&self, name: &str, save: &[u8]) -> Result<(), String> {
+        let name = build_name(name)?;
+        self.new.borrow_mut().insert(name.to_lowercase(), (name, save.to_vec()));
+        Ok(())
+    }
+
+    fn load(&self, name: &str) -> Result<Vec<u8>, String> {
+        let new = self.new.borrow().get(&build_name(name)?.to_lowercase()).map(|b| b.1.clone());
+        new.map_or_else(|| self.files.load(name), Ok)
+    }
+}
+
+/// Applies the queued edits of a hero to its save image. `None` when nothing waits for it.
+pub fn edited_save(hero: &hub::Hosted, save: &[u8]) -> Option<Result<Applied, String>> {
     let hub = hub();
-    let queued = if hub.enabled() { hub.edits_for(character) } else { Vec::new() };
+    if !hub.enabled() {
+        return None;
+    }
+    let (queued, others) = hub.edits_for(hero);
+    if others > 0 {
+        let text = format!("{others} waiting changes are for another hero called {}. They were not applied. The editor can drop them.", hero.character);
+        super::clanker::chat::chat().line(super::clanker::chat::Speaker::Problem, text);
+    }
     if queued.is_empty() {
         return None;
     }
-    let apply = || {
-        let data = data::Data::for_edition(edition)?;
-        let wanted: Vec<_> = queued.iter().map(|q| q.edit.clone()).collect();
-        let (bytes, outcomes) = edits::apply(&data, save, &wanted, &BuildFiles::of(character)?)?;
-        Ok(Applied { bytes, outcomes, queued: queued.clone() })
-    };
-    Some(apply())
+    let files = BuildFiles::of(&hero.character);
+    Some(files.and_then(|files| Applied::of(hub, files, &*data::Data::for_edition(hero.edition)?, save, queued)))
 }
 
 /// An edited save that is not written yet.
@@ -226,12 +249,26 @@ pub struct Applied {
     pub bytes: Vec<u8>,
     outcomes: Vec<edits::Outcome>,
     queued: Vec<hub::Queued>,
+    builds: NewBuilds,
+    hub: &'static hub::Hub,
 }
 
 impl Applied {
-    /// Call once the save is written: the edits leave the queue.
-    pub fn done(self) {
-        hub().applied(&self.queued, &self.outcomes);
+    fn of(hub: &'static hub::Hub, files: BuildFiles, data: &data::Data, save: &[u8], queued: Vec<hub::Queued>) -> Result<Self, String> {
+        let builds = NewBuilds { files, new: Default::default() };
+        let wanted: Vec<_> = queued.iter().map(|q| q.edit.clone()).collect();
+        let (bytes, outcomes) = edits::apply(data, save, &wanted, &builds)?;
+        Ok(Self { bytes, outcomes, queued, builds, hub })
+    }
+
+    /// Call once the save is written: the edits leave the queue, and the new builds are kept.
+    pub fn done(mut self) {
+        for (name, save) in self.builds.new.take().into_values() {
+            if let Err(e) = edits::Builds::store(&self.builds.files, &name, &save) {
+                self.outcomes.push(edits::Outcome { ok: false, text: format!("The build '{name}' was not stored: {e}") });
+            }
+        }
+        self.hub.applied(&self.queued, &self.outcomes);
     }
 }
 
@@ -311,7 +348,7 @@ mod tests {
     fn the_clanker_gets_every_tool_and_prompt() {
         assert_eq!(bundled_manifest().unwrap().dependencies, [crate::mods::clanker::MOD_ID]);
         let all = crate::mods::clanker::extensions::Extensions::default();
-        all.register(MOD_ID, extension());
+        all.register(MOD_ID, extension(hub()));
         let declared = crate::mods::clanker::extensions::Manifest { mod_id: MOD_ID.into(), name: "Theorycrafter".into(), toml: BUNDLED_MANIFEST_TOML.into() };
         assert_eq!(all.declare(vec![declared]), []);
         assert_eq!(all.tools().len(), tools::TOOLS.len());
@@ -319,6 +356,81 @@ mod tests {
         for prompt in ["hero-check", "build-plan", "damage", "item"] {
             assert!(all.prompt(MOD_ID, prompt).is_some(), "{prompt}");
         }
+    }
+
+    /// Clanker thinks while the hero leaves one game and enters the next, even with the same hero.
+    #[test]
+    fn what_was_asked_in_one_game_never_reaches_the_next() {
+        let hub: &'static hub::Hub = Box::leak(Box::new(hub::Hub::new()));
+        let all = crate::mods::clanker::extensions::Extensions::default();
+        all.register(MOD_ID, extension(hub));
+        let host = |game, character: &str| hub.set_hosted(Some(hub::Hosted { game, character: character.into(), edition: 3, ..Default::default() }));
+        let edit = || hub.game().queue(edits::Edit::Hero(serde_json::json!({ "level": 5 }))).unwrap();
+        for next in ["Mira", "Other"] {
+            host(1, "Mira");
+            edit();
+            host(2, next);
+            let call = |tool: &str, arguments, asked, now| all.call(d2_mod::global_hooks(), &format!("theorycrafter_{tool}"), &arguments, asked, now);
+            let all_gone = || serde_json::json!({ "cancel_all": true });
+            // The second look at the number is that of the hub: the game can end after the first.
+            for now in [2, 1] {
+                for (tool, arguments) in [
+                    ("pending_changes", all_gone()), ("hero_command", serde_json::json!({ "action": "heal" })), ("hero_status", serde_json::json!({})),
+                    ("damage_report", serde_json::json!({ "reset": true })),
+                ] {
+                    let error = call(tool, arguments, 1, now).unwrap_err();
+                    assert!(error.contains("has ended"), "{tool}: {error}");
+                }
+            }
+            assert!(hub.queued().len() == 1 && hub.take_commands().is_empty() && hub.game().take_say().is_none());
+            edit();
+            assert_eq!(call("pending_changes", all_gone(), 2, 2).unwrap()["cancelled"], 2);
+            hub.set_hosted(None);
+        }
+    }
+
+    #[test]
+    fn a_stopped_installation_goes_on_later() {
+        for (module, manifest) in [(true, false), (false, true), (false, false)] {
+            let mods = temp("stopped");
+            install_server_part(&mods, false).unwrap();
+            let dir = mods.join(MOD_ID);
+            std::fs::create_dir_all(&dir).unwrap();
+            // The files of an older client, of which the newer one replaced some after it wrote its record.
+            let old: [(&str, &[u8], bool); 2] = [("server.wasm", b"old module", module), ("mod.toml", b"old manifest", manifest)];
+            let record = old.map(|o| digest(o.1)).join("\n") + "\n" + &digest(SERVER_MODULE);
+            std::fs::write(dir.join(WRITTEN_FILES), record).unwrap();
+            for (name, bytes, new) in old {
+                let on = BUNDLED_MANIFEST_TOML.replace("dependencies = [\"clanker\"]", "dependencies = []").replace("enabled = false", "enabled = true");
+                let bytes = if !new { bytes } else if name == "mod.toml" { on.as_bytes() } else { SERVER_MODULE };
+                std::fs::write(dir.join(name), bytes).unwrap();
+            }
+            install_server_part(&mods, false).unwrap();
+            let text = std::fs::read_to_string(dir.join("mod.toml")).unwrap();
+            assert!(!ModManifest::parse_toml(&text).unwrap().enabled);
+            assert_eq!(std::fs::read(dir.join("server.wasm")).unwrap(), SERVER_MODULE);
+            std::fs::remove_dir_all(mods).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_build_is_kept_only_with_its_save() {
+        let builds = || NewBuilds { files: BuildFiles(temp("new-builds")), new: Default::default() };
+        let b = builds();
+        b.files.store("Fire", b"old").unwrap();
+        b.store("fire", b"new").unwrap();
+        assert_eq!((b.load("FIRE").unwrap(), b.files.load("Fire").unwrap()), (b"new".to_vec(), b"old".to_vec()));
+        let (files, dir) = (BuildFiles(b.files.0.clone()), b.files.0.clone());
+        let hub: &'static hub::Hub = Box::leak(Box::new(hub::Hub::new()));
+        hub.set_hosted(Some(hub::Hosted { game: 1, character: "Mira".into(), ..Default::default() }));
+        hub.game().queue(edits::Edit::SaveBuild("fire".into())).unwrap();
+        let edited = |builds| Applied { bytes: Vec::new(), outcomes: Vec::new(), queued: hub.queued(), builds, hub };
+        // The save could not be written.
+        drop(edited(builds()));
+        assert_eq!(hub.queued().len(), 1);
+        edited(b).done();
+        assert!(hub.queued().is_empty() && files.load("Fire").unwrap() == b"new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
