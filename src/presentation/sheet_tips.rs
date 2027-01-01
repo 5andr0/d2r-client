@@ -25,35 +25,54 @@ const PASSIVE_WEAPONBLOCK: u16 = 348;
 #[derive(Debug)]
 pub struct CombatMonsters {
     tables: BestiaryTables,
+    rows_by_class: Option<HashMap<usize, usize>>,
     names: HashMap<String, String>,
 }
 
 impl CombatMonsters {
     pub fn new(monstats: &[u8], monlvl: &[u8], names: HashMap<String, String>) -> Self {
-        Self { tables: tips::monster_tables(monstats, monlvl), names }
+        let tables = tips::monster_tables(monstats, monlvl);
+        let stats = &tables.monstats;
+        // The Expansion separator is a physical row, but has no monster class.
+        // Match the monster catalog's first entry for each declared class.
+        let rows_by_class = ["*hcIdx", "hcIdx"].into_iter().find(|&col| stats.has(col)).map(|col| {
+            let mut rows = HashMap::new();
+            for row in 0..stats.len() {
+                if let Ok(id) = stats.get(row, col).trim().parse::<u16>() {
+                    rows.entry(usize::from(id)).or_insert(row);
+                }
+            }
+            rows
+        });
+        Self { tables, rows_by_class, names }
     }
 
-    fn name(&self, class: usize) -> Option<&str> {
-        self.names.get(self.tables.monstats.get(class, "NameStr")).map(String::as_str)
+    fn row(&self, class: usize) -> Option<usize> {
+        match &self.rows_by_class {
+            Some(rows) => rows.get(&class).copied(),
+            None => (class < self.tables.monstats.len()).then_some(class),
+        }
     }
 
-    fn defense_and_attack_rating(&self, class: usize, difficulty: u8, level: i32, expansion: bool) -> (i32, i32) {
+    fn name(&self, row: usize) -> Option<&str> {
+        self.names.get(self.tables.monstats.get(row, "NameStr")).map(String::as_str)
+    }
+
+    fn defense_and_attack_rating(&self, row: usize, difficulty: u8, level: i32, expansion: bool) -> (i32, i32) {
         // Offline and ladder games read the monlvl `L-` columns (`d2r_bestiary::stats` module note).
-        tips::monster_defense_and_attack_rating(&self.tables, class, difficulty, level, true, expansion)
+        tips::monster_defense_and_attack_rating(&self.tables, row, difficulty, level, true, expansion)
     }
 
-    fn level(&self, seen: Option<SeenMonster>, class: usize, difficulty: u8) -> i32 {
-        seen.and_then(|s| s.level).unwrap_or_else(|| self.tables.base_level(class, usize::from(difficulty)))
+    fn level(&self, seen: Option<SeenMonster>, row: usize, difficulty: u8) -> i32 {
+        seen.and_then(|s| s.level).unwrap_or_else(|| self.tables.base_level(row, usize::from(difficulty)))
     }
 
     fn monster(&self, seen: Option<SeenMonster>, difficulty: u8, expansion: bool) -> Option<Monster<'_>> {
         let class = seen.map_or(DEFAULT_CLASS, |s| usize::from(s.class));
-        if class >= self.tables.monstats.len() {
-            return None;
-        }
-        let level = self.level(seen, class, difficulty);
-        let (defense, attack_rating) = self.defense_and_attack_rating(class, difficulty, level, expansion);
-        Some(Monster { name: self.name(class)?, level, defense, attack_rating })
+        let row = self.row(class)?;
+        let level = self.level(seen, row, difficulty);
+        let (defense, attack_rating) = self.defense_and_attack_rating(row, difficulty, level, expansion);
+        Some(Monster { name: self.name(row)?, level, defense, attack_rating })
     }
 }
 
@@ -101,8 +120,9 @@ impl SheetMonsters {
         let (Some(pointer), Some(key), Some(monsters)) = (pointer, key, tables.combat_monsters()) else { return };
         let hostile = pointer.units.iter().any(|u| u.key == key && !u.corpse && !u.pet && !u.interact && !u.allied_pet);
         let Some(&class) = pointer.monster_classes.get(&key).filter(|_| hostile) else { return };
-        let row = usize::from(class);
-        if monsters.tables.monstats.int(row, "Align") == 1 {
+        let Some(row) = monsters.row(usize::from(class)) else { return };
+        let stats = &monsters.tables.monstats;
+        if stats.int(row, "Align") == 1 || (stats.has("killable") && !stats.flag(row, "killable")) {
             return;
         }
         let level = native_caps

@@ -123,6 +123,48 @@ fn pointer() -> PointerSnapshot {
     }
 }
 
+struct Indexed(&'static str);
+
+impl d2r_ui::assets::Files for Indexed {
+    fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+        if rel != "data/global/excel/monstats.txt" {
+            return d2r_ui::assets::Files::read(&Mod, rel);
+        }
+        let mut text = format!("Id\t{}\tNameStr\tnoRatio\tLevel\tAC\tA1TH\tkillable\n", self.0);
+        text.push_str("fallen\t19\tFallen\t1\t3\t600\t1100\t1\n");
+        text.push_str("Expansion\n");
+        text.push_str("brute\t20\tBrute\t1\t50\t300\t200\t1\n");
+        text.push_str("duplicate\t20\tGuard\t1\t1\t10\t10\t1\n");
+        text.push_str("totem\t21\tTotem\t1\t30\t400\t0\t1\n");
+        text.push_str("dummy\t22\tGuard\t1\t30\t10\t125\t\n");
+        text.push_str("inert\t23\tGuard\t1\t30\t10\t125\t0\n");
+        Ok(text.into_bytes())
+    }
+}
+
+#[test]
+fn indexed_monsters_keep_class_identity_and_ignore_unkillable_rows() {
+    for header in ["*hcIdx", "hcIdx"] {
+        let (s, t) = (player(), Tables::load(&Indexed(header)));
+        let mut p = pointer();
+        let mut seen = SheetMonsters::default();
+        assert!(build(&s, &t, &seen).view().left_attack_rating.unwrap().starts_with("Fallen:"));
+        seen.observe(&s, &t, Some(&p), Some(key(1)), None);
+        let brute = Some(SeenMonster { class: BRUTE, level: None });
+        assert_eq!((seen.target, seen.attacker), (brute, brute));
+        assert_eq!(build(&s, &t, &seen).view().left_attack_rating, Some("Brute: 42%\nAverage chance to hit"));
+        // Class 1 is absent even though physical row 1 exists.
+        for class in [22, 23, 1, u16::MAX] {
+            p.monster_classes.insert(key(4), class);
+            seen.observe(&s, &t, Some(&p), Some(key(4)), None);
+            assert_eq!((seen.target, seen.attacker), (brute, brute));
+        }
+        seen.observe(&s, &t, Some(&p), Some(key(2)), None);
+        assert_eq!(seen.target, Some(SeenMonster { class: TOTEM, level: None }));
+        assert_eq!(seen.attacker, brute);
+    }
+}
+
 #[test]
 fn attack_rating_uses_class_19_until_a_monster_is_hovered() {
     let (s, t) = (player(), tables());
