@@ -611,7 +611,10 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
             Ended { sent_leave }
         }
         Err(error) => {
-            report.cleanup = session_failed(open.as_ref());
+            // Keep the existing unverified result for negotiated shared sessions.
+            if shared.is_none() {
+                report.cleanup = session_failed(open.as_ref());
+            }
             Failed { phase: Playing, error }
         }
     }

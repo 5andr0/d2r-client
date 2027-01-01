@@ -50,7 +50,7 @@
 //!   quest log). Its close button, Esc, closing the inventory, or opening another left panel close it locally until
 //!   the next server open (`StashView::opened`) or until the snapshot drops the stash and brings it back. Each such
 //!   local close sends [`Action::CloseStash`] once per server open (the product sends the close and drops the stash).
-//!   With nothing held, a press on open ground closes it and the inventory, and the same press acts on the world.
+//!   With nothing held, a press on open ground closes the personal stash and the inventory, and the same press acts on the world.
 //!   The withdraw button and the inventory gold button while the stash is open (a deposit, never a drop) open the
 //!   shared gold dialog with the installed `@strGoldWithdraw` / `@strGoldDeposit` title (stash module
 //!   HYPOTHESIS) and the snapshot's `max_withdraw` / `max_deposit`; its OK sends [`Action::StashWithdraw`] /
@@ -8256,10 +8256,11 @@ impl App {
         if press.free() && ui.waypoint.is_open() && super::waypoint::close_rules_on() {
             ui.waypoint.dismiss();
         }
-        let stash_walk_dismissed = stash_walk_dismisses(
+        let stash_walk_dismissed = !ui.snapshot.shared_negotiated && stash_walk_dismisses(
             press,
             window_focused && secondary_pressed && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some(),
-            window_focused && world_cursor.is_some() && crate::casts::force_move_on()
+            window_focused && world_cursor.is_some() && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some()
+                && crate::casts::force_move_on()
                 && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
             ui.stash.is_open(),
             carrying || carried_from.is_some() || ui.snapshot.cursor_item.is_some(),
@@ -9398,8 +9399,9 @@ impl App {
                 sent.push(action);
             }
         }
-        // ui: this frame's NPC close (0x30) and stash close (0x4F 18) are written before its walk, so the server ends them first.
-        let stash_close = ui.stash_close_requested.take().map(|opened| Action::CloseStash { opened });
+        // ui: this frame's NPC close (0x30) and personal stash walk-away close are written before its walk, so the server ends them first.
+        let stash_close = if stash_walk_dismissed { ui.stash_close_requested.take() } else { None };
+        let stash_close = stash_close.map(|opened| Action::CloseStash { opened });
         for a in ui.npc_menu.take_cancels().into_iter().chain(ui.vendor.take_closes()).chain(stash_close) {
             if ui.trace {
                 eprintln!("d2r-client ui: action {a:?}");
@@ -9481,7 +9483,7 @@ impl App {
             && !ui.chat_box.is_open()
             && !ui.chat_window.wants_keys();
         ui.hud_clicks(hud_events, automap_input);
-        // A HUD button that closed the stash just now (`hud_clicks`): one close request per server open (`stash_closed`).
+        // Other local closes keep their original ordering, including HUD buttons.
         if let Some(opened) = ui.stash_close_requested.take() {
             let action = Action::CloseStash { opened };
             if ui.trace {
