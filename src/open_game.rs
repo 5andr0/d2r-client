@@ -1415,15 +1415,16 @@ pub fn take(address: Ipv4Addr, port: u16, character: &str) -> Option<OpenGame> {
     Some(game)
 }
 
-/// The worker ends the open game: no sink is active any more.
-pub fn retire(sink: &Arc<SaveSink>) {
+/// The worker ends the open game: no sink is active any more. True when the window never took the game.
+pub fn retire(sink: &Arc<SaveSink>) -> bool {
     // Match take's lock order. Release both before touching per-sink state.
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, sink)) {
         *active = None;
     }
-    if pending.as_ref().is_some_and(|g| Arc::ptr_eq(&g.sink, sink)) {
+    let untaken = pending.as_ref().is_some_and(|g| Arc::ptr_eq(&g.sink, sink));
+    if untaken {
         *pending = None;
     }
     drop((active, pending));
@@ -1438,6 +1439,7 @@ pub fn retire(sink: &Arc<SaveSink>) {
     } else if let Some(receipt) = &mut s.receipt {
         receipt.retired = true;
     }
+    untaken
 }
 
 /// The window has not taken the open game of `sink` (its game never started its join).

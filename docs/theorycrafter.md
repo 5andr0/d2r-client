@@ -65,11 +65,12 @@ counts too. Two items that look exactly the same cannot be told apart once they 
 neither can an item that showed nothing but its type and quality before another one took over its place and its id.
 
 Changes reach the character they were made for. The client applies them by itself when the save is byte for byte the one
-that the last game wrote. A 3.4 save also tells when the hero was created, and that is enough for changes of the hero, but
-not for changes of an item. In every other case they stay in the list and the chat says so: for a character that was
-deleted and made again, for a save from another program or folder, and for a hero who played on in a public game or with
-the mod off. Enter the game and open the editor: it shows each of these changes and applies it only after **Use for this
-hero**. A change made for another edition never fits. **Drop all** removes them.
+that the last game wrote at its end. A 3.4 save also tells when the hero was created, and that is enough for changes that
+do not depend on the items the hero has. In every other case they stay in the list and the chat says so: for a character
+that was deleted and made again, for a save from another program or folder, for a hero who played on in a public game or
+with the mod off, and after a game whose final save did not arrive or could not be written. Enter the game and open the
+editor: it shows each of these changes and applies it only after **Use for this hero**. A change made for another edition
+never fits. **Drop all** removes them.
 
 The window and Clanker act only on the game in which they were asked. What arrives after that game has ended is refused,
 also when the same hero plays again.

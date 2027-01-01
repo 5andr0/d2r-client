@@ -124,6 +124,13 @@ struct OpenRun {
     sink: Arc<SaveSink>,
     selected: LocalCharacter,
     hosted: Option<HostedRun>,
+    edited: Option<EditedRun>,
+}
+
+/// A game in which the theorycrafter mod can change things: its number and the digest of the save it started with.
+struct EditedRun {
+    number: u64,
+    start: String,
 }
 
 struct Tcpip<L: server::Launch = Spawner> {
@@ -493,7 +500,7 @@ impl<L: server::Launch> Tcpip<L> {
         let name = c.row.name.clone();
         open::offer(OpenGame { address: *address.ip(), port: address.port(), character: name.clone(), save: Arc::new(save), sink: sink.clone() });
         let generation = self.returns.handoff(game);
-        self.game = Some(OpenRun { sink, selected: c.clone(), hosted });
+        self.game = Some(OpenRun { sink, selected: c.clone(), hosted, edited: None });
         let ticket = GameTicket {
             address: *address.ip(),
             port: address.port(),
@@ -556,10 +563,15 @@ impl<L: server::Launch> Tcpip<L> {
         let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
         // Before the window gets the game: it remembers which one it shows.
         let number = crate::mods::set_private_game(!choice.public);
+        let edited = editable.then(|| EditedRun { number, start: theorycrafter::digest(&save) });
         if editable {
             theorycrafter::hub::hub().set_hosted(Some(hosted_hero(&c, &save, number)));
         }
-        self.hand_over(game, &c, save, local, Some(run))
+        let reply = self.hand_over(game, &c, save, local, Some(run));
+        if let Some(run) = &mut self.game {
+            run.edited = edited;
+        }
+        reply
     }
 
     fn join(&mut self, character: &str, address: &str) -> Reply {
@@ -782,17 +794,14 @@ impl<L: server::Launch> Tcpip<L> {
     fn finish(&mut self) -> (Vec<String>, Option<OpenRun>) {
         let Some(mut run) = self.game.take() else { return (Vec::new(), None) };
         crate::mods::set_private_game(false);
-        let edits = theorycrafter::hub::hub();
-        let edited_game = edits.hosted().map(|h| h.game);
-        edits.set_hosted(None);
+        let edited = run.edited.take();
+        if edited.is_some() {
+            theorycrafter::hub::hub().set_hosted(None);
+        }
         // a game the window never started has no save to wait for and no player in its server
         let started = !open::is_pending(&run.sink);
         let mut report = if started { run.sink.wait_ended(SAVE_WAIT) } else { run.sink.report() };
-        open::retire(&run.sink);
-        // The next game of this hero starts with the last save of this one.
-        if let (Some(game), Some(save)) = (edited_game, run.sink.last_written()) {
-            edits.saved(game, &theorycrafter::digest(&save));
-        }
+        let untaken = open::retire(&run.sink);
         eprintln!("tcpip-ui: game over: {} saves written ({} after the leave), ended {}, errors {:?}", report.written, report.after_leave, report.ended, report.errors);
         let mut host_ok = true;
         if let Some(h) = run.hosted.take() {
@@ -818,8 +827,17 @@ impl<L: server::Launch> Tcpip<L> {
                 }
             }
         }
+        let complete = host_ok && final_save(started, &report);
+        // Waiting changes know the items as the hero left them. A save from before that can have others in their places.
+        if let Some(EditedRun { number, start }) = edited {
+            // Nobody played a game that the window never took.
+            let left = if untaken { Some(start) } else { run.sink.last_written().filter(|_| complete).map(|save| theorycrafter::digest(&save)) };
+            if let Some(save) = left {
+                theorycrafter::hub::hub().saved(number, &save);
+            }
+        }
         let notices = notices(&report, run.selected.row.expansion);
-        (notices, (host_ok && final_save(started, &report)).then_some(run))
+        (notices, complete.then_some(run))
     }
 }
 
@@ -1985,6 +2003,7 @@ mod hosted_accounting_tests {
                     plan: StopPlan::PUBLIC,
                     character: game.character.clone(),
                 }),
+                edited: None,
             });
 
             let mut updated = game.save.as_ref().clone();
@@ -2064,6 +2083,123 @@ mod hosted_accounting_tests {
                 ShutdownOutcome::Bye(Some(0))
             );
         });
+    }
+
+    /// The tests that use the one hub of the process.
+    static HUB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum LastSave {
+        None,
+        /// The one of a checkpoint was written, and the game ended without another one.
+        Checkpoint,
+        /// The one of a checkpoint was written, the one after it was not.
+        Failed,
+        /// It was written, but the server sent one more.
+        Short,
+        Written,
+    }
+
+    /// An edit of an item waits for a game with this end, as does one from the game before. Both go on only with the
+    /// final save.
+    fn check_waiting_edits(last: LastSave) {
+        use theorycrafter::edits::{Edit, Place, Seen, Target};
+        let _one = HUB.lock().unwrap_or_else(|e| e.into_inner());
+        let hub = theorycrafter::hub::hub();
+        offline_roster::create_scan::Roots::with_test_snapshot(false, |root, _, _| {
+            let slot = root.directory().join("slot.d2s");
+            drop(root);
+            let game = OpenGame::synthetic_ticket(slot.clone());
+            let start = game.save.as_ref().clone();
+            fs::write(&slot, &start).unwrap();
+            let mut played = start.clone();
+            played[0x15] = 5;
+            let checksum = d2_save::save_header::checksum(&played);
+            played[12..16].copy_from_slice(&checksum.to_le_bytes());
+            let selected = LocalCharacter::native(slot.clone(), &start).unwrap();
+            let hero = |save: &[u8], number| hosted_hero(&LocalCharacter::native(slot.clone(), save).unwrap(), save, number);
+            let waits = |save: &[u8]| {
+                let (own, held) = hub.edits_for(&hero(save, 0));
+                (own.len(), held)
+            };
+            let delete = || {
+                let target = Target { place: Place::Worn(1), code: "cap".into(), id: Some(7), seen: Seen::default(), lost: false };
+                hub.game().queue(Edit::Delete { target }).unwrap();
+            };
+            // Numbers that no other game has.
+            let [before, number] = [1, 2].map(|n| u64::MAX - 2 * last as u64 - n);
+            hub.set_hosted(Some(hero(&start, before)));
+            delete();
+            hub.set_hosted(None);
+            hub.saved(before, &theorycrafter::digest(&start));
+            assert_eq!(waits(&start), (1, 0));
+            hub.set_hosted(Some(hero(&start, number)));
+            delete();
+
+            let sends = match last {
+                LastSave::None => 0,
+                LastSave::Checkpoint => 1,
+                LastSave::Failed | LastSave::Short | LastSave::Written => 2,
+            };
+            let script = Script { player: "Hero", sends, save_on_stop: false, reuse: false };
+            let mut worker = Tcpip {
+                warm: Warm::new(script, Duration::from_secs(2)), saves: Saves::In(vec![]), listed: vec![], returns: GameReturns::default(), game: None,
+            };
+            let hosted = worker.warm.host(&host_spec(&selected, 0, HostChoice { public: false, port: 4000 }, false), &mut |_| {}).unwrap();
+            worker.game = Some(OpenRun {
+                sink: game.sink.clone(),
+                selected,
+                hosted: Some(HostedRun { id: hosted.id, plan: StopPlan::PUBLIC, character: "Hero".into() }),
+                edited: Some(EditedRun { number, start: theorycrafter::digest(&start) }),
+            });
+            let send = |save: &[u8]| {
+                for part in d2_gs::open_game::return_parts(save) {
+                    game.sink.frame(&ServerMessage::SavePart(part).encode());
+                }
+            };
+            if matches!(last, LastSave::Checkpoint | LastSave::Failed | LastSave::Written) {
+                send(&start);
+                assert_eq!(game.sink.report().written, 1);
+            }
+            game.sink.left();
+            match last {
+                LastSave::None | LastSave::Checkpoint => {}
+                LastSave::Failed => {
+                    // Something else is in the file while the final save arrives, and then the checkpoint is back.
+                    fs::write(&slot, b"another program").unwrap();
+                    send(&played);
+                    fs::write(&slot, &start).unwrap();
+                    let report = game.sink.report();
+                    assert!(report.written == 1 && !report.errors.is_empty(), "{report:?}");
+                }
+                LastSave::Short | LastSave::Written => send(&played),
+            }
+            game.sink.frame(&[open::GAME_EXIT]);
+            let (_, finished) = worker.finish();
+
+            let went_on = last == LastSave::Written;
+            assert_eq!(finished.is_some(), went_on, "{last:?}");
+            let file = fs::read(&slot).unwrap();
+            assert_eq!(file, if matches!(last, LastSave::Short | LastSave::Written) { played } else { start.clone() }, "{last:?}");
+            assert_eq!(waits(&file), if went_on { (2, 0) } else { (0, 2) }, "{last:?}");
+            if went_on {
+                assert_eq!(waits(&start), (0, 2), "an older save comes back");
+            }
+            hub.game().cancel_all().unwrap();
+            assert_eq!(worker.warm.shutdown(Duration::from_secs(2)), ShutdownOutcome::Bye(Some(0)));
+        });
+    }
+
+    #[test]
+    fn waiting_edits_go_on_with_the_final_save() {
+        check_waiting_edits(LastSave::Written);
+    }
+
+    #[test]
+    fn waiting_edits_are_held_without_a_final_save() {
+        for last in [LastSave::None, LastSave::Checkpoint, LastSave::Failed, LastSave::Short] {
+            check_waiting_edits(last);
+        }
     }
 
     /// Another program saves the hero between its choice and the edit. Nothing starts, and the next try works.

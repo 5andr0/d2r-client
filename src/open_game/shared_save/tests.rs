@@ -169,7 +169,7 @@ fn early_pair_needs_final_host_end_and_clean_exit_on_the_same_stream() {
         match case {
             "replay" => assert!(sink.shared_snapshot(&pair).is_err()),
             "error" => sink.frame(&[SYSTEM_ERROR]),
-            "retired" => retire(sink),
+            "retired" => assert!(!retire(sink)),
             "expired" => drop(guards),
             _ => (),
         }

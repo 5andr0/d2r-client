@@ -908,6 +908,8 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
         };
         // What the waiting edits make of the save `last`.
         let meet = |hub: &Hub, hero: &Hosted, last: &Character| {
+            hub.set_hosted(None);
+            hub.saved(hero.game, hero.save.as_ref().unwrap());
             let (waiting, _) = hub.edits_for(hero);
             let wanted: Vec<_> = waiting.into_iter().map(|q| q.edit).collect();
             let before = edits::write(last, &data).unwrap();
@@ -976,6 +978,21 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
             items[1] = items[0].clone();
             (items[0].item.x, items[1].item.x) = (5, 0);
         });
+        // Two swords, the first with all its charges.
+        let charged = with(&|items| {
+            let sword = items[2].clone();
+            for (x, item) in items.iter_mut().take(2).enumerate() {
+                *item = sword.clone();
+                item.item.x = x as u32;
+            }
+            items.truncate(2);
+            items[1].item.ext.as_mut().unwrap().lists[0].iter_mut().find(|s| s.id == 204).unwrap().value = (20 << 8) | 7;
+        });
+        let traded = {
+            let mut c = charged.clone();
+            (c.items.player[0].item.x, c.items.player[1].item.x) = (1, 0);
+            read(&edits::write(&c, &data).unwrap()).1
+        };
         // The id 7 means the other ring now, at the place of the chosen one or elsewhere.
         let other = with(&|items| {
             items.remove(0);
@@ -1012,6 +1029,45 @@ fn installed_waiting_changes_reach_their_item_or_nothing() {
                 hub.game().publish(&frame(&data, shown, &[21, 22, 23]), now);
             }
             reached("played on", kind, &swapped, 5, meet(&hub, &next, &swapped));
+
+            // Two swords that differ only in their charges change places. In a save from before that, the other one is
+            // where the chosen one was seen last.
+            let after_game = |hub: &Hub, game: u64, save: &str, written: Option<&str>| {
+                hub.set_hosted(Some(Hosted { game, save: Some(save.into()), ..hero.clone() }));
+                let ids = [10 * game as u32, 10 * game as u32 + 1, 0];
+                let (first, then) = if game == 1 { (&charged, &traded) } else { (&traded, &charged) };
+                hub.game().publish(&frame(&data, first, &ids), now);
+                if game == 1 {
+                    let target = view::item(&hub.game().snapshot().unwrap(), ids[0]).unwrap().target();
+                    hub.game().queue(edit(kind, target)).unwrap();
+                }
+                hub.game().publish(&frame(&data, then, &ids), now);
+                hub.set_hosted(None);
+                if let Some(written) = written {
+                    hub.saved(game, written);
+                }
+            };
+            let saved_as = |save: &str| Hosted { game: 9, save: Some(save.into()), ..hero.clone() };
+            let waits = |hub: &Hub, save: &str| {
+                let (own, held) = hub.edits_for(&saved_as(save));
+                (own.len(), held)
+            };
+            let hub = Hub::new();
+            after_game(&hub, 1, "before", None);
+            assert_eq!(waits(&hub, "before"), (0, 1), "{name}: the final save was lost");
+            hub.set_hosted(Some(saved_as("before")));
+            assert_eq!(hub.game().held().unwrap().len(), 1, "{name}: the player decides");
+            let hub = Hub::new();
+            after_game(&hub, 1, "before", Some("after"));
+            assert_eq!((waits(&hub, "before"), waits(&hub, "after")), ((0, 1), (1, 0)), "{name}");
+            let wanted: Vec<_> = hub.edits_for(&saved_as("after")).0.into_iter().map(|q| q.edit).collect();
+            let (bytes, o) = edits::apply(&data, &edits::write(&traded, &data).unwrap(), &wanted, &Shelf::default()).unwrap();
+            reached("charged", kind, &traded, 1, (o[0].clone(), read(&bytes).1.items.player));
+            // The edit could not be written, and the final save of the next game is lost as well.
+            let hub = Hub::new();
+            after_game(&hub, 1, "before", Some("between"));
+            after_game(&hub, 2, "between", None);
+            assert_eq!(waits(&hub, "between"), (0, 1), "{name}: an edit that went on is no better");
         }
         // The stash is closed while the hero plays on.
         let stored = with(&|items| items[0].item.page = PAGE_STASH);
@@ -1125,6 +1181,7 @@ fn installed_shared_rolls_change_by_the_difference() {
             new.values[0] = Some(old + step);
             draft.set_affix(&data, slot, Some(new)).unwrap();
             tools::queued(&hub.game(), draft.edit(Place::Auto).unwrap()).unwrap();
+            hub.saved(1, "start");
             let wanted: Vec<_> = hub.edits_for(&hero).0.into_iter().map(|q| q.edit).collect();
             let after = applied(&data, &bytes, &wanted).items.player.remove(0);
 

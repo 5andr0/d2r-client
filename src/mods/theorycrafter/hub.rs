@@ -65,17 +65,19 @@ pub struct Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Queued {
     pub id: u64,
-    /// The hero, with the game in which the edit was asked for or last followed its item, and the save after it.
+    /// The hero, with the game in which the edit was asked for or last followed its item. The save is the final one of
+    /// that game, and `None` as long as nobody knows that it was written: an older one can have the items elsewhere.
     pub hero: Hosted,
     pub edit: Edit,
 }
 
 impl Queued {
-    /// Whether this is surely meant for `hero`: the save is the one that the last game left, or the creation time is
-    /// the same. The time says nothing about where an item went in the meantime.
+    /// Whether this is surely meant for `hero`: the save is the final one of the last game, or the creation time is the
+    /// same. The time says nothing about what the hero carries, and where.
     fn is_for(&self, hero: &Hosted) -> bool {
         let (same_save, same_birth) = (self.hero.save.is_some() && self.hero.save == hero.save, hero.birth.is_some());
-        self.hero.resembles(hero) && (same_save || (same_birth && self.edit.target().is_none()))
+        let needs_items = self.edit.target().is_some() || matches!(self.edit, Edit::SaveBuild(_));
+        self.hero.resembles(hero) && (same_save || (same_birth && !needs_items))
     }
 
     /// Whether it names `hero`, who plays now, without belonging to the game. Values of another edition never fit.
@@ -83,9 +85,9 @@ impl Queued {
         self.hero.game != hero.game && self.hero.named(hero) && self.hero.edition == hero.edition
     }
 
-    /// Continues in the game of `hero`. Ids of the game before mean nothing there.
+    /// Continues in the game of `hero`. Ids of the game before mean nothing there, and its save is soon out of date.
     fn move_to(&mut self, hero: &Hosted) {
-        self.hero = hero.clone();
+        self.hero = Hosted { save: None, ..hero.clone() };
         if let Some(t) = self.edit.target_mut() {
             t.id = None;
         }
@@ -234,7 +236,7 @@ impl<'h> Game<'h> {
     /// Queues a change of the hero's save.
     pub fn queue(&self, edit: Edit) -> Result<u64, String> {
         let mut s = self.running()?;
-        let hero = s.hosted.clone().expect("the game runs");
+        let hero = Hosted { save: None, ..s.hosted.clone().expect("the game runs") };
         let id = self.hub.next.fetch_add(1, Ordering::Relaxed);
         s.queue.push(Queued { id, hero, edit });
         Ok(id)
@@ -341,7 +343,8 @@ impl Hub {
         }
     }
 
-    /// The worker reports the digest of the last save that it wrote for a game. The hero's next game starts with it.
+    /// The worker reports the digest of the save with which a game left the hero. Only for a game whose final save was
+    /// surely written, or that nobody entered. Without this its edits wait for the player's word.
     pub fn saved(&self, game: u64, save: &str) {
         self.lock().queue.iter_mut().filter(|q| q.hero.game == game).for_each(|q| q.hero.save = Some(save.into()));
     }
@@ -552,7 +555,9 @@ mod tests {
         assert_eq!(target().place, at(5));
         // The change could not be applied, and the hero plays on. The item has another id, and a twin comes to its
         // place once it has been moved.
+        let played = hub.game().number;
         hub.set_hosted(None);
+        hub.saved(played, "start");
         hub.set_hosted(hosted("Mira"));
         assert_eq!(target().id, None, "ids of the next game are others");
         show(&[(7, 9)]);
@@ -630,6 +635,7 @@ mod tests {
         hub.game().queue(ring).unwrap();
         // The game ends and leaves its last save. Only that one goes on.
         hub.set_hosted(None);
+        assert_eq!((count(&hero(0, "one")), count(&hero(0, "two"))), ((0, 2), (0, 2)), "its final save is not known");
         hub.saved(1, "two");
         assert_eq!(count(&hero(0, "two")), (2, 0), "the same hero goes on");
         assert_eq!(count(&hero(0, "one")), (0, 2), "another save with the same name, class and level");
@@ -637,6 +643,7 @@ mod tests {
         hub.set_hosted(Some(hero(2, "two")));
         assert!(hub.game().held().unwrap().is_empty());
         hub.set_hosted(None);
+        assert_eq!(count(&hero(0, "two")), (0, 2), "the save before the second game proves nothing after it");
         hub.saved(2, "three");
         hub.saved(1, "old");
         assert_eq!(count(&hero(0, "three")), (2, 0));
@@ -657,7 +664,9 @@ mod tests {
         assert!(game.confirm(held[0].id).is_err(), "once is enough");
         assert!(game.confirm(held[1].id).unwrap().edit.target().unwrap().lost, "this hero has no such ring");
         assert!(game.held().unwrap().is_empty());
-        assert_eq!(count(&hero(3, "three")), (2, 0));
+        assert_eq!(count(&hero(0, "three")), (0, 2), "the word of the player is for this game");
+        hub.saved(3, "four");
+        assert_eq!(count(&hero(0, "four")), (2, 0));
         // Not in the game of another edition, whatever the name.
         hub.set_hosted(Some(Hosted { edition: 3, ..hero(4, "four") }));
         assert!(hub.game().held().unwrap().is_empty() && hub.game().confirm(held[0].id).is_err());
@@ -686,6 +695,8 @@ mod tests {
         assert_eq!(waits(&played), (1, 0));
         let target = super::super::edits::Target::at(super::super::edits::Place::Worn(1), "cap");
         hub.game().queue(Edit::Delete { target }).unwrap();
+        assert_eq!(waits(&hero), (1, 1), "nobody knows yet what the game leaves");
+        hub.saved(hero.game, "start");
         assert_eq!((waits(&played), waits(&hero)), ((1, 1), (2, 0)));
         assert_eq!(waits(&Hosted { character: "Other".into(), ..hero }), (0, 0));
     }
@@ -701,6 +712,7 @@ mod tests {
         let hero = |name| Hosted { character: String::from(name), edition: 3, save: Some("start".into()), ..Hosted::default() };
         assert!(hub.edits_for(&hero("Other")) == (Vec::new(), 0));
         assert_eq!(hub.game().cancel(None).unwrap().unwrap().edit, Edit::Hero(json!({ "level": 6 })));
+        hub.saved(hub.game().number, "start");
         let (waiting, _) = hub.edits_for(&hero("mira"));
         assert_eq!(waiting.iter().map(|q| q.id).collect::<Vec<_>>(), [first]);
         let reply = hub.game().post(json!({ "op": "player" })).unwrap();
