@@ -1413,6 +1413,20 @@ pub enum Action {
 }
 
 impl Action {
+    /// Inventory actions that must wait for a weapon swap, belt request or
+    /// cursor operation. Check captured clicks before resolving their target.
+    pub fn requires_inventory_idle(self) -> bool {
+        matches!(self,
+            Self::MoveItem(_) | Self::MoveBagItem { .. } | Self::PlaceBagCursor(_)
+            | Self::PlaceBagTarget { .. } | Self::UseItem(_) | Self::UseItemOnItem { .. }
+            | Self::PlaceBodyCursor(_) | Self::PlaceCursorItem { .. } | Self::PickStashItem(_)
+            | Self::PickBagItem(_) | Self::PickEquipmentItem { .. } | Self::MoveStashItem { .. }
+            | Self::PlaceCursorInStash { .. } | Self::MoveCubeItem(_) | Self::PlaceCursorInCube { .. }
+            | Self::DropCursorItem { .. } | Self::PickUpGroundItem { .. } | Self::DropCarriedItem { .. }
+            | Self::TradeItem(_)
+        )
+    }
+
     /// A queued player press belongs to the same tracked player incarnation at game-loop ingress.
     pub fn matches_player_interaction(self, players: &crate::play::movement::others::OthersTracker) -> bool {
         match self {

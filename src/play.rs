@@ -2953,17 +2953,13 @@ impl Network {
                 Ok(command) => self.send_moves(vec![command]),
                 Err(why) => eprintln!("movement: resurrect not sent: {why:?}"),
             },
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceBodyCursor(_) | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_)
-                if self.ui.pending() == Some(UiCommand::SwapWeaponSets) =>
-            {
+            _ if action.requires_inventory_idle() && self.ui.pending() == Some(UiCommand::SwapWeaponSets) => {
                 eprintln!("inventory: {action:?} ignored, the weapon swap is still waiting for the server");
             }
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceBodyCursor(_) | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_) if self.belt.busy() => { // TradeItem
+            _ if action.requires_inventory_idle() && self.belt.busy() => {
                 eprintln!("inventory: {action:?} ignored, a belt request is still waiting for the server");
             }
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_)
-                if self.wire.item_use.waiting(self.now_ms()) =>
-            {
+            _ if action.requires_inventory_idle() && self.wire.item_use.waiting(self.now_ms()) => {
                 // The server cursor item is in flight (socket, tome, cube, stack).
                 eprintln!("inventory: {action:?} ignored, the cursor item's onto-item command is still waiting for the server");
             }
