@@ -293,7 +293,7 @@ fn spin_header(raw: &[u8]) -> bool {
 }
 
 fn stat_id_bits() -> u8 {
-    crate::native_profile::data_profile().stat_id_bits()
+    9
 }
 
 fn qualified_spin(

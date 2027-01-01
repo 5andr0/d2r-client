@@ -89,7 +89,7 @@ impl Watch {
         }
         // A congested network batch can span an entire local settle window.
         self.settle(now);
-        for (row, skill) in STATES.into_iter().filter(|&(row, _)| retail(row)) {
+        for (row, skill) in STATES.into_iter().filter(|&(row, _)| retail(u16::from(row))) {
             let up = match msg {
                 All { states, .. } => states.iter().any(|(s, _)| *s == row),
                 On { state, .. } | Set { state, .. } if *state == row => true,

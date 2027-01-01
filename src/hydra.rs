@@ -260,8 +260,8 @@ mod tests {
         assert_eq!(armageddon_point_for(&m, false), None);
         assert_eq!(armageddon_point_for(&m, true), Some((6, [21., 99.])));
         for native in [true, false] {
-            let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(6), None), |_| None, native, retail);
-            assert_eq!(event(|id| id != 249), Some(SkillFact { skill: 249, param: 0, caster: None, target: None, at: Some([21., 99.]) }));
+            let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(6), None), native, retail);
+            assert_eq!(event(|id| id != 249), Some(SkillFact { skill: 249, param: 0, target: None, at: Some([21., 99.]) }));
             assert_eq!(event(|_| true), None);
         }
     }
@@ -270,8 +270,8 @@ mod tests {
     fn a_reassigned_martial_arts_id_skips_the_release_check() {
         use d2_gs::d2gs_messages::s2c::QueueSkillEvent;
         let m = QueueSkillEvent { skill: 280, param: 0, unit_id: 5, target_id: u32::MAX, x: 8, y: 9, ..Default::default() };
-        let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(5), None), |_| None, true, retail);
-        assert_eq!(event(|id| id != 280), Some(SkillFact { skill: 280, param: 0, caster: None, target: None, at: Some([8., 9.]) }));
+        let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(5), None), true, retail);
+        assert_eq!(event(|id| id != 280), Some(SkillFact { skill: 280, param: 0, target: None, at: Some([8., 9.]) }));
         assert_eq!(event(|_| true), None);
     }
 

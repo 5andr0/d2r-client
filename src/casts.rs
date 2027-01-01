@@ -130,6 +130,8 @@ pub fn skill_delay_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_SKILL_DELAY").map_or(true, |v| v.trim() != "0"))
 }
 pub const CHARGE: u16 = 107;
+pub const WHIRLWIND: u16 = 151;
+pub const DRAGON_FLIGHT: u16 = 275;
 pub const BASH: u16 = 126;
 /// classic monster unit type
 pub const UNIT_MONSTER: u8 = 1;
@@ -783,6 +785,9 @@ impl SkillCosts {
         let scroll = col("scroll").ok();
         let aura = col("aura").ok();
         let charclass = col("charclass").ok();
+        let srvdofunc = col("srvdofunc").ok();
+        let target_ally = col("TargetAlly").ok();
+        let target_pet = col("TargetPet").ok();
         let delay_cols = ["delay", "localdelay", "globaldelay"].map(|n| col(n).ok());
         let func_cols = ["srvstopfunc", "cltdofunc", "cltstfunc", "cltstopfunc"].map(|n| col(n).ok());
         let weapsel_col = col("weapsel").ok();
