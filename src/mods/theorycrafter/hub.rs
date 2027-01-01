@@ -76,7 +76,8 @@ impl Queued {
     /// same. The time says nothing about what the hero carries, and where.
     fn is_for(&self, hero: &Hosted) -> bool {
         let (same_save, same_birth) = (self.hero.save.is_some() && self.hero.save == hero.save, hero.birth.is_some());
-        let needs_items = self.edit.target().is_some() || matches!(self.edit, Edit::SaveBuild(_));
+        // A build takes the items along or replaces them.
+        let needs_items = self.edit.target().is_some() || matches!(self.edit, Edit::SaveBuild(_) | Edit::LoadBuild(_));
         self.hero.resembles(hero) && (same_save || (same_birth && !needs_items))
     }
 
@@ -698,7 +699,15 @@ mod tests {
         assert_eq!(waits(&hero), (1, 1), "nobody knows yet what the game leaves");
         hub.saved(hero.game, "start");
         assert_eq!((waits(&played), waits(&hero)), ((1, 1), (2, 0)));
-        assert_eq!(waits(&Hosted { character: "Other".into(), ..hero }), (0, 0));
+        assert_eq!(waits(&Hosted { character: "Other".into(), ..hero.clone() }), (0, 0));
+        // Nor does it prove what the hero carries: a build stores all of that, or replaces it.
+        for build in [Edit::SaveBuild("fire".into()), Edit::LoadBuild("fire".into())] {
+            hub.game().cancel_all().unwrap();
+            hub.game().queue(build.clone()).unwrap();
+            assert_eq!(waits(&hero), (0, 1), "{build:?}: its final save is not known");
+            hub.saved(hero.game, "start");
+            assert_eq!((waits(&played), waits(&hero)), ((0, 1), (1, 0)), "{build:?}");
+        }
     }
 
     #[test]

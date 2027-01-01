@@ -771,6 +771,18 @@ enum NativeStart {
     Drain(usize),
 }
 
+/// The save with which a game surely ended. It is stricter than the write-back, which also keeps a classic checkpoint
+/// that only ended after the leave, and a classic game whose exit never came.
+#[derive(Debug)]
+struct FinalImage {
+    /// The advertised size, the same in every part.
+    size: u32,
+    /// The drop count before the first part. A block skipped since may have held a part or a newer save.
+    drops: usize,
+    /// The whole save, once it is written.
+    written: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 struct SinkState {
     target: Target,
@@ -790,8 +802,8 @@ struct SinkState {
     awaiting_native_admission: bool,
     /// complete saves written
     written: u32,
-    /// The last one of them.
-    last_written: Option<Vec<u8>>,
+    /// The newest save that started after the leave, until something speaks against it.
+    final_image: Option<FinalImage>,
     /// Native character-only saves must start and finish in the drain. A shared
     /// final committed before the drain counts only after host termination and exit.
     after_leave: u32,
@@ -890,6 +902,15 @@ impl SinkState {
             Target::Classic => ReturnAssembler::new(),
             _ => ReturnAssembler::new_d2r(),
         };
+    }
+
+    /// Follows the save that may be the last one. Parts of a save from before the leave never belong to it.
+    fn follow_final(&mut self, part: &s2c::SavePart, prior_drops: usize) {
+        if part.first_part == 1 {
+            self.final_image = self.left.then(|| FinalImage { size: part.save_size, drops: prior_drops, written: None });
+        } else if part.first_part != 0 || self.final_image.as_ref().is_some_and(|f| f.written.is_some() || f.size != part.save_size) {
+            self.final_image = None;
+        }
     }
 
     fn push(&mut self, part: &s2c::SavePart, prior_drops: usize) -> Result<Option<Vec<u8>>, String> {
@@ -1034,7 +1055,7 @@ impl SaveSink {
         }
         match opcode {
             SYSTEM_ERROR => {
-                s.receipt = None;
+                (s.receipt, s.final_image) = (None, None);
                 if s.awaiting_native_admission
                     && let Ok(ServerMessage::SystemError(s2c::SystemError { error_code: BAD_FILE })) = ServerMessage::decode(frame)
                 {
@@ -1061,15 +1082,19 @@ impl SaveSink {
             Ok(_) => return,
             Err(e) => {
                 s.reset_parts();
+                s.final_image = None;
                 s.errors.push(format!("0xB3 did not decode: {e:?}"));
                 return;
             }
         };
+        s.follow_final(&part, prior_drops);
         match s.push(&part, prior_drops) {
             Ok(Some(save)) => match s.target.write(&self.path, &save) {
                 Ok(()) => {
                     s.written += 1;
-                    s.last_written = Some(save.clone());
+                    if let Some(image) = &mut s.final_image {
+                        image.written = Some(save.clone());
+                    }
                     if s.left {
                         if matches!(s.target, Target::Native(_)) && !matches!(s.native_start, NativeStart::Drain(_)) {
                             // Persist a valid crossing checkpoint, but do not credit it as a new final image.
@@ -1133,6 +1158,10 @@ impl SaveSink {
         if !matches!(exit, Some([GAME_EXIT])) || s.after_leave == 0 || !s.errors.is_empty() {
             s.receipt = None;
         }
+        let drops = s.delivered_drops;
+        if !matches!(exit, Some([GAME_EXIT])) || !s.errors.is_empty() || s.final_image.as_ref().is_some_and(|f| f.drops != drops) {
+            s.final_image = None;
+        }
         s.ended = true;
         drop(s);
         self.changed.notify_all();
@@ -1143,9 +1172,11 @@ impl SaveSink {
         SinkReport { written: s.written, after_leave: s.after_leave, ended: s.ended, errors: s.errors.clone(), join_failed: s.join_failed.clone() }
     }
 
-    /// What this game wrote last over the character's file.
-    pub(crate) fn last_written(&self) -> Option<Vec<u8>> {
-        self.lock().last_written.clone()
+    /// The save with which the hero surely left the game: it started after the leave, arrived and was written whole, and
+    /// the server confirmed the exit. A save that this cannot tell about is not wrong, so the write-back does not ask.
+    pub(crate) fn final_image(&self) -> Option<Vec<u8>> {
+        let s = self.lock();
+        s.final_image.as_ref().filter(|_| s.ended)?.written.clone()
     }
 
     /// Waits until the game ended (0x06, the connection's end or the drain's deadline) or `timeout` passed.
@@ -1598,6 +1629,7 @@ mod tests {
     mod same_slot;
     #[cfg(all(windows, feature = "world"))]
     mod supersede;
+    mod final_image;
     #[cfg(all(windows, feature = "world"))]
     mod power_loss;
 

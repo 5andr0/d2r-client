@@ -829,9 +829,10 @@ impl<L: server::Launch> Tcpip<L> {
         }
         let complete = host_ok && final_save(started, &report);
         // Waiting changes know the items as the hero left them. A save from before that can have others in their places.
+        // `complete` alone is not enough: a classic checkpoint may have ended after the leave, or the exit never came.
         if let Some(EditedRun { number, start }) = edited {
             // Nobody played a game that the window never took.
-            let left = if untaken { Some(start) } else { run.sink.last_written().filter(|_| complete).map(|save| theorycrafter::digest(&save)) };
+            let left = if untaken { Some(start) } else { run.sink.final_image().filter(|_| complete).map(|save| theorycrafter::digest(&save)) };
             if let Some(save) = left {
                 theorycrafter::hub::hub().saved(number, &save);
             }
@@ -1780,6 +1781,7 @@ mod hosted_accounting_tests {
     use crate::realm_ui::tcpip::control::{Event, PROTOCOL};
     use d2_gs::d2gs_messages::ServerMessage;
     use server::{Launch, Output, Process, ShutdownOutcome};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{fs, io};
 
     // A simulated control pipe lets Warm track the real command IDs,
@@ -2085,7 +2087,7 @@ mod hosted_accounting_tests {
         });
     }
 
-    /// The tests that use the one hub of the process.
+    /// The tests that use the one hub or the one open ticket of the process.
     static HUB: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2097,27 +2099,49 @@ mod hosted_accounting_tests {
         Failed,
         /// It was written, but the server sent one more.
         Short,
+        /// A checkpoint started before the leave and was written after it. Then the server confirmed the exit, or not.
+        Crossing { exit: bool },
+        /// It was written, but the server did not confirm the exit.
+        NoExit,
+        /// A checkpoint was on its way, and the final one replaced it.
+        Replaced,
+        /// The window never took the game.
+        Untaken,
         Written,
     }
 
     /// An edit of an item waits for a game with this end, as does one from the game before. Both go on only with the
     /// final save.
-    fn check_waiting_edits(last: LastSave) {
+    fn check_waiting_edits(classic: bool, last: LastSave) {
         use theorycrafter::edits::{Edit, Place, Seen, Target};
         let _one = HUB.lock().unwrap_or_else(|e| e.into_inner());
         let hub = theorycrafter::hub::hub();
         offline_roster::create_scan::Roots::with_test_snapshot(false, |root, _, _| {
-            let slot = root.directory().join("slot.d2s");
+            let slot = root.directory().join("Hero.d2s");
             drop(root);
-            let game = OpenGame::synthetic_ticket(slot.clone());
+            let game = if classic {
+                let save = live::v96_save("Hero", 1);
+                let sink = SaveSink::for_upload(slot.clone(), &save);
+                OpenGame { save: Arc::new(save), sink, ..OpenGame::synthetic_ticket(slot.clone()) }
+            } else {
+                OpenGame::synthetic_ticket(slot.clone())
+            };
             let start = game.save.as_ref().clone();
             fs::write(&slot, &start).unwrap();
             let mut played = start.clone();
-            played[0x15] = 5;
+            played[if classic { 0x10 } else { 0x15 }] = 5;
             let checksum = d2_save::save_header::checksum(&played);
             played[12..16].copy_from_slice(&checksum.to_le_bytes());
-            let selected = LocalCharacter::native(slot.clone(), &start).unwrap();
-            let hero = |save: &[u8], number| hosted_hero(&LocalCharacter::native(slot.clone(), save).unwrap(), save, number);
+            let listed = |save: &[u8]| {
+                if !classic {
+                    return LocalCharacter::native(slot.clone(), save).unwrap();
+                }
+                let mut all = Saves::In(vec![slot.parent().unwrap().to_path_buf()]).read();
+                assert!(all.len() == 1 && all[0].native_edition.is_none());
+                all.remove(0)
+            };
+            let selected = listed(&start);
+            let hero = |save: &[u8], number| hosted_hero(&listed(save), save, number);
             let waits = |save: &[u8]| {
                 let (own, held) = hub.edits_for(&hero(save, 0));
                 (own.len(), held)
@@ -2127,7 +2151,8 @@ mod hosted_accounting_tests {
                 hub.game().queue(Edit::Delete { target }).unwrap();
             };
             // Numbers that no other game has.
-            let [before, number] = [1, 2].map(|n| u64::MAX - 2 * last as u64 - n);
+            static GAMES: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+            let [before, number] = [(); 2].map(|()| GAMES.fetch_add(1, Ordering::Relaxed));
             hub.set_hosted(Some(hero(&start, before)));
             delete();
             hub.set_hosted(None);
@@ -2137,8 +2162,8 @@ mod hosted_accounting_tests {
             delete();
 
             let sends = match last {
-                LastSave::None => 0,
-                LastSave::Checkpoint => 1,
+                LastSave::None | LastSave::Untaken => 0,
+                LastSave::Checkpoint | LastSave::Crossing { .. } | LastSave::NoExit | LastSave::Replaced => 1,
                 LastSave::Failed | LastSave::Short | LastSave::Written => 2,
             };
             let script = Script { player: "Hero", sends, save_on_stop: false, reuse: false };
@@ -2157,34 +2182,59 @@ mod hosted_accounting_tests {
                     game.sink.frame(&ServerMessage::SavePart(part).encode());
                 }
             };
-            if matches!(last, LastSave::Checkpoint | LastSave::Failed | LastSave::Written) {
-                send(&start);
-                assert_eq!(game.sink.report().written, 1);
-            }
-            game.sink.left();
+            let part = |save: &[u8], which: std::ops::Range<usize>| {
+                for part in d2_gs::open_game::return_parts(save).into_iter().take(which.end).skip(which.start) {
+                    game.sink.frame(&ServerMessage::SavePart(part).encode());
+                }
+            };
             match last {
-                LastSave::None | LastSave::Checkpoint => {}
+                LastSave::Checkpoint | LastSave::Failed | LastSave::Written => {
+                    send(&start);
+                    assert_eq!(game.sink.report().written, 1);
+                }
+                LastSave::Crossing { .. } => part(&played, 0..1),
+                LastSave::Replaced => part(&start, 0..1),
+                LastSave::Untaken => open::offer(game.clone()),
+                _ => {}
+            }
+            if last != LastSave::Untaken {
+                game.sink.left();
+            }
+            match last {
+                LastSave::None | LastSave::Checkpoint | LastSave::Untaken => {}
+                LastSave::Crossing { .. } => part(&played, 1..usize::MAX),
                 LastSave::Failed => {
-                    // Something else is in the file while the final save arrives, and then the checkpoint is back.
-                    fs::write(&slot, b"another program").unwrap();
+                    // Another program is at the file while the final save arrives, and then the checkpoint is back. A
+                    // classic save would overwrite the other contents, but not a file that is in the way of its own.
+                    let taken = if classic { open::sibling(&slot, "tmp") } else { slot.clone() };
+                    fs::write(&taken, b"another program").unwrap();
                     send(&played);
-                    fs::write(&slot, &start).unwrap();
+                    if classic { fs::remove_file(&taken).unwrap() } else { fs::write(&slot, &start).unwrap() }
                     let report = game.sink.report();
                     assert!(report.written == 1 && !report.errors.is_empty(), "{report:?}");
                 }
-                LastSave::Short | LastSave::Written => send(&played),
+                LastSave::Short | LastSave::NoExit | LastSave::Replaced | LastSave::Written => send(&played),
             }
-            game.sink.frame(&[open::GAME_EXIT]);
+            match last {
+                LastSave::Untaken => {}
+                LastSave::Crossing { exit: false } | LastSave::NoExit => game.sink.end(),
+                _ => game.sink.frame(&[open::GAME_EXIT]),
+            }
             let (_, finished) = worker.finish();
 
-            let went_on = last == LastSave::Written;
-            assert_eq!(finished.is_some(), went_on, "{last:?}");
+            let final_one = matches!(last, LastSave::Replaced | LastSave::Written);
+            // A classic roster also takes what was written without this certainty. Waiting changes do not.
+            let roster = final_one || classic && matches!(last, LastSave::Crossing { .. } | LastSave::NoExit);
+            assert_eq!(finished.is_some(), roster, "{last:?}");
             let file = fs::read(&slot).unwrap();
-            assert_eq!(file, if matches!(last, LastSave::Short | LastSave::Written) { played } else { start.clone() }, "{last:?}");
+            let old = matches!(last, LastSave::None | LastSave::Checkpoint | LastSave::Failed | LastSave::Untaken);
+            assert!(file == if old { start.clone() } else { played }, "{last:?}");
+            let went_on = final_one || last == LastSave::Untaken;
             assert_eq!(waits(&file), if went_on { (2, 0) } else { (0, 2) }, "{last:?}");
-            if went_on {
+            if final_one {
                 assert_eq!(waits(&start), (0, 2), "an older save comes back");
             }
+            assert!(!open::is_pending(&game.sink));
             hub.game().cancel_all().unwrap();
             assert_eq!(worker.warm.shutdown(Duration::from_secs(2)), ShutdownOutcome::Bye(Some(0)));
         });
@@ -2192,19 +2242,35 @@ mod hosted_accounting_tests {
 
     #[test]
     fn waiting_edits_go_on_with_the_final_save() {
-        check_waiting_edits(LastSave::Written);
+        for classic in [false, true] {
+            check_waiting_edits(classic, LastSave::Written);
+            check_waiting_edits(classic, LastSave::Replaced);
+        }
+    }
+
+    #[test]
+    fn waiting_edits_go_on_after_a_game_that_nobody_entered() {
+        for classic in [false, true] {
+            check_waiting_edits(classic, LastSave::Untaken);
+        }
     }
 
     #[test]
     fn waiting_edits_are_held_without_a_final_save() {
-        for last in [LastSave::None, LastSave::Checkpoint, LastSave::Failed, LastSave::Short] {
-            check_waiting_edits(last);
+        for classic in [false, true] {
+            for last in [
+                LastSave::None, LastSave::Checkpoint, LastSave::Failed, LastSave::Short, LastSave::Crossing { exit: false },
+                LastSave::Crossing { exit: true }, LastSave::NoExit,
+            ] {
+                check_waiting_edits(classic, last);
+            }
         }
     }
 
     /// Another program saves the hero between its choice and the edit. Nothing starts, and the next try works.
     #[test]
     fn a_save_conflict_stops_the_launch_and_a_retry_succeeds() {
+        let _one = HUB.lock().unwrap_or_else(|e| e.into_inner());
         offline_roster::create_scan::Roots::with_test_snapshot(false, |root, _, _| {
             let dir = root.directory().to_path_buf();
             drop(root);
