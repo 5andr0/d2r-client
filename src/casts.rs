@@ -48,6 +48,8 @@ use crate::monster_view::GameplayView;
 mod friendly_aim;
 #[cfg(feature = "world")]
 mod druid;
+#[cfg(feature = "world")]
+mod item_effect;
 pub use friendly_aim::{FriendlyAim, FriendlyPointerCast, FriendlyTargets};
 
 pub const SKILLS: &str = "data/global/excel/skills.txt";
@@ -128,6 +130,8 @@ pub fn skill_delay_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_SKILL_DELAY").map_or(true, |v| v.trim() != "0"))
 }
 pub const CHARGE: u16 = 107;
+pub const WHIRLWIND: u16 = 151;
+pub const DRAGON_FLIGHT: u16 = 275;
 pub const BASH: u16 = 126;
 /// classic monster unit type
 pub const UNIT_MONSTER: u8 = 1;
@@ -356,15 +360,25 @@ pub struct CostRow {
     pub param2: i64,
     /// Skills.txt `range` = `h2h` (a melee skill: the classic client walks into melee range first).
     pub melee: bool,
+    pub range_both: bool,
+    pub srvdofunc: u16,
+    /// Skills.txt function ids that identify movement skills on any row (0 when the column is missing or empty).
+    pub srvstopfunc: u16,
+    pub cltdofunc: u16,
+    pub cltstfunc: u16,
+    pub cltstopfunc: u16,
+    pub target_friendly: bool,
     /// skills.txt `scroll` = 1 (Scroll / Book of Identify and Town Portal, 217-220): the skill spends a book or
     /// scroll use. A missing column reads 0.
     pub scroll: bool,
     /// skills.txt `aura` = 1 (auras are passive toggles, never continuously cast).
     pub aura: bool,
-    /// skills.txt `delay` or `localdelay` is present and non-zero. cast-guard 1212:
+    /// skills.txt `charclass` is present and blank (any class may hold the skill).
+    pub classless: bool,
+    /// skills.txt `delay`, `localdelay` or `globaldelay` is present and non-zero. cast-guard 1212:
     /// the 1.14d `delay` once [`SkillCosts::with_server_delays`] ran (the server's refusal rule).
     pub has_delay: bool,
-    /// Numeric `delay` / `localdelay` duration in 25 Hz game ticks (0 when none or non-numeric formula).
+    /// Longest numeric `delay` / `localdelay` / `globaldelay` in 25 Hz game ticks (0 when none or a formula).
     /// cast-guard 1212: the 1.14d `delay` frames after [`SkillCosts::with_server_delays`].
     pub delay_ticks: u32,
     /// Skills.txt weapon-class & ammo requirements (`weapsel`, `itypea1..3`, `etypea1..2`, `itypeb1..3`,
@@ -372,6 +386,15 @@ pub struct CostRow {
     pub weapon: WeaponReq,
 }
 
+impl CostRow {
+    pub fn is_whirlwind(&self) -> bool {
+        self.srvdofunc == 76 || self.srvstopfunc == 1 || self.cltdofunc == 45 || self.cltstfunc == 31 || self.cltstopfunc == 1
+    }
+
+    pub fn is_charge(&self) -> bool {
+        self.srvdofunc == 67 || self.cltdofunc == 37 || self.cltstfunc == 25
+    }
+}
 /// 4-byte ASCII item type code (lowercase, space/NUL padded) so [`WeaponReq`] and [`CostRow`] stay `Copy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeCode {
@@ -491,16 +514,16 @@ fn town_gate_on() -> bool {
 
 const ATTACK_SKILL: u16 = 0;
 
-/// Connected equipment & ammo eligibility for ALL installed `skills.txt` rows (IDs 0..512).
+/// Connected equipment & ammo eligibility for ALL installed `skills.txt` rows.
 /// Shared single source of truth for HUD / skill bar / skill picker red tinting (`ui::skill_use`) and cast refusal
 /// (`CastGuard` / `play::check_cast_equipment`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WeaponSkillAvailability {
-    blocked: [u64; 8],
+    blocked: Vec<u64>,
 }
 
 impl WeaponSkillAvailability {
-    pub fn blocks(self, skill: u16) -> bool {
+    pub fn blocks(&self, skill: u16) -> bool {
         let idx = usize::from(skill) / 64;
         let bit = usize::from(skill) % 64;
         self.blocked.get(idx).is_some_and(|word| (word & (1u64 << bit)) != 0)
@@ -509,9 +532,10 @@ impl WeaponSkillAvailability {
     fn set_blocked(&mut self, skill: u16) {
         let idx = usize::from(skill) / 64;
         let bit = usize::from(skill) % 64;
-        if let Some(word) = self.blocked.get_mut(idx) {
-            *word |= 1u64 << bit;
+        if idx >= self.blocked.len() {
+            self.blocked.resize(idx + 1, 0);
         }
+        self.blocked[idx] |= 1u64 << bit;
     }
 }
 
@@ -760,7 +784,12 @@ impl SkillCosts {
         let range = col("range").ok();
         let scroll = col("scroll").ok();
         let aura = col("aura").ok();
-        let (delay, localdelay) = (col("delay").ok(), col("localdelay").ok());
+        let charclass = col("charclass").ok();
+        let srvdofunc = col("srvdofunc").ok();
+        let target_ally = col("TargetAlly").ok();
+        let target_pet = col("TargetPet").ok();
+        let delay_cols = ["delay", "localdelay", "globaldelay"].map(|n| col(n).ok());
+        let func_cols = ["srvstopfunc", "cltdofunc", "cltstfunc", "cltstopfunc"].map(|n| col(n).ok());
         let weapsel_col = col("weapsel").ok();
         let noammo_col = col("noammo").ok();
         let itypea_cols = ["itypea1", "itypea2", "itypea3"].map(|n| col(n).ok());
@@ -798,8 +827,13 @@ impl SkillCosts {
             let parse_delay_ticks = |c: Option<usize>| -> u32 {
                 c.and_then(|i| cell(i).parse::<u32>().ok()).unwrap_or(0)
             };
-            let delay_ticks = parse_delay_ticks(delay).max(parse_delay_ticks(localdelay));
-            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range.is_some_and(|c| cell(c) == "h2h"), scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), has_delay: non_zero_delay(delay) || non_zero_delay(localdelay), delay_ticks, weapon });
+            let delay_ticks = delay_cols.into_iter().map(parse_delay_ticks).max().unwrap_or(0);
+            let [srvstopfunc, cltdofunc, cltstfunc, cltstopfunc] = func_cols.map(|c| c.and_then(|i| cell(i).parse::<u16>().ok()).unwrap_or(0));
+            let range_cell = range.map(|c| cell(c)).unwrap_or("");
+            let srvdofunc_val = srvdofunc.and_then(|c| cell(c).parse::<u16>().ok()).unwrap_or(0);
+            let target_friendly = target_ally.and_then(|c| num(c).ok()) == Some(1)
+                || target_pet.and_then(|c| num(c).ok()) == Some(1);
+            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range_cell == "h2h", range_both: range_cell == "both", srvdofunc: srvdofunc_val, srvstopfunc, cltdofunc, cltstfunc, cltstopfunc, target_friendly, scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), classless: charclass.is_some_and(|c| cell(c).is_empty()), has_delay: delay_cols.into_iter().any(non_zero_delay), delay_ticks, weapon });
         }
         Ok(table)
     }
@@ -824,8 +858,16 @@ impl SkillCosts {
         self
     }
 
+    pub fn is_whirlwind(&self, skill: u16) -> bool {
+        self.row(skill).is_some_and(CostRow::is_whirlwind)
+    }
+
     pub fn allows_left_ground_hold(&self, skill: u16) -> bool {
-        !warlock_unit_skill(skill) && self.row(skill).is_some_and(|row| row.leftskill && !row.passive && !row.targetable_only && !row.target_corpse)
+        self.allows_left_ground_hold_with(skill, d2r_assets::skill_identity::retail(u32::from(skill)))
+    }
+
+    fn allows_left_ground_hold_with(&self, skill: u16, is_retail: bool) -> bool {
+        !warlock_unit_skill_with(skill, is_retail) && self.row(skill).is_some_and(|row| row.leftskill && !row.passive && !row.targetable_only && !row.target_corpse)
     }
 
     /// The mana cost in 1/256 at skill `level` (>= 1): `(mana + lvlmana * (level - 1)) << manashift`, at least
@@ -873,9 +915,36 @@ pub fn melee_corpse_skill(costs: Option<&SkillCosts>, skill: Option<u16>) -> boo
     costs.zip(skill).and_then(|(costs, skill)| costs.row(skill)).is_some_and(|row| row.target_corpse && row.melee)
 }
 
+/// Without loaded skill costs, only the retail Whirlwind id is known.
+pub fn is_whirlwind_skill(skill: u16) -> bool {
+    active_skill_costs().map_or(skill == WHIRLWIND, |c| c.is_whirlwind(skill))
+}
+
+/// Without loaded skill costs, only the retail Charge id is known.
+pub fn is_charge_skill(skill: u16) -> bool {
+    active_skill_costs().map_or(skill == CHARGE, |c| c.row(skill).is_some_and(CostRow::is_charge))
+}
+
 /// These native presses need a particular recipient, even when the row allows ground aim.
 pub fn warlock_unit_skill(skill: u16) -> bool {
-    matches!(skill, 375 | 379 | 381 | 382)
+    warlock_unit_skill_with(skill, d2r_assets::skill_identity::retail(u32::from(skill)))
+}
+
+pub fn warlock_unit_skill_with(skill: u16, is_retail: bool) -> bool {
+    is_retail && matches!(skill, 375 | 379 | 381 | 382)
+}
+
+/// Whether `skill` is the id-keyed skill `vanilla` and the active tables still give that id to it.
+pub fn is_vanilla(skill: Option<u16>, vanilla: u16) -> bool {
+    is_vanilla_with(skill, vanilla, d2r_assets::skill_identity::retail)
+}
+
+fn is_vanilla_with(skill: Option<u16>, vanilla: u16, retail: impl Fn(u32) -> bool) -> bool {
+    skill == Some(vanilla) && retail(u32::from(vanilla))
+}
+
+fn telekinesis_skill(skill: Option<u16>, is_retail: bool) -> bool {
+    is_retail && skill == Some(TELEKINESIS)
 }
 
 pub fn targets_corpse(costs: Option<&SkillCosts>, skill: Option<u16>) -> bool {
@@ -916,25 +985,31 @@ impl PointerHoldKind {
     /// `all_skills_hold`: [`all_skills_hold_on`]. Off, a Shift-left Fire Ball press on a unit keeps that unit
     /// for the whole hold (`0x0A`), as without the generic hold.
     pub fn from_press_with(cast: &PointerCast, all_skills_hold: bool) -> Option<Self> {
-        if cast.skill.is_some_and(warlock_unit_skill) {
+        let is_retail = cast.skill.is_none_or(|skill| d2r_assets::skill_identity::retail(u32::from(skill)));
+        Self::from_press_identity(cast, all_skills_hold, is_retail)
+    }
+
+    /// `is_retail`: the pressed id still names the installed game's skill, so its id-keyed hold applies.
+    fn from_press_identity(cast: &PointerCast, all_skills_hold: bool, is_retail: bool) -> Option<Self> {
+        if cast.skill.is_some_and(|skill| warlock_unit_skill_with(skill, is_retail)) {
             return None;
         }
         match (cast.hand, cast.skill) {
-            (CastHand::Right, Some(FIRE_BOLT)) => Some(Self::RightFireBolt),
-            (CastHand::Right, Some(FIRE_BALL)) if cast.target.is_none() && cast.ground.is_some() => {
+            (CastHand::Right, Some(FIRE_BOLT)) if is_retail => Some(Self::RightFireBolt),
+            (CastHand::Right, Some(FIRE_BALL)) if is_retail && cast.target.is_none() && cast.ground.is_some() => {
                 Some(Self::RightFireBallGround)
             }
-            (CastHand::Left, Some(FIRE_BALL)) if !(cast.stand && all_skills_hold) => {
+            (CastHand::Left, Some(FIRE_BALL)) if is_retail && !(cast.stand && all_skills_hold) => {
                 Some(Self::LeftFireBall { target: cast.target?, stand: cast.stand })
             }
-            (CastHand::Right, Some(FIRE_BALL)) => {
+            (CastHand::Right, Some(FIRE_BALL)) if is_retail => {
                 Some(Self::RightFireBall { target: cast.target?, stand: cast.stand })
             }
-            (CastHand::Right, Some(TELEPORT)) if teleport_hold_on() && cast.ground.is_some() => {
+            (CastHand::Right, Some(TELEPORT)) if is_retail && teleport_hold_on() && cast.ground.is_some() => {
                 Some(Self::RightTeleport)
             }
-            (CastHand::Right, Some(CHARGE)) => Some(Self::RightCharge),
-            (CastHand::Left, Some(CHARGE)) => Some(Self::LeftCharge),
+            (CastHand::Right, Some(CHARGE)) if is_retail => Some(Self::RightCharge),
+            (CastHand::Left, Some(CHARGE)) if is_retail => Some(Self::LeftCharge),
             (CastHand::Right, Some(skill)) if all_skills_hold => {
                 if let Some(row) = active_skill_costs().and_then(|c| c.row(skill)) {
                     if row.passive || row.aura || row.repeat {
@@ -986,7 +1061,12 @@ impl PointerHoldKind {
 
     /// Whether this hold gesture is restricted to Sorceress (class 1). Teleport (54), Charge (107), and generic holds work for any class/o-skill.
     pub fn sorceress_only(self) -> bool {
+        self.sorceress_only_with(active_skill_costs())
+    }
+
+    fn sorceress_only_with(self, costs: Option<&SkillCosts>) -> bool {
         !matches!(self, Self::RightTeleport | Self::RightCharge | Self::LeftCharge | Self::RightGeneric { .. } | Self::LeftGeneric { .. })
+            && !costs.and_then(|c| c.row(self.skill())).is_some_and(|row| row.classless)
     }
 
     /// The unit-bound Fire Ball / left-click-on-monster holds: the spawn is the target, the stance is fixed at the edge.
@@ -1162,7 +1242,7 @@ impl PointerCast {
         }
         if self.skill == current_skill
             && self.world == pointer.identity()
-            && current_skill == Some(TELEKINESIS)
+            && telekinesis_skill(current_skill, d2r_assets::skill_identity::retail(u32::from(TELEKINESIS)))
             && telekinesis_object_on()
             && let Some(object) = self.object_target
             && pointer.object_telekinesis_live(object, world)
@@ -1240,13 +1320,23 @@ impl PointerCast {
         current_world: Option<crate::world_feed::WorldIdentity>,
         eligible: impl FnOnce(crate::monster_view::ActorKey) -> bool,
     ) -> PointerDispatch {
+        self.route_with(current_skill, current_world, eligible, warlock_unit_skill)
+    }
+
+    fn route_with(
+        self,
+        current_skill: Option<u16>,
+        current_world: Option<crate::world_feed::WorldIdentity>,
+        eligible: impl FnOnce(crate::monster_view::ActorKey) -> bool,
+        unit_only: impl Fn(u16) -> bool,
+    ) -> PointerDispatch {
         if self.skill != current_skill || self.world != current_world {
             return PointerDispatch::Ignore;
         }
         if let Some(key) = self.target.filter(|key| eligible(*key)) {
             return PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: key.id.0 });
         }
-        if self.cast_on_ground && current_skill.is_some_and(warlock_unit_skill) {
+        if self.cast_on_ground && current_skill.is_some_and(unit_only) {
             return PointerDispatch::Ignore;
         }
         if self.cast_on_ground {
@@ -1517,6 +1607,14 @@ impl CastGuard {
     /// Update computed effective levels before planning a cast.
     pub fn set_effective_levels(&mut self, levels: std::collections::BTreeMap<u16, u16>) {
         self.effective_levels = levels;
+    }
+
+    pub fn is_whirlwind(&self, skill: u16) -> bool {
+        self.costs.as_ref().map_or(skill == WHIRLWIND, |c| c.is_whirlwind(skill))
+    }
+
+    pub fn is_charge(&self, skill: u16) -> bool {
+        self.costs.as_ref().map_or(skill == CHARGE, |c| c.row(skill).is_some_and(CostRow::is_charge))
     }
 
     pub fn weapon_skills(&self, items: &crate::live_items::LiveItems, switching: bool) -> WeaponSkillAvailability {
@@ -1852,6 +1950,9 @@ struct FeedState {
     skill_events: Vec<crate::hydra::SkillFact>,
     #[cfg(feature = "world")]
     druid: druid::Watch,
+    /// Player item-effect casts since the window's last frame.
+    #[cfg(feature = "world")]
+    item_casts: Vec<d2r_render::world_frame::ItemCast>,
     /// Script (`cast_script` walk-out, test driver): the asked walk route (from, to; act subtiles) the window has
     /// not answered yet.
     route_ask: Option<([u16; 2], [u16; 2])>,
@@ -3282,5 +3383,186 @@ mod tests {
             Some(PointerHoldKind::LeftGeneric { skill: 0, target: None, stand: true })
         );
         assert_eq!(PointerHoldKind::from_press(&atk_stand).unwrap().unit_bound(), None);
+    }
+    #[test]
+    fn weapon_restrictions_cover_skill_ids_above_511() {
+        use crate::live_items::{Holder, LiveItems};
+        use d2r_assets::item_catalog::{CatalogFiles, ItemCatalog};
+        use d2_items::items::{ItemAction, ItemFlags};
+
+        struct MemFiles<'a>(&'a [(&'a str, &'a [u8])]);
+        impl CatalogFiles for MemFiles<'_> {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.iter().find(|(p, _)| p.eq_ignore_ascii_case(rel)).map(|(_, b)| b.to_vec()).ok_or_else(|| rel.to_string())
+            }
+            fn contains(&self, rel: &str) -> bool {
+                self.0.iter().any(|(p, _)| p.eq_ignore_ascii_case(rel))
+            }
+        }
+        let weapons = b"name\tcode\ttype\tstackable\nShort Bow\tsbw\tbow\t0\nShort Sword\tssd\tswor\t0\n";
+        let armor = b"name\tcode\ttype\tstackable\n";
+        let misc = b"name\tcode\ttype\tstackable\nArrows\taqv\tbowq\t1\n";
+        let itemtypes = b"ItemType\tCode\tEquiv1\tEquiv2\tThrowable\nWeapon\tweap\t\t\t0\nMelee\tmele\tweap\t\t0\nMissile\tmiss\tweap\t\t0\nBow\tbow\tmiss\t\t0\nSword\tswor\tmele\t\t0\nArrowQuiver\tbowq\t\t\t0\n";
+        let files = MemFiles(&[
+            ("data/global/excel/weapons.txt", weapons),
+            ("data/global/excel/armor.txt", armor),
+            ("data/global/excel/misc.txt", misc),
+            ("data/global/excel/itemtypes.txt", itemtypes),
+        ]);
+        let catalog = std::sync::Arc::new(ItemCatalog::load(&files, "enUS"));
+        const HIGH: [u16; 5] = [512, 547, 724, 1110, 2048];
+        let mut tsv = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\titypea1\n");
+        for id in 0..=2048u16 {
+            let itype = if HIGH.contains(&id) { "mele" } else { "" };
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t{itype}\n"));
+        }
+        let guard = CastGuard::new(Some(SkillCosts::parse(&tsv).unwrap()));
+        let with = |equipped: &[(u32, u8, &str)]| {
+            let mut items = LiveItems::new(Some(catalog.clone()));
+            items.set_player(1);
+            for &(id, body, code) in equipped {
+                let qty = (code == "aqv").then_some(100);
+                items.test_insert_equipped(id, Holder::Unit { unit_type: 0, unit_id: 1 }, body, code, ItemFlags(0), ItemAction::Equip, qty);
+            }
+            guard.weapon_skills(&items, false)
+        };
+        let wrong = with(&[(1, 4, "sbw"), (2, 5, "aqv")]);
+        let right = with(&[(1, 4, "ssd")]);
+        for id in HIGH {
+            assert!(wrong.blocks(id), "a bow blocks melee skill {id}");
+            assert!(!right.blocks(id), "a sword allows melee skill {id}");
+        }
+        assert!(!wrong.blocks(511) && !wrong.blocks(513) && !wrong.blocks(u16::MAX));
+        assert_eq!(WeaponSkillAvailability::default().blocked.capacity(), 0);
+    }
+
+    #[test]
+    fn whirlwind_and_charge_follow_the_row_functions_on_any_id() {
+        let mut tsv = String::from(
+            "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\trange\tsrvdofunc\tsrvstopfunc\tcltdofunc\tcltstfunc\tcltstopfunc\n",
+        );
+        for id in 0..=724u16 {
+            let funcs = match id {
+                27 => "76\t\t\t\t",
+                68 => "\t1\t\t\t",
+                100 => "\t\t45\t\t",
+                101 => "\t\t\t31\t",
+                724 => "\t\t\t\t1",
+                200 => "67\t\t\t\t",
+                201 => "\t\t37\t\t",
+                202 => "\t\t\t25\t",
+                _ => "\t\t\t\t",
+            };
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\th2h\t{funcs}\n"));
+        }
+        let costs = SkillCosts::parse(&tsv).unwrap();
+        let guard = CastGuard::new(Some(costs.clone()));
+        for id in [27, 68, 100, 101, 724] {
+            assert!(costs.is_whirlwind(id) && guard.is_whirlwind(id), "skill {id}");
+            assert!(!guard.is_charge(id), "skill {id}");
+        }
+        for id in [200, 201, 202] {
+            assert!(guard.is_charge(id) && !guard.is_whirlwind(id), "skill {id}");
+        }
+        assert!(!guard.is_whirlwind(WHIRLWIND) && !guard.is_charge(CHARGE) && !guard.is_whirlwind(2000));
+        assert!(CastGuard::default().is_whirlwind(WHIRLWIND) && CastGuard::default().is_charge(CHARGE));
+    }
+
+    #[test]
+    fn repurposed_ids_take_no_retail_skill_presentation() {
+        for skill in [375, 379, 381, 382] {
+            assert!(warlock_unit_skill_with(skill, true));
+            assert!(!warlock_unit_skill_with(skill, false));
+        }
+        let mut tsv = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tTargetableOnly\n");
+        for id in 0..=382u16 {
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t0\n"));
+        }
+        let costs = SkillCosts::parse(&tsv).unwrap();
+        let world = crate::world_feed::WorldIdentity { act: 0, area: 2, seed: 42 };
+        let ground = Position { x: 5015, y: 5010 };
+        let rmb = CastPress { right: true, free: true, ..CastPress::default() };
+        let press = |skill| PointerCast::press(rmb, None, Some(ground), Some(skill), Some(world), None).unwrap();
+        for skill in [375, 379, 381, 382] {
+            assert!(!costs.allows_left_ground_hold_with(skill, true));
+            assert!(costs.allows_left_ground_hold_with(skill, false));
+            let cast = press(skill);
+            let route = |retail| cast.route_with(Some(skill), Some(world), |_| true, |s| warlock_unit_skill_with(s, retail));
+            assert_eq!(route(true), PointerDispatch::Ignore);
+            assert_eq!(route(false), PointerDispatch::Cast(CastAim::Point { x: ground.x, y: ground.y }));
+            assert_eq!(PointerHoldKind::from_press_identity(&cast, true, true), None);
+            assert_eq!(PointerHoldKind::from_press_identity(&cast, true, false), Some(PointerHoldKind::RightGeneric { skill }));
+        }
+        for skill in [FIRE_BOLT, FIRE_BALL, TELEPORT, CHARGE] {
+            let kind = PointerHoldKind::from_press_identity(&press(skill), true, false);
+            assert_eq!(kind, Some(PointerHoldKind::RightGeneric { skill }), "skill {skill}");
+        }
+        assert_eq!(PointerHoldKind::from_press_identity(&press(FIRE_BALL), false, false), None);
+        assert!(telekinesis_skill(Some(TELEKINESIS), true));
+        assert!(!telekinesis_skill(Some(TELEKINESIS), false));
+    }
+
+    #[test]
+    fn id_keyed_input_sites_follow_row_identity() {
+        for skill in [FIRE_BOLT, TELEKINESIS, FIRE_BALL, TELEPORT, BASH, DRAGON_FLIGHT] {
+            assert!(is_vanilla_with(Some(skill), skill, |id| id == u32::from(skill)), "retail {skill}");
+            assert!(!is_vanilla_with(Some(skill), skill, |_| false), "repurposed {skill}");
+            assert!(!is_vanilla_with(Some(skill + 1), skill, |_| true), "another skill than {skill}");
+            assert!(!is_vanilla_with(None, skill, |_| true));
+        }
+    }
+
+    #[test]
+    fn a_classless_fire_row_holds_on_any_class() {
+        let costs = |class: &str| {
+            let mut tsv = String::from("skill\t*Id\tcharclass\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\n");
+            for id in 0..=FIRE_BALL {
+                tsv.push_str(&format!("s{id}\t{id}\t{class}\t1\t0\t8\t0\t0\t0\t0\n"));
+            }
+            SkillCosts::parse(&tsv).unwrap()
+        };
+        let target = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(7), spawn: 1 };
+        for kind in [
+            PointerHoldKind::RightFireBolt,
+            PointerHoldKind::RightFireBallGround,
+            PointerHoldKind::LeftFireBall { target, stand: false },
+            PointerHoldKind::RightFireBall { target, stand: false },
+        ] {
+            assert!(kind.sorceress_only_with(Some(&costs("sor"))), "{kind:?}");
+            assert!(!kind.sorceress_only_with(Some(&costs(""))), "{kind:?}");
+            assert!(kind.sorceress_only_with(None), "{kind:?}");
+        }
+        assert!(!PointerHoldKind::RightTeleport.sorceress_only_with(Some(&costs("sor"))));
+    }
+
+    #[test]
+    fn modded_tables_classify_the_colliding_ids() {
+        use d2r_assets::skill_identity::SkillIdentity;
+        let excel = |root: &str, name: &str| std::fs::read(format!("{root}/{name}")).ok();
+        let (Ok(mod_dir), Ok(base_dir)) = (std::env::var("D2R_TEST_MOD_DIR"), std::env::var("D2R_TEST_BASE_DIR")) else { return };
+        let modded = format!("{mod_dir}/data/global/excel");
+        let base = format!("{base_dir}/data/global/excel");
+        let (Some(skills), Some(states), Some(missiles), Some(base_skills), Some(base_states), Some(base_missiles)) = (
+            excel(&modded, "skills.txt"), excel(&modded, "states.txt"), excel(&modded, "missiles.txt"),
+            excel(&base, "skills.txt"), excel(&base, "states.txt"), excel(&base, "missiles.txt"),
+        ) else {
+            eprintln!("skipped: mod or installed tables are absent");
+            return;
+        };
+        let identity = SkillIdentity::from_tables(&skills, &base_skills, &missiles, &base_missiles);
+        let retail = |id| identity.is_retail(id);
+        for skill in [TELEKINESIS, FIRE_BALL, 254, 259, 265, 269, 274, DRAGON_FLIGHT, 280] {
+            assert!(!is_vanilla_with(Some(skill), skill, retail), "repurposed {skill}");
+        }
+        for skill in [FIRE_BOLT, TELEPORT, BASH] {
+            assert!(is_vanilla_with(Some(skill), skill, retail), "unchanged {skill}");
+        }
+        let costs = SkillCosts::parse(&String::from_utf8_lossy(&skills)).unwrap();
+        assert!(!PointerHoldKind::RightFireBolt.sorceress_only_with(Some(&costs)));
+        let base_costs = SkillCosts::parse(&String::from_utf8_lossy(&base_skills)).unwrap();
+        assert!(PointerHoldKind::RightFireBolt.sorceress_only_with(Some(&base_costs)));
+        use crate::play::cast_missile_sounds::druid_states_in;
+        assert_eq!(druid_states_in(&states), [false, false]);
+        assert_eq!(druid_states_in(&base_states), [true, true]);
     }
 }
