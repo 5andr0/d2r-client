@@ -204,6 +204,14 @@ fn only_item_casts_require_both_point_coordinates() {
         );
     }
     assert_eq!(
+        monster_projectile_fact(&at(true, 47, 0, 0), unit, PLAYER),
+        None
+    );
+    assert_eq!(
+        monster_projectile_fact(&at(false, 47, 0, 0), unit, PLAYER),
+        wolf(None, None)
+    );
+    assert_eq!(
         monster_projectile_fact(&at(false, 47, 80, 95), unit, PLAYER),
         wolf(None, Some([0.0, -5.0]))
     );
