@@ -761,6 +761,38 @@ fn echo_peer_point_and_unit_pose_preserve_owner() {
     assert!(
         matches!(sample(&mut t,41),OtherPlayerPose::Cast{skill:388,serial:2,target_hd:Some(p),..} if p==target)
     );
+
+    use d2_gs::monsters::{MonsterPacket, UNIT_MONSTER};
+    let monster = || WorldEvent::Cast(CastPacket::OnUnit {
+        queued: false, unit_type: 0, unit_id: 9, skill: 388, level: 1,
+        target_type: UNIT_MONSTER, target_id: 77, item_effect: 0,
+    });
+    let point = [18., 28.];
+    let resolve = |ty, id| (ty == UNIT_MONSTER && id == 77).then_some(point);
+    observe(&mut t, monster(), 50);
+    t.resolve_cast_targets(&|_, _| None);
+    assert!(matches!(sample(&mut t, 51), OtherPlayerPose::Cast {
+        skill: 388, serial: 3, target_hd: None, ..
+    }));
+    t.resolve_cast_targets(&resolve);
+    assert!(matches!(sample(&mut t, 61), OtherPlayerPose::Cast {
+        skill: 388, serial: 3, target_hd: Some(p), ..
+    } if p == crate::world_feed::ground_hd(point)));
+
+    // Removal invalidates the unresolved identity even if the same ID reappears.
+    observe(&mut t, monster(), 70);
+    observe(&mut t, WorldEvent::Monster(MonsterPacket::Removed {
+        unit: UnitRef { unit_type: UNIT_MONSTER, id: ServerUnitId(77) },
+    }), 72);
+    t.resolve_cast_targets(&resolve);
+    assert!(matches!(sample(&mut t, 73), OtherPlayerPose::Cast {
+        skill: 388, serial: 4, target_hd: None, ..
+    }));
+    observe(&mut t, monster(), 80);
+    t.resolve_cast_targets(&resolve);
+    assert!(matches!(sample(&mut t, 81), OtherPlayerPose::Cast {
+        skill: 388, serial: 5, target_hd: Some(p), ..
+    } if p == crate::world_feed::ground_hd(point)));
 }
 
 #[cfg(feature = "world")]
