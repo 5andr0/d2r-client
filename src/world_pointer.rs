@@ -793,6 +793,11 @@ impl PointerProducer {
     pub fn stash(&self) -> &StashBinding {
         &self.stash
     }
+    /// Only expand item-targeting presses to confirmed chests. Menu replies require separate ownership.
+    pub(crate) fn telekinesis_chest(&self, key: ObjectKey) -> bool {
+        self.doors.is_chest(key) && self.door_press(key).is_some()
+    }
+
     /// True when `key` identifies a live selectable
     /// world object (shrine/portal/stairs, door, waypoint, or stash) that Telekinesis (`unit_type = 2`) may target.
     pub fn object_telekinesis_live(&self, key: ObjectKey, world: &ClientWorld) -> bool {
@@ -2251,6 +2256,306 @@ Pet	1		1
         assert!(p.publish(&world, &town, 12).hidden_doors.is_empty());
         #[cfg(feature = "world")]
         assert!(frame(&p, &fresh, fresh.objects[0].key, 16, 2).objects.is_empty(), "new object input generation");
+    }
+
+    fn telekinesis_hold(origin: crate::casts::PointerCast, item: bool) -> crate::casts::ActiveFireBoltHold {
+        use crate::casts::{ActiveFireBoltHold, FireBoltCadence, PointerHoldGesture, PointerHoldKind};
+        ActiveFireBoltHold {
+            gesture: PointerHoldGesture {
+                kind: PointerHoldKind::from_press(&origin).unwrap(), edge: 1,
+                weapon_set: crate::presentation::WeaponSet::One, owner: crate::world::SkillOwner::for_test(2, 1),
+                world: origin.world.unwrap(), level: Some(2), quick_vk: None,
+            },
+            weapons: [None; 4],
+            cadence: FireBoltCadence::at(0),
+            chest_only_objects: origin.itemless_telekinesis(item),
+        }
+    }
+
+    #[test]
+    fn telekinesis_press_dispatch() {
+        use crate::casts::{CastAim, CastFacts, CastGuard, CastPress, PointerCast, PointerDispatch,
+            TELEKINESIS, active_skill_costs, targets_corpse, targets_item};
+        use crate::door_pick::{DoorBinding, container_definitions};
+        use crate::ground_pick::GroundKey;
+        use crate::live_items::tests::{F, bag_item, bits, code, live};
+        use d2_gs::world_objects::ObjectAssign;
+        use d2_items::items::{ItemAction, ItemLocation, ItemMode, ItemPacket};
+
+        d2r_assets::gamefiles::require();
+        let costs = active_skill_costs().unwrap();
+        let guard = CastGuard::new(Some(costs.clone()));
+        let mut world = ClientWorld::new("Sage");
+        world.player_id = Some(2);
+        world.monsters = registry();
+        world.items = live();
+        let selection = d2r_ui::monster_target::selection_table(MONSTATS, MONSTATS2);
+        let mut pointer = PointerProducer::new(selection, StashBinding::new(None), None);
+        let rows = concat!(
+            "Class\tName\t*ID\tToken\tSelectable0\tSelectable1\tSelectable2\tSelectable3\t",
+            "Selectable4\tSelectable5\tSelectable6\tSelectable7\tSizeX\tSizeY\tNameOffset\tOperateFn\tIsDoor\tSubClass\n",
+            "Box\tbox\t0\tbx\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t0\t4\t0\t8\n",
+        );
+        let index = "{\n  \"box\": { \"asset_path\": \"chests\" }\n}";
+        pointer.doors = DoorBinding::new(container_definitions(rows, index).unwrap());
+        step(&mut world, &mut pointer, WorldEvent::ActLoaded { act: 0, area: 2, seed: 1 });
+        world.skills.set_player(2, 1);
+        let (list, _) = d2_gs::d2gs::decode_world(&[0x94, 2, 2, 0, 0, 0, 43, 0, 1, 90, 0, 1]).unwrap().unwrap();
+        step(&mut world, &mut pointer, list);
+        let at = Position { x: 30, y: 40 };
+        step(&mut world, &mut pointer, monster(&assign(28, 19, at.x, at.y, 128, mode::NEUTRAL)));
+        let actor = key(28, 1);
+        assert_eq!(pointer.cast_position(&world, actor, false), Some(at));
+        let chest = || WorldEvent::Object(ObjectAssign::parse(&[0x51, 2, 42, 0, 0, 0, 0, 0, 30, 0, 40, 0, 0, 0]).unwrap());
+        step(&mut world, &mut pointer, chest());
+        let object = pointer.doors.key_of(42).unwrap();
+        assert_eq!(pointer.door_press(object), Some(42));
+        let identity = pointer.identity().unwrap();
+        let press = |skill, target, object_target, shift| {
+            let input = CastPress { right: true, free: true, shift, ..Default::default() };
+            let mut cast = PointerCast::press(input, target, Some(at), Some(skill), Some(identity), None).unwrap();
+            cast.object_target = object_target;
+            cast
+        };
+        let dispatch = |cast: PointerCast, current, p: &PointerProducer, w: &ClientWorld| {
+            assert!(targets_item(Some(costs), current));
+            cast.route_pointer_with_item(current, p, w, targets_corpse(Some(costs), current), targets_item(Some(costs), current))
+        };
+        let ignore = PointerDispatch::Ignore;
+        let hit = press(TELEKINESIS, Some(actor), None, false);
+        let open = press(TELEKINESIS, None, Some(object), false);
+        let enabled = std::env::var("D2R_TELEKINESIS_OBJECT").map_or(true, |s| s.trim() != "0");
+        assert_eq!(crate::casts::telekinesis_object_on(), enabled);
+        for cast in [hit, open] {
+            assert_eq!(dispatch(cast, Some(90), &pointer, &world), ignore);
+            let mut golem = cast;
+            golem.skill = Some(90);
+            assert_eq!(dispatch(golem, golem.skill, &pointer, &world), ignore);
+            let mut old = cast;
+            old.world.as_mut().unwrap().seed += 1;
+            assert_eq!(dispatch(old, old.skill, &pointer, &world), ignore);
+        }
+
+        let drop_item = |w: &mut ClientWorld| {
+            w.items.apply(&ItemPacket {
+                opcode: 0x9c, action: ItemAction::AddToGround, length: 0, component: 0, item_id: 77, owner: None,
+                item: bits(F, ItemMode::Dropping, ItemLocation::Ground { x: at.x, y: at.y }, code(b"hax ")),
+            });
+        };
+        drop_item(&mut world);
+        let item = GroundKey { id: 77, spawn: world.items.get(77).unwrap().spawn };
+        let check_wire = |cast: PointerCast, w: &ClientWorld, expected: [u8; 9]| {
+            let result = dispatch(cast, cast.skill, &pointer, w);
+            let PointerDispatch::Cast(aim) = result else { panic!("{cast:?} dispatched as {result:?}") };
+            let position = |kind, id| match (kind, id) {
+                (1, 28) => pointer.cast_position(w, actor, false),
+                (2, 42) => pointer.object_position(id),
+                (4, 77) => w.items.get(id).and_then(|it| match it.place {
+                    crate::live_items::Place::Ground { x, y } => Some(Position { x, y }),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let facts = CastFacts {
+                player: w.player_id, position: Some(Position { x: 29, y: 40 }), left_skill: None,
+                right_skill: cast.skill, mana: Some(100), skills: &w.skills, unit_at: &position,
+                in_town: false, granted: &[], skill_delay: false, charged_hand: [false; 2],
+            };
+            let plan = guard.plan(&facts, cast.hand, aim, cast.stand).unwrap();
+            assert_eq!(plan.command.encode(), expected);
+            if cast.skill == Some(43) && cast.ground_item.is_none() && crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(cast, true);
+                assert!(hold.chest_only_objects);
+                assert_eq!(cast.route_active_repeat(&hold, &pointer, w, false), result);
+                let mut wire = expected;
+                wire[0] = if cast.stand { 0x11 } else { 0x10 };
+                let planned = guard.plan_pointer_hold(&facts, hold.gesture.kind, aim, cast.stand,
+                    d2_gs::skill_casts::CastRepeat::Held).unwrap();
+                assert_eq!(planned.command.encode(), wire);
+            }
+        };
+        let mut overlaps = [hit, open, press(90, Some(actor), None, false)];
+        for cast in &mut overlaps {
+            cast.ground_item = Some(item);
+            check_wire(*cast, &world, [0x0d, 4, 0, 0, 0, 77, 0, 0, 0]);
+        }
+        let stale = |w: &ClientWorld| {
+            for cast in overlaps {
+                assert_eq!(dispatch(cast, cast.skill, &pointer, w), ignore);
+            }
+        };
+        bag_item(&mut world.items, 77, b"hax ", 0, 0);
+        assert_eq!(world.items.get(77).unwrap().spawn, item.spawn);
+        stale(&world);
+        world.items.remove(77);
+        stale(&world);
+        drop_item(&mut world);
+        assert_ne!(world.items.get(77).unwrap().spawn, item.spawn);
+        stale(&world);
+        world.items.remove(77);
+
+        assert_eq!(hit.route_pointer(hit.skill, &pointer, &world, false),
+            PointerDispatch::Cast(CastAim::Unit { unit_type: 1, unit_id: 28 }));
+        if enabled {
+            check_wire(open, &world, [0x0d, 2, 0, 0, 0, 42, 0, 0, 0]);
+        } else {
+            assert_eq!(dispatch(open, open.skill, &pointer, &world), ignore);
+            assert_eq!(open.route_pointer(open.skill, &pointer, &world, false), ignore);
+        }
+        check_wire(hit, &world, [0x0d, 1, 0, 0, 0, 28, 0, 0, 0]);
+        check_wire(press(43, Some(actor), None, true), &world, [0x0e, 1, 0, 0, 0, 28, 0, 0, 0]);
+        for cast in &overlaps[..2] {
+            assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), ignore);
+        }
+        step(&mut world, &mut pointer, chest());
+        assert_ne!(pointer.doors.key_of(42), Some(object));
+        let wrong_spawn = press(43, Some(key(28, 2)), None, false);
+        for cast in [open, wrong_spawn, press(43, None, None, false)] {
+            assert_eq!(dispatch(cast, cast.skill, &pointer, &world), ignore);
+            assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), ignore);
+            if crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(hit, true);
+                assert_eq!(cast.route_active_repeat(&hold, &pointer, &world, false), ignore);
+            }
+        }
+        let bolt = press(36, None, None, false);
+        assert_eq!(bolt.route_pointer(bolt.skill, &pointer, &world, false),
+            PointerDispatch::Cast(CastAim::Point { x: at.x, y: at.y }));
+    }
+
+    #[test]
+    fn telekinesis_press_without_item_metadata_has_no_point_fallback() {
+        use crate::casts::{CastPress, PointerCast, PointerDispatch, PointerHoldGesture, PointerHoldKind, TELEKINESIS};
+        let mut world = ClientWorld::new("Sage");
+        let mut pointer = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        step(&mut world, &mut pointer, WorldEvent::ActLoaded { act: 0, area: 2, seed: 1 });
+        let input = CastPress { right: true, free: true, ..Default::default() };
+        let cast = PointerCast::press(input, None, Some(Position { x: 30, y: 40 }),
+            Some(TELEKINESIS), pointer.identity(), None).unwrap();
+        assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), PointerDispatch::Ignore);
+        if crate::casts::all_skills_hold_on() {
+            let gesture = PointerHoldGesture {
+                kind: PointerHoldKind::RightGeneric { skill: TELEKINESIS }, edge: 1,
+                weapon_set: crate::presentation::WeaponSet::One, owner: crate::world::SkillOwner::for_test(2, 1),
+                world: pointer.identity().unwrap(), level: Some(2), quick_vk: None,
+            };
+            assert_eq!(PointerHoldKind::from_press(&cast), Some(gesture.kind));
+            assert_eq!(cast.route_hold_repeat_for_world(gesture, &pointer, &world, false), PointerDispatch::Ignore);
+        }
+    }
+
+    #[test]
+    fn telekinesis_press_menu_boundaries() {
+        use crate::casts::{CastAim, CastPress, PointerCast, PointerDispatch};
+        use crate::ground_pick::GroundKey;
+        use crate::live_items::tests::{F, bits, code, live};
+        use d2_items::items::{ItemAction, ItemLocation, ItemMode, ItemPacket};
+        use d2_gs::d2gs::decode_world_typed;
+
+        d2r_assets::gamefiles::require();
+        let enabled = crate::casts::telekinesis_object_on();
+        let ignore = PointerDispatch::Ignore;
+        let unit = |unit_type| PointerDispatch::Cast(CastAim::Unit { unit_type, unit_id: 28 });
+        let at = Position { x: 5600, y: 4600 };
+        for (area, class, mode) in [(2u8, 119u16, 0), (1, 119, 2), (1, 267, 0)] {
+            let mut world = ClientWorld::new("Owner");
+            world.towns = Some(std::sync::Arc::new(d2_gs::area_state::TownLevels::from_tables(
+                b"act\ttown\n0\tAct 1 - Town\n", b"Name\tId\nAct 1 - Town\t1\nAct 1 - Wilderness 1\t2\n",
+            ).unwrap()));
+            world.monsters = registry();
+            world.items = live();
+            let selection = d2r_ui::monster_target::selection_table(MONSTATS, MONSTATS2);
+            let mut pointer = PointerProducer::new(selection, StashBinding::from_active(), None);
+            let decode = |raw: &[u8]| decode_world_typed(raw).unwrap().unwrap().0;
+            for e in [
+                // Act load names the town. The room message below selects the actual level.
+                WorldEvent::ActLoaded { act: 0, area: 1, seed: 43 },
+                WorldEvent::PlayerAssigned { id: 2, class: 1, name: b"Owner".to_vec(), position: at },
+                decode(&[7, 96, 4, 152, 3, area]),
+                WorldEvent::LoadComplete,
+            ] {
+                step(&mut world, &mut pointer, e);
+            }
+            assert_eq!(world.in_town(), Some(area == 1));
+            let [lo, hi] = class.to_le_bytes();
+            let assign_menu = || decode(&[0x51, 2, 28, 0, 0, 0, lo, hi, 0xe6, 0x15, 0xf8, 0x11, mode, 0]);
+            step(&mut world, &mut pointer, assign_menu());
+            let object = if class == 267 {
+                pointer.stash().live_stash().unwrap().0
+            } else {
+                let rows = pointer.stash().live_waypoints();
+                assert_eq!((rows[0].2, rows[0].3), (mode, true));
+                rows[0].0
+            };
+            assert!(pointer.object_telekinesis_live(object, &world));
+            let input = CastPress { right: true, free: true, ..Default::default() };
+            let mut menu = PointerCast::press(input, None, Some(at), Some(43), pointer.identity(), None).unwrap();
+            menu.object_target = Some(object);
+            let route = |cast: PointerCast, item, p: &PointerProducer, w: &ClientWorld| {
+                cast.route_pointer_with_item(cast.skill, p, w, false, item)
+            };
+            assert_eq!(route(menu, true, &pointer, &world), ignore);
+            assert_eq!(route(menu, false, &pointer, &world), if enabled { unit(2) } else { ignore });
+            let mut mixed = menu;
+            world.items.apply(&ItemPacket {
+                opcode: 0x9c, action: ItemAction::AddToGround, length: 0, component: 0, item_id: 28, owner: None,
+                item: bits(F, ItemMode::Dropping, ItemLocation::Ground { x: at.x, y: at.y }, code(b"hax ")),
+            });
+            mixed.ground_item = Some(GroundKey { id: 28, spawn: world.items.get(28).unwrap().spawn });
+            assert_eq!(route(mixed, true, &pointer, &world), unit(4));
+            let empty = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+            let mut absent = mixed;
+            absent.world = None;
+            assert_eq!(empty.identity(), None);
+            assert_eq!(route(absent, true, &empty, &world), ignore);
+            assert_eq!(route(mixed, false, &pointer, &world), ignore);
+            if crate::casts::all_skills_hold_on() {
+                let item_hold = telekinesis_hold(mixed, true);
+                let legacy = telekinesis_hold(menu, false);
+                assert!(!item_hold.chest_only_objects && !legacy.chest_only_objects);
+                for hold in [&item_hold, &legacy] {
+                    let repeat = |sample: PointerCast| sample.route_active_repeat(hold, &pointer, &world, false);
+                    assert_eq!(repeat(menu), if enabled { unit(2) } else { ignore });
+                    assert_eq!(repeat(mixed), ignore);
+                    let mut old = menu;
+                    old.world.as_mut().unwrap().seed += 1;
+                    assert_eq!(repeat(old), ignore);
+                    old = menu;
+                    old.skill = Some(90);
+                    assert_eq!(repeat(old), ignore);
+                    old = menu;
+                    old.object_target = None;
+                    assert_eq!(repeat(old), ignore);
+                }
+            }
+            world.items.remove(28);
+            assert_eq!(route(mixed, true, &pointer, &world), ignore);
+            {
+                step(&mut world, &mut pointer, monster(&assign(28, 19, at.x, at.y, 128, mode::NEUTRAL)));
+                let actor = PointerCast::press(input, Some(key(28, 1)), Some(at), Some(43), pointer.identity(), None).unwrap();
+                assert_eq!(route(actor, true, &pointer, &world), unit(1));
+                if crate::casts::all_skills_hold_on() {
+                    let hold = telekinesis_hold(actor, true);
+                    assert!(hold.chest_only_objects);
+                    assert_eq!(menu.route_active_repeat(&hold, &pointer, &world, false), ignore);
+                }
+            }
+            step(&mut world, &mut pointer, assign_menu());
+            assert!(!pointer.object_telekinesis_live(object, &world));
+            if crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(menu, false);
+                assert_eq!(menu.route_active_repeat(&hold, &pointer, &world, false), ignore);
+            }
+            for item in [true, false] {
+                assert_eq!(route(menu, item, &pointer, &world), ignore);
+            }
+        }
+        let world = ClientWorld::new("Owner");
+        let p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        let at = Some(at);
+        let cast = PointerCast::press(CastPress { right: true, free: true, ..Default::default() },
+            None, at, Some(43), None, None).unwrap();
+        assert_eq!(cast.route_pointer(Some(43), &p, &world, false), ignore);
     }
 
     #[test]

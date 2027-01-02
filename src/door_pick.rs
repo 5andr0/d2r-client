@@ -524,6 +524,13 @@ impl DoorBinding {
         self.doors.values().map(|d| (d.key, d.record, d.mode, d.subtile, self.definitions.get(&d.record).is_some_and(|def| def.door))).collect()
     }
 
+    /// OperateFn 4 is a chest. The binding also contains quest interactions such as the orifice.
+    pub(crate) fn is_chest(&self, key: ObjectKey) -> bool {
+        self.doors.get(&key.guid).filter(|live| live.key == key)
+            .and_then(|live| self.definitions.get(&live.record))
+            .is_some_and(|def| def.row.operate_fn == 4)
+    }
+
     /// The key of the live instance of server object `guid` (console `door hover|press <id>`).
     pub fn key_of(&self, guid: u32) -> Option<ObjectKey> {
         self.doors.get(&guid).map(|d| d.key)

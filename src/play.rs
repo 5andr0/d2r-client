@@ -4225,6 +4225,7 @@ impl Network {
                     }
                     match dispatch {
                         PointerDispatch::Cast(aim) => {
+                            let chest_only_objects = press.itemless_telekinesis(item_target);
                             self.fire_bolt_hold = None;
                             self.end_left_ground_hold(now);
                             // Prevent rapid discrete clicks
@@ -4271,6 +4272,7 @@ impl Network {
                                         gesture,
                                         weapons: self.fire_bolt_weapons(),
                                         cadence: crate::casts::FireBoltCadence::at(wake),
+                                        chest_only_objects,
                                     });
                                 }
                                 return Ok(true);
@@ -4283,7 +4285,7 @@ impl Network {
                                 .map(|kind| (kind, CastRepeat::Press));
                             let cast = self.cast_command(press.hand, aim, press.stand, now, true, hold_press, bash_target);
                             if let (Some(gesture), Some((cast, sent_at))) = (gesture, cast) {
-                                self.arm_fire_bolt(gesture, cast, sent_at);
+                                self.arm_fire_bolt(gesture, cast, sent_at, chest_only_objects);
                             }
                             if let Some(gesture) = press.left_ground_gesture
                                 && press.hand == CastHand::Left
@@ -5057,7 +5059,7 @@ impl Network {
         totals.iter().find(|&&(stat, _)| stat == 93).map(|&(_, value)| value)
     }
 
-    fn arm_fire_bolt(&mut self, gesture: crate::casts::PointerHoldGesture, cast: crate::casts::PresentedCast, sent_at: u64) {
+    fn arm_fire_bolt(&mut self, gesture: crate::casts::PointerHoldGesture, cast: crate::casts::PresentedCast, sent_at: u64, chest_only_objects: bool) {
         if cast.skill != u32::from(gesture.kind.skill()) || !self.pointer_hold_context(gesture) {
             return;
         }
@@ -5068,6 +5070,7 @@ impl Network {
                 gesture,
                 weapons: self.fire_bolt_weapons(),
                 cadence: crate::casts::FireBoltCadence::after_send(sent_at, cycle_ms),
+                chest_only_objects,
             });
         }
     }
@@ -5114,15 +5117,7 @@ impl Network {
             }
             if let Some(press) = pick {
                 let corpse = crate::casts::targets_corpse(crate::casts::active_skill_costs(), Some(kind.skill()));
-                let aim = if crate::casts::is_vanilla(Some(kind.skill()), crate::casts::TELEKINESIS)
-                    && crate::casts::telekinesis_object_on()
-                    && let Some(object) = press.object_target
-                    && self.pointer.object_telekinesis_live(object, &self.world)
-                {
-                    PointerDispatch::Cast(crate::casts::CastAim::Unit { unit_type: crate::casts::UNIT_OBJECT, unit_id: object.guid })
-                } else {
-                    press.route_hold_repeat_for_world(hold.gesture, &self.pointer, &self.world, corpse)
-                };
+                let aim = press.route_active_repeat(&hold, &self.pointer, &self.world, corpse);
                 if let PointerDispatch::Cast(aim) = aim {
                     let rate = self.world.resistance.faster_cast_rate(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
                     let family = active_weapon_family(&self.world.items, self.world.hud.class);
