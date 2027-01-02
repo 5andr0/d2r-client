@@ -9419,7 +9419,7 @@ impl Network {
                 eprintln!("casts: the server refused skill {} sent at {} ms (0x5A CANTDOTHAT)", refused.skill, refused.at_ms);
             }
         }
-        self.pointer.on_event_at(event, &self.world, self.now_ms());
+        self.pointer.on_event_with_players(event, &self.world, self.now_ms(), now, &self.movement.players);
         if let Some(observer) = &mut self.fury_observer {
             observer.observe(self.world.hud.skill_owner, &self.pointer.object_input,
                 self.world.resistance.player_state(139));

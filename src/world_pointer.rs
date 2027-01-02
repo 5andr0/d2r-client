@@ -471,21 +471,28 @@ impl PointerProducer {
     /// Call after `ClientWorld::apply(event)` for every event. An act load (0x03) resets the feed (a `Reset` command,
     /// the registry already dropped its units and keeps its spawn counters) and raises the stash act epoch.
     pub fn on_event(&mut self, event: &WorldEvent, world: &ClientWorld) {
-        self.on_event_with_clock(event, world, None);
+        self.on_event_with_clock(event, world, None, None);
     }
 
     /// [`PointerProducer::on_event`] at the lane clock `now_ms` (town_b: the local Act II Jab samples the drawn
     /// point at it; without a clock the feed uses its last sync time).
     pub fn on_event_at(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: u64) {
-        self.on_event_with_clock(event, world, Some(now_ms));
+        self.on_event_with_clock(event, world, Some(now_ms), None);
     }
 
-    fn on_event_with_clock(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: Option<u64>) {
+    /// Sample other players at movement observation time. Dispatch can happen later in the same event.
+    pub fn on_event_with_players(&mut self, event: &WorldEvent, world: &ClientWorld,
+        now_ms: u64, receipt_ms: u64, players: &crate::play::movement::others::OthersTracker) {
+        self.on_event_with_clock(event, world, Some(now_ms), Some((players, receipt_ms)));
+    }
+
+    fn on_event_with_clock(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: Option<u64>,
+        players: Option<(&crate::play::movement::others::OthersTracker, u64)>) {
         if self.object_input.present() && matches!(event, WorldEvent::ActLoaded { .. }) {
             self.rotate_object_inputs();
         }
         match now_ms {
-            Some(now_ms) => self.feed.on_applied_event_at(event, world, now_ms),
+            Some(now_ms) => self.feed.on_applied_event_with_players(event, world, now_ms, players),
             None => self.feed.on_applied_event(event, world),
         }
         use d2_gs::{hirelings::PetPacket, monsters::MonsterPacket};
@@ -2471,6 +2478,308 @@ Pet	1		1
         press.send(&world, after_load, free, now + Duration::from_millis(CONFIRM_TIMEOUT_MS), write).unwrap();
         expect_init(press.on_info(&world, &mut menu, &reply, free));
         assert_eq!(menu.opens(), 2);
+    }
+
+    #[cfg(feature = "world")]
+    mod remote_facing {
+        use super::*;
+        use crate::play::movement::{MovementLane, local_position, others::OtherLife};
+        use crate::world_feed::host_commands;
+        use d2_gs::monsters::{OP_TARGET_ACTION, direction_angle};
+        use d2_gs::skill_casts::CastPacket;
+        use d2r_render::world_frame::{KindReady, WorldUnitCommand, WorldUnits, external_units::ExternalUnits, server_key};
+
+        struct Scene {
+            world: ClientWorld,
+            lane: MovementLane,
+            pointer: PointerProducer,
+            town: Arc<TownNpcList>,
+            inbox: CommandInbox,
+            units: WorldUnits,
+            drawn: ExternalUnits,
+            ms: u64,
+        }
+
+        impl Scene {
+            fn event(&mut self, event: WorldEvent) {
+                self.ms += 10;
+                self.world.apply(&event);
+                if let Some(point) = local_position(&event, self.world.player_id) {
+                    self.world.position = Some(point);
+                }
+                self.lane.observe(&event, self.world.position, self.world.player_id, self.ms);
+                self.pointer.on_event_with_players(&event, &self.world, self.ms, self.ms, &self.lane.players);
+            }
+
+            fn player(&mut self, id: u32, name: &[u8], x: u16, y: u16) {
+                self.event(WorldEvent::PlayerAssigned { id, name: name.to_vec(), class: 1, position: Position { x, y } });
+            }
+
+            fn attack(&mut self, target: u8) {
+                self.event(monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, target, 0, 0, 0, 0]));
+            }
+
+            fn remove(&mut self) {
+                self.event(monster(&[0x0a, 0, 8, 0, 0, 0]));
+                assert!(!self.lane.players.units.contains_key(&8));
+            }
+
+            fn apply_update(&mut self, supplied: Option<u8>) {
+                self.pointer.publish(&self.world, &self.town, self.ms);
+                let commands = host_commands(self.inbox.drain());
+                let updates: Vec<_> = commands.iter().filter_map(|c| match c {
+                    WorldUnitCommand::Update(u) => Some((u.server_id, u.generation, u.facing)),
+                    _ => None,
+                }).collect();
+                assert_eq!(updates, [(5, self.world.monsters.get(ServerUnitId(5)).unwrap().spawn, supplied.map(direction_angle))], "supplier at {} ms", self.ms);
+                let now = self.ms as f64 / 1000.;
+                assert_eq!(self.units.apply(commands, now).updated, 1);
+            }
+
+            fn publish(&mut self, supplied: Option<u8>, displayed: u8) {
+                self.apply_update(supplied);
+                // Allow the classic turn to finish (at most 64 frames at 25 Hz).
+                self.ms += 3000;
+                let now = self.ms as f64 / 1000.;
+                assert_eq!(self.units.stage(now, &|_, _| KindReady::Ready, &|_, _| Some(0.), &mut self.drawn).drawn, 1);
+                assert_eq!(self.drawn.get(server_key(self.world.monsters.get(ServerUnitId(5)).unwrap().spawn, 5).unwrap()).unwrap().facing, Some(direction_angle(displayed)));
+            }
+
+            fn new() -> Self {
+                let inbox = CommandInbox::default();
+                let mut s = Self {
+                    world: ClientWorld::new("Sage"),
+                    lane: MovementLane::new(None, false, false),
+                    pointer: PointerProducer::new(HashMap::new(), StashBinding::new(None), Some(inbox.clone())),
+                    town: Arc::new(TownNpcList::default()), inbox,
+                    units: WorldUnits::default(), drawn: ExternalUnits::default(), ms: 0,
+                };
+                s.world.monsters = registry();
+                s.event(WorldEvent::ActLoaded { act: 0, area: 2, seed: 7 });
+                s.player(7, b"Sage", 4996, 5096);
+                s.player(8, b"Other", 5004, 5104);
+                assert_eq!(s.world.player_id, Some(7));
+                assert_eq!(s.lane.players.units[&8].generation, 1);
+                s.event(monster(&assign(5, 19, 5000, 5100, 128, mode::NEUTRAL)));
+                s.pointer.publish(&s.world, &s.town, s.ms);
+                assert_eq!(s.units.apply(host_commands(s.inbox.drain()), s.ms as f64 / 1000.).spawned, 1);
+                s.attack(7);
+                s.publish(Some(32), 32);
+                s
+            }
+        }
+
+        // Use the real path sampler with a fixed speed, independent of installed class tables.
+        // On receipt the peer is 0.75 subtile along +y. At delayed dispatch it is 1.5 along.
+        fn moving_peer_sample(event: impl Fn() -> WorldEvent, origin: Position, coincident: bool) {
+            use crate::play::movement::{PredictedPath, locomotion::{Locomotion, Motion}};
+            for delay in [0_u64, 120] {
+                let mut s = Scene::new();
+                let x = f32::from(origin.x) + if coincident { 0.75 } else { 1.0 };
+                let y = f32::from(origin.y);
+                let peer = s.lane.players.units.get_mut(&8).unwrap();
+                peer.path = PredictedPath {
+                    from: [x, y], to: [x, y + 3.0], since_ms: s.ms, speed: 6.25,
+                    ..PredictedPath::default()
+                };
+                peer.travel = Some(Motion {
+                    locomotion: Locomotion::Walk, velocity_percent: 100, path_velocity: 1024,
+                    subtiles_per_second: 6.25, rate: 1.0,
+                });
+                let receipt_ms = s.ms + 120;
+                let dispatch_ms = receipt_ms + delay;
+                let event = event();
+                s.world.apply(&event);
+                s.lane.observe(&event, s.world.position, s.world.player_id, receipt_ms);
+                assert_eq!(s.world.monsters.get(ServerUnitId(5)).unwrap().position, origin);
+                let peer = &s.lane.players.units[&8];
+                assert!(peer.travelling(receipt_ms as f64).is_some());
+                assert_eq!(peer.at(receipt_ms as f64), [x, y + 0.75]);
+                assert_eq!(peer.at(dispatch_ms as f64), [x, y + if delay == 0 { 0.75 } else { 1.5 }]);
+                s.pointer.on_event_with_players(&event, &s.world, dispatch_ms, receipt_ms, &s.lane.players);
+                // Publish after the boundary even in the immediate-dispatch control.
+                s.ms = receipt_ms + 120;
+                // Truncation gives +x (sector 56) or the origin itself. Neither case
+                // may borrow a heading from later travel or the peer's confirmed cell.
+                s.apply_update(if coincident { None } else { Some(56) });
+            }
+        }
+
+        #[test]
+        fn target_action_uses_fractional_receipt_position() {
+            moving_peer_sample(
+                || monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0]),
+                Position { x: 5000, y: 5100 }, false,
+            );
+        }
+
+        #[test]
+        fn target_action_at_uses_receipt_position_and_packet_origin() {
+            moving_peer_sample(
+                || monster(&[
+                    d2_gs::monsters::OP_TARGET_ACTION_AT, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0,
+                    0x90, 0x13, 0xf4, 0x13,
+                ]),
+                Position { x: 5008, y: 5108 }, false,
+            );
+        }
+
+        #[test]
+        fn on_unit_uses_receipt_position_before_delayed_dispatch() {
+            moving_peer_sample(
+                || WorldEvent::Cast(CastPacket::OnUnit {
+                    queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1,
+                    target_type: 0, target_id: 8, item_effect: 0,
+                }),
+                Position { x: 5000, y: 5100 }, false,
+            );
+        }
+
+        #[test]
+        fn coincident_receipt_cell_does_not_acquire_later_heading() {
+            moving_peer_sample(
+                || monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0]),
+                Position { x: 5000, y: 5100 }, true,
+            );
+        }
+
+        #[test]
+        fn dying_dead_and_corpse_do_not_supply_facing() {
+            let mut s = Scene::new();
+            for code in [0x08, 0x09] {
+                s.event(WorldEvent::Cast(CastPacket::PlayerHit {
+                    unit_type: 0, unit_id: 8, hit_class: code, x: 5004, y: 5104, hit_type: 0, life: 0,
+                }));
+                let life = if code == 8 { OtherLife::Dying(s.ms) } else { OtherLife::Dead };
+                assert_eq!(s.lane.players.units[&8].life, life);
+                s.attack(8);
+                s.publish(None, 32);
+                s.attack(7);
+                s.publish(Some(32), 32);
+            }
+            s.event(WorldEvent::Motion(d2_gs::movement::ServerMotion::Corpse {
+                player_message: false, assign: true, owner: 7, corpse: 8,
+            }));
+            assert_eq!(s.lane.players.units[&8].corpse_of, Some(7));
+            s.attack(8);
+            s.publish(None, 32);
+        }
+
+        #[test]
+        fn death_between_attack_and_publish_preserves_only_the_old_sample() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::Cast(CastPacket::UnitHit {
+                unit_type: 0, unit_id: 8, life: 0, message: 0, hit_class: 0,
+            }));
+            assert_eq!(s.lane.players.units[&8].life, OtherLife::Dying(s.ms));
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(None, 0);
+        }
+
+        #[test]
+        fn missing_target_cannot_bind_to_later_assignment() {
+            let mut s = Scene::new();
+            s.remove();
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.publish(None, 32);
+            s.attack(8);
+            s.publish(Some(0), 0);
+        }
+
+        #[test]
+        fn zero_point_cast_cannot_rebind_an_absent_target() {
+            let mut s = Scene::new();
+            s.remove();
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.event(WorldEvent::Cast(CastPacket::AtPoint {
+                queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1, x: 0, y: 0, item_effect: 0,
+            }));
+            assert!(matches!(s.world.monsters.get(ServerUnitId(5)).unwrap().aim,
+                Some(d2_gs::monsters::Aim::Unit(t)) if t.unit_type == 0 && t.id.0 == 8));
+            s.apply_update(None);
+            s.event(WorldEvent::Cast(CastPacket::OnUnit {
+                queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1,
+                target_type: 0, target_id: 8, item_effect: 0,
+            }));
+            s.apply_update(Some(0));
+        }
+
+        #[test]
+        fn positioned_attack_samples_packet_origin_before_peer_moves() {
+            let mut s = Scene::new();
+            // The old origin and the later peer placement would each give 0.
+            s.event(monster(&[
+                d2_gs::monsters::OP_TARGET_ACTION_AT, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0,
+                0x90, 0x13, 0xf4, 0x13,
+            ]));
+            assert_eq!(s.world.monsters.get(ServerUnitId(5)).unwrap().position, Position { x: 5008, y: 5108 });
+            s.event(WorldEvent::Position { unit_type: 0, id: 8, position: Position { x: 5012, y: 5112 } });
+            assert_eq!(s.lane.players.units[&8].at(s.ms as f64), [5012., 5112.]);
+            s.publish(Some(32), 32);
+            s.attack(8);
+            s.publish(Some(0), 0);
+        }
+
+        #[test]
+        fn roster_departure_preserves_only_the_predeparture_sample() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player: 8 }));
+            assert!(!s.lane.players.units.contains_key(&8));
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(None, 0);
+            s.player(8, b"Next", 4996, 5096);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.attack(8);
+            s.publish(Some(32), 32);
+        }
+
+        #[test]
+        fn act_reset_retires_pending_aim_and_both_generations() {
+            use crate::world_feed::UnitCommand;
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::ActLoaded { act: 1, area: 40, seed: 8 });
+            assert!(s.world.monsters.get(ServerUnitId(5)).is_none());
+            assert!(!s.lane.players.units.contains_key(&8));
+            s.player(7, b"Sage", 4996, 5096);
+            s.event(monster(&assign(5, 19, 5000, 5100, 128, mode::NEUTRAL)));
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.pointer.publish(&s.world, &s.town, s.ms);
+            let batch = s.inbox.drain();
+            // Inspect the sample before the host adds a default heading to every spawn.
+            assert!(batch.iter().any(|c| matches!(c, UnitCommand::Reset(_))));
+            let spawns: Vec<_> = batch.iter().filter_map(|c| match c {
+                UnitCommand::Spawn(a) => Some((a.key, a.aim_direction)),
+                _ => None,
+            }).collect();
+            assert_eq!(spawns, [(key(5, 2), None)]);
+            assert_eq!(s.units.apply(host_commands(batch), s.ms as f64 / 1000.).spawned, 1);
+            s.attack(8);
+            s.publish(Some(0), 0);
+            assert!(s.drawn.get(server_key(1, 5).unwrap()).is_none());
+        }
+
+        #[test]
+        fn sampled_attack_survives_reuse_until_next_attack() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.remove();
+            s.player(8, b"Next", 4996, 5096);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(Some(32), 32);
+        }
     }
 
     fn spawned(commands: &[crate::world_feed::UnitCommand]) -> Vec<ActorKey> {
