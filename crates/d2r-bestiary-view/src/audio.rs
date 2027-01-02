@@ -447,7 +447,16 @@ const PAIR_S: f64 = 0.1;
 /// Set `D2R_AUDIO_IMPACT_PAIR_FRAMES=0` to disable tick-based pairing.
 const PAIR_TICKS: u64 = 2;
 
-/// One TravelSound voice and the missile units it stands for (units of one row that start in the same
+/// Individual ownership for a shared cue with different missile rows or cutoff times.
+#[derive(Clone)]
+struct TravelOwner {
+    row: String,
+    serial: Option<u64>,
+    // Relative to dispatch until the voice starts, then absolute host time.
+    stop: f64,
+}
+
+/// One TravelSound voice and the missile units it stands for (units of one sound that start in the same
 /// 25 Hz frame share a voice). Each lifecycle End releases its tracked missile. An End whose Spawn
 /// was not observed can release an untracked unit of that row. The last unit releases the voice.
 struct Travel {
@@ -467,6 +476,30 @@ struct Travel {
     anchor: [f32; 3],
     /// Live cast-instance ids of this record's units (lifecycle Spawn events, matched by row).
     serials: Vec<u64>,
+    // Empty for the ordinary single-row, single-duration case.
+    mixed: Vec<TravelOwner>,
+}
+
+impl Travel {
+    fn accepts_spawn(&self, row: &str) -> bool {
+        if self.mixed.is_empty() {
+            self.missile == row && self.serials.len() < self.units
+        } else {
+            self.mixed.iter().any(|o| o.row == row && o.serial.is_none())
+        }
+    }
+
+    fn owns(&self, row: &str, id: u64) -> bool {
+        if self.mixed.is_empty() {
+            self.missile == row && self.serials.contains(&id)
+        } else {
+            self.mixed.iter().any(|o| o.row == row && o.serial == Some(id))
+        }
+    }
+
+    fn next_stop(&self) -> Option<f64> {
+        self.mixed.iter().map(|o| o.stop).reduce(f64::min)
+    }
 }
 
 /// Where a voice sounds.
@@ -1047,6 +1080,8 @@ struct Audio {
     /// TravelSound voices waiting for their units' lifecycle End events (castapi).
     travels: Vec<Travel>,
     travel_seq: u64,
+    // A timed-out voice can precede its visual End. That End is not a missing Spawn.
+    expired_serials: std::collections::HashSet<u64>,
     /// Surface footstep: (layer name, FootstepMaterial) per `terrainLayers` index, per biome stem.
     biome_steps: HashMap<String, Option<Vec<(String, String)>>>,
     /// Per unit kind: (window, layer, gait) of the last surface step logged.
@@ -1374,6 +1409,7 @@ impl Audio {
             recent: Default::default(),
             travels: Vec::new(),
             travel_seq: 0,
+            expired_serials: Default::default(),
             biome_steps: HashMap::new(),
             last_surface: HashMap::new(),
             player_hurt: None,
@@ -2623,7 +2659,7 @@ impl Audio {
                         self.travel_seq += 1;
                         let id = self.travel_seq;
                         let what = format!("skill {} {} TravelSound", note.skill, l.missile);
-                        self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new() });
+                        self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new(), mixed: Vec::new() });
                         shared.insert(key, id);
                         let stop = self.travel_stop(l, row.as_ref());
                         self.pending.push((at, Then::Start { what, name: travel, stop_after: Some(stop), travel: Some(id) }));
@@ -2686,7 +2722,7 @@ impl Audio {
                 self.travel_seq += 1;
                 let id = self.travel_seq;
                 let what = format!("skill {} {m} TravelSound", note.skill);
-                self.travels.push(Travel { id, missile: m.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: Some((note.skill, at)), anchor: self.listener, serials: Vec::new() });
+                self.travels.push(Travel { id, missile: m.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: Some((note.skill, at)), anchor: self.listener, serials: Vec::new(), mixed: Vec::new() });
                 self.pending.push((at, Then::Start { what, name: travel, stop_after: Some(life), travel: Some(id) }));
             }
         }
@@ -2717,7 +2753,7 @@ impl Audio {
                 self.travel_seq += 1;
                 let id = self.travel_seq;
                 let what = format!("skill {} {} TravelSound (ticker unit)", l.skill, l.missile);
-                self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new() });
+                self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new(), mixed: Vec::new() });
                 shared.insert(key, id);
                 let stop = self.travel_stop(l, row.as_ref());
                 self.pending.push((at, Then::Start { what, name: travel, stop_after: Some(stop), travel: Some(id) }));
@@ -4714,6 +4750,7 @@ impl Audio {
     /// scheduled stop gets that stop now (its Fade Out, as at a lifecycle End); queued starts (cast dosound, travel,
     /// hit, monster, hurt) are dropped. Ambience, music, footsteps and UI sounds stay. Returns (stopped, dropped).
     fn reset(&mut self) -> (usize, usize) {
+        self.expired_serials.clear();
         let mut stop: Vec<u64> = self.travels.drain(..).filter_map(|t| t.voice).collect();
         let mut dropped = 0;
         for (_, th) in std::mem::take(&mut self.pending) {
@@ -4744,23 +4781,56 @@ impl Audio {
     fn missile_ends(&mut self, unbound_through: u64) {
         use d2r_render::map_particles::castapi as api;
         let now = self.time;
+        // Events are published before the live snapshot. Sample before draining,
+        // then prune after handling any final Ends already in the queue.
+        let live = (!self.expired_serials.is_empty()).then(api::live_missiles);
         for ev in api::take_missile_events() {
             if ev.kind == api::MissileEventKind::Spawn && !ev.missile.is_empty() {
-                // The unit's live id joins the oldest record of its row that still lacks units.
-                if let Some(t) = self.travels.iter_mut().find(|t| t.missile == ev.missile && !t.cancelled && t.table.is_none() && t.serials.len() < t.units) {
+                self.expired_serials.remove(&ev.id);
+                // Process contacts before dispatch, but never let a slot already past
+                // its fallback deadline take a new flight from this drain.
+                for t in &mut self.travels {
+                    if t.cancelled || t.table.is_some() {
+                        continue;
+                    }
+                    if t.mixed.is_empty() {
+                        if !t.accepts_spawn(&ev.missile) {
+                            continue;
+                        }
+                        if t.voice.is_some() && self.pending.iter().any(|(at, action)| {
+                            *at <= now && matches!(action, Then::Stop { travel: Some(id), .. } if *id == t.id)
+                        }) {
+                            continue;
+                        }
+                    } else {
+                        let pending = t.voice.is_none();
+                        let Some(owner) = t.mixed.iter_mut().find(|o| {
+                            o.row == ev.missile && o.serial.is_none() && (pending || o.stop > now)
+                        }) else { continue };
+                        owner.serial = Some(ev.id);
+                    }
                     t.serials.push(ev.id);
+                    break;
                 }
                 continue;
             }
             if ev.kind != api::MissileEventKind::End || ev.missile.is_empty() {
                 continue;
             }
-            let eligible = |t: &Travel| t.missile == ev.missile && t.units > 0 && !t.cancelled && t.table.is_none();
-            let matched = self.travels.iter().position(|t| eligible(t) && t.serials.contains(&ev.id));
+            let eligible = |t: &Travel| t.units > 0 && !t.cancelled && t.table.is_none();
+            let matched = self.travels.iter().position(|t| eligible(t) && t.owns(&ev.missile, ev.id));
+            if self.expired_serials.remove(&ev.id) && matched.is_none() {
+                continue;
+            }
             let Some(i) = matched.or_else(|| self.travels.iter().position(|t| {
-                t.id <= unbound_through && eligible(t) && t.serials.len() < t.units
+                t.id <= unbound_through && eligible(t) && t.accepts_spawn(&ev.missile)
             })) else { continue };
             let travel = &mut self.travels[i];
+            if !travel.mixed.is_empty() {
+                let serial = matched.map(|_| ev.id);
+                let Some(slot) = travel.mixed.iter().position(|o| o.row == ev.missile && o.serial == serial) else { continue };
+                travel.mixed.remove(slot);
+            }
             travel.serials.retain(|&id| id != ev.id);
             travel.units -= 1;
             if self.travels[i].units > 0 {
@@ -4792,6 +4862,10 @@ impl Audio {
                 }
                 None => self.travels[i].cancelled = true,
             }
+        }
+        if let Some(live) = live {
+            self.expired_serials = live.into_iter().map(|m| m.id)
+                .filter(|id| self.expired_serials.contains(id)).collect();
         }
     }
 
@@ -4903,6 +4977,7 @@ impl Audio {
             }
             self.pending.clear();
             self.travels.clear();
+            self.expired_serials.clear();
             self.missile_pos.clear();
             drop(api::take_life_events());
             drop(api::take_hit_events());
@@ -4915,7 +4990,7 @@ impl Audio {
         let hits = api::take_hit_events();
         let now = self.time;
         let mut voices: std::collections::HashSet<(String, i64)> = Default::default();
-        let mut shared: HashMap<(String, i64), u64> = HashMap::new();
+        let mut shared: HashMap<(String, i64), (u64, f64)> = HashMap::new();
         let mut parents_cache: HashMap<u32, HashMap<String, Vec<String>>> = HashMap::new();
         for l in &lives {
             // Skip skills whose TravelSound is already explicitly queued on the client net thread
@@ -4934,12 +5009,23 @@ impl Audio {
                     self.travel_seq += 1;
                     let id = self.travel_seq;
                     let what = format!("skill {} {} TravelSound", l.skill, l.missile);
-                    self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new() });
-                    shared.insert(key, id);
+                    self.travels.push(Travel { id, missile: l.missile.clone(), units: 1, voice: None, what: what.clone(), cancelled: false, table: None, anchor: l.world, serials: Vec::new(), mixed: Vec::new() });
                     let stop = self.travel_stop(l, row.as_ref());
+                    shared.insert(key, (id, stop));
                     self.pending.push((at, Then::Start { what, name: travel, stop_after: Some(stop), travel: Some(id) }));
-                } else if let Some(t) = shared.get(&key).and_then(|id| self.travels.iter_mut().find(|t| t.id == *id)) {
-                    t.units += 1;
+                } else if let Some(&(id, first_stop)) = shared.get(&key) {
+                    let stop = self.travel_stop(l, row.as_ref());
+                    if let Some(t) = self.travels.iter_mut().find(|t| t.id == id) {
+                        // This batch has not bound any Spawn events yet. Keep one
+                        // voice, but let each row release only its own holders.
+                        if t.mixed.is_empty() && (t.missile != l.missile || first_stop != stop) {
+                            t.mixed = vec![TravelOwner { row: t.missile.clone(), serial: None, stop: first_stop }; t.units];
+                        }
+                        if !t.mixed.is_empty() {
+                            t.mixed.push(TravelOwner { row: l.missile.clone(), serial: None, stop });
+                        }
+                        t.units += 1;
+                    }
                 }
             }
             // Meteor `meteorcenter` (pCltDoFunc 9) plays its `missiles.txt` `ProgSound` (`sorceress_meteor_impact`)
@@ -5162,6 +5248,7 @@ impl Audio {
         self.pending.clear();
         self.casts_now.clear();
         self.travels.clear();
+        self.expired_serials.clear();
         self.insts.clear();
         self.act.clear();
         self.pair.clear();
@@ -5563,10 +5650,18 @@ impl Audio {
                         self.travels.retain(|r| Some(r.id) != travel);
                         continue;
                     }
+                    // The fallback clock starts at dispatch even on a late host tick.
+                    let stop_at = rec.and_then(|i| {
+                        let group = &mut self.travels[i];
+                        for owner in &mut group.mixed {
+                            owner.stop += now;
+                        }
+                        group.next_stop()
+                    }).or_else(|| stop_after.map(|after| now + after));
                     if let Some(v) = rec.and_then(|_| self.join(&name, now)) {
                         self.say_once(&format!("join {what}"), format!("906 sound frame {} t {now:.3}s {what} {name}: joins the live voice {v} (compound: the row's Compound lets a unit join a live instance of its sound; later joins of this sound are not logged, the voice's end line counts them; D2R_AUDIO_COMPOUND=0 off)", self.ticks));
-                        if let Some(after) = stop_after {
-                            self.pending.push((now + after, Then::Stop { voice: v, what: format!("{what} {name}"), travel }));
+                        if let Some(at) = stop_at {
+                            self.pending.push((at, Then::Stop { voice: v, what: format!("{what} {name}"), travel }));
                         }
                         if let Some(i) = rec {
                             self.travels[i].voice = Some(v);
@@ -5577,8 +5672,8 @@ impl Audio {
                         if rec.is_some() {
                             self.instance(&name, id, now);
                         }
-                        if let Some(after) = stop_after {
-                            self.pending.push((now + after, Then::Stop { voice: id, what: format!("{what} {name}"), travel }));
+                        if let Some(at) = stop_at {
+                            self.pending.push((at, Then::Stop { voice: id, what: format!("{what} {name}"), travel }));
                         }
                         if let Some(i) = rec {
                             self.travels[i].voice = Some(id);
@@ -5601,6 +5696,22 @@ impl Audio {
                     self.player_hurt = self.play_with(&what, &name, None, emit, 1.0);
                 }
                 Then::Stop { voice, what, travel } => {
+                    if let Some(group) = travel.and_then(|id| self.travels.iter_mut().find(|t| t.id == id))
+                    {
+                        if group.mixed.is_empty() {
+                            self.expired_serials.extend(group.serials.iter().copied());
+                        } else {
+                            self.expired_serials.extend(group.mixed.iter().filter(|o| o.stop <= now).filter_map(|o| o.serial));
+                            group.mixed.retain(|o| o.stop > now);
+                        }
+                        if let Some(next) = group.next_stop() {
+                            group.units = group.mixed.len();
+                            group.serials.clear();
+                            group.serials.extend(group.mixed.iter().filter_map(|o| o.serial));
+                            self.pending.push((next, Then::Stop { voice, what, travel }));
+                            continue;
+                        }
+                    }
                     match travel {
                         Some(t) => self.travels.retain(|r| r.id != t),
                         None => self.travels.retain(|r| r.voice != Some(voice)),
@@ -8616,6 +8727,131 @@ sorceress {sorc:?}");
         use super::*;
         use d2r_render::map_particles::castapi::{self as api, MissileEventKind::{End, Spawn}};
 
+        // Synthetic contacts, installed looping cue. Keep host and sample clocks separate.
+        fn arrow_life(row: &str, delay: f32, seconds: f32) {
+            api::push_life(api::LifeEvent {
+                skill: if row == "coldarrow" { 11 } else { 21 },
+                missile: row.into(), program: "test".into(), after_cast_s: delay,
+                life_s: seconds, world: [0.; 3], live_end: false,
+            });
+        }
+
+        #[test]
+        #[ignore = "installed arrow audio, pull mixer"]
+        fn expired_unbound_arrow_cannot_consume_fresh_contact() {
+            let _guard = serial();
+            d2r_assets::gamefiles::require();
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            let start = a.time;
+            arrow_life("icearrow", 0., 1.6);
+            arrow_life("coldarrow", 0., 0.8);
+            api::publish_missiles(vec![event(20, "icearrow", Spawn)], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.travels.len(), 1);
+            let held = a.travels[0].voice.unwrap();
+            let starts = HISTORY.lock().unwrap().len();
+
+            // The old Cold slot is expired but its timer is still in the due queue.
+            // A new cold arrow makes contact immediately. It must never start a loop.
+            a.time = start + 0.81;
+            arrow_life("coldarrow", 0., 0.8);
+            api::publish_missiles(vec![event(30, "coldarrow", Spawn), event(30, "coldarrow", End)], vec![]);
+            a.host_cast_missiles(true);
+            let after = HISTORY.lock().unwrap().len();
+            assert_eq!(after, starts, "fresh contact escaped cancellation");
+            assert_eq!(a.travels.len(), 1);
+            assert_eq!(a.travels[0].serials, [20]);
+            assert!(a.mixer.lock().unwrap().joinable(held));
+            api::publish_missiles(vec![event(20, "icearrow", End)], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (0, 0));
+            assert!(!a.mixer.lock().unwrap().joinable(held));
+        }
+
+        #[test]
+        #[ignore = "installed arrow audio, pull mixer"]
+        fn overdue_single_row_timer_cannot_take_a_new_mixed_spawn() {
+            let _guard = serial();
+            d2r_assets::gamefiles::require();
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            let start = a.time;
+            arrow_life("icearrow", 0., 0.25);
+            a.host_cast_missiles(true);
+            let old = a.travels[0].voice.unwrap();
+            a.time = start + 0.25;
+            arrow_life("coldarrow", 0., 0.8);
+            arrow_life("icearrow", 0., 1.6);
+            api::publish_missiles(vec![event(10, "coldarrow", Spawn), event(20, "icearrow", Spawn)], vec![]);
+            a.host_cast_missiles(true);
+            assert!(!a.mixer.lock().unwrap().joinable(old));
+            assert_eq!(a.cast_voices(), (1, 1));
+            assert_eq!(a.travels[0].serials, [10, 20]);
+            api::publish_missiles(vec![event(20, "icearrow", End), event(10, "coldarrow", End)], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (0, 0));
+        }
+
+        #[test]
+        #[ignore = "installed arrow audio, pull mixer"]
+        fn mixed_arrow_end_before_dispatch_keeps_only_the_survivor_deadline() {
+            let _guard = serial();
+            d2r_assets::gamefiles::require();
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            let start = a.time;
+            arrow_life("icearrow", 0.25, 1.6);
+            arrow_life("coldarrow", 0.25, 0.8);
+            api::publish_missiles(vec![event(20, "icearrow", Spawn), event(20, "icearrow", End)], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (1, 1));
+            assert!(a.travels[0].voice.is_none());
+            a.time = start + 0.50;
+            api::publish_missiles(vec![event(10, "coldarrow", Spawn)], vec![]);
+            a.host_cast_missiles(true);
+            let voice = a.travels[0].voice.unwrap();
+            assert_eq!(a.travels[0].serials, [10]);
+            assert_eq!(a.pending.len(), 1);
+            assert_eq!(a.pending[0].0, a.time + f64::from(0.8_f32));
+            a.time = start + 1.10;
+            a.host_cast_missiles(true);
+            assert!(a.mixer.lock().unwrap().joinable(voice));
+            a.time = start + 1.31;
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (0, 0));
+            assert!(!a.mixer.lock().unwrap().joinable(voice));
+        }
+
+        #[test]
+        #[ignore = "installed arrow audio, pull mixer"]
+        fn same_row_mixed_ranges_expire_once_and_follow_the_remaining_serial() {
+            let _guard = serial();
+            d2r_assets::gamefiles::require();
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            assert!(a.travel3d);
+            let start = a.time;
+            arrow_life("coldarrow", 0., 0.25);
+            arrow_life("coldarrow", 0., 0.75);
+            let live = |id, x| api::LiveMissile { id, missile: "coldarrow".into(), world: [x, 0., 0.] };
+            api::publish_missiles(vec![event(1, "coldarrow", Spawn), event(2, "coldarrow", Spawn)],
+                vec![live(1, 2.), live(2, 6.)]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (1, 1));
+            let id = a.travels[0].id;
+            let voice = a.travels[0].voice.unwrap();
+            assert_eq!(a.missile_pos[&id], [4., 0., 0.]);
+            a.time = start + 0.50;
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (1, 1));
+            assert_eq!(a.travels[0].serials, [2]);
+            assert_eq!(a.missile_pos[&id], [6., 0., 0.]);
+            assert_eq!(a.pending[0].0, start + 0.75);
+            assert!(a.mixer.lock().unwrap().joinable(voice));
+            a.time = start + 0.75;
+            api::publish_missiles(vec![], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (0, 0));
+            assert!(!a.mixer.lock().unwrap().joinable(voice));
+        }
+
         fn life(skill: u32, missile: &str) {
             api::push_life(api::LifeEvent {
                 skill, missile: missile.into(), program: "test".into(), after_cast_s: 0.0,
@@ -8718,6 +8954,69 @@ sorceress {sorc:?}");
         }
 
         #[test]
+        #[ignore = "requires installed Amazon missile plans and audio data"]
+        fn installed_cold_and_ice_arrows_share_until_the_last_flight() {
+            let _serial = serial();
+            let game = d2r_assets::gamefiles::require();
+            let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+            let timeline = cast::json_of(&read, "data/hd/character/player/amazon/animation/combined.timelines").unwrap();
+            let delay = cast::clip_release(&timeline, "bow_attack1").unwrap().time;
+            let cold = cast::plan(&read, 11).unwrap();
+            let ice = cast::plan(&read, 21).unwrap();
+            assert_eq!((cold.missile.as_str(), ice.missile.as_str()), ("coldarrow", "icearrow"));
+            assert_eq!((cold.range_s(), ice.range_s()), (0.8, 1.6));
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            let cue = a.missile_row(&cold.missile).unwrap().travel.unwrap();
+            assert_eq!(a.missile_row(&ice.missile).unwrap().travel.as_ref(), Some(&cue));
+            let base = &a.bank.rows[a.bank.resolve(&cue).unwrap().base];
+            assert!(base.looped && base.compound == 0);
+            let starts = || HISTORY.lock().unwrap().iter().filter(|r| r.1.contains("arrow TravelSound")).count();
+            for (reverse, early_ice, missing_ends) in [
+                (false, false, false), (true, false, false), (true, true, false), (false, false, true),
+            ] {
+                let before = starts();
+                let mut pair = [(11, &cold), (21, &ice)];
+                if reverse {
+                    pair.reverse();
+                }
+                for (skill, plan) in pair {
+                    api::push_life(api::LifeEvent {
+                        skill, missile: plan.missile.clone(), program: plan.program.clone(), after_cast_s: delay,
+                        life_s: plan.range_s(), world: [0.; 3], live_end: false,
+                    });
+                }
+                let issued = a.time + f64::from(delay);
+                a.host_cast_missiles(true);
+                // Keep the mixer sample clock stationary. Only the host advances.
+                a.time = issued;
+                api::publish_missiles(vec![event(10, "coldarrow", Spawn), event(20, "icearrow", Spawn)], vec![]);
+                a.host_cast_missiles(true);
+                assert_eq!(starts(), before + 1);
+                let voice = a.travels[0].voice.unwrap();
+                assert!(a.mixer.lock().unwrap().joinable(voice));
+                if !missing_ends {
+                    let end = if early_ice { event(20, "icearrow", End) } else { event(10, "coldarrow", End) };
+                    a.time = issued + if early_ice { 0.30 } else { 0.80 };
+                    api::publish_missiles(vec![end], vec![]);
+                    a.host_cast_missiles(true);
+                }
+                a.time = issued + if early_ice { 0.40 } else { 0.81 };
+                a.host_cast_missiles(true);
+                assert!(a.mixer.lock().unwrap().joinable(voice), "the surviving arrow still owns the loop");
+                assert_eq!(a.travels[0].serials, [if early_ice { 10 } else { 20 }]);
+                if !missing_ends {
+                    let end = if early_ice { event(10, "coldarrow", End) } else { event(20, "icearrow", End) };
+                    api::publish_missiles(vec![end], vec![]);
+                }
+                a.time = issued + if missing_ends { 1.61 } else if early_ice { 0.60 } else { 1.10 };
+                a.host_cast_missiles(true);
+                assert_eq!(a.cast_voices(), (0, 0));
+                assert!(!a.mixer.lock().unwrap().joinable(voice));
+                a.time += 2.;
+            }
+        }
+
+        #[test]
         fn same_tick_spawn_tracks_the_right_flight_until_its_own_end() {
             let _serial = serial();
             d2r_assets::gamefiles::require();
@@ -8755,6 +9054,56 @@ sorceress {sorc:?}");
             api::publish_missiles(vec![edge(12, End)], vec![]);
             a.host_cast_missiles(true);
             assert_eq!(a.cast_voices(), (0, 0));
+        }
+
+        #[test]
+        #[ignore = "installed arrow audio, pull mixer"]
+        fn timed_out_arrow_end_cannot_cancel_the_next_release() {
+            let _guard = serial();
+            d2r_assets::gamefiles::require();
+            let live = |id, row: &str| api::LiveMissile { id, missile: row.into(), world: [0.; 3] };
+            for mixed in [true, false] {
+                let mut a = Audio::open(Kind::Pull).unwrap();
+                let start = a.time;
+                let mut edges = vec![event(10, "coldarrow", Spawn)];
+                let mut survivors = vec![];
+                if mixed {
+                    arrow_life("icearrow", 0., 1.);
+                    edges.push(event(20, "icearrow", Spawn));
+                    survivors.push(live(20, "icearrow"));
+                }
+                arrow_life("coldarrow", 0., 0.25);
+                let mut snapshot = vec![live(10, "coldarrow")];
+                if mixed { snapshot.push(live(20, "icearrow")); }
+                api::publish_missiles(edges, snapshot);
+                a.host_cast_missiles(true);
+                assert!(a.travels[0].serials.contains(&10));
+                a.time = start + 0.25;
+                a.host_cast_missiles(true);
+                assert!(a.travels.iter().all(|t| !t.serials.contains(&10)));
+
+                // A later cast has queued its release while the renderer still shows 10.
+                a.time = start + 0.375;
+                arrow_life("coldarrow", 0.25, 0.5);
+                a.host_cast_missiles(true);
+                let fresh = a.travels.last().unwrap().id;
+                a.time = start + 0.5;
+                api::publish_missiles(vec![event(10, "coldarrow", End)], survivors);
+                a.host_cast_missiles(true);
+                assert!(a.travels.iter().any(|t| t.id == fresh && !t.cancelled && t.units == 1));
+                let mut release = vec![event(30, "coldarrow", Spawn)];
+                if mixed { release.push(event(20, "icearrow", End)); }
+                a.time = start + 0.625;
+                api::publish_missiles(release, vec![live(30, "coldarrow")]);
+                a.host_cast_missiles(true);
+                assert_eq!(a.cast_voices(), (1, 1));
+                assert_eq!(a.travels[0].id, fresh);
+                assert_eq!(a.travels[0].serials, [30]);
+                assert!(a.travels[0].voice.is_some());
+                api::publish_missiles(vec![event(30, "coldarrow", End)], vec![]);
+                a.host_cast_missiles(true);
+                assert_eq!(a.cast_voices(), (0, 0));
+            }
         }
 
         #[test]
@@ -8821,7 +9170,7 @@ sorceress {sorc:?}");
         let _ = api::take_missile_events();
         a.travel_seq = 1;
         let what = "test firebolt TravelSound".to_string();
-        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 2, voice: None, what: what.clone(), cancelled: false, table: None, anchor: p, serials: Vec::new() });
+        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 2, voice: None, what: what.clone(), cancelled: false, table: None, anchor: p, serials: Vec::new(), mixed: Vec::new() });
         a.pending.push((0.0, Then::Start { what, name: "sorceress_firebolt_1".into(), stop_after: Some(2.0), travel: Some(1) }));
         a.tick(p, dt);
         let v = a.travels[0].voice.expect("travel voice started");
@@ -8871,7 +9220,7 @@ sorceress {sorc:?}");
         };
         // Record 1: one unit, spawned at the player, flies along -x.
         a.travel_seq = 1;
-        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound".into(), cancelled: false, table: None, anchor: p, serials: Vec::new() });
+        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound".into(), cancelled: false, table: None, anchor: p, serials: Vec::new(), mixed: Vec::new() });
         api::publish_missiles(vec![ev(501, api::MissileEventKind::Spawn, p)], vec![api::LiveMissile { id: 501, missile: "firebolt".into(), world: p }]);
         a.pending.push((0.0, Then::Start { what: "test firebolt TravelSound".into(), name: "sorceress_firebolt_1".into(), stop_after: Some(3.0), travel: Some(1) }));
         a.tick(p, dt);
@@ -8904,7 +9253,7 @@ sorceress {sorc:?}");
         }
         // Record 2: a unit flying along +x sounds on the other side.
         a.travel_seq = 2;
-        a.travels.push(Travel { id: 2, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound 2".into(), cancelled: false, table: None, anchor: p, serials: Vec::new() });
+        a.travels.push(Travel { id: 2, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound 2".into(), cancelled: false, table: None, anchor: p, serials: Vec::new(), mixed: Vec::new() });
         let w2 = [1600.0f32, 0.0, 1000.0];
         api::publish_missiles(vec![ev(502, api::MissileEventKind::Spawn, p)], vec![api::LiveMissile { id: 502, missile: "firebolt".into(), world: w2 }]);
         a.pending.push((a.time, Then::Start { what: "test firebolt TravelSound 2".into(), name: "sorceress_firebolt_1".into(), stop_after: Some(3.0), travel: Some(2) }));
@@ -8948,7 +9297,7 @@ sorceress {sorc:?}");
         let _ = (api::take_missile_events(), api::take_life_events());
         let ev = |id, kind, w| api::MissileEvent { id, kind, skill: "Fire Bolt".into(), missile: "firebolt".into(), world: w };
         a.travel_seq = 1;
-        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound".into(), cancelled: false, table: None, anchor: p, serials: Vec::new() });
+        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "test firebolt TravelSound".into(), cancelled: false, table: None, anchor: p, serials: Vec::new(), mixed: Vec::new() });
         api::publish_missiles(vec![ev(601, api::MissileEventKind::Spawn, p)], vec![api::LiveMissile { id: 601, missile: "firebolt".into(), world: w }]);
         a.pending.push((0.0, Then::Start { what: "test firebolt TravelSound".into(), name: "sorceress_firebolt_1".into(), stop_after: Some(3.0), travel: Some(1) }));
         a.tick(p, dt);
@@ -9988,7 +10337,7 @@ sorceress {sorc:?}");
         let _ = (api::take_missile_events(), api::take_life_events());
         let ev = |id, kind, w| api::MissileEvent { id, kind, skill: "Fire Bolt".into(), missile: "firebolt".into(), world: w };
         a.travel_seq = 1;
-        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "live firebolt".into(), cancelled: false, table: None, anchor: p, serials: Vec::new() });
+        a.travels.push(Travel { id: 1, missile: "firebolt".into(), units: 1, voice: None, what: "live firebolt".into(), cancelled: false, table: None, anchor: p, serials: Vec::new(), mixed: Vec::new() });
         api::publish_missiles(vec![ev(701, api::MissileEventKind::Spawn, p)], vec![api::LiveMissile { id: 701, missile: "firebolt".into(), world: w }]);
         a.pending.push((0.0, Then::Start { what: "live firebolt".into(), name: "sorceress_firebolt_1".into(), stop_after: Some(3.0), travel: Some(1) }));
         let live = |a: &mut Audio| {
