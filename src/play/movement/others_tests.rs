@@ -1305,6 +1305,101 @@ mod peer_attack_wire {
         }
     }
 
+    #[test]
+    fn peer_throw_aim_belongs_to_the_received_cast() {
+        use d2_gs::monsters::ServerUnitId;
+
+        // Follow the connected receiver's order. Only a known monster supplies
+        // a late point, and resolving it must not manufacture a new cast.
+        let receive = |s: &mut Session, ms, bytes: &[u8]| {
+            s.receive(ms, bytes);
+            let monsters = &s.world.monsters;
+            s.lane.players.resolve_cast_targets(&|kind, id| {
+                if kind != 1 { return None; }
+                let p = &monsters.get(ServerUnitId(id))?.position;
+                Some([f32::from(p.x), f32::from(p.y)])
+            });
+        };
+        let sample = |s: &mut Session, ms| {
+            let peers = s.frame(ms);
+            assert_eq!(peers.len(), 1);
+            let p = &peers[0];
+            assert_eq!((p.id, p.class, p.corpse_of), (2, 0, None));
+            assert_ne!(p.generation, 0);
+            let cast = match p.pose {
+                OtherPlayerPose::Cast { skill, serial, target_hd, level: Some(1), .. } => Some((skill, serial, target_hd)),
+                OtherPlayerPose::Loco(_) => None,
+                pose => panic!("unexpected peer pose {pose:?}"),
+            };
+            (p.generation, cast)
+        };
+        for skill in [20u8, 35] {
+            let mut s = Session::new();
+            receive(&mut s, 3, &[0x0a, 0, 2, 0, 0, 0]);
+            let mut amazon = assign(2, b"Peer", 100);
+            amazon[5] = 0;
+            receive(&mut s, 4, &amazon);
+            let (generation, idle) = sample(&mut s, 5);
+            assert!(idle.is_none());
+            let expected = |serial, x: Option<f32>| {
+                (generation, Some((u32::from(skill), serial, x.map(|x| crate::world_feed::ground_hd([x, 100.])))))
+            };
+            let mut point = POINT;
+            point[6] = skill;
+            point[11] = 110;
+            let mut unit = TARGET;
+            unit[6] = skill;
+            let mut monster = unit;
+            monster[9] = 1;
+            monster[10] = 77;
+            let reveal = [0xac, 77, 0, 0, 0, 19, 0, 90, 0, 100, 0, 128, 14, 1];
+            let remove = [0x0a, 1, 77, 0, 0, 0];
+
+            receive(&mut s, 10, &point);
+            assert_eq!(sample(&mut s, 20), expected(1, Some(110.)));
+            for (ms, mut queued) in [(21, unit.to_vec()), (22, point.to_vec())] {
+                queued[0] = if queued[0] == 0x4c { 0x99 } else { 0x9a };
+                receive(&mut s, ms, &queued);
+            }
+            let mut item = point;
+            item[15] = 1;
+            receive(&mut s, 23, &item);
+            assert_eq!(sample(&mut s, 40), expected(1, Some(110.)));
+
+            receive(&mut s, 50, &monster);
+            assert_eq!(sample(&mut s, 60), expected(2, None));
+            receive(&mut s, 70, &reveal);
+            assert_eq!(sample(&mut s, 80), expected(2, Some(90.)));
+            receive(&mut s, 81, &remove);
+            assert_eq!(sample(&mut s, 82), expected(2, Some(90.)));
+            receive(&mut s, 83, &IDLE);
+            assert_eq!(sample(&mut s, 84), (generation, None));
+
+            // Reusing the ID cannot fill an unresolved point after removal.
+            receive(&mut s, 90, &monster);
+            receive(&mut s, 91, &remove);
+            receive(&mut s, 92, &reveal);
+            assert!(s.world.monsters.get(ServerUnitId(77)).is_some());
+            assert_eq!(sample(&mut s, 100), expected(3, None));
+            receive(&mut s, 110, &unit);
+            assert_eq!(sample(&mut s, 120), expected(4, Some(95.)));
+
+            // A displaced, unsampled point cast is visible on just one frame.
+            receive(&mut s, 130, &point);
+            receive(&mut s, 130, &IDLE);
+            assert_eq!(sample(&mut s, 140), expected(5, Some(110.)));
+            assert_eq!(sample(&mut s, 160), (generation, None));
+
+            // A point first learned after that one frame cannot reopen the pose.
+            receive(&mut s, 170, &remove);
+            receive(&mut s, 180, &monster);
+            receive(&mut s, 181, &IDLE);
+            assert_eq!(sample(&mut s, 200), expected(6, None));
+            receive(&mut s, 210, &reveal);
+            assert_eq!(sample(&mut s, 220), (generation, None));
+        }
+    }
+
     fn attack(unit: &OtherPlayer, expected: u32) {
         let OtherPlayerPose::Cast {
             skill,
